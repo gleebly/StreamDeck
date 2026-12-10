@@ -26,6 +26,23 @@ enum Profile {
     Lossy,
     /// 60 Mbps that collapses to 15 Mbps between t=8s and t=16s, then recovers.
     Step,
+    /// A good link whose router leaves the channel every 2.5 s: 210 ms, three times with 25 ms between, as recorded
+    /// at home (where it happens every 20 minutes). Nothing is lost; both directions are held back, then delivered.
+    Scan,
+}
+
+/// Until when the router is away, if it is.
+fn away_until(profile: Profile, t: f64) -> Option<f64> {
+    if !matches!(profile, Profile::Scan) {
+        return None;
+    }
+    // Not a multiple of any frame time, so that every scan hits the frames at a different point.
+    const EVERY: f64 = 2.5037;
+    let start = (t / EVERY).floor() * EVERY;
+    (0..3)
+        .map(|i| start + i as f64 * 0.235)
+        .find(|&from| start > 4.0 && (from..from + 0.21).contains(&t))
+        .map(|from| from + 0.21)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -66,6 +83,10 @@ impl Profile {
             Profile::Step => Link {
                 min_mbps: 60.0, max_mbps: 60.0, fade_s: 10.0, stalls_per_s: 0.5, stall_ms: (8.0, 20.0),
                 base_delay_ms: 2.0, jitter_ms: 1.0, queue_bytes: 400_000, loss_enter: 0.0, loss_stay: 0.0,
+            },
+            Profile::Scan => Link {
+                min_mbps: 200.0, max_mbps: 300.0, fade_s: 10.0, stalls_per_s: 0.5, stall_ms: (4.0, 15.0),
+                base_delay_ms: 2.0, jitter_ms: 1.0, queue_bytes: 2_000_000, loss_enter: 0.0, loss_stay: 0.0,
             },
         }
     }
@@ -172,6 +193,7 @@ fn main() -> Result<()> {
     let client: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
     let stop = Arc::new(AtomicBool::new(false));
     let (down, up) = (Wire::new(), Wire::new());
+    let started: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
 
     let mut threads = Vec::new();
     for (wire, sock) in [(Arc::clone(&down), Arc::clone(&client_sock)), (Arc::clone(&up), Arc::clone(&host_sock))] {
@@ -181,8 +203,13 @@ fn main() -> Result<()> {
 
     // Uplink: small packets, so only delay, jitter and residual loss matter.
     {
-        let (sock, client, up, stop) =
-            (Arc::clone(&client_sock), Arc::clone(&client), Arc::clone(&up), Arc::clone(&stop));
+        let (sock, client, up, stop, started) = (
+            Arc::clone(&client_sock),
+            Arc::clone(&client),
+            Arc::clone(&up),
+            Arc::clone(&stop),
+            Arc::clone(&started),
+        );
         let mut rng = Rng(args.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         threads.push(std::thread::spawn(move || {
             let mut buf = [0u8; 65536];
@@ -195,6 +222,11 @@ fn main() -> Result<()> {
                 }
                 let delay = link.base_delay_ms + rng.next() * link.jitter_ms;
                 last = last.max(Instant::now() + Duration::from_secs_f64(delay / 1000.0));
+                if let Some(t0) = *started.lock().unwrap()
+                    && let Some(back) = away_until(args.profile, (last - t0).as_secs_f64())
+                {
+                    last = t0 + Duration::from_secs_f64(back);
+                }
                 up.push(last, buf[..n].to_vec(), host);
             }
         }));
@@ -235,6 +267,7 @@ fn main() -> Result<()> {
         let Some(dst) = *client.lock().unwrap() else { continue };
         let now = Instant::now();
         let t0 = *start.get_or_insert(now);
+        started.lock().unwrap().get_or_insert(t0);
         let t = (now - t0).as_secs_f64();
         // Hide the host's advertised direct endpoints so the client cannot route around the simulator.
         let n = if n >= 16 && &buf[..2] == b"DS" && buf[3] == 2 { 16 } else { n };
@@ -253,6 +286,9 @@ fn main() -> Result<()> {
             next_stall_s += -rng.next().max(1e-9).ln() / link.stalls_per_s;
         }
 
+        if let Some(back) = away_until(args.profile, (busy_until.max(now) - t0).as_secs_f64()) {
+            busy_until = t0 + Duration::from_secs_f64(back);
+        }
         let backlog = busy_until.saturating_duration_since(now);
         while queued.front().is_some_and(|&(leaves, _)| leaves <= now) {
             queued_bytes -= queued.pop_front().unwrap().1;
