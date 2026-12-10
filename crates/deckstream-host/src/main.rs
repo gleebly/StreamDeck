@@ -6,6 +6,8 @@ mod network;
 #[cfg(target_os = "linux")]
 mod portal;
 mod steam;
+#[cfg(target_os = "linux")]
+mod va_live;
 mod video;
 
 use anyhow::{Context, Result};
@@ -848,7 +850,7 @@ async fn main() -> Result<()> {
                     s.encoder
                         .lock()
                         .unwrap()
-                        .update_rate(decision.target_bitrate_kbps, decision.cpb_size_kb);
+                        .update_rate(decision.target_bitrate_kbps);
                 }
             }
 
@@ -865,7 +867,7 @@ async fn main() -> Result<()> {
                         s.encoder
                             .lock()
                             .unwrap()
-                            .update_rate(decision.target_bitrate_kbps, decision.cpb_size_kb);
+                            .update_rate(decision.target_bitrate_kbps);
                     }
                     s.encoder.lock().unwrap().request_keyframe();
                 }

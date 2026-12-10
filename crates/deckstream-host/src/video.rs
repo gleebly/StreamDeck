@@ -223,6 +223,8 @@ impl VideoEncoder {
             codec.name()
         );
 
+        #[cfg(target_os = "linux")]
+        crate::va_live::reset();
         let element = gst::parse::launch(&pipeline_str)
             .with_context(|| format!("Failed to construct video pipeline: {pipeline_str}"))?;
         let pipeline = element
@@ -361,46 +363,45 @@ impl VideoEncoder {
         self.last_bitrate_kbps
     }
 
-    /// Updates hardware VA-API bitrate decisively on congestion drops while keeping ramp-ups
-    /// spaced out (every live VA-API `bitrate` update emits an IDR frame on AMD VCN!).
-    pub fn update_rate(&mut self, bitrate_kbps: u32, _cpb_size_kb: u32) {
-        let now = Instant::now();
-        let elapsed = now.duration_since(self.last_rate_update);
+    /// Retargets the encoder. On VA-API this is free (no keyframe, see `va_live`), so it follows every ABR
+    /// decision. Elsewhere each change costs an IDR, so small steps are coalesced.
+    pub fn update_rate(&mut self, bitrate_kbps: u32) {
         let diff = bitrate_kbps.abs_diff(self.last_bitrate_kbps);
-        let pct = (diff as f32) / (self.last_bitrate_kbps.max(1) as f32);
-        let is_decrease = bitrate_kbps < self.last_bitrate_kbps;
+        #[cfg(target_os = "linux")]
+        if diff * 100 >= self.last_bitrate_kbps && crate::va_live::set_bitrate(bitrate_kbps) {
+            self.last_bitrate_kbps = bitrate_kbps;
+            self.last_rate_update = Instant::now();
+            return;
+        }
 
-        let apply = if is_decrease {
+        let elapsed = self.last_rate_update.elapsed();
+        let pct = (diff as f32) / (self.last_bitrate_kbps.max(1) as f32);
+        let apply = if bitrate_kbps < self.last_bitrate_kbps {
             (pct >= 0.18 && elapsed >= Duration::from_millis(180))
                 || ((pct >= 0.10 || diff >= 1_500) && elapsed >= Duration::from_millis(320))
         } else {
             (pct >= 0.14 || diff >= 3_000) && elapsed >= Duration::from_millis(1_400)
         };
-
         if apply {
-            self.encoder.set_property("bitrate", bitrate_kbps);
-            self.last_bitrate_kbps = bitrate_kbps;
-            self.last_rate_update = now;
-            log::debug!(
-                "Live {} ABR update: bitrate={} kbps",
-                self.codec.name(),
-                bitrate_kbps
-            );
+            self.force_update_rate(bitrate_kbps);
         }
     }
 
-    /// Immediately applies an explicit user bitrate cap change without waiting for ABR cooldown.
+    /// Applies a bitrate immediately, whatever it costs (used for explicit user cap changes).
     pub fn force_update_rate(&mut self, bitrate_kbps: u32) {
-        if bitrate_kbps != self.last_bitrate_kbps {
-            self.encoder.set_property("bitrate", bitrate_kbps);
-            self.last_bitrate_kbps = bitrate_kbps;
-            self.last_rate_update = Instant::now();
-            log::info!(
-                "Applied immediate {} bitrate cap: {} kbps",
-                self.codec.name(),
-                bitrate_kbps
-            );
+        if bitrate_kbps == self.last_bitrate_kbps {
+            return;
         }
+        #[cfg(target_os = "linux")]
+        let live = crate::va_live::set_bitrate(bitrate_kbps);
+        #[cfg(not(target_os = "linux"))]
+        let live = false;
+        if !live {
+            self.encoder.set_property("bitrate", bitrate_kbps);
+            log::debug!("{} bitrate={bitrate_kbps} kbps (encoder restart)", self.codec.name());
+        }
+        self.last_bitrate_kbps = bitrate_kbps;
+        self.last_rate_update = Instant::now();
     }
 
     /// Cleanly tears down the current GStreamer pipeline (used before self-heal restart).
