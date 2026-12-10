@@ -97,7 +97,7 @@ mod tests {
             now: Instant::now(),
             highest_seq: BASE + highest_shard,
             newest_send_us,
-            request_lands_us: newest_send_us + 10_000,
+            request_lands_us: newest_send_us.wrapping_add(10_000),
             patience: Duration::from_millis(80),
         }
     }
