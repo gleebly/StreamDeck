@@ -6,8 +6,9 @@
 # is never scanned for. This adds such a profile next to the existing one, which stays untouched as the fallback for
 # when that radio is out of reach.
 #
-#   wifi-no-scan.sh                 pin to the strongest 5/6 GHz radio (Wi-Fi drops for a few seconds)
-#   wifi-no-scan.sh --bssid <MAC>   pin to a particular one
+#   wifi-no-scan.sh                 pin to the radio in use now (Wi-Fi drops for a few seconds)
+#   wifi-no-scan.sh --bssid <MAC>   pin to a particular one. A stronger signal is not always better: if PC and Deck are
+#                                   both on Wi-Fi, different bands beat sharing one, because they do not take turns.
 #   wifi-no-scan.sh --status        show the radios and what is in use
 #   wifi-no-scan.sh --undo          back to how it was
 #
@@ -23,7 +24,7 @@ PINNED="$BASE$SUFFIX"
 SSID="$(nmcli -g 802-11-wireless.ssid connection show "$BASE")"
 
 radios() { # signal freq bssid, strongest first
-  nmcli -t -e no -f SIGNAL,FREQ,BSSID,SSID dev wifi list ifname "$IFACE" --rescan "$1" |
+  nmcli -t -e no -f SIGNAL,FREQ,BSSID,SSID dev wifi list ifname "$IFACE" --rescan no |
     awk -v ssid="$SSID" '{ split($0, f, ":"); name=substr($0, length(f[1] f[2]) + 21);
       if (name == ssid) { sub(" MHz", "", f[2]); print f[1], f[2], f[3]":"f[4]":"f[5]":"f[6]":"f[7]":"f[8] } }' |
     sort -rn
@@ -45,7 +46,7 @@ undo() {
 
 BSSID=""
 case "${1:-}" in
-  --status) echo "In use: $ACTIVE"; iw dev "$IFACE" link | grep -E "Connected|freq|signal"; echo "signal freq radio"; radios no; exit 0 ;;
+  --status) echo "In use: $ACTIVE"; iw dev "$IFACE" link | grep -E "Connected|freq|signal"; echo "signal freq radio"; radios; exit 0 ;;
   --undo) undo; echo "Back on \"$BASE\"."; exit 0 ;;
   --bssid) BSSID="${2:?--bssid needs an address}" ;;
   "") ;;
@@ -53,9 +54,9 @@ case "${1:-}" in
 esac
 
 if [[ -z "$BSSID" ]]; then
-  BSSID="$(radios yes | awk '$2 > 4900 {print $3; exit}')"
+  BSSID="$(iw dev "$IFACE" link | awk '/^Connected to/ {print toupper($3)}')"
 fi
-[[ -n "$BSSID" ]] || { echo "No 5 or 6 GHz radio of \"$SSID\" in reach; leaving things as they are."; exit 1; }
+[[ -n "$BSSID" ]] || { echo "Cannot tell which radio is in use."; exit 1; }
 
 BEFORE="$(address)"
 PRIORITY="$(nmcli -g connection.autoconnect-priority connection show "$BASE")"
