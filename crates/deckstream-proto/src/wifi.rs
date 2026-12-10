@@ -33,6 +33,7 @@ impl WifiLink {
         None
     }
 
+    #[cfg(target_os = "linux")]
     fn parse(iw_link: &str) -> Option<Self> {
         let field = |name: &str| {
             let value = iw_link.lines().find_map(|l| l.trim().strip_prefix(name))?;
