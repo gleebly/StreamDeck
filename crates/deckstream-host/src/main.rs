@@ -384,8 +384,10 @@ async fn main() -> Result<()> {
 
     log::info!("=== DeckStream Host ===");
     log::info!("Listening UDP port : {} (dual-stack IPv4 + IPv6)", args.port);
-    // Straight to the terminal: the key has no business in the log file.
-    eprintln!("Pairing Key (PSK)  : {psk}");
+    // For the person at the terminal only: the key has no business in a log file or the journal.
+    if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+        eprintln!("Pairing Key (PSK)  : {psk}");
+    }
     log::info!(
         "Bitrate envelope   : {} - {} kbps (live ABR + Adaptive FEC)",
         args.min_bitrate,
