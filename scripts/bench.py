@@ -62,11 +62,10 @@ def run(a, profile, seed, port):
     num = lambda k: float(re.search(rf"{re.escape(k)}=(-?[\d.]+)", out).group(1))
     feel = out.split("BENCH_FEEL", 1)[1]
     delay = [float(x) for x in re.search(r"p50=([\d.]+) p95=([\d.]+) p99=([\d.]+)", feel).groups()]
-    enc = [int(x) for x in re.findall(r"target=(\d+) kbps", log)] or [int(x) for x in re.findall(r"bitrate=(\d+) kbps", log)]
     res = dict(profile=profile, seed=seed, cap=cap, got=got, use=100 * got / cap if cap else 0, fps=num("avg_fps"),
                d50=delay[0], d95=delay[1], d99=delay[2], f50=num("freezes>50ms"), f100=num(">100ms"),
-               frozen=num("frozen_pct"), maxgap=num(" max"), plis=log.count("Requested immediate keyframe") - 1,
-               nacks=num("nacks"), rate_changes=len(enc))
+               frozen=num("frozen_pct"), maxgap=num(" max"), plis=log.count("Requested immediate keyframe"),
+               nacks=num("nacks"))
     if a.verbose:
         print(sim_out)
     return res
@@ -78,7 +77,7 @@ def main():
     p.add_argument("--profiles", default="near,nextroom,far,lossy,step")
     p.add_argument("--secs", type=int, default=20)
     p.add_argument("--runs", type=int, default=1)
-    p.add_argument("--size", default="1280x800")
+    p.add_argument("--size", default="1920x1080")
     p.add_argument("--source-size", default="1920x1080")
     p.add_argument("--source-fps", type=int, default=90)
     p.add_argument("--codec", default="hevc10")
@@ -91,7 +90,7 @@ def main():
     a = p.parse_args()
     os.makedirs(a.out, exist_ok=True)
     print(f"{'profile':9} {'link':>6} {'used':>6} {'use%':>5} {'fps':>5} | {'delay p50/p95/p99 ms':>21} | "
-          f"{'>50ms':>5} {'>100':>4} {'max':>5} {'frozen%':>7} | {'PLI':>3} {'NACK':>4} {'rate chg':>8}", flush=True)
+          f"{'>50ms':>5} {'>100':>4} {'max':>5} {'frozen%':>7} | {'PLI':>3} {'NACK':>4} ", flush=True)
     port = a.port
     for profile in a.profiles.split(","):
         for seed in range(1, a.runs + 1):
@@ -99,7 +98,7 @@ def main():
             port += 2
             print(f"{profile:9} {r['cap']:5.0f}M {r['got']:5.1f}M {r['use']:5.0f} {r['fps']:5.1f} | "
                   f"{r['d50']:6.1f} {r['d95']:6.1f} {r['d99']:7.1f} | {r['f50']:5.0f} {r['f100']:4.0f} {r['maxgap']:5.0f} "
-                  f"{r['frozen']:7.2f} | {r['plis']:3d} {r['nacks']:4.0f} {r['rate_changes']:8d}", flush=True)
+                  f"{r['frozen']:7.2f} | {r['plis']:3d} {r['nacks']:4.0f}", flush=True)
 
 
 main()

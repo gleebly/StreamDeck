@@ -45,10 +45,10 @@ pub enum LauncherOutcome {
 }
 
 const QUALITY_PRESETS: &[(u16, u16, u16, &str)] = &[
-    (1920, 1080, 90, "1080P@90HZ SUPERSAMPLE"),
-    (1280, 800, 90, "800P@90HZ NATIVE OLED"),
+    (1920, 1080, 90, "1080P@90HZ BEST QUALITY"),
+    (1280, 800, 90, "800P@90HZ LIGHTER DECODE"),
     (1280, 800, 60, "800P@60HZ REMOTE/BATTERY"),
-    (1920, 1080, 60, "1080P@60HZ SHARP"),
+    (1920, 1080, 60, "1080P@60HZ SAVE BATTERY"),
 ];
 
 fn format_last_played(ts: u64, now_unix: u64) -> String {

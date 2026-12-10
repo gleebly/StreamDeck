@@ -108,48 +108,6 @@ pub fn is_frame_ready(
     true
 }
 
-/// Returns the missing data shard indices needed to complete any incomplete FEC stripes.
-pub fn missing_data_shards_for_nack(
-    data_shards: usize,
-    parity_shards: usize,
-    shards: &[Option<Vec<u8>>],
-    scan_limit: usize,
-    max_nacks: usize,
-) -> Vec<u16> {
-    let mut missing = Vec::new();
-    if data_shards == 0 || shards.len() != data_shards + parity_shards {
-        return missing;
-    }
-    for st in compute_stripes(data_shards, parity_shards) {
-        let d_slice = &shards[st.data_offset..st.data_offset + st.data_count];
-        let p_slice = &shards[st.parity_offset..st.parity_offset + st.parity_count];
-        let present = d_slice.iter().filter(|s| s.is_some()).count()
-            + p_slice.iter().filter(|s| s.is_some()).count();
-        let still_needed = st.data_count.saturating_sub(present);
-        if still_needed == 0 {
-            continue;
-        }
-        let mut stripe_added = 0usize;
-        for local_i in 0..st.data_count {
-            let global_i = st.data_offset + local_i;
-            if global_i >= scan_limit {
-                break;
-            }
-            if shards[global_i].is_none() {
-                missing.push(global_i as u16);
-                stripe_added += 1;
-                if missing.len() >= max_nacks || stripe_added >= still_needed + 2 {
-                    break;
-                }
-            }
-        }
-        if missing.len() >= max_nacks {
-            break;
-        }
-    }
-    missing
-}
-
 /// Caches Reed-Solomon codecs by `(data_shards, parity_shards)` to eliminate per-frame matrix rebuilds.
 #[derive(Default)]
 pub struct FecCodecCache {

@@ -4,6 +4,7 @@ mod gl_video;
 mod hud;
 mod launcher;
 mod net;
+mod recovery;
 mod ui;
 
 use anyhow::{Context, Result};
@@ -55,12 +56,12 @@ struct Args {
     #[arg(long)]
     psk: String,
 
-    /// Requested stream width (1280 for native Deck, or 1920 for supersampled sharpness!)
-    #[arg(long, default_value_t = 1280)]
+    /// Largest stream width. 1080p scaled down on the Deck beats a panel-sized stream at every bitrate
+    #[arg(long, default_value_t = 1920)]
     width: u16,
 
-    /// Requested stream height (800 for native Deck, or 1080 for supersampled sharpness!)
-    #[arg(long, default_value_t = 800)]
+    /// Largest stream height; the host keeps its monitor's aspect ratio inside this
+    #[arg(long, default_value_t = 1080)]
     height: u16,
 
     /// Requested refresh rate (Steam Deck OLED native = 90)

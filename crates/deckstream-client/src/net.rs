@@ -1,8 +1,9 @@
+use crate::recovery::{Ask, Evidence, shards_to_request};
 use anyhow::{Context, Result, bail};
 use deckstream_proto::{
     DEFAULT_PORT,
     crypto::{InputCipher, handshake_tag, verify_handshake_tag},
-    fec::{FecCodecCache, is_frame_ready, missing_data_shards_for_nack},
+    fec::{FecCodecCache, is_frame_ready},
     packet::*,
 };
 use socket2::{Domain, Protocol, Socket, Type};
@@ -264,7 +265,7 @@ impl OwdQueueTracker {
         };
 
         let offset = local_us - (host_us as i64);
-        let b_idx = now.duration_since(self.epoch).as_millis() as u64 / 5_000;
+        let b_idx = self.bucket(now);
         let slot = (b_idx % 4) as usize;
         if self.buckets[slot].0 != b_idx {
             self.buckets[slot] = (b_idx, offset);
@@ -272,17 +273,25 @@ impl OwdQueueTracker {
             self.buckets[slot].1 = offset;
         }
 
-        let mut min_off = i64::MAX;
-        for &(idx, v) in &self.buckets {
-            if idx != u64::MAX && b_idx.saturating_sub(idx) < 4 && v < min_off {
-                min_off = v;
-            }
-        }
-        if min_off == i64::MAX {
-            0
-        } else {
-            (offset - min_off).clamp(0, 500_000) as u32
-        }
+        let min_off = self.min_offset(now).unwrap_or(offset);
+        (offset - min_off).clamp(0, 500_000) as u32
+    }
+
+    fn bucket(&self, now: Instant) -> u64 {
+        now.duration_since(self.epoch).as_millis() as u64 / 5_000
+    }
+
+    /// Local clock minus host clock, plus the delay of an empty path.
+    fn min_offset(&self, now: Instant) -> Option<i64> {
+        let cur = self.bucket(now);
+        let recent = self.buckets.iter().filter(|(idx, _)| *idx != u64::MAX && cur.saturating_sub(*idx) < 4);
+        recent.map(|&(_, v)| v).min()
+    }
+
+    /// Send timestamp a packet arriving right now would carry if nothing were queued.
+    fn host_clock_us(&self, now: Instant) -> u32 {
+        let local_us = now.duration_since(self.epoch).as_micros() as i64;
+        (local_us - self.min_offset(now).unwrap_or(0)) as u32
     }
 }
 
@@ -607,11 +616,12 @@ struct InFlightFrame {
     is_keyframe: bool,
     first_send_time_us: u32,
     shards: Vec<Option<Vec<u8>>>,
-    highest_shard_idx: usize,
+    /// `packet_seq` of shard 0.
+    base_seq: u32,
+    /// Outstanding resend requests, per shard.
+    asked: Vec<Option<Ask>>,
     first_seen: Instant,
     last_shard_at: Instant,
-    last_nack_at: Option<Instant>,
-    nack_attempts: u8,
 }
 
 pub struct InputSender {
@@ -716,7 +726,9 @@ pub fn run_recv_loop(
             let mut owd_tracker = OwdQueueTracker::new(Instant::now());
             let mut inflight: BTreeMap<u32, InFlightFrame> = BTreeMap::new();
             let mut last_delivered_frame: u32 = 0;
-            let mut last_gap_nack: (u32, Instant, u8) = (0, Instant::now(), 0);
+            // Requests for frames of which nothing has arrived.
+            let mut asked_frames: BTreeMap<u32, Ask> = BTreeMap::new();
+            let mut last_delivery_at = Instant::now();
             let mut waiting_for_keyframe = true;
 
             let start = Instant::now();
@@ -744,6 +756,10 @@ pub fn run_recv_loop(
             let mut last_queue_us: u32 = 0;
             let mut window_bytes: u64 = 0;
             let mut highest_seq: u32 = 0;
+            let mut newest_send_us: u32 = 0;
+            // (highest_seq, newest_send_us) at the previous timer tick
+            let mut arrived: (u32, u32) = (0, 0);
+            let mut min_rtt_us: u32 = u32::MAX;
             let mut window_fec_recovered: u16 = 0;
             let mut latest_send_time_us: u32 = 0;
 
@@ -907,123 +923,103 @@ pub fn run_recv_loop(
                         last_fb_at = now;
                     }
 
-                    // Selective NACK check:
-                    // - Wait past the host's 4.5-6.5ms pacing window (or until parity/newer frame arrives)
-                    //   so we don't fire premature NACKs before FEC parity shards even arrive!
-                    // - Keep NACK active up to 90ms RTT for P-frames and 180ms RTT (3 attempts) for keyframes!
-                    let nack_trigger_ms = ((rtt_us / 2000) + 6).clamp(7, 15) as u64;
-                    let nack_retry_ms = ((rtt_us / 1000) + 6).clamp(10, 45) as u64;
-                    let max_inflight_fid = inflight.keys().next_back().copied().unwrap_or(0);
-                    for (&fid, f) in &mut inflight {
-                        // Expiry bounds the retries; this only guards against a pathological RTT estimate.
-                        let max_attempts = 8;
-                        let max_rtt_us = if f.is_keyframe { 180_000 } else { 90_000 };
-                        if (waiting_for_keyframe && !f.is_keyframe)
-                            || f.nack_attempts >= max_attempts
-                            || rtt_us > max_rtt_us
-                        {
-                            continue;
-                        }
-                        let age_ms = now.duration_since(f.first_seen).as_millis() as u64;
-                        let behind_newer = fid < max_inflight_fid;
-                        let saw_parity = f.highest_shard_idx >= f.data_shards;
-                        let ready_for_retry = f.last_nack_at.is_none_or(|t| {
-                            now.duration_since(t) >= Duration::from_millis(nack_retry_ms)
-                        });
+                    // While waiting for a keyframe only the newest one that is arriving, and what follows it, matters.
+                    let arriving_key = inflight.iter().rev().find(|(_, f)| f.is_keyframe).map(|(&id, _)| id);
+                    if waiting_for_keyframe {
+                        inflight.retain(|&id, _| arriving_key.is_some_and(|key| id >= key));
+                    }
+                    let next_frame = match arriving_key {
+                        Some(key) if waiting_for_keyframe => key,
+                        _ => last_delivered_frame.wrapping_add(1),
+                    };
+                    asked_frames.retain(|&id, _| id >= next_frame);
 
-                        if ready_for_retry && (behind_newer || saw_parity || age_ms >= nack_trigger_ms) {
-                            let scan_limit = if behind_newer || saw_parity || age_ms >= nack_trigger_ms + 8 {
-                                f.data_shards
-                            } else {
-                                f.highest_shard_idx.min(f.data_shards)
-                            };
-                            let missing = missing_data_shards_for_nack(
+                    let queue_ms = last_queue_us as f32 / 1000.0;
+                    let seen = Evidence {
+                        now,
+                        highest_seq: arrived.0,
+                        newest_send_us: arrived.1,
+                        request_lands_us: owd_tracker.host_clock_us(now).wrapping_add(min_rtt_us.min(rtt_us)),
+                        patience: Duration::from_millis((rtt_ms * 2.0 + queue_ms + 40.0) as u64),
+                    };
+                    arrived = (highest_seq, newest_send_us);
+                    let mut requests: Vec<(u32, Vec<u16>)> = Vec::new();
+                    if rtt_us <= 180_000 {
+                        // Frames that vanished completely, e.g. a small one hit by a burst.
+                        let newest = inflight
+                            .iter()
+                            .rev()
+                            .find(|(_, f)| seen.highest_seq.wrapping_sub(f.base_seq) as i32 >= 0)
+                            .map_or(next_frame, |(&id, _)| id);
+                        if last_delivered_frame != 0 || waiting_for_keyframe {
+                            for id in (next_frame..newest).filter(|id| !inflight.contains_key(id)).take(16) {
+                                if asked_frames.get(&id).is_none_or(|ask| seen.is_overdue(ask)) {
+                                    asked_frames.insert(id, seen.ask());
+                                    requests.push((id, (0..MAX_NACK_SHARDS as u16).collect()));
+                                }
+                            }
+                        }
+                        for (&id, f) in &mut inflight {
+                            // The copies just asked for as a whole frame are on their way.
+                            if asked_frames.get(&id).is_some_and(|ask| !seen.is_overdue(ask)) {
+                                continue;
+                            }
+                            let wanted = shards_to_request(
+                                &seen,
                                 f.data_shards,
                                 f.parity_shards,
+                                f.base_seq,
                                 &f.shards,
-                                scan_limit,
-                                MAX_NACK_SHARDS,
+                                &mut f.asked,
                             );
-                            if !missing.is_empty() {
-                                let nack = encode_nack(session_id, fid, &missing);
-                                let _ = socket.send_to(&nack, target);
-                                f.last_nack_at = Some(now);
-                                f.nack_attempts += 1;
-                                stats.lock().unwrap().nack_sent_total += 1;
+                            if !wanted.is_empty() {
+                                requests.push((id, wanted));
                             }
                         }
                     }
-
-                    // Missing-frame speculative NACK: if Frame N+1 arrived but ZERO shards of Frame N
-                    // arrived yet (e.g. a small 1-3 shard P-frame wiped out by a 3-packet Wi-Fi burst),
-                    // NACK Frame N's first shards directly so it heals in 1 RTT without forcing an IDR!
-                    if !waiting_for_keyframe
-                        && last_delivered_frame != 0
-                        && rtt_us <= 90_000
-                        && let Some((&first_fid, first_f)) = inflight.iter().next()
-                    {
-                        let expected_fid = last_delivered_frame.wrapping_add(1);
-                        if first_fid > expected_fid
-                            && now.duration_since(first_f.first_seen)
-                                >= Duration::from_millis(nack_trigger_ms)
-                        {
-                            let same_fid = last_gap_nack.0 == expected_fid;
-                            let attempts = if same_fid { last_gap_nack.2 } else { 0 };
-                            let ready = !same_fid
-                                || now.duration_since(last_gap_nack.1)
-                                    >= Duration::from_millis(nack_retry_ms);
-                            if attempts < 4 && ready {
-                                let first_shards: Vec<u16> = (0..MAX_NACK_SHARDS as u16).collect();
-                                let nack = encode_nack(session_id, expected_fid, &first_shards);
-                                let _ = socket.send_to(&nack, target);
-                                last_gap_nack = (expected_fid, now, attempts + 1);
-                                stats.lock().unwrap().nack_sent_total += 1;
-                            }
+                    if !requests.is_empty() {
+                        stats.lock().unwrap().nack_sent_total += requests.len() as u64;
+                        for (id, wanted) in requests {
+                            let _ = socket.send_to(&encode_nack(session_id, id, &wanted), target);
                         }
                     }
 
-                    // How long an incomplete frame may hold up the stream. A keyframe costs a round trip plus
+                    // How long one incomplete frame may hold up the stream. A keyframe costs a round trip plus
                     // its own transfer, so waiting for retransmissions is worth about that much; and since
                     // those queue behind everything already in flight, a backed-up link needs more patience.
-                    let queue_ms = last_queue_us as f32 / 1000.0;
-                    let p_expiry_ms = (rtt_ms * 2.5 + queue_ms + 35.0).clamp(50.0, 200.0) as u64;
-                    let kf_expiry_ms = (rtt_ms * 3.0 + queue_ms * 1.5 + 100.0).clamp(130.0, 350.0) as u64;
-                    let mut expired = Vec::new();
-                    for (&fid, f) in &inflight {
-                        let limit_ms = if f.is_keyframe { kf_expiry_ms } else { p_expiry_ms };
-                        if now.duration_since(f.first_seen) > Duration::from_millis(limit_ms) {
-                            expired.push(fid);
-                        }
-                    }
-                    if !expired.is_empty() {
-                        for fid in expired {
-                            if let Some(f) = inflight.remove(&fid) {
-                                let have = f.shards.iter().flatten().count();
-                                log::debug!(
-                                    "Gave up on frame {fid} (key={}): {have} of {} needed shards after {} ms, {} NACKs, rtt {rtt_ms:.1} ms, next expected {}",
-                                    f.is_keyframe,
-                                    f.data_shards,
-                                    (now - f.first_seen).as_millis(),
-                                    f.nack_attempts,
-                                    last_delivered_frame + 1
-                                );
-                            }
-                            stats.lock().unwrap().frames_dropped += 1;
-                        }
-                        waiting_for_keyframe = true;
-                        let kf_still_active = inflight.values().any(|f| {
-                            f.is_keyframe && now.duration_since(f.last_shard_at) < kf_active_window
+                    let blocked_by_key = waiting_for_keyframe;
+                    let limit_ms = if blocked_by_key {
+                        (rtt_ms * 3.0 + queue_ms * 1.5 + 100.0).clamp(130.0, 350.0)
+                    } else {
+                        (rtt_ms * 2.5 + queue_ms + 35.0).clamp(50.0, 200.0)
+                    };
+                    let blocked_for = inflight
+                        .values()
+                        .next()
+                        .map(|f| now.saturating_duration_since(f.first_seen.max(last_delivery_at)));
+                    if blocked_for.is_some_and(|t| t > Duration::from_millis(limit_ms as u64)) {
+                        let have = inflight.get(&next_frame).map_or((0, 0), |f| {
+                            (f.shards.iter().flatten().count(), f.data_shards)
                         });
-                        if !kf_still_active && now.duration_since(last_pli_at) >= pli_cooldown {
+                        log::debug!(
+                            "Gave up on frame {next_frame} (key={blocked_by_key}): {} of {} shards after {limit_ms:.0} ms, rtt {rtt_ms:.1} ms, {} frames behind it",
+                            have.0,
+                            have.1,
+                            inflight.len()
+                        );
+                        stats.lock().unwrap().frames_dropped += 1;
+                        waiting_for_keyframe = true;
+                        // Any other keyframe already arriving takes over; everything else is undecodable now.
+                        inflight.remove(&next_frame);
+                        let key = inflight.iter().rev().find(|(_, f)| f.is_keyframe).map(|(&id, _)| id);
+                        inflight.retain(|&id, _| key.is_some_and(|key| id >= key));
+                        if key.is_none() && now.duration_since(last_pli_at) >= pli_cooldown {
                             let _ = socket.send_to(
                                 &encode_keyframe_req(session_id, last_delivered_frame),
                                 target,
                             );
                             last_pli_at = now;
                         }
-                    }
-                    if waiting_for_keyframe {
-                        inflight.retain(|_, f| f.is_keyframe);
                     }
                 }
 
@@ -1130,6 +1126,8 @@ pub fn run_recv_loop(
                                     .saturating_sub(sent_us)
                                     as u32;
                                 latest_rtt_sample_us = sample;
+                                // Creeps up ~1 ms/s so that it follows a move to a slower path.
+                                min_rtt_us = min_rtt_us.saturating_add(60).min(sample);
                                 rtt_us = ((rtt_us as u64 * 3 + sample as u64) / 4) as u32;
                             }
                         }
@@ -1165,6 +1163,7 @@ pub fn run_recv_loop(
                                 || (hdr.packet_seq.wrapping_sub(highest_seq) as i32) > 0;
                             if is_fresh_seq {
                                 highest_seq = hdr.packet_seq;
+                                newest_send_us = hdr.send_time_us;
                                 // Measure exact downlink one-way queueing delay on every fresh packet!
                                 // (Excludes NACK retransmits whose send_time_us is intentionally older!)
                                 let q_us = owd_tracker.observe(hdr.send_time_us, pkt_now);
@@ -1180,7 +1179,11 @@ pub fn run_recv_loop(
                             }
 
                             let is_key = (hdr.flags & VIDEO_FLAG_KEYFRAME) != 0;
-                            if waiting_for_keyframe && !is_key {
+                            // Frames behind a keyframe that is still arriving will be needed right after it.
+                            if waiting_for_keyframe
+                                && !is_key
+                                && !inflight.iter().any(|(&id, f)| f.is_keyframe && id < hdr.frame_id)
+                            {
                                 continue;
                             }
 
@@ -1199,19 +1202,15 @@ pub fn run_recv_loop(
                                     is_keyframe: is_key,
                                     first_send_time_us: hdr.send_time_us,
                                     shards: vec![None; k + p],
-                                    highest_shard_idx: 0,
+                                    base_seq: hdr.packet_seq.wrapping_sub(hdr.shard_idx as u32),
+                                    asked: vec![None; k + p],
                                     first_seen: pkt_now,
                                     last_shard_at: pkt_now,
-                                    last_nack_at: None,
-                                    nack_attempts: 0,
                                 });
 
                             entry.last_shard_at = pkt_now;
-                            if idx > entry.highest_shard_idx {
-                                entry.highest_shard_idx = idx;
-                            }
-                            if entry.shards[idx].is_none() {
-                                entry.shards[idx] = Some(payload.to_vec());
+                            if let Some(slot @ None) = entry.shards.get_mut(idx) {
+                                *slot = Some(payload.to_vec());
                             }
 
                             // Deliver ready frames in strict contiguous frame_id order:
@@ -1321,6 +1320,7 @@ pub fn run_recv_loop(
                                     }
                                     if !waiting_for_keyframe {
                                         last_delivered_frame = deliver_id;
+                                        last_delivery_at = Instant::now();
                                         fps_frame_count += 1;
                                         stats.lock().unwrap().frames_received += 1;
                                         on_video_frame(

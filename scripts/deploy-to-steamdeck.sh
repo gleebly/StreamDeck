@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Deploy DeckStream client + self-contained Zen-2-safe hardware VA-API bundle to your Steam Deck OLED.
 # Usage:
-#   ./scripts/deploy-to-steamdeck.sh deck@steamdeck [--codec av1|hevc] [--supersample]
+#   ./scripts/deploy-to-steamdeck.sh deck@steamdeck [--codec av1|hevc] [--native]
+#   --native streams at panel size instead of 1080p: slightly cheaper to decode, visibly softer.
 set -euo pipefail
 
 if [[ $# -lt 1 ]]; then
-  echo "Usage: $0 <deck@host> [--lan-ip <IP>] [--remote-ip <IP>] [--ipv6 <IPv6>] [--codec av1|hevc] [--supersample]"
+  echo "Usage: $0 <deck@host> [--lan-ip <IP>] [--remote-ip <IP>] [--ipv6 <IPv6>] [--codec av1|hevc] [--native]"
   exit 1
 fi
 
@@ -17,8 +18,8 @@ REMOTE_IP=""
 REMOTE_V6=""
 IPV6_IP=""
 CODEC="hevc10"
-WIDTH=1280
-HEIGHT=800
+WIDTH=1920
+HEIGHT=1080
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -26,7 +27,8 @@ while [[ $# -gt 0 ]]; do
     --remote-ip) REMOTE_IP="$2"; shift 2 ;;
     --ipv6) IPV6_IP="$2"; shift 2 ;;
     --codec) CODEC="$2"; shift 2 ;;
-    --supersample) WIDTH=1920; HEIGHT=1080; shift ;;
+    --native) WIDTH=1280; HEIGHT=800; shift ;;
+    --supersample) shift ;; # the default now
     *) echo "Unknown arg: $1"; exit 1 ;;
   esac
 done
@@ -36,10 +38,8 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 BIN="$ROOT_DIR/target/release/deckstream-client"
 PSK_FILE="$HOME/.config/deckstream/psk"
 
-if [[ ! -x "$BIN" ]]; then
-  echo "Building release client binary first..."
-  (cd "$ROOT_DIR" && cargo build --release -p deckstream-client)
-fi
+echo "Building the client (instant if nothing changed)..."
+(cd "$ROOT_DIR" && cargo build --release -p deckstream-client)
 
 if [[ ! -f "$PSK_FILE" ]]; then
   echo "Generating pairing key at $PSK_FILE..."

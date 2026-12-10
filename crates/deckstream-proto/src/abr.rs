@@ -75,7 +75,10 @@ impl MinWindow {
 /// A queue below this is normal frame serialization and scheduling noise.
 const QUEUE_BASE_MS: f32 = 9.0;
 /// Share of the measured capacity to settle at: the rest is what drains the queue after a stall.
-const SETTLE: f32 = 0.86;
+const SETTLE: f32 = 0.84;
+/// Queue at which the encoder would pause altogether; smaller ones throttle it in proportion. Short enough that
+/// a stall costs a few softer frames instead of a tail of late ones.
+const DRAIN_MS: f32 = 50.0;
 const QUEUE_WINDOWS: usize = 5;
 const RATE_WINDOWS: usize = 10;
 /// Feedback windows hold one or two frames each, so rates need averaging over a few.
@@ -335,14 +338,14 @@ impl AbrController {
         self.wire_kbps = self.wire_kbps.min(self.max_kbps);
     }
 
-    /// How far below the budget to run right now so that whatever is queued drains within ~150 ms.
+    /// How far below the budget to run right now so that whatever is queued drains quickly.
     fn drain_factor(&self, now: Instant) -> f32 {
         let silent_ms = now.saturating_duration_since(self.last_packets_at).as_secs_f32() * 1000.0;
         let stalled_ms = if silent_ms > 45.0 { silent_ms } else { 0.0 };
         let backlog = self.queue_ms[QUEUE_WINDOWS - 1] + stalled_ms;
         // A queue we have decided to live with must not throttle us either.
         let tolerated = self.queue_limit_ms - QUEUE_BASE_MS + 4.0;
-        (1.0 - (backlog - tolerated).max(0.0) / 150.0).clamp(0.2, 1.0)
+        (1.0 - (backlog - tolerated).max(0.0) / DRAIN_MS).clamp(0.2, 1.0)
     }
 
     pub fn decision(&self, now: Instant) -> AbrDecision {
