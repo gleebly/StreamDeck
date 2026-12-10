@@ -4,6 +4,7 @@
 //! changed for 11 ms. A plain rate limiter cannot tell the two apart: with a 60 fps game it lets a repeat through
 //! and then drops the new frame right behind it.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 pub struct RateGate {
@@ -16,6 +17,8 @@ pub struct RateGate {
     owed: bool,
     /// Smoothed spacing of admitted new frames.
     spacing_s: f64,
+    /// Arrivals of new pictures within the last second.
+    new_pictures: VecDeque<Instant>,
 }
 
 impl RateGate {
@@ -28,10 +31,14 @@ impl RateGate {
             last_admitted: None,
             owed: false,
             spacing_s: period.as_secs_f64(),
+            new_pictures: VecDeque::new(),
         }
     }
 
     pub fn admit(&mut self, now: Instant, is_repeat: bool) -> bool {
+        if !is_repeat {
+            self.new_pictures.push_back(now);
+        }
         let period_s = self.period.as_secs_f64();
         if let Some(last) = self.last_seen.replace(now) {
             self.credit = (self.credit + now.saturating_duration_since(last).as_secs_f64() / period_s).min(1.0);
@@ -53,6 +60,14 @@ impl RateGate {
         }
         self.owed = !admitted && (self.owed || !is_repeat);
         admitted
+    }
+
+    /// New pictures per second from the game (or desktop), before limiting.
+    pub fn game_fps(&mut self, now: Instant) -> u8 {
+        while self.new_pictures.front().is_some_and(|&t| now.saturating_duration_since(t) > Duration::from_secs(1)) {
+            self.new_pictures.pop_front();
+        }
+        self.new_pictures.len().min(u8::MAX as usize) as u8
     }
 
     /// How much larger than at full frame rate each frame may be for the same bitrate (1.0 to 1.6).
@@ -102,6 +117,7 @@ mod tests {
         let mut gate = RateGate::new(90);
         let shown = run(&mut gate, &events);
         assert_eq!(shown, (0..600).collect::<Vec<_>>());
+        assert!((59..=61).contains(&gate.game_fps(gate.last_seen.unwrap())));
         assert!((1.4..=1.5).contains(&gate.bits_per_frame_scale()), "{}", gate.bits_per_frame_scale());
     }
 

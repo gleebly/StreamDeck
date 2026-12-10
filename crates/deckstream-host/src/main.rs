@@ -330,7 +330,7 @@ impl QualityReport {
         }
     }
 
-    fn add(&mut self, fb: &FeedbackPayload, target_kbps: u32, frame_id: u32) {
+    fn add(&mut self, fb: &FeedbackPayload, target_kbps: u32, frame_id: u32, game_fps: impl Fn() -> u8) {
         self.worst_queue_us = self.worst_queue_us.max(fb.queue_min_us.unwrap_or(0));
         self.worst_loss_permille = self.worst_loss_permille.max(fb.loss_permille);
         self.lowest_target_kbps = self.lowest_target_kbps.min(target_kbps);
@@ -342,10 +342,11 @@ impl QualityReport {
         let r = std::mem::replace(self, Self::new(frame_id));
         let fps = frame_id.wrapping_sub(r.frames_at_start) as f32 / elapsed.as_secs_f32();
         let rtt_ms = fb.rtt_us as f32 / 1000.0;
+        let game_fps = game_fps();
         // Asking the system about Wi-Fi takes milliseconds, which this loop does not have.
         std::thread::spawn(move || {
             log::info!(
-                "quality: {fps:.0} fps, target {:.0}M (low {:.0}M), rtt {rtt_ms:.1} ms, queue {} ms, loss {:.1}%, \
+                "quality: game {game_fps} fps, stream {fps:.0} fps, target {:.0}M (low {:.0}M), rtt {rtt_ms:.1} ms, queue {} ms, loss {:.1}%, \
                  {} silent | host {}",
                 target_kbps as f32 / 1000.0,
                 r.lowest_target_kbps as f32 / 1000.0,
@@ -623,7 +624,8 @@ async fn main() -> Result<()> {
                     let pong = if pkt_sid == 0 {
                         encode_pong_with_endpoints(0, ts, &host_endpoints.snapshot())
                     } else {
-                        encode_pong(pkt_sid, ts)
+                        let game_fps = session.as_ref().map_or(0, |s| s.encoder.lock().unwrap().game_fps());
+                        encode_pong(pkt_sid, ts, game_fps)
                     };
                     let _ = socket.send_to(&pong, peer);
                     if let Some(ref mut s) = session
@@ -938,7 +940,8 @@ async fn main() -> Result<()> {
                         .unwrap()
                         .update_rate(decision.target_bitrate_kbps);
                     let frame_id = s.frame_id_counter.load(Ordering::Relaxed);
-                    s.report.add(&fb, decision.target_bitrate_kbps, frame_id);
+                    let encoder = &s.encoder;
+                    s.report.add(&fb, decision.target_bitrate_kbps, frame_id, || encoder.lock().unwrap().game_fps());
                     log::trace!(
                         "fb queue={:?}us recv={}kbps loss={}permille -> target={} kbps protect={:.3} {:?}",
                         fb.queue_min_us,

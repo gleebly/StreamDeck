@@ -432,6 +432,11 @@ impl VideoEncoder {
         })
     }
 
+    /// New pictures per second the capture delivers; 0 if this pipeline cannot tell.
+    pub fn game_fps(&self) -> u8 {
+        self.gate.as_ref().map_or(0, |g| g.lock().unwrap().game_fps(Instant::now()))
+    }
+
     /// Returns true if the GStreamer video pipeline hit an error/EOS or stalled for >1.5s!
     pub fn needs_restart(&self) -> bool {
         if self.pipeline_failed.load(Ordering::Relaxed) {

@@ -27,6 +27,8 @@ pub struct TelemetryStats {
     pub path_label: String,
     pub codec: String,
     pub fps: f32,
+    /// New pictures per second the game itself produces, as reported by the host.
+    pub game_fps: Option<u8>,
     pub bitrate_mbps: f32,
     pub rtt_ms: f32,
     pub decode_ms: f32,
@@ -1179,6 +1181,7 @@ pub fn run_recv_loop(
 
                     match ptype {
                         PacketType::Pong => {
+                            stats.lock().unwrap().game_fps = decode_pong_game_fps(body);
                             if let Ok(sent_us) = decode_ping_pong(body) {
                                 let sample = (start.elapsed().as_micros() as u64)
                                     .saturating_sub(sent_us)

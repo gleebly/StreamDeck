@@ -1180,8 +1180,9 @@ pub fn run_ui_session(
                     } else {
                         Color::RGB(72, 232, 152)
                     };
+                    let game = st.game_fps.map_or(String::new(), |fps| format!("GAME {fps}FPS | "));
                     let compact_line = format!(
-                        "{} {:.0}FPS | {:.1}MBPS | {:.1}MS | LOSS {:.1}% | {}",
+                        "{game}{} {:.0}FPS | {:.1}MBPS | {:.1}MS | LOSS {:.1}% | {}",
                         st.codec, st.fps, st.bitrate_mbps, st.rtt_ms, st.loss_pct, st.path_label
                     );
                     draw_hud_pill(&mut app.canvas, 12, 12, 1, &compact_line, accent);

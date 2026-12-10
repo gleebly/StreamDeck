@@ -315,8 +315,16 @@ pub fn encode_pong_with_endpoints(
     buf
 }
 
-pub fn encode_pong(session_id: u32, echo_time_us: u64) -> Vec<u8> {
-    encode_pong_with_endpoints(session_id, echo_time_us, &[])
+/// Reply during a stream, with the rate at which the game produces new pictures (0: unknown).
+pub fn encode_pong(session_id: u32, echo_time_us: u64, game_fps: u8) -> Vec<u8> {
+    let mut buf = encode_pong_with_endpoints(session_id, echo_time_us, &[]);
+    buf.push(game_fps);
+    buf
+}
+
+pub fn decode_pong_game_fps(body: &[u8]) -> Option<u8> {
+    // Follows an empty endpoint list.
+    if body.get(8) == Some(&0) { body.get(9).copied().filter(|&fps| fps > 0) } else { None }
 }
 
 pub fn decode_ping_pong(body: &[u8]) -> Result<u64> {
@@ -917,6 +925,17 @@ mod tests {
         let (ts, decoded) = decode_pong_endpoints(body).unwrap();
         assert_eq!(ts, 999_123);
         assert_eq!(decoded, eps);
+    }
+
+    #[test]
+    fn session_pong_carries_the_game_frame_rate() {
+        for (fps, expected) in [(33, Some(33)), (0, None)] {
+            let pkt = encode_pong(5, 77, fps);
+            let (_, _, body) = parse_header(&pkt).unwrap();
+            assert_eq!((decode_ping_pong(body).unwrap(), decode_pong_game_fps(body)), (77, expected));
+            assert_eq!(decode_pong_endpoints(body).unwrap().1, vec![]);
+            assert_eq!(decode_pong_game_fps(&body[..9]), None);
+        }
     }
 
     #[test]
