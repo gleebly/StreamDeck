@@ -15,6 +15,10 @@ pub struct HostEndpoints {
 }
 
 impl HostEndpoints {
+    pub fn none() -> Self {
+        Self { inner: Arc::default() }
+    }
+
     pub fn start_background_discovery(port: u16) -> Self {
         // Fast synchronous local LAN + Global IPv6 discovery (<5ms) so UDP socket starts accepting
         // connections instantaneously; slow router UPnP runs asynchronously in the background thread!

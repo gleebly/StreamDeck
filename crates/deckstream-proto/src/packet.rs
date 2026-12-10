@@ -367,9 +367,12 @@ pub fn decode_pong_endpoints(body: &[u8]) -> Result<(u64, Vec<std::net::SocketAd
     Ok((echo, eps))
 }
 
+/// Most shards one NACK can ask for; about a whole frame at typical bitrates.
+pub const MAX_NACK_SHARDS: usize = 64;
+
 /// Selective NACK requesting immediate retransmission of specific missing shards for `frame_id`.
 pub fn encode_nack(session_id: u32, frame_id: u32, missing_shards: &[u16]) -> Vec<u8> {
-    let count = missing_shards.len().min(32);
+    let count = missing_shards.len().min(MAX_NACK_SHARDS);
     let mut buf = Vec::with_capacity(HEADER_LEN + 5 + count * 2);
     write_header(&mut buf, PacketType::Nack, session_id);
     buf.extend_from_slice(&frame_id.to_le_bytes());
@@ -888,6 +891,13 @@ mod tests {
         let (fid, shards) = decode_nack(body).unwrap();
         assert_eq!(fid, 1234);
         assert_eq!(shards, vec![2, 5, 19]);
+    }
+
+    #[test]
+    fn nack_can_request_a_whole_frame() {
+        let wanted: Vec<u16> = (0..MAX_NACK_SHARDS as u16).collect();
+        let pkt = encode_nack(1, 9, &wanted);
+        assert_eq!(decode_nack(parse_header(&pkt).unwrap().2).unwrap(), (9, wanted));
     }
 
     #[test]

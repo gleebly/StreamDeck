@@ -8,6 +8,7 @@ anyhow.workspace = true
 clap.workspace = true
 deckstream-proto = { path = "../deckstream-proto" }
 env_logger.workspace = true
+glow = "0.16"
 gstreamer.workspace = true
 gstreamer-app.workspace = true
 gstreamer-video.workspace = true

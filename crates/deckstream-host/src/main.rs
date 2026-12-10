@@ -22,7 +22,7 @@ use deckstream_proto::{
 };
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::{HashMap, VecDeque};
-use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
@@ -111,6 +111,10 @@ struct Args {
     #[arg(long, hide = true)]
     test_source: Option<String>,
 
+    /// Benchmarking: accept connections from this machine only, and leave the router's port mappings alone
+    #[arg(long, hide = true)]
+    local_only: bool,
+
     /// Disable audio streaming
     #[arg(long)]
     no_audio: bool,
@@ -157,7 +161,7 @@ fn load_or_create_psk(cli_psk: Option<String>) -> Result<String> {
     Ok(generated)
 }
 
-fn bind_dual_stack_udp(port: u16) -> Result<UdpSocket> {
+fn bind_dual_stack_udp(port: u16, local_only: bool) -> Result<UdpSocket> {
     let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_only_v6(false)?;
     sock.set_reuse_address(true)?;
@@ -166,12 +170,23 @@ fn bind_dual_stack_udp(port: u16) -> Result<UdpSocket> {
     // hitting tiny AC_VI queues or EDCA retry collisions through walls!
     let _ = sock.set_send_buffer_size(2 * 1024 * 1024);
     let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
-    let addr = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0);
+    let ip = if local_only { Ipv4Addr::LOCALHOST.to_ipv6_mapped() } else { Ipv6Addr::UNSPECIFIED };
+    let addr = SocketAddrV6::new(ip, port, 0, 0);
     sock.bind(&addr.into())
         .with_context(|| format!("Failed to bind dual-stack UDP socket on port {port}"))?;
     let std_sock: UdpSocket = sock.into();
     std_sock.set_read_timeout(Some(Duration::from_millis(8)))?;
     Ok(std_sock)
+}
+
+/// Largest size inside the client's request with the monitor's own shape, never above its resolution. Bars are
+/// the client's job: encoding them wastes bits, and stretching to the requested shape distorts the game.
+#[cfg(target_os = "linux")]
+fn fit_stream_size(requested: (u16, u16), source: (u32, u32)) -> (u16, u16) {
+    let (w, h) = (source.0 as f64, source.1 as f64);
+    let scale = (requested.0 as f64 / w).min(requested.1 as f64 / h).min(1.0);
+    let even = |v: f64| ((v / 2.0).round() as u16 * 2).max(2);
+    (even(w * scale), even(h * scale))
 }
 
 /// Fixed-size ring cache of recent video shards for <1ms selective NACK retransmission.
@@ -272,7 +287,7 @@ struct ActiveSession {
     cipher: InputCipher,
     abr: Arc<Mutex<AbrController>>,
     encoder: Arc<Mutex<video::VideoEncoder>>,
-    frame_tx: mpsc::SyncSender<video::EncodedFrame>,
+    frame_tx: video::FrameSender,
     frame_id_counter: Arc<std::sync::atomic::AtomicU32>,
     width: u16,
     height: u16,
@@ -409,8 +424,12 @@ async fn main() -> Result<()> {
         }
     };
 
-    let socket = Arc::new(bind_dual_stack_udp(args.port)?);
-    let host_endpoints = network::HostEndpoints::start_background_discovery(args.port);
+    let socket = Arc::new(bind_dual_stack_udp(args.port, args.local_only)?);
+    let host_endpoints = if args.local_only {
+        network::HostEndpoints::none()
+    } else {
+        network::HostEndpoints::start_background_discovery(args.port)
+    };
     let mut steam_lib = steam::SteamLibrary::new();
     let initial_apps = steam_lib.build_app_list();
     log::info!(
@@ -596,6 +615,11 @@ async fn main() -> Result<()> {
 
                 let width = hello.width.clamp(640, 2560);
                 let height = hello.height.clamp(400, 1600);
+                #[cfg(target_os = "linux")]
+                let (width, height) = match kwin_guard.as_ref().and_then(|k| k.size) {
+                    Some(source) => fit_stream_size((width, height), source),
+                    None => (width, height),
+                };
                 let fps = hello.fps.clamp(30, 120);
                 let mut codec = hello.preferred_codec;
                 let max_br = hello.max_bitrate_kbps.min(args.max_bitrate).max(args.min_bitrate);
@@ -608,9 +632,7 @@ async fn main() -> Result<()> {
                 let server_nonce: [u8; 16] = rand::random();
                 let auth_tag = handshake_tag(&psk, &server_nonce, &session_id.to_le_bytes());
 
-                // Tight 2-frame queue eliminates hidden latency buildup (raw frames drop cleanly before encoder;
-                // if network ever stalls >22ms, encoder forces an immediate fresh IDR keyframe!)
-                let (frame_tx, frame_rx) = mpsc::sync_channel::<video::EncodedFrame>(2);
+                let (frame_tx, frame_rx) = video::frame_channel();
                 let frame_id_counter = Arc::new(std::sync::atomic::AtomicU32::new(1));
                 let abr = Arc::new(Mutex::new(AbrController::new(init_br, args.min_bitrate, max_br, fps)));
                 let encoder = match video::VideoEncoder::start(
@@ -1041,5 +1063,19 @@ async fn main() -> Result<()> {
 
             _ => {}
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::fit_stream_size;
+
+    #[test]
+    fn stream_keeps_the_monitor_shape() {
+        assert_eq!(fit_stream_size((1280, 800), (1920, 1080)), (1280, 720));
+        assert_eq!(fit_stream_size((1920, 1080), (1920, 1080)), (1920, 1080));
+        assert_eq!(fit_stream_size((1920, 1080), (2560, 1440)), (1920, 1080));
+        assert_eq!(fit_stream_size((1920, 1080), (3440, 1440)), (1920, 804));
+        assert_eq!(fit_stream_size((1920, 1200), (1280, 800)), (1280, 800));
     }
 }

@@ -913,7 +913,8 @@ pub fn run_recv_loop(
                     let nack_retry_ms = ((rtt_us / 1000) + 6).clamp(10, 45) as u64;
                     let max_inflight_fid = inflight.keys().next_back().copied().unwrap_or(0);
                     for (&fid, f) in &mut inflight {
-                        let max_attempts = if f.is_keyframe { 3 } else { 2 };
+                        // Expiry bounds the retries; this only guards against a pathological RTT estimate.
+                        let max_attempts = 8;
                         let max_rtt_us = if f.is_keyframe { 180_000 } else { 90_000 };
                         if (waiting_for_keyframe && !f.is_keyframe)
                             || f.nack_attempts >= max_attempts
@@ -939,7 +940,7 @@ pub fn run_recv_loop(
                                 f.parity_shards,
                                 &f.shards,
                                 scan_limit,
-                                24,
+                                MAX_NACK_SHARDS,
                             );
                             if !missing.is_empty() {
                                 let nack = encode_nack(session_id, fid, &missing);
@@ -969,8 +970,9 @@ pub fn run_recv_loop(
                             let ready = !same_fid
                                 || now.duration_since(last_gap_nack.1)
                                     >= Duration::from_millis(nack_retry_ms);
-                            if attempts < 2 && ready {
-                                let nack = encode_nack(session_id, expected_fid, &[0, 1, 2, 3, 4, 5]);
+                            if attempts < 4 && ready {
+                                let first_shards: Vec<u16> = (0..MAX_NACK_SHARDS as u16).collect();
+                                let nack = encode_nack(session_id, expected_fid, &first_shards);
                                 let _ = socket.send_to(&nack, target);
                                 last_gap_nack = (expected_fid, now, attempts + 1);
                                 stats.lock().unwrap().nack_sent_total += 1;
@@ -993,7 +995,17 @@ pub fn run_recv_loop(
                     }
                     if !expired.is_empty() {
                         for fid in expired {
-                            inflight.remove(&fid);
+                            if let Some(f) = inflight.remove(&fid) {
+                                let have = f.shards.iter().flatten().count();
+                                log::debug!(
+                                    "Gave up on frame {fid} (key={}): {have} of {} needed shards after {} ms, {} NACKs, rtt {rtt_ms:.1} ms, next expected {}",
+                                    f.is_keyframe,
+                                    f.data_shards,
+                                    (now - f.first_seen).as_millis(),
+                                    f.nack_attempts,
+                                    last_delivered_frame + 1
+                                );
+                            }
                             stats.lock().unwrap().frames_dropped += 1;
                         }
                         waiting_for_keyframe = true;

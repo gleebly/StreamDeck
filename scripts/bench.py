@@ -8,7 +8,7 @@ Any clip ffmpeg can read works. Uses its own ports and key, so a running deckstr
 import argparse, os, re, statistics, subprocess, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN = os.path.join(ROOT, "target", "release")
+BIN = os.environ.get("BENCH_BIN", os.path.join(ROOT, "target", "release"))
 PSK = "bench-only-key"
 
 
@@ -24,7 +24,7 @@ def run(a, profile, seed, port):
     host_log = open(os.path.join(a.out, f"{profile}-{seed}.host.log"), "w")
     host = subprocess.Popen(
         [f"{BIN}/deckstream-host", "--port", str(port), "--source", "test", "--test-source", src,
-         "--psk", PSK, "--no-input", *a.host_arg],
+         "--psk", PSK, "--no-input", "--local-only", *a.host_arg],
         stdin=feeder.stdout, stdout=host_log, stderr=subprocess.STDOUT, env=env)
     time.sleep(1.2)
     sim = subprocess.Popen(
@@ -38,7 +38,9 @@ def run(a, profile, seed, port):
     if a.dump:
         cmd += ["--bench-dump", os.path.join(a.out, f"{profile}-{seed}.h265")]
     try:
-        client = subprocess.run(cmd, capture_output=True, text=True, timeout=a.secs + 25)
+        client = subprocess.run(cmd, capture_output=True, text=True, timeout=a.secs + 25, env=env)
+        with open(os.path.join(a.out, f"{profile}-{seed}.client.log"), "w") as f:
+            f.write(client.stderr)
         try:
             sim_out = sim.communicate(timeout=4)[0]
         except subprocess.TimeoutExpired:

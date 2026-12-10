@@ -1,5 +1,6 @@
 mod audio;
 mod decoder;
+mod gl_video;
 mod hud;
 mod launcher;
 mod net;
@@ -180,6 +181,7 @@ fn open_session(
     peer: SocketAddr,
     psk: &str,
     profile: &StreamProfile,
+    keep_10bit: bool,
 ) -> Result<Session> {
     let stats = Arc::new(Mutex::new(net::TelemetryStats {
         connected: true,
@@ -188,10 +190,9 @@ fn open_session(
         ..Default::default()
     }));
     let mailbox = decoder::FrameMailbox::new();
-    let start_decoder = |codec, width: u16, height: u16| {
-        decoder::VideoDecoder::start(codec, width as u32, height as u32, Arc::clone(&mailbox), Arc::clone(&stats))
-    };
-    let mut video_dec = start_decoder(profile.codec, profile.width, profile.height)?;
+    let start_decoder =
+        |codec| decoder::VideoDecoder::start(codec, keep_10bit, Arc::clone(&mailbox), Arc::clone(&stats));
+    let mut video_dec = start_decoder(profile.codec)?;
     let welcome = net::handshake(
         socket,
         peer,
@@ -202,10 +203,11 @@ fn open_session(
         profile.codec,
         profile.max_bitrate_kbps,
     )?;
-    if !video_dec.matches(welcome.codec, welcome.width as u32, welcome.height as u32) {
+    if video_dec.codec() != welcome.codec {
         drop(video_dec);
-        video_dec = start_decoder(welcome.codec, welcome.width, welcome.height)?;
+        video_dec = start_decoder(welcome.codec)?;
     }
+    video_dec.expect_size(welcome.width as u32, welcome.height as u32);
     stats.lock().unwrap().codec = welcome.codec.name().to_string();
     Ok(Session { welcome, stats, mailbox, video_dec: Arc::new(video_dec) })
 }
@@ -231,7 +233,7 @@ fn run_headless_benchmark(
         codec: negotiated_codec,
         max_bitrate_kbps: args.max_bitrate,
     };
-    let Session { welcome, stats, mailbox, video_dec } = open_session(&socket, peer, &args.psk, &profile)?;
+    let Session { welcome, stats, mailbox, video_dec } = open_session(&socket, peer, &args.psk, &profile, true)?;
     let (audio_tx, audio_rx) = mpsc::sync_channel::<audio::AudioPacket>(32);
     let (rumble_tx, _rumble_rx) = mpsc::sync_channel::<(u16, u16, u16)>(16);
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -303,8 +305,10 @@ fn run_headless_benchmark(
             if let Some(m) = f.meta {
                 delays_ms.push((start.elapsed().as_micros() as i64 - m.send_time_us as i64) as f64 / 1000.0);
             }
-            f.with_nv12_planes(|_, _, y_plane, _, _, _| {
-                for &b in y_plane.iter().step_by(97) {
+            f.with_planes(|p| {
+                // Little-endian P010 keeps its top 8 bits in the odd bytes.
+                let (skip, step) = if p.ten_bit { (1, 98) } else { (0, 97) };
+                for &b in p.y.iter().skip(skip).step_by(step) {
                     min_y = min_y.min(b);
                     max_y = max_y.max(b);
                 }
@@ -579,7 +583,7 @@ fn main() -> Result<()> {
 
         // 3. Authenticated Streaming Session Handshake
         let Session { welcome, stats, mailbox, video_dec } =
-            match open_session(&socket, peer, &args.psk, &profile) {
+            match open_session(&socket, peer, &args.psk, &profile, sdl_app.gl_video.is_some()) {
             Ok(session) => session,
             Err(e) => {
                 log::error!("Handshake failed: {e}");
@@ -646,8 +650,6 @@ fn main() -> Result<()> {
 
         let exit_reason = ui::run_ui_session(
             &mut sdl_app,
-            welcome.width as u32,
-            welcome.height as u32,
             welcome.fps,
             profile.max_bitrate_kbps,
             !args.no_hud,

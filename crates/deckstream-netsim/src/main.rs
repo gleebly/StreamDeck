@@ -209,6 +209,8 @@ fn main() -> Result<()> {
     let mut last_delivery = Instant::now();
     let mut next_stall_s = -rng.next().max(1e-9).ln() / link.stalls_per_s.max(1e-9);
     let mut in_loss = false;
+    let mut queued: VecDeque<(Instant, usize)> = VecDeque::new();
+    let mut queued_bytes = 0usize;
 
     let capacity = |t: f64| -> f64 {
         if matches!(args.profile, Profile::Step) {
@@ -252,11 +254,16 @@ fn main() -> Result<()> {
         }
 
         let backlog = busy_until.saturating_duration_since(now);
-        if backlog.as_secs_f64() * cap / 8.0 > link.queue_bytes as f64 {
+        while queued.front().is_some_and(|&(leaves, _)| leaves <= now) {
+            queued_bytes -= queued.pop_front().unwrap().1;
+        }
+        if queued_bytes + n > link.queue_bytes {
             sec.tail_drops += 1;
             continue;
         }
         busy_until = busy_until.max(now) + Duration::from_secs_f64((n + 60) as f64 * 8.0 / cap);
+        queued.push_back((busy_until, n));
+        queued_bytes += n;
         in_loss = rng.next() < if in_loss { link.loss_stay } else { link.loss_enter };
         if in_loss {
             sec.rf_drops += 1;

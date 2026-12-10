@@ -1,3 +1,4 @@
+use crate::gl_video::Planes;
 use crate::net::{FrameMeta, TelemetryStats};
 use anyhow::{Context, Result, bail};
 use deckstream_proto::packet::VideoCodec;
@@ -10,8 +11,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// Zero-copy hardware-decoded NV12 frame backed directly by the GStreamer Sample buffer
-/// (eliminates 280 MB/sec of heap malloc/memcpy/free on Steam Deck Zen 2!).
+/// A decoded picture (NV12 or P010), still in the decoder's own buffer.
 pub struct DecodedFrame {
     sample: gst::Sample,
     info: gst_video::VideoInfo,
@@ -21,27 +21,19 @@ pub struct DecodedFrame {
 }
 
 impl DecodedFrame {
-    /// Maps the decoded NV12 Y and UV planes directly from the GStreamer buffer with ZERO copy!
-    pub fn with_nv12_planes<R>(
-        &self,
-        f: impl FnOnce(u32, u32, &[u8], usize, &[u8], usize) -> R,
-    ) -> Option<R> {
+    /// Maps the picture for reading without copying it.
+    pub fn with_planes<R>(&self, f: impl FnOnce(&Planes) -> R) -> Option<R> {
         let buffer = self.sample.buffer()?;
         let vframe = gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, &self.info).ok()?;
-        let y_stride = vframe.plane_stride()[0] as usize;
-        let uv_stride = vframe.plane_stride()[1] as usize;
-        let y_raw = vframe.plane_data(0).ok()?;
-        let uv_raw = vframe.plane_data(1).ok()?;
-        let y_need = (y_stride * self.height as usize).min(y_raw.len());
-        let uv_need = (uv_stride * (self.height as usize / 2)).min(uv_raw.len());
-        Some(f(
-            self.width,
-            self.height,
-            &y_raw[..y_need],
-            y_stride,
-            &uv_raw[..uv_need],
-            uv_stride,
-        ))
+        Some(f(&Planes {
+            width: self.width,
+            height: self.height,
+            ten_bit: self.info.format() == gst_video::VideoFormat::P01010le,
+            y: vframe.plane_data(0).ok()?,
+            y_stride: vframe.plane_stride()[0] as usize,
+            uv: vframe.plane_data(1).ok()?,
+            uv_stride: vframe.plane_stride()[1] as usize,
+        }))
     }
 }
 
@@ -80,7 +72,7 @@ pub struct VideoDecoder {
     pipeline: gst::Pipeline,
     appsrc: gst_app::AppSrc,
     codec: VideoCodec,
-    size: (u32, u32),
+    expected_size: Arc<Mutex<(u32, u32)>>,
     decode_epoch: Instant,
     /// PTS -> metadata for frames currently inside the decoder.
     pending: Arc<Mutex<VecDeque<(u64, FrameMeta)>>>,
@@ -264,11 +256,10 @@ pub fn pick_supported_codec(preferred: VideoCodec) -> VideoCodec {
 }
 
 impl VideoDecoder {
-    /// Zero-copy, zero-buffering hardware VA-API video decoder outputting clean even-aligned NV12.
+    /// Hardware decoder delivering NV12, or P010 when `keep_10bit` is set and the stream is 10-bit.
     pub fn start(
         codec: VideoCodec,
-        expected_width: u32,
-        expected_height: u32,
+        keep_10bit: bool,
         mailbox: Arc<FrameMailbox>,
         stats: Arc<Mutex<TelemetryStats>>,
     ) -> Result<Self> {
@@ -291,7 +282,15 @@ impl VideoDecoder {
             }
         };
 
-        let post = if native_nv12 {
+        // The VA decoder hands out P010 itself, so a 10-bit picture needs no post-processing step at all.
+        let direct_10bit = match decode_chain.strip_suffix(" ! vapostproc qos=false") {
+            Some(chain) if keep_10bit && codec == VideoCodec::Hevc10 => Some(chain),
+            _ => None,
+        };
+        let decode_chain = direct_10bit.unwrap_or(decode_chain);
+        let post = if direct_10bit.is_some() {
+            "video/x-raw,format=P010_10LE"
+        } else if native_nv12 {
             "video/x-raw,format=NV12"
         } else if has_element("videoconvert") {
             "videoconvert ! video/x-raw,format=NV12"
@@ -333,6 +332,8 @@ impl VideoDecoder {
         let stats_cb = Arc::clone(&stats);
         let pending: Arc<Mutex<VecDeque<(u64, FrameMeta)>>> = Arc::default();
         let pending_cb = Arc::clone(&pending);
+        let expected_size: Arc<Mutex<(u32, u32)>> = Arc::default();
+        let expected_cb = Arc::clone(&expected_size);
 
         sink.set_callbacks(
             gst_app::AppSinkCallbacks::builder()
@@ -343,6 +344,7 @@ impl VideoDecoder {
                         .map_err(|_| gst::FlowError::Error)?;
 
                     // Trim AMD VCN 4.0 AV1 1080->1082 macroblock padding cleanly to exact even dimensions!
+                    let (expected_width, expected_height) = *expected_cb.lock().unwrap();
                     let raw_w = info.width();
                     let raw_h = info.height();
                     let width = if expected_width > 0 && raw_w > expected_width && raw_w - expected_width <= 16 {
@@ -450,15 +452,20 @@ impl VideoDecoder {
             pipeline,
             appsrc,
             codec,
-            size: (expected_width, expected_height),
+            expected_size,
             decode_epoch,
             pending,
         })
     }
 
-    /// The host may grant something other than what was requested.
-    pub fn matches(&self, codec: VideoCodec, width: u32, height: u32) -> bool {
-        self.codec == codec && self.size == (width, height)
+    /// The host may grant a different codec than requested.
+    pub fn codec(&self) -> VideoCodec {
+        self.codec
+    }
+
+    /// The decoder adapts to any stream size; this only lets it trim encoder padding.
+    pub fn expect_size(&self, width: u32, height: u32) {
+        *self.expected_size.lock().unwrap() = (width, height);
     }
 
     pub fn push_encoded(&self, data: &[u8], meta: FrameMeta) {

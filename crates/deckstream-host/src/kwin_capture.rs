@@ -148,6 +148,9 @@ static KDE_OUTPUT_ORDER_INTERFACE: WlInterface = WlInterface {
 struct OutputEntry {
     proxy: *mut WlProxy,
     name: String,
+    /// Current mode: pixel size before rotation, and refresh in mHz.
+    mode: Option<(u32, u32, u32)>,
+    sideways: bool,
 }
 
 struct CaptureState {
@@ -164,7 +167,7 @@ struct CaptureState {
 }
 
 unsafe extern "C" fn out_geometry(
-    _d: *mut c_void,
+    data: *mut c_void,
     _o: *mut WlProxy,
     _x: i32,
     _y: i32,
@@ -173,10 +176,19 @@ unsafe extern "C" fn out_geometry(
     _sub: i32,
     _make: *const c_char,
     _model: *const c_char,
-    _tr: i32,
+    transform: i32,
 ) {
+    if !data.is_null() {
+        // wl_output transforms 1, 3, 5 and 7 are the quarter turns.
+        unsafe { &mut *(data as *mut OutputEntry) }.sideways = transform & 1 == 1;
+    }
 }
-unsafe extern "C" fn out_mode(_d: *mut c_void, _o: *mut WlProxy, _f: u32, _w: i32, _h: i32, _r: i32) {}
+unsafe extern "C" fn out_mode(data: *mut c_void, _o: *mut WlProxy, flags: u32, w: i32, h: i32, mhz: i32) {
+    const CURRENT: u32 = 1;
+    if !data.is_null() && flags & CURRENT != 0 && w > 0 && h > 0 {
+        unsafe { &mut *(data as *mut OutputEntry) }.mode = Some((w as u32, h as u32, mhz.max(0) as u32));
+    }
+}
 unsafe extern "C" fn out_done(_d: *mut c_void, _o: *mut WlProxy) {}
 unsafe extern "C" fn out_scale(_d: *mut c_void, _o: *mut WlProxy, _f: i32) {}
 unsafe extern "C" fn out_name(data: *mut c_void, _o: *mut WlProxy, name: *const c_char) {
@@ -272,6 +284,8 @@ unsafe extern "C" fn reg_global(
                 let mut entry = Box::new(OutputEntry {
                     proxy,
                     name: String::new(),
+                    mode: None,
+                    sideways: false,
                 });
                 let entry_ptr = entry.as_mut() as *mut OutputEntry as *mut c_void;
                 unsafe {
@@ -329,6 +343,8 @@ static REG_LISTENER: SyncFnTable<2> =
 pub struct KwinCapture {
     pub node_id: u32,
     pub output_name: String,
+    /// Size of the captured picture in pixels.
+    pub size: Option<(u32, u32)>,
     stop_flag: Arc<AtomicBool>,
     closed_flag: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -355,7 +371,7 @@ impl Drop for KwinCapture {
 /// via `kde_output_order_v1` + `zkde_screencast_unstable_v1` — with **ZERO confirmation dialogs**!
 pub fn open_kwin_primary_screencast(preferred_monitor: Option<&str>) -> Result<KwinCapture> {
     let preferred = preferred_monitor.map(|s| s.to_string());
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(u32, String)>>(1);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(u32, String, Option<(u32, u32, u32)>)>>(1);
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop_flag);
     let closed_flag = Arc::new(AtomicBool::new(false));
@@ -470,6 +486,7 @@ pub fn open_kwin_primary_screencast(preferred_monitor: Option<&str>) -> Result<K
             };
             let chosen_name = out.name.clone();
             let chosen_proxy = out.proxy;
+            let chosen_mode = out.mode.map(|(w, h, mhz)| if out.sideways { (h, w, mhz) } else { (w, h, mhz) });
 
             // Request stream_output(new_id, wl_output, pointer=2 [embedded cursor])
             let stream = unsafe {
@@ -542,7 +559,7 @@ pub fn open_kwin_primary_screencast(preferred_monitor: Option<&str>) -> Result<K
                 return;
             };
 
-            let _ = tx.send(Ok((node_id, chosen_name)));
+            let _ = tx.send(Ok((node_id, chosen_name, chosen_mode)));
 
             // Keep the Wayland connection alive so KWin keeps the PipeWire node active!
             while !stop_bg.load(Ordering::Relaxed) && !state.closed {
@@ -590,13 +607,15 @@ pub fn open_kwin_primary_screencast(preferred_monitor: Option<&str>) -> Result<K
         })?;
 
     match rx.recv() {
-        Ok(Ok((node_id, output_name))) => {
+        Ok(Ok((node_id, output_name, mode))) => {
             log::info!(
-                "Zero-popup KWin ScreenCast active on main monitor '{output_name}' (PipeWire node_id={node_id})"
+                "Zero-popup KWin ScreenCast active on main monitor '{output_name}' (PipeWire node_id={node_id}, {})",
+                mode.map_or("unknown mode".into(), |(w, h, mhz)| format!("{w}x{h}@{:.0}Hz", mhz as f32 / 1000.0))
             );
             Ok(KwinCapture {
                 node_id,
                 output_name,
+                size: mode.map(|(w, h, _)| (w, h)),
                 stop_flag,
                 closed_flag,
                 handle: Some(handle),

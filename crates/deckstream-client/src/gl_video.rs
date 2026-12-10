@@ -1,0 +1,594 @@
+//! Draws decoded video through SDL's own OpenGL context.
+//!
+//! SDL's YUV textures are 8-bit and bilinear. That throws away the 10-bit stream's smooth gradients and turns
+//! a 1080p stream on the 800p panel soft or shimmery. This samples the decoder's planes directly: Lanczos
+//! scaling for luma, bicubic for (left-sited) chroma, and dithering only at the very end.
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use glow::HasContext;
+use sdl2::rect::Rect;
+use sdl2::render::WindowCanvas;
+use std::num::NonZeroU32;
+
+/// One decoded 4:2:0 picture with interleaved chroma: NV12, or P010 (10 bits in the high end of 16).
+pub struct Planes<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub ten_bit: bool,
+    pub y: &'a [u8],
+    pub y_stride: usize,
+    pub uv: &'a [u8],
+    pub uv_stride: usize,
+}
+
+const LANCZOS_LOBES: f64 = 3.0;
+
+const VERTEX: &str = "#version 330
+void main() {
+    vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}";
+
+/// Source luma -> output width, still at source height.
+const SCALE_X: &str = "#version 330
+uniform sampler2D luma;
+uniform sampler2D kernel;
+uniform int taps;
+out vec4 color;
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    int last = textureSize(luma, 0).x - 1;
+    int first = int(texelFetch(kernel, ivec2(0, p.x), 0).r);
+    float sum = 0.0;
+    for (int i = 0; i < taps; i++)
+        sum += texelFetch(kernel, ivec2(i + 1, p.x), 0).r * texelFetch(luma, ivec2(clamp(first + i, 0, last), p.y), 0).r;
+    color = vec4(sum);
+}";
+
+/// Vertical luma pass, chroma, colour matrix and dithering.
+const COMPOSE: &str = "#version 330
+uniform sampler2D luma;      // output width, source height
+uniform sampler2D kernel;
+uniform sampler2D chroma;
+uniform int taps;
+uniform ivec2 origin;        // top-left of the picture in the window, y down
+uniform int window_height;
+uniform vec2 luma_per_pixel;
+uniform vec3 black;          // code values of black luma / neutral chroma, then
+uniform vec2 range;          // the luma and chroma spans, all as raw texture values
+uniform float noise_phase;
+out vec4 color;
+
+vec4 cubic(float f) {        // Catmull-Rom
+    vec4 w = vec4(-0.5, 1.5, -1.5, 0.5) * f * f * f + vec4(1.0, -2.5, 2.0, -0.5) * f * f
+           + vec4(-0.5, 0.0, 0.5, 0.0) * f;
+    w.y += 1.0;
+    return w;
+}
+
+void main() {
+    ivec2 p = ivec2(int(gl_FragCoord.x), window_height - 1 - int(gl_FragCoord.y)) - origin;
+
+    int last = textureSize(luma, 0).y - 1;
+    int first = int(texelFetch(kernel, ivec2(0, p.y), 0).r);
+    float y = 0.0;
+    for (int i = 0; i < taps; i++)
+        y += texelFetch(kernel, ivec2(i + 1, p.y), 0).r * texelFetch(luma, ivec2(p.x, clamp(first + i, 0, last)), 0).r;
+
+    // Chroma sample (i, j) sits on luma column 2i, between luma rows 2j and 2j+1.
+    vec2 at = (vec2(p) + 0.5) * luma_per_pixel - 0.5;
+    at = vec2(at.x, at.y - 0.5) * 0.5;
+    ivec2 base = ivec2(floor(at));
+    vec4 wx = cubic(fract(at.x)), wy = cubic(fract(at.y));
+    ivec2 edge = textureSize(chroma, 0) - 1;
+    vec2 c = vec2(0.0);
+    for (int j = 0; j < 4; j++)
+        for (int i = 0; i < 4; i++)
+            c += wx[i] * wy[j] * texelFetch(chroma, clamp(base + ivec2(i - 1, j - 1), ivec2(0), edge), 0).rg;
+
+    y = (y - black.x) / range.x;
+    // Rounding in the neutral chroma code must not tint (and so light up) pure black on an OLED.
+    c = (c - black.yz) / range.y * clamp(y * 255.0, 0.0, 1.0);
+    vec3 rgb = vec3(y + 1.5748 * c.y, y - 0.187324 * c.x - 0.468124 * c.y, y + 1.8556 * c.x);
+
+    vec2 n = vec2(p) + 5.588238 * noise_phase;
+    float noise = fract(52.9829189 * fract(dot(n, vec2(0.06711056, 0.00583715))));
+    color = vec4(floor(clamp(rgb, 0.0, 1.0) * 255.0 + 0.998 * noise + 0.001) / 255.0, 1.0);
+}";
+
+struct Source {
+    luma: glow::Texture,
+    chroma: glow::Texture,
+    size: (u32, u32),
+    ten_bit: bool,
+}
+
+struct Scaler {
+    from: (u32, u32),
+    to: (u32, u32),
+    kernel_x: (glow::Texture, i32),
+    kernel_y: (glow::Texture, i32),
+    /// Luma after the horizontal pass.
+    half: glow::Texture,
+}
+
+/// Must be dropped before the canvas whose context it uses.
+pub struct GlVideo {
+    gl: glow::Context,
+    scale_x: glow::Program,
+    compose: glow::Program,
+    vao: glow::VertexArray,
+    fbo: glow::Framebuffer,
+    source: Option<Source>,
+    scaler: Option<Scaler>,
+    half_is_stale: bool,
+    frame: u32,
+}
+
+/// Row per output pixel: the first source index, then the weights.
+fn lanczos_kernel(from: u32, to: u32) -> (Vec<f32>, usize) {
+    let scale = from as f64 / to as f64;
+    let stretch = scale.max(1.0);
+    let support = LANCZOS_LOBES * stretch;
+    let taps = (support * 2.0).floor() as usize + 1;
+    let sinc = |x: f64| if x.abs() < 1e-9 { 1.0 } else { (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x) };
+    let mut rows = Vec::with_capacity(to as usize * (taps + 1));
+    for x in 0..to {
+        let center = (x as f64 + 0.5) * scale - 0.5;
+        let first = (center - support).ceil();
+        let weights: Vec<f64> = (0..taps)
+            .map(|i| {
+                let d = (first + i as f64 - center) / stretch;
+                if d.abs() < LANCZOS_LOBES { sinc(d) * sinc(d / LANCZOS_LOBES) } else { 0.0 }
+            })
+            .collect();
+        let sum: f64 = weights.iter().sum();
+        rows.push(first as f32);
+        rows.extend(weights.iter().map(|w| (w / sum) as f32));
+    }
+    (rows, taps)
+}
+
+impl GlVideo {
+    /// Fails if SDL is not drawing with desktop OpenGL 3.3+; the caller then keeps using SDL textures.
+    pub fn new(canvas: &WindowCanvas) -> Result<Self> {
+        let renderer = canvas.info().name;
+        if renderer != "opengl" {
+            bail!("SDL renderer is '{renderer}', not opengl");
+        }
+        let video = canvas.window().subsystem().clone();
+        let gl = unsafe { glow::Context::from_loader_function(|name| video.gl_get_proc_address(name).cast()) };
+        let v = gl.version();
+        if v.is_embedded || (v.major, v.minor) < (3, 3) {
+            bail!("OpenGL {}.{} is too old", v.major, v.minor);
+        }
+        unsafe {
+            let scale_x = link(&gl, SCALE_X)?;
+            let compose = link(&gl, COMPOSE)?;
+            let vao = gl.create_vertex_array().map_err(|e| anyhow!(e))?;
+            let fbo = gl.create_framebuffer().map_err(|e| anyhow!(e))?;
+            log::info!("OpenGL video renderer active: {}", gl.get_parameter_string(glow::RENDERER));
+            Ok(Self {
+                gl,
+                scale_x,
+                compose,
+                vao,
+                fbo,
+                source: None,
+                scaler: None,
+                half_is_stale: true,
+                frame: 0,
+            })
+        }
+    }
+
+    pub fn size(&self) -> Option<(u32, u32)> {
+        self.source.as_ref().map(|s| s.size)
+    }
+
+    pub fn upload(&mut self, canvas: &WindowCanvas, p: &Planes) -> Result<()> {
+        let sample = if p.ten_bit { 2 } else { 1 };
+        let (w, h) = (p.width as usize, p.height as usize);
+        let fits = |plane: &[u8], stride: usize, rows: usize| {
+            stride >= w * sample && stride.is_multiple_of(sample * 2) && plane.len() >= stride * (rows - 1) + w * sample
+        };
+        if w < 2 || h < 2 || w % 2 != 0 || h % 2 != 0 || !fits(p.y, p.y_stride, h) || !fits(p.uv, p.uv_stride, h / 2) {
+            bail!("Unusable picture layout {w}x{h}, strides {}/{}", p.y_stride, p.uv_stride);
+        }
+        let _guard = StateGuard::new(&self.gl, canvas);
+        let gl = &self.gl;
+        unsafe {
+            if self.source.as_ref().is_none_or(|s| s.size != (p.width, p.height) || s.ten_bit != p.ten_bit) {
+                if let Some(old) = self.source.take() {
+                    gl.delete_texture(old.luma);
+                    gl.delete_texture(old.chroma);
+                }
+                let (one, two) = if p.ten_bit { (glow::R16, glow::RG16) } else { (glow::R8, glow::RG8) };
+                self.source = Some(Source {
+                    luma: texture(gl, one, p.width, p.height)?,
+                    chroma: texture(gl, two, p.width / 2, p.height / 2)?,
+                    size: (p.width, p.height),
+                    ten_bit: p.ten_bit,
+                });
+            }
+            let src = self.source.as_ref().context("no source textures")?;
+            let kind = if p.ten_bit { glow::UNSIGNED_SHORT } else { glow::UNSIGNED_BYTE };
+            let planes = [
+                (src.luma, glow::RED, w, h, p.y, p.y_stride / sample),
+                (src.chroma, glow::RG, w / 2, h / 2, p.uv, p.uv_stride / sample / 2),
+            ];
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            for (tex, format, w, h, data, row) in planes {
+                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, row as i32);
+                let data = glow::PixelUnpackData::Slice(Some(data));
+                gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, w as i32, h as i32, format, kind, data);
+            }
+            let err = gl.get_error();
+            if err != glow::NO_ERROR {
+                bail!("OpenGL upload error {err:#x}");
+            }
+        }
+        self.half_is_stale = true;
+        self.frame = self.frame.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Draws the last uploaded picture into `dst` (window pixels, y down).
+    pub fn draw(&mut self, canvas: &WindowCanvas, dst: Rect) -> Result<()> {
+        let Some(src) = &self.source else { return Ok(()) };
+        let (_, window_height) = canvas.output_size().map_err(|e| anyhow!(e))?;
+        let to = (dst.width(), dst.height());
+        let _guard = StateGuard::new(&self.gl, canvas);
+        let gl = &self.gl;
+        unsafe {
+            if self.scaler.as_ref().is_none_or(|s| s.from != src.size || s.to != to) {
+                if let Some(old) = self.scaler.take() {
+                    for t in [old.kernel_x.0, old.kernel_y.0, old.half] {
+                        gl.delete_texture(t);
+                    }
+                }
+                self.scaler = Some(Scaler {
+                    from: src.size,
+                    to,
+                    kernel_x: kernel_texture(gl, src.size.0, to.0)?,
+                    kernel_y: kernel_texture(gl, src.size.1, to.1)?,
+                    half: texture(gl, glow::R16F, to.0, src.size.1)?,
+                });
+                self.half_is_stale = true;
+                log::info!("Video {}x{} -> {}x{} on screen", src.size.0, src.size.1, to.0, to.1);
+            }
+            let scaler = self.scaler.as_ref().context("no scaler")?;
+            let screen = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
+            gl.bind_vertex_array(Some(self.vao));
+            for cap in [glow::BLEND, glow::SCISSOR_TEST, glow::CULL_FACE, glow::DEPTH_TEST] {
+                gl.disable(cap);
+            }
+
+            if self.half_is_stale {
+                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.fbo));
+                let half = Some(scaler.half);
+                gl.framebuffer_texture_2d(glow::DRAW_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, half, 0);
+                let status = gl.check_framebuffer_status(glow::DRAW_FRAMEBUFFER);
+                if status != glow::FRAMEBUFFER_COMPLETE {
+                    bail!("Scaling framebuffer incomplete ({status:#x})");
+                }
+                gl.viewport(0, 0, to.0 as i32, src.size.1 as i32);
+                gl.use_program(Some(self.scale_x));
+                let at = |name| gl.get_uniform_location(self.scale_x, name);
+                bind(gl, 0, src.luma, at("luma").as_ref());
+                bind(gl, 1, scaler.kernel_x.0, at("kernel").as_ref());
+                gl.uniform_1_i32(at("taps").as_ref(), scaler.kernel_x.1);
+                gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, screen);
+                self.half_is_stale = false;
+            }
+
+            gl.viewport(dst.x(), window_height as i32 - dst.y() - to.1 as i32, to.0 as i32, to.1 as i32);
+            gl.use_program(Some(self.compose));
+            let at = |name| gl.get_uniform_location(self.compose, name);
+            bind(gl, 0, scaler.half, at("luma").as_ref());
+            bind(gl, 1, scaler.kernel_y.0, at("kernel").as_ref());
+            bind(gl, 2, src.chroma, at("chroma").as_ref());
+            gl.uniform_1_i32(at("taps").as_ref(), scaler.kernel_y.1);
+            gl.uniform_2_i32(at("origin").as_ref(), dst.x(), dst.y());
+            gl.uniform_1_i32(at("window_height").as_ref(), window_height as i32);
+            gl.uniform_2_f32(
+                at("luma_per_pixel").as_ref(),
+                src.size.0 as f32 / to.0 as f32,
+                src.size.1 as f32 / to.1 as f32,
+            );
+            // Mesa's RGB -> P010 scales the 8-bit levels by 1023/255, so black/neutral/white land on
+            // 64/514/943 rather than the textbook 64/512/940.
+            let (black, neutral, luma, chroma, unit) = if src.ten_bit {
+                (64.0, 514.0, 219.0 * 1023.0 / 255.0, 224.0 * 1023.0 / 255.0, 64.0 / 65535.0)
+            } else {
+                (16.0, 128.0, 219.0, 224.0, 1.0 / 255.0)
+            };
+            gl.uniform_3_f32(at("black").as_ref(), black * unit, neutral * unit, neutral * unit);
+            gl.uniform_2_f32(at("range").as_ref(), luma * unit, chroma * unit);
+            gl.uniform_1_f32(at("noise_phase").as_ref(), (self.frame % 64) as f32);
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            let err = gl.get_error();
+            if err != glow::NO_ERROR {
+                bail!("OpenGL draw error {err:#x}");
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for GlVideo {
+    fn drop(&mut self) {
+        let gl = &self.gl;
+        unsafe {
+            gl.delete_program(self.scale_x);
+            gl.delete_program(self.compose);
+            gl.delete_vertex_array(self.vao);
+            gl.delete_framebuffer(self.fbo);
+            if let Some(s) = self.source.take() {
+                gl.delete_texture(s.luma);
+                gl.delete_texture(s.chroma);
+            }
+            if let Some(s) = self.scaler.take() {
+                for t in [s.kernel_x.0, s.kernel_y.0, s.half] {
+                    gl.delete_texture(t);
+                }
+            }
+        }
+    }
+}
+
+unsafe fn link(gl: &glow::Context, fragment: &str) -> Result<glow::Program> {
+    unsafe {
+        let program = gl.create_program().map_err(|e| anyhow!(e))?;
+        for (kind, text) in [(glow::VERTEX_SHADER, VERTEX), (glow::FRAGMENT_SHADER, fragment)] {
+            let shader = gl.create_shader(kind).map_err(|e| anyhow!(e))?;
+            gl.shader_source(shader, text);
+            gl.compile_shader(shader);
+            if !gl.get_shader_compile_status(shader) {
+                bail!("Shader compile: {}", gl.get_shader_info_log(shader));
+            }
+            gl.attach_shader(program, shader);
+            gl.delete_shader(shader);
+        }
+        gl.link_program(program);
+        if !gl.get_program_link_status(program) {
+            bail!("Shader link: {}", gl.get_program_info_log(program));
+        }
+        Ok(program)
+    }
+}
+
+unsafe fn texture(gl: &glow::Context, format: u32, w: u32, h: u32) -> Result<glow::Texture> {
+    unsafe {
+        let tex = gl.create_texture().map_err(|e| anyhow!(e))?;
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        let (layout, kind) = match format {
+            glow::RG8 | glow::RG16 => (glow::RG, glow::UNSIGNED_BYTE),
+            _ => (glow::RED, glow::UNSIGNED_BYTE),
+        };
+        let none = glow::PixelUnpackData::Slice(None);
+        gl.tex_image_2d(glow::TEXTURE_2D, 0, format as i32, w as i32, h as i32, 0, layout, kind, none);
+        for (key, value) in [
+            (glow::TEXTURE_MIN_FILTER, glow::NEAREST),
+            (glow::TEXTURE_MAG_FILTER, glow::NEAREST),
+            (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+            (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+        ] {
+            gl.tex_parameter_i32(glow::TEXTURE_2D, key, value as i32);
+        }
+        Ok(tex)
+    }
+}
+
+unsafe fn kernel_texture(gl: &glow::Context, from: u32, to: u32) -> Result<(glow::Texture, i32)> {
+    let (rows, taps) = lanczos_kernel(from, to);
+    let bytes: Vec<u8> = rows.iter().flat_map(|f| f.to_ne_bytes()).collect();
+    unsafe {
+        let tex = texture(gl, glow::R32F, taps as u32 + 1, to)?;
+        gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+        let data = glow::PixelUnpackData::Slice(Some(&bytes));
+        gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, taps as i32 + 1, to as i32, glow::RED, glow::FLOAT, data);
+        Ok((tex, taps as i32))
+    }
+}
+
+unsafe fn bind(gl: &glow::Context, unit: u32, tex: glow::Texture, sampler: Option<&glow::UniformLocation>) {
+    unsafe {
+        gl.active_texture(glow::TEXTURE0 + unit);
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        gl.uniform_1_i32(sampler, unit as i32);
+    }
+}
+
+/// SDL caches what it last set in this context, so everything changed here is put back on drop.
+struct StateGuard<'a> {
+    gl: &'a glow::Context,
+    program: i32,
+    vao: i32,
+    framebuffer: Option<glow::Framebuffer>,
+    viewport: [i32; 4],
+    active_texture: i32,
+    textures: [i32; 3],
+    unpack: [i32; 2],
+    caps: [(u32, bool); 4],
+}
+
+impl<'a> StateGuard<'a> {
+    fn new(gl: &'a glow::Context, canvas: &WindowCanvas) -> Self {
+        unsafe {
+            sdl2::sys::SDL_RenderFlush(canvas.raw());
+            // Errors SDL left behind must not be blamed on our calls.
+            for _ in 0..8 {
+                if gl.get_error() == glow::NO_ERROR {
+                    break;
+                }
+            }
+            let active_texture = gl.get_parameter_i32(glow::ACTIVE_TEXTURE);
+            let textures = std::array::from_fn(|i| {
+                gl.active_texture(glow::TEXTURE0 + i as u32);
+                gl.get_parameter_i32(glow::TEXTURE_BINDING_2D)
+            });
+            let mut viewport = [0; 4];
+            gl.get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
+            gl.active_texture(glow::TEXTURE0);
+            Self {
+                program: gl.get_parameter_i32(glow::CURRENT_PROGRAM),
+                vao: gl.get_parameter_i32(glow::VERTEX_ARRAY_BINDING),
+                framebuffer: gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING),
+                viewport,
+                active_texture,
+                textures,
+                unpack: [glow::UNPACK_ALIGNMENT, glow::UNPACK_ROW_LENGTH].map(|k| gl.get_parameter_i32(k)),
+                caps: [glow::BLEND, glow::SCISSOR_TEST, glow::CULL_FACE, glow::DEPTH_TEST]
+                    .map(|c| (c, gl.is_enabled(c))),
+                gl,
+            }
+        }
+    }
+}
+
+impl Drop for StateGuard<'_> {
+    fn drop(&mut self) {
+        let gl = self.gl;
+        let id = |v: i32| NonZeroU32::new(v as u32);
+        unsafe {
+            gl.use_program(id(self.program).map(glow::NativeProgram));
+            gl.bind_vertex_array(id(self.vao).map(glow::NativeVertexArray));
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, self.framebuffer);
+            let [x, y, w, h] = self.viewport;
+            gl.viewport(x, y, w, h);
+            for (i, &t) in self.textures.iter().enumerate() {
+                gl.active_texture(glow::TEXTURE0 + i as u32);
+                gl.bind_texture(glow::TEXTURE_2D, id(t).map(glow::NativeTexture));
+            }
+            gl.active_texture(self.active_texture as u32);
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, self.unpack[0]);
+            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, self.unpack[1]);
+            for (cap, on) in self.caps {
+                if on { gl.enable(cap) } else { gl.disable(cap) }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sdl2::pixels::{Color, PixelFormatEnum};
+
+    const W: u32 = 1920;
+    const H: u32 = 1080;
+
+    /// Same arithmetic as the host's GPU: 8-bit studio levels scaled to 10 bits, MSB-aligned.
+    fn p010(v: f64, offset: f64, span: f64) -> u16 {
+        (((offset + v * span) * 1023.0 / 255.0).round() as u16) << 6
+    }
+
+    fn picture(rgb: impl Fn(u32, u32) -> [f64; 3]) -> (Vec<u8>, Vec<u8>) {
+        let (mut y, mut uv) = (Vec::new(), Vec::new());
+        let luma = |c: [f64; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        for j in 0..H {
+            for i in 0..W {
+                y.extend(p010(luma(rgb(i, j)), 16.0, 219.0).to_le_bytes());
+            }
+        }
+        for j in (0..H).step_by(2) {
+            for i in (0..W).step_by(2) {
+                let c = rgb(i, j);
+                uv.extend(p010((c[2] - luma(c)) / 1.8556, 128.0, 224.0).to_le_bytes());
+                uv.extend(p010((c[0] - luma(c)) / 1.5748, 128.0, 224.0).to_le_bytes());
+            }
+        }
+        (y, uv)
+    }
+
+    /// Draws a 1080p picture on a Deck-sized window and returns its RGB pixels.
+    fn show(app: &mut (GlVideo, WindowCanvas), rgb: impl Fn(u32, u32) -> [f64; 3]) -> Vec<[u8; 3]> {
+        let (y, uv) = picture(rgb);
+        let stride = W as usize * 2;
+        let planes =
+            Planes { width: W, height: H, ten_bit: true, y: &y, y_stride: stride, uv: &uv, uv_stride: stride };
+        let (video, canvas) = app;
+        canvas.set_draw_color(Color::RGB(0, 0, 0));
+        canvas.clear();
+        video.upload(canvas, &planes).unwrap();
+        video.draw(canvas, Rect::new(0, 40, 1280, 720)).unwrap();
+        // SDL must still be able to draw its HUD on top.
+        canvas.set_draw_color(Color::RGB(10, 200, 30));
+        canvas.fill_rect(Rect::new(0, 0, 20, 20)).unwrap();
+        let px = canvas.read_pixels(None, PixelFormatEnum::RGB24).unwrap();
+        canvas.present();
+        px.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect()
+    }
+
+    fn mean(px: &[[u8; 3]], x: u32, y: u32, size: u32) -> [f64; 3] {
+        let mut sum = [0.0; 3];
+        for j in y..y + size {
+            for i in x..x + size {
+                for c in 0..3 {
+                    sum[c] += px[(j * 1280 + i) as usize][c] as f64;
+                }
+            }
+        }
+        sum.map(|s| s / (size * size) as f64)
+    }
+
+    /// Needs a GPU: `SDL_VIDEODRIVER=offscreen cargo test -p deckstream-client -- --ignored gpu`
+    #[test]
+    #[ignore]
+    fn gpu_renders_exact_levels_and_geometry() {
+        let sdl = sdl2::init().unwrap();
+        sdl2::hint::set("SDL_RENDER_DRIVER", "opengl");
+        let window = sdl.video().unwrap().window("test", 1280, 800).build().unwrap();
+        let canvas = window.into_canvas().build().unwrap();
+        let video = GlVideo::new(&canvas).unwrap();
+        let mut app = (video, canvas);
+
+        let black = show(&mut app, |_, _| [0.0; 3]);
+        assert!(black[1280 * 40..].iter().all(|p| *p == [0; 3]), "black must stay exactly black");
+        assert_eq!(black[5 * 1280 + 5], [10, 200, 30], "SDL drawing after video");
+
+        let white = show(&mut app, |_, _| [1.0; 3]);
+        assert!(white[1280 * 41..1280 * 759].iter().all(|p| p.iter().all(|&c| c >= 254)));
+        assert_eq!(white[1280 * 39 + 600], [0; 3], "letterbox above");
+        assert_eq!(white[1280 * 760 + 600], [0; 3], "letterbox below");
+
+        // Levels between two 8-bit codes must survive as dither, i.e. on average.
+        for level in [2.5, 10.25, 60.0, 127.5, 200.75] {
+            let got = mean(&show(&mut app, |_, _| [level / 255.0; 3]), 400, 300, 128);
+            assert!(got.iter().all(|g| (g - level).abs() < 0.35), "grey {level} shown as {got:?}");
+        }
+        for color in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.8, 0.4, 0.2]] {
+            let got = mean(&show(&mut app, |_, _| color), 400, 300, 64);
+            assert!((0..3).all(|c| (got[c] - color[c] * 255.0).abs() < 1.2), "{color:?} shown as {got:?}");
+        }
+
+        // Orientation and alignment: a white top-left quadrant, edges exactly half way.
+        let quad = show(&mut app, |x, y| [f64::from(u8::from(x < W / 2 && y < H / 2)); 3]);
+        assert!(mean(&quad, 600, 360, 32)[1] > 250.0 && mean(&quad, 660, 360, 32)[1] < 5.0);
+        assert!(mean(&quad, 600, 440, 32)[1] < 5.0);
+        let row = &quad[200 * 1280..201 * 1280];
+        assert!((i32::from(row[639][1]) + i32::from(row[640][1]) - 255).abs() <= 3, "edge off centre");
+
+        // Detail finer than the panel must average out instead of shimmering.
+        let stripes = show(&mut app, |x, _| [f64::from(x % 2); 3]);
+        let flat = &stripes[300 * 1280 + 300..300 * 1280 + 900];
+        assert!(flat.iter().all(|p| (90..=165).contains(&p[1])), "aliasing: {:?}", &flat[..8]);
+    }
+
+    #[test]
+    fn kernel_is_identity_at_native_size_and_always_sums_to_one() {
+        let (rows, taps) = lanczos_kernel(1280, 1280);
+        for (x, row) in rows.chunks_exact(taps + 1).enumerate() {
+            let hit = row[1..].iter().position(|w| (w - 1.0).abs() < 1e-6).unwrap();
+            assert_eq!(row[0] as i32 + hit as i32, x as i32);
+        }
+        for (from, to) in [(1920, 1280), (1080, 720), (1280, 1920), (2560, 1280)] {
+            let (rows, taps) = lanczos_kernel(from, to);
+            assert_eq!(rows.len(), to as usize * (taps + 1));
+            assert!(rows.chunks_exact(taps + 1).all(|r| (r[1..].iter().sum::<f32>() - 1.0).abs() < 1e-5));
+        }
+    }
+}

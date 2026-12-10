@@ -6,8 +6,8 @@ use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicU64, Ordering},
-    mpsc::SyncSender,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    mpsc::{Receiver, RecvTimeoutError, Sender},
 };
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,50 @@ pub struct EncodedFrame {
     pub frame_id: u32,
     pub data: Vec<u8>,
     pub is_keyframe: bool,
+}
+
+/// BT.709 matrix and primaries, studio range, but the *sRGB* transfer curve (GStreamer's
+/// range:matrix:transfer:primaries). Plain `bt709` makes vapostproc re-encode the desktop with the BT.709 camera
+/// curve, which the Deck then shows as sRGB: shadows come out far too bright (level 8 shown as 21).
+#[cfg(not(target_os = "windows"))]
+const SRGB_AS_YUV: &str = "2:3:7:1";
+
+/// Encoder -> network hand-off that never discards an encoded frame: losing one breaks the reference chain
+/// and costs a keyframe. Backpressure is applied by not encoding the next frame instead.
+#[derive(Clone)]
+pub struct FrameSender {
+    tx: Sender<EncodedFrame>,
+    queued: Arc<AtomicUsize>,
+}
+
+pub struct FrameReceiver {
+    rx: Receiver<EncodedFrame>,
+    queued: Arc<AtomicUsize>,
+}
+
+pub fn frame_channel() -> (FrameSender, FrameReceiver) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let queued = Arc::new(AtomicUsize::new(0));
+    (FrameSender { tx, queued: Arc::clone(&queued) }, FrameReceiver { rx, queued })
+}
+
+impl FrameSender {
+    fn send(&self, frame: EncodedFrame) {
+        self.queued.fetch_add(1, Ordering::Relaxed);
+        let _ = self.tx.send(frame);
+    }
+
+    fn is_backed_up(&self) -> bool {
+        self.queued.load(Ordering::Relaxed) >= 2
+    }
+}
+
+impl FrameReceiver {
+    pub fn recv_timeout(&self, timeout: Duration) -> std::result::Result<EncodedFrame, RecvTimeoutError> {
+        let frame = self.rx.recv_timeout(timeout)?;
+        self.queued.fetch_sub(1, Ordering::Relaxed);
+        Ok(frame)
+    }
 }
 
 pub struct VideoEncoder {
@@ -55,7 +99,7 @@ impl VideoEncoder {
         height: u16,
         fps: u16,
         initial_bitrate_kbps: u32,
-        frame_tx: SyncSender<EncodedFrame>,
+        frame_tx: FrameSender,
         frame_id_counter: Arc<std::sync::atomic::AtomicU32>,
         abr: Arc<Mutex<AbrController>>,
     ) -> Result<Self> {
@@ -97,8 +141,8 @@ impl VideoEncoder {
 
         // Long GOP (~11.4s at 90Hz) eliminates periodic 4s keyframe Wi-Fi spikes; keyframes still fire
         // instantaneously (<15ms) on startup or on-demand via PLI whenever a frame is lost!
-        // Benchmarked on AMD VCN 4.0: 1-slice + ref-frames=2 + mbbrc=enabled + trellis=true + min/max-qp
-        // delivers +1.5 dB PSNR (~35% higher effective detail!) at the exact same CBR bitrate & speed.
+        // On AMD VCN, ref-frames, trellis and cpb-size make no measurable difference to quality; what does is
+        // the quality level that va_live injects.
         let key_int: u32 = 1024;
         let is_10bit = matches!(codec, VideoCodec::Hevc10);
         let pixel_fmt = if is_10bit { "P010_10LE" } else { "NV12" };
@@ -184,8 +228,8 @@ impl VideoEncoder {
                     if use_va_post {
                         format!(
                             "{src_desc} ! video/x-raw,width={width},height={height},framerate={fps}/1,format=BGRx ! \
-                             vapostproc add-borders=true qos=false ! \
-                             video/x-raw(memory:VAMemory),width={width},height={height},format={pixel_fmt},colorimetry=bt709 ! \
+                             vapostproc qos=false ! \
+                             video/x-raw(memory:VAMemory),width={width},height={height},format={pixel_fmt},colorimetry={SRGB_AS_YUV} ! \
                              {va_fps_fix}{enc_desc} ! \
                              appsink name=sink sync=false emit-signals=false max-buffers=1 drop=false"
                         )
@@ -201,8 +245,8 @@ impl VideoEncoder {
                     if use_va_post {
                         format!(
                             "{src_desc} ! queue max-size-buffers=1 leaky=downstream ! \
-                             vapostproc add-borders=true qos=false ! \
-                             video/x-raw(memory:VAMemory),width={width},height={height},format={pixel_fmt},colorimetry=bt709 ! \
+                             vapostproc qos=false ! \
+                             video/x-raw(memory:VAMemory),width={width},height={height},format={pixel_fmt},colorimetry={SRGB_AS_YUV} ! \
                              {rate_cap}{va_fps_fix}{enc_desc} ! \
                              appsink name=sink sync=false emit-signals=false max-buffers=1 drop=false"
                         )
@@ -249,20 +293,20 @@ impl VideoEncoder {
         // Skip captured frames while the link is backed up. Dropping them before the encoder keeps the
         // reference chain intact, so playback resumes without a keyframe.
         let last_ms_probe = Arc::clone(&last_frame_elapsed_ms);
+        let tx_probe = frame_tx.clone();
         encoder
             .static_pad("sink")
             .context("Encoder has no sink pad")?
             .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
                 let now = Instant::now();
                 last_ms_probe.store((now - started_at).as_millis() as u64, Ordering::Relaxed);
-                if abr.lock().unwrap().may_encode(now) {
+                if !tx_probe.is_backed_up() && abr.lock().unwrap().may_encode(now) {
                     gst::PadProbeReturn::Ok
                 } else {
                     gst::PadProbeReturn::Drop
                 }
             });
 
-        let enc_for_cb = encoder.clone();
         let last_ms_cb = Arc::clone(&last_frame_elapsed_ms);
         let frames_cb = Arc::clone(&frames_encoded);
 
@@ -277,19 +321,11 @@ impl VideoEncoder {
                     last_ms_cb.store(started_at.elapsed().as_millis() as u64, Ordering::Relaxed);
                     frames_cb.fetch_add(1, Ordering::Relaxed);
 
-                    let frame = EncodedFrame {
+                    frame_tx.send(EncodedFrame {
                         frame_id,
                         data: map.as_slice().to_vec(),
                         is_keyframe,
-                    };
-                    if frame_tx.try_send(frame).is_err()
-                        && let Some(src_pad) = enc_for_cb.static_pad("src")
-                    {
-                        let ev = gst_video::UpstreamForceKeyUnitEvent::builder()
-                            .all_headers(true)
-                            .build();
-                        let _ = src_pad.send_event(ev);
-                    }
+                    });
                     Ok(gst::FlowSuccess::Ok)
                 })
                 .build(),

@@ -1,5 +1,6 @@
 use crate::audio::{AudioPacket, NativeOpusAudio};
 use crate::decoder::{DecodedFrame, FrameMailbox};
+use crate::gl_video::{GlVideo, Planes};
 use crate::hud::{draw_hud_pill, draw_text, text_width};
 use crate::net::{InputSender, TelemetryStats};
 use anyhow::{Result, anyhow};
@@ -63,6 +64,9 @@ impl PacingMode {
 /// Long-lived SDL2 window, accelerated canvas, and merged Steam Deck controllers shared across
 /// Launcher <-> Streaming sessions so switching games never flickers or drops focus in Gaming Mode!
 pub struct SdlApp {
+    /// High-quality video path; `None` means SDL's own 8-bit textures.
+    /// Declared before `canvas` so its GL objects are freed while the context still exists.
+    pub gl_video: Option<GlVideo>,
     pub sdl: sdl2::Sdl,
     pub canvas: Canvas<Window>,
     pub event_pump: sdl2::EventPump,
@@ -72,6 +76,10 @@ pub struct SdlApp {
 
 impl SdlApp {
     pub fn init(width: u32, height: u32, fullscreen: bool) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("SDL_RENDER_DRIVER").is_none() {
+            sdl2::hint::set("SDL_RENDER_DRIVER", "opengl");
+        }
         sdl2::hint::set("SDL_RENDER_VSYNC", "0");
         sdl2::hint::set("SDL_RENDER_SCALE_QUALITY", "best");
         sdl2::hint::set("SDL_RENDER_BATCHING", "1");
@@ -113,6 +121,10 @@ impl SdlApp {
             })?;
         log::info!("SDL2 renderer active: {} (BT.709 YUV)", canvas.info().name);
 
+        let gl_video = GlVideo::new(&canvas)
+            .inspect_err(|e| log::warn!("Using basic 8-bit SDL video output: {e:#}"))
+            .ok();
+
         let mut controllers: HashMap<u32, GameController> = HashMap::new();
         let num_joys = controller_sys.num_joysticks().unwrap_or(0);
         for id in 0..num_joys {
@@ -139,6 +151,7 @@ impl SdlApp {
             event_pump,
             controller_sys,
             controllers,
+            gl_video,
         })
     }
 
@@ -309,103 +322,144 @@ impl<'a> VideoTexture<'a> {
         }
     }
 
-    /// Zero-copy upload of an NV12 frame straight from GStreamer's mapped buffer into GPU memory,
-    /// automatically falling back to IYUV if NV12 upload ever errors!
+    /// Uploads a frame, falling back to IYUV if NV12 upload ever errors. 10-bit frames lose their low bits here.
     fn upload(&mut self, creator: &'a TextureCreator<WindowContext>, frame: &DecodedFrame) -> Result<()> {
-        let mut upload_res: Result<()> = Ok(());
-        frame.with_nv12_planes(|fw, fh, y_plane, y_stride, uv_plane, uv_stride| {
-            let fw = fw.max(2) & !1;
-            let fh = fh.max(2) & !1;
-            if fw != self.width || fh != self.height {
-                let fmt = match self.mode {
-                    UploadMode::Nv12 => PixelFormatEnum::NV12,
-                    UploadMode::Iyuv => PixelFormatEnum::IYUV,
-                };
-                match creator.create_texture_streaming(fmt, fw, fh) {
-                    Ok(t) => {
-                        unsafe {
-                            let _ = SDL_SetTextureScaleMode(t.raw(), SDL_SCALE_MODE_BEST);
-                        }
-                        self.tex = t;
-                        self.width = fw;
-                        self.height = fh;
-                    }
-                    Err(e) => {
-                        upload_res = Err(anyhow!("Texture resize to {fw}x{fh} failed: {e}"));
-                        return;
-                    }
+        frame
+            .with_planes(|p| {
+                if p.ten_bit {
+                    let high = |plane: &[u8]| plane.iter().skip(1).step_by(2).copied().collect::<Vec<u8>>();
+                    let (y, uv) = (high(p.y), high(p.uv));
+                    let (y_stride, uv_stride) = (p.y_stride / 2, p.uv_stride / 2);
+                    self.upload_nv12(creator, &Planes { ten_bit: false, y: &y, y_stride, uv: &uv, uv_stride, ..*p })
+                } else {
+                    self.upload_nv12(creator, p)
                 }
-            }
+            })
+            .unwrap_or(Ok(()))
+    }
 
-            if self.mode == UploadMode::Nv12 {
-                let rc = unsafe {
-                    sdl2::sys::SDL_UpdateNVTexture(
-                        self.tex.raw(),
-                        std::ptr::null(),
-                        y_plane.as_ptr(),
-                        y_stride as libc::c_int,
-                        uv_plane.as_ptr(),
-                        uv_stride as libc::c_int,
-                    )
-                };
-                if rc == 0 {
-                    return;
-                }
-                log::error!(
-                    "SDL_UpdateNVTexture failed (rc={rc}: {}) — switching automatically to IYUV fallback!",
-                    sdl_error_string()
-                );
-                match creator.create_texture_streaming(PixelFormatEnum::IYUV, fw, fh) {
-                    Ok(t) => {
-                        unsafe {
-                            let _ = SDL_SetTextureScaleMode(t.raw(), SDL_SCALE_MODE_BEST);
-                        }
-                        self.tex = t;
-                        self.mode = UploadMode::Iyuv;
-                    }
-                    Err(e) => {
-                        upload_res = Err(anyhow!("IYUV fallback texture create failed: {e}"));
-                        return;
-                    }
-                }
-            }
+    fn upload_nv12(&mut self, creator: &'a TextureCreator<WindowContext>, p: &Planes) -> Result<()> {
+        let fw = p.width.max(2) & !1;
+        let fh = p.height.max(2) & !1;
+        if fw != self.width || fh != self.height {
+            self.recreate(creator, self.mode, fw, fh)?;
+        }
 
-            // IYUV planar upload (de-interleave NV12 UV -> U & V planes; takes <0.25ms on Zen 2!)
-            let cw = (fw / 2) as usize;
-            let ch = (fh / 2) as usize;
-            let plane_len = cw * ch;
-            if self.u_scratch.len() != plane_len {
-                self.u_scratch.resize(plane_len, 128);
-                self.v_scratch.resize(plane_len, 128);
-            }
-            for row in 0..ch {
-                let src_off = row * uv_stride;
-                let dst_off = row * cw;
-                if src_off + cw * 2 <= uv_plane.len() {
-                    let src = &uv_plane[src_off..src_off + cw * 2];
-                    for x in 0..cw {
-                        self.u_scratch[dst_off + x] = src[x * 2];
-                        self.v_scratch[dst_off + x] = src[x * 2 + 1];
-                    }
-                }
-            }
+        if self.mode == UploadMode::Nv12 {
             let rc = unsafe {
-                sdl2::sys::SDL_UpdateYUVTexture(
+                sdl2::sys::SDL_UpdateNVTexture(
                     self.tex.raw(),
                     std::ptr::null(),
-                    y_plane.as_ptr(),
-                    y_stride as libc::c_int,
-                    self.u_scratch.as_ptr(),
-                    cw as libc::c_int,
-                    self.v_scratch.as_ptr(),
-                    cw as libc::c_int,
+                    p.y.as_ptr(),
+                    p.y_stride as libc::c_int,
+                    p.uv.as_ptr(),
+                    p.uv_stride as libc::c_int,
                 )
             };
-            if rc != 0 {
-                log::error!("SDL_UpdateYUVTexture failed (rc={rc}: {})", sdl_error_string());
+            if rc == 0 {
+                return Ok(());
             }
-        });
-        upload_res
+            log::error!(
+                "SDL_UpdateNVTexture failed (rc={rc}: {}) — switching automatically to IYUV fallback!",
+                sdl_error_string()
+            );
+            self.recreate(creator, UploadMode::Iyuv, fw, fh)?;
+        }
+
+        // IYUV planar upload: de-interleave NV12 UV -> U & V planes
+        let cw = (fw / 2) as usize;
+        let ch = (fh / 2) as usize;
+        self.u_scratch.resize(cw * ch, 128);
+        self.v_scratch.resize(cw * ch, 128);
+        for row in 0..ch {
+            let src_off = row * p.uv_stride;
+            let dst_off = row * cw;
+            if let Some(src) = p.uv.get(src_off..src_off + cw * 2) {
+                for (x, uv) in src.chunks_exact(2).enumerate() {
+                    self.u_scratch[dst_off + x] = uv[0];
+                    self.v_scratch[dst_off + x] = uv[1];
+                }
+            }
+        }
+        let rc = unsafe {
+            sdl2::sys::SDL_UpdateYUVTexture(
+                self.tex.raw(),
+                std::ptr::null(),
+                p.y.as_ptr(),
+                p.y_stride as libc::c_int,
+                self.u_scratch.as_ptr(),
+                cw as libc::c_int,
+                self.v_scratch.as_ptr(),
+                cw as libc::c_int,
+            )
+        };
+        if rc != 0 {
+            log::error!("SDL_UpdateYUVTexture failed (rc={rc}: {})", sdl_error_string());
+        }
+        Ok(())
+    }
+
+    fn recreate(
+        &mut self,
+        creator: &'a TextureCreator<WindowContext>,
+        mode: UploadMode,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        let format = match mode {
+            UploadMode::Nv12 => PixelFormatEnum::NV12,
+            UploadMode::Iyuv => PixelFormatEnum::IYUV,
+        };
+        let tex = creator
+            .create_texture_streaming(format, width, height)
+            .map_err(|e| anyhow!("{format:?} texture {width}x{height} failed: {e}"))?;
+        unsafe {
+            let _ = SDL_SetTextureScaleMode(tex.raw(), SDL_SCALE_MODE_BEST);
+        }
+        self.tex = tex;
+        self.mode = mode;
+        self.width = width;
+        self.height = height;
+        Ok(())
+    }
+}
+
+/// Where decoded frames go: the OpenGL renderer, or SDL's textures if that is unavailable or ever fails.
+struct VideoOutput<'a> {
+    creator: &'a TextureCreator<WindowContext>,
+    fallback: Option<VideoTexture<'a>>,
+}
+
+impl<'a> VideoOutput<'a> {
+    fn upload(&mut self, app: &mut SdlApp, frame: &DecodedFrame) -> Result<()> {
+        if let Some(gl) = &mut app.gl_video {
+            match frame.with_planes(|p| gl.upload(&app.canvas, p)) {
+                Some(Ok(())) | None => return Ok(()),
+                Some(Err(e)) => {
+                    log::error!("OpenGL video failed ({e:#}); switching to SDL video output");
+                    app.gl_video = None;
+                }
+            }
+        }
+        if self.fallback.is_none() {
+            self.fallback = Some(VideoTexture::create(self.creator, frame.width, frame.height)?);
+        }
+        self.fallback.as_mut().map_or(Ok(()), |t| t.upload(self.creator, frame))
+    }
+
+    fn draw(&mut self, app: &mut SdlApp) {
+        let Ok((win_w, win_h)) = app.canvas.output_size() else { return };
+        if let Some(gl) = &mut app.gl_video {
+            let Some((w, h)) = gl.size() else { return };
+            if let Err(e) = gl.draw(&app.canvas, fit_aspect(w, h, win_w, win_h)) {
+                log::error!("OpenGL video failed ({e:#}); switching to SDL video output");
+                app.gl_video = None;
+            }
+        } else if let Some(t) = &self.fallback
+            && let Err(e) = app.canvas.copy(&t.tex, None, Some(fit_aspect(t.width, t.height, win_w, win_h)))
+        {
+            log::error!("canvas.copy failed: {e}");
+        }
     }
 }
 
@@ -576,8 +630,6 @@ fn nearest_bitrate_preset_idx(max_bitrate_kbps: u32) -> usize {
 #[allow(clippy::too_many_arguments)]
 pub fn run_ui_session(
     app: &mut SdlApp,
-    width: u32,
-    height: u32,
     target_fps: u16,
     initial_max_bitrate_kbps: u32,
     initial_show_hud: bool,
@@ -616,7 +668,7 @@ pub fn run_ui_session(
     };
 
     let texture_creator = app.canvas.texture_creator();
-    let mut video_tex = VideoTexture::create(&texture_creator, width, height)?;
+    let mut video_out = VideoOutput { creator: &texture_creator, fallback: None };
 
     let mut mouse_btns: u8 = 0;
     let mut pending_mouse_dx: i32 = 0;
@@ -989,7 +1041,7 @@ pub fn run_ui_session(
         let newest_frame = mailbox.take_timeout(Duration::from_millis(1));
         if let Some(frame) = newest_frame {
             has_video = true;
-            video_tex.upload(&texture_creator, &frame)?;
+            video_out.upload(app, &frame)?;
             // In Adaptive Smooth mode, if two frames arrive back-to-back from a Wi-Fi micro-burst,
             // pace the second frame by at most 2.5ms to align with the display cadence (zero VSync lag!).
             if pacing_mode == PacingMode::AdaptiveSmooth {
@@ -1015,11 +1067,7 @@ pub fn run_ui_session(
             if has_video {
                 app.canvas.set_draw_color(Color::RGB(0, 0, 0));
                 app.canvas.clear();
-                let (win_w, win_h) = app.canvas.output_size().unwrap_or((width, height));
-                let dst = fit_aspect(video_tex.width, video_tex.height, win_w, win_h);
-                if let Err(e) = app.canvas.copy(&video_tex.tex, None, Some(dst)) {
-                    log::error!("canvas.copy failed: {e}");
-                }
+                video_out.draw(app);
 
                 if hud_mode != HudMode::Off {
                     let st = stats.lock().unwrap().clone();
