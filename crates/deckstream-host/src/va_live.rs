@@ -25,9 +25,9 @@ const VA_STATUS_ERROR_OPERATION_FAILED: c_int = 1;
 const MISC_PARAMETER_BUFFER: c_int = 27;
 const MISC_RATE_CONTROL: u32 = 1;
 const MISC_QUALITY_LEVEL: u32 = 6;
-/// Mesa reads the quality level as a bitfield: valid(1) | preset "quality"(2 << 1) | VBAQ(1 << 4).
-/// Measured on VCN 4: +0.1..0.4 VMAF and +0.05..0.2 dB XPSNR over GStreamer's `target-usage=1`, slightly faster.
-const MESA_QUALITY_VBAQ: u32 = 21;
+/// Mesa reads the quality level as a bitfield: valid(1) | preset "balanced"(1 << 1) | VBAQ(1 << 4).
+/// Measured on VCN 4 at 1080p: preset "quality" (21) gains at most 0.07 VMAF but takes 1.4 ms longer per frame.
+const MESA_BALANCED_VBAQ: u32 = 19;
 
 /// Offset of `rc_flags` in a rate-control buffer (type tag, then six u32 fields), and its `disable_bit_stuffing`.
 /// Otherwise CBR pads simple pictures up to the target: a menu screen was 99% filler, all of it sent over Wi-Fi.
@@ -128,7 +128,7 @@ pub unsafe extern "C" fn vaCreateBuffer(
                     live.dirty = false;
                 }
             }
-            MISC_QUALITY_LEVEL if is_mesa() => patch_first_field(&mut copy, MESA_QUALITY_VBAQ),
+            MISC_QUALITY_LEVEL if is_mesa() => patch_first_field(&mut copy, MESA_BALANCED_VBAQ),
             _ => {}
         }
         return unsafe {
