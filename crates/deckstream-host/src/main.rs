@@ -11,6 +11,8 @@ mod steam;
 #[cfg(target_os = "linux")]
 mod va_live;
 mod video;
+#[cfg(target_os = "linux")]
+mod vram_guard;
 
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
@@ -348,6 +350,10 @@ impl QualityReport {
         };
         // Asking the system about Wi-Fi takes milliseconds, which this loop does not have.
         std::thread::spawn(move || {
+            #[cfg(target_os = "linux")]
+            if vram_guard::protect() {
+                log::info!("Asked the kernel to keep the encoder in video memory again");
+            }
             log::info!(
                 "quality: game {game_fps} fps, stream {fps:.0} fps, target {:.0}M (low {:.0}M), rtt {rtt_ms:.1} ms, queue {} ms, loss {:.1}%, \
                  {} silent | longest wait: game {} ms, capture {} ms, GPU {} ms, {} held back | host {}",
@@ -386,6 +392,10 @@ async fn main() -> Result<()> {
     }
     log_file::init();
     gstreamer::init().context("Failed to initialize GStreamer")?;
+    #[cfg(target_os = "linux")]
+    if vram_guard::protect() {
+        log::info!("The kernel will keep the encoder in video memory when a game fills the card");
+    }
 
     let args = Args::parse();
     let psk = load_or_create_psk(args.psk)?;

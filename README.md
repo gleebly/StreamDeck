@@ -60,7 +60,7 @@ The three that leave the game need to be held for most of a second, so that they
 3. **Wi-Fi scans:** If your router uses one name for several bands, NetworkManager scans for a better one every five minutes, and the stream stutters for about five seconds (stalls of up to 200 ms, measured here on both machines). `./scripts/wifi-no-scan.sh` stops that by pinning a second connection profile to the radio in use; run it on the PC if that is on Wi-Fi, and with `sudo` on the Deck. `--undo` reverts it. With both on Wi-Fi, keep them on different bands: 6 GHz for the Deck beat the stronger 5 GHz signal that the PC was using.
 4. **Virtual 1280×800@90Hz Gaming Session:** Run `./scripts/host-launch-deck-session.sh` to run Steam Big Picture inside a locked `1280×800 @ 90Hz` Gamescope session.
 5. **Cap games at 90 fps** (or 60) when the monitor runs at 120 Hz. Uncapped, one in four frames has to be skipped, which is visible in smooth camera pans.
-6. **Video memory:** A game that wants more than the card has freezes while the driver moves textures to system memory, and the stream faithfully shows it. Lower texture settings, or close browsers and launchers on the PC.
+6. **Video memory:** A game that wants more than the card has freezes while the driver moves textures to system memory, and the stream faithfully shows it. Lower texture settings, or close browsers and launchers on the PC. The encoder itself is kept in video memory where the kernel's `dmem` controller is available to user services (`vram_guard.rs`; CachyOS sets that up).
 
 ## When it stutters
 Both sides write a `quality:` line every five seconds: the host to `~/.local/state/deckstream/host.log`, the Deck to `~/Applications/deckstream/client.log`. Times are UTC.
