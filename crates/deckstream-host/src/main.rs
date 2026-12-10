@@ -330,7 +330,7 @@ impl QualityReport {
         }
     }
 
-    fn add(&mut self, fb: &FeedbackPayload, target_kbps: u32, frame_id: u32, game_fps: impl Fn() -> u8) {
+    fn add(&mut self, fb: &FeedbackPayload, target_kbps: u32, frame_id: u32, encoder: &Mutex<video::VideoEncoder>) {
         self.worst_queue_us = self.worst_queue_us.max(fb.queue_min_us.unwrap_or(0));
         self.worst_loss_permille = self.worst_loss_permille.max(fb.loss_permille);
         self.lowest_target_kbps = self.lowest_target_kbps.min(target_kbps);
@@ -342,17 +342,24 @@ impl QualityReport {
         let r = std::mem::replace(self, Self::new(frame_id));
         let fps = frame_id.wrapping_sub(r.frames_at_start) as f32 / elapsed.as_secs_f32();
         let rtt_ms = fb.rtt_us as f32 / 1000.0;
-        let game_fps = game_fps();
+        let (game_fps, worst) = {
+            let e = encoder.lock().unwrap();
+            (e.game_fps(), e.take_worst_delays())
+        };
         // Asking the system about Wi-Fi takes milliseconds, which this loop does not have.
         std::thread::spawn(move || {
             log::info!(
                 "quality: game {game_fps} fps, stream {fps:.0} fps, target {:.0}M (low {:.0}M), rtt {rtt_ms:.1} ms, queue {} ms, loss {:.1}%, \
-                 {} silent | host {}",
+                 {} silent | longest wait: game {} ms, capture {} ms, GPU {} ms, {} held back | host {}",
                 target_kbps as f32 / 1000.0,
                 r.lowest_target_kbps as f32 / 1000.0,
                 r.worst_queue_us / 1000,
                 r.worst_loss_permille as f32 / 10.0,
                 r.silent_windows,
+                worst.new_picture.as_millis(),
+                worst.capture.as_millis(),
+                worst.gpu.as_millis(),
+                worst.held_back,
                 WifiLink::current().map_or("no Wi-Fi".into(), |w| w.to_string()),
             );
         });
@@ -940,8 +947,7 @@ async fn main() -> Result<()> {
                         .unwrap()
                         .update_rate(decision.target_bitrate_kbps);
                     let frame_id = s.frame_id_counter.load(Ordering::Relaxed);
-                    let encoder = &s.encoder;
-                    s.report.add(&fb, decision.target_bitrate_kbps, frame_id, || encoder.lock().unwrap().game_fps());
+                    s.report.add(&fb, decision.target_bitrate_kbps, frame_id, &s.encoder);
                     log::trace!(
                         "fb queue={:?}us recv={}kbps loss={}permille -> target={} kbps protect={:.3} {:?}",
                         fb.queue_min_us,

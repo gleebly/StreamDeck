@@ -84,7 +84,38 @@ impl FrameReceiver {
     }
 }
 
+/// The slowest moments on the way from the game to the network. A freeze on the Deck with none of these raised came
+/// from the link.
+#[derive(Default)]
+pub struct HostDelays {
+    last_capture: Option<Instant>,
+    last_new_picture: Option<Instant>,
+    entered_gpu: Option<Instant>,
+    worst: WorstDelays,
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct WorstDelays {
+    /// Between any two captured frames. Repeats come every 11 ms, so more than that is the capture stalling.
+    pub capture: Duration,
+    /// Between two new pictures: the game stuttering, or the compositor.
+    pub new_picture: Duration,
+    /// One frame's conversion and encoding.
+    pub gpu: Duration,
+    /// Frames not encoded because the link had stopped answering.
+    pub held_back: u32,
+}
+
+impl HostDelays {
+    fn since(last: &mut Option<Instant>, now: Instant, worst: &mut Duration) {
+        if let Some(t) = last.replace(now) {
+            *worst = (*worst).max(now.saturating_duration_since(t));
+        }
+    }
+}
+
 pub struct VideoEncoder {
+    delays: Arc<Mutex<HostDelays>>,
     gate: Option<Arc<Mutex<RateGate>>>,
     pipeline: gst::Pipeline,
     encoder: gst::Element,
@@ -254,7 +285,7 @@ impl VideoEncoder {
                 _ => {
                     if use_va_post {
                         format!(
-                            "{src_desc} ! queue max-size-buffers=1 leaky=downstream ! \
+                            "{src_desc} ! queue name=captured max-size-buffers=1 leaky=downstream ! \
                              vapostproc name=post qos=false ! \
                              video/x-raw(memory:VAMemory),width={width},height={height},format={pixel_fmt},colorimetry={SRGB_AS_YUV} ! \
                              {va_fps_fix}{enc_desc} ! \
@@ -300,6 +331,17 @@ impl VideoEncoder {
         let frames_encoded = Arc::new(AtomicU64::new(0));
         let pipeline_failed = Arc::new(AtomicBool::new(false));
 
+        let delays = Arc::new(Mutex::new(HostDelays::default()));
+        // In the capture's own thread, ahead of the queue: a busy encoder does not hold this one up.
+        if let Some(pad) = pipeline.by_name("captured").and_then(|q| q.static_pad("sink")) {
+            let delays = Arc::clone(&delays);
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                let d = &mut *delays.lock().unwrap();
+                HostDelays::since(&mut d.last_capture, Instant::now(), &mut d.worst.capture);
+                gst::PadProbeReturn::Ok
+            });
+        }
+
         // Turned away before conversion, so a skipped frame costs no GPU work either.
         let gate = match pipeline.by_name("post").and_then(|post| post.static_pad("sink")) {
             Some(pad) => {
@@ -309,6 +351,7 @@ impl VideoEncoder {
                 let repeats_share_memory = source.is_pipewire();
                 let previous = AtomicUsize::new(0);
                 let last_ms_gate = Arc::clone(&last_frame_elapsed_ms);
+                let delays = Arc::clone(&delays);
                 pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
                     let now = Instant::now();
                     last_ms_gate.store((now - started_at).as_millis() as u64, Ordering::Relaxed);
@@ -319,6 +362,13 @@ impl VideoEncoder {
                     let is_repeat =
                         previous.swap(memory, Ordering::Relaxed) == memory && memory != 0 && repeats_share_memory;
                     let admitted = gate_probe.lock().unwrap().admit(now, is_repeat);
+                    let d = &mut *delays.lock().unwrap();
+                    if !is_repeat {
+                        HostDelays::since(&mut d.last_new_picture, now, &mut d.worst.new_picture);
+                    }
+                    if admitted {
+                        d.entered_gpu = Some(now);
+                    }
                     log::trace!("{:.2} capture: repeat={is_repeat} admitted={admitted}", (now - started_at).as_secs_f64() * 1000.0);
                     if admitted { gst::PadProbeReturn::Ok } else { gst::PadProbeReturn::Drop }
                 });
@@ -331,6 +381,7 @@ impl VideoEncoder {
         // reference chain intact, so playback resumes without a keyframe.
         let last_ms_probe = Arc::clone(&last_frame_elapsed_ms);
         let tx_probe = frame_tx.clone();
+        let delays_probe = Arc::clone(&delays);
         encoder
             .static_pad("sink")
             .context("Encoder has no sink pad")?
@@ -340,10 +391,14 @@ impl VideoEncoder {
                 if !tx_probe.is_backed_up() && abr.lock().unwrap().may_encode(now) {
                     gst::PadProbeReturn::Ok
                 } else {
+                    let d = &mut *delays_probe.lock().unwrap();
+                    d.entered_gpu = None;
+                    d.worst.held_back += 1;
                     gst::PadProbeReturn::Drop
                 }
             });
 
+        let delays_cb = Arc::clone(&delays);
         let last_ms_cb = Arc::clone(&last_frame_elapsed_ms);
         let frames_cb = Arc::clone(&frames_encoded);
 
@@ -357,6 +412,12 @@ impl VideoEncoder {
                     let frame_id = frame_id_counter.fetch_add(1, Ordering::Relaxed);
                     last_ms_cb.store(started_at.elapsed().as_millis() as u64, Ordering::Relaxed);
                     frames_cb.fetch_add(1, Ordering::Relaxed);
+                    {
+                        let d = &mut *delays_cb.lock().unwrap();
+                        if let Some(t) = d.entered_gpu.take() {
+                            d.worst.gpu = d.worst.gpu.max(t.elapsed());
+                        }
+                    }
 
                     frame_tx.send(EncodedFrame {
                         frame_id,
@@ -418,6 +479,7 @@ impl VideoEncoder {
         }
 
         Ok(Self {
+            delays,
             gate,
             pipeline,
             encoder,
@@ -435,6 +497,11 @@ impl VideoEncoder {
     /// New pictures per second the capture delivers; 0 if this pipeline cannot tell.
     pub fn game_fps(&self) -> u8 {
         self.gate.as_ref().map_or(0, |g| g.lock().unwrap().game_fps(Instant::now()))
+    }
+
+    /// The worst delays since the last call.
+    pub fn take_worst_delays(&self) -> WorstDelays {
+        std::mem::take(&mut self.delays.lock().unwrap().worst)
     }
 
     /// Returns true if the GStreamer video pipeline hit an error/EOS or stalled for >1.5s!

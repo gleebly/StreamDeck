@@ -115,7 +115,9 @@ pub struct AbrController {
     futile_cuts: u8,
     last_cut_queue_ms: f32,
     kbps_before_cuts: f32,
-    last_packets_at: Instant,
+    /// Since when something we sent has gone without any sign of arriving. None while there is nothing to wait
+    /// for: when the game hitches we are the ones being silent, not the link.
+    waiting_since: Option<Instant>,
 
     min_rtt_win: MinWindow,
     min_rtt_us: u32,
@@ -151,7 +153,7 @@ impl AbrController {
             futile_cuts: 0,
             last_cut_queue_ms: f32::MAX,
             kbps_before_cuts: initial,
-            last_packets_at: now,
+            waiting_since: None,
             min_rtt_win: MinWindow::new(now),
             min_rtt_us: u32::MAX,
             loss_fast: 0.0,
@@ -181,6 +183,7 @@ impl AbrController {
     pub fn on_frame_sent(&mut self, last_seq: u32, bytes: usize, now: Instant) {
         self.sent_bytes += bytes as u64;
         self.unacked.push_back((last_seq, bytes, now));
+        self.waiting_since.get_or_insert(now);
     }
 
     pub fn on_retransmit(&mut self, bytes: usize) {
@@ -221,12 +224,12 @@ impl AbrController {
         }
 
         let Some(queue_us) = fb.queue_min_us else {
-            // Nothing arrived: a stall in progress. It says nothing about capacity; `drain_factor` already
-            // throttles the encoder while it lasts.
+            // Nothing arrived: a stall in progress, or nothing was sent. Neither says anything about capacity;
+            // `drain_factor` already throttles the encoder during a stall.
             self.state = CongestionState::Hold;
             return self.decision(now);
         };
-        self.last_packets_at = now;
+        self.waiting_since = (!self.unacked.is_empty()).then_some(now);
         self.queue_ms.rotate_left(1);
         self.queue_ms[QUEUE_WINDOWS - 1] = queue_us as f32 / 1000.0;
 
@@ -340,7 +343,7 @@ impl AbrController {
 
     /// How far below the budget to run right now so that whatever is queued drains quickly.
     fn drain_factor(&self, now: Instant) -> f32 {
-        let silent_ms = now.saturating_duration_since(self.last_packets_at).as_secs_f32() * 1000.0;
+        let silent_ms = self.waiting_since.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32() * 1000.0);
         let stalled_ms = if silent_ms > 45.0 { silent_ms } else { 0.0 };
         let backlog = self.queue_ms[QUEUE_WINDOWS - 1] + stalled_ms;
         // A queue we have decided to live with must not throttle us either.
@@ -561,6 +564,28 @@ mod tests {
             );
         }
         assert!(sim.abr.wire_kbps > 8_000.0, "starved to {}", sim.abr.wire_kbps);
+    }
+
+    #[test]
+    fn a_hitch_in_the_game_is_not_a_stall_of_the_link() {
+        let mut sim = Sim::new();
+        sim.run(8, CLEAN);
+        let now = sim.t0 + Duration::from_millis(sim.ms);
+        let full = sim.abr.decision(now).target_bitrate_kbps;
+        let nothing_new =
+            FeedbackPayload { latest_packet_seq: sim.seq, rtt_us: 5_000, queue_min_us: None, ..Default::default() };
+        // Everything sent has arrived, and for 200 ms there is nothing to send.
+        let mut hitch = now;
+        for _ in 0..10 {
+            hitch += Duration::from_millis(20);
+            assert!(sim.abr.on_feedback(&nothing_new, hitch).target_bitrate_kbps > full * 9 / 10);
+        }
+        // A frame that does not get through is a different matter.
+        sim.abr.on_frame_sent(sim.seq + 1, 50_000, hitch);
+        let fresh = sim.abr.on_feedback(&nothing_new, hitch + Duration::from_millis(20));
+        assert!(fresh.target_bitrate_kbps > full * 9 / 10);
+        let stalled = sim.abr.on_feedback(&nothing_new, hitch + Duration::from_millis(80));
+        assert!(stalled.target_bitrate_kbps < full / 3, "{full} -> {}", stalled.target_bitrate_kbps);
     }
 
     #[test]
