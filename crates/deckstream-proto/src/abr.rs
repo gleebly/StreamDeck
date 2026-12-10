@@ -1,4 +1,4 @@
-//! Congestion control and FEC budgeting (runs on the host, fed by client feedback every ~35 ms).
+//! Congestion control and FEC budgeting (runs on the host, fed by client feedback every ~20 ms).
 //!
 //! The one question that matters on Wi-Fi is "is this our fault?". Random loss, jitter and 10-60 ms MAC
 //! stalls happen at any bitrate, and cutting quality does not make them go away. What does mean "too fast"
@@ -8,12 +8,15 @@
 //! - No standing queue: grow, quickly when far from the last known ceiling and gently near it.
 //! - Any queue at all, including after a stall: briefly send less than the budget so it drains quickly.
 //!   This is cheap because the encoder retargets without a keyframe.
+//! - Radio silence: stop encoding once ~70 ms of video is unacknowledged. Frames skipped before the encoder
+//!   cost nothing; frames pushed into an overflowing router queue cost a freeze and a keyframe.
 //! - Loss: answered with parity, not with a lower bitrate, unless it is so heavy that nothing else explains
 //!   it but a shallow buffer overflowing.
 
 use crate::fec::parity_for;
 use crate::packet::FeedbackPayload;
 use crate::{MAX_SHARD_PAYLOAD, VIDEO_SHARD_OVERHEAD};
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,8 +76,14 @@ impl MinWindow {
 const QUEUE_BASE_MS: f32 = 9.0;
 /// Share of the measured capacity to settle at: the rest is what drains the queue after a stall.
 const SETTLE: f32 = 0.86;
-const QUEUE_WINDOWS: usize = 3;
-const RATE_WINDOWS: usize = 5;
+const QUEUE_WINDOWS: usize = 5;
+const RATE_WINDOWS: usize = 10;
+/// Feedback windows hold one or two frames each, so rates need averaging over a few.
+const RATE_AVERAGE: usize = 4;
+/// Unacknowledged video beyond the round trip, in time at the current budget, before encoding pauses.
+const MAX_UNACKED_MS: f32 = 70.0;
+/// Packets still unacknowledged after this long are lost, not late.
+const PRESUMED_LOST: Duration = Duration::from_millis(250);
 
 pub struct AbrController {
     min_kbps: f32,
@@ -93,6 +102,8 @@ pub struct AbrController {
     /// What the encoder was allowed to send in each of those windows.
     offered_kbps: [f32; RATE_WINDOWS],
     sent_bytes: u64,
+    /// (last packet_seq, bytes, when) of each frame the client has not acknowledged yet.
+    unacked: VecDeque<(u32, usize, Instant)>,
     /// Raised when repeated cuts do not shrink the queue: it then belongs to someone else's traffic, and
     /// yielding to it forever would starve the stream. Decays back over ~15 s.
     queue_limit_ms: f32,
@@ -131,6 +142,7 @@ impl AbrController {
             sent_kbps: [0.0; RATE_WINDOWS],
             offered_kbps: [initial; RATE_WINDOWS],
             sent_bytes: 0,
+            unacked: VecDeque::new(),
             queue_limit_ms: QUEUE_BASE_MS,
             queued_since: None,
             futile_cuts: 0,
@@ -158,12 +170,30 @@ impl AbrController {
     /// A frame was lost beyond what FEC and retransmission could repair. Protect the recovery keyframe and
     /// what follows it; the queue signal alone decides whether the bitrate was at fault.
     pub fn on_keyframe_request(&mut self) {
+        self.unacked.clear();
         self.loss_slow = self.loss_slow.max(0.03);
     }
 
-    /// Every video datagram the host puts on the wire, retransmissions included.
-    pub fn on_sent(&mut self, bytes: usize) {
+    /// A frame went out; `last_seq` is the packet_seq of its final datagram.
+    pub fn on_frame_sent(&mut self, last_seq: u32, bytes: usize, now: Instant) {
         self.sent_bytes += bytes as u64;
+        self.unacked.push_back((last_seq, bytes, now));
+    }
+
+    pub fn on_retransmit(&mut self, bytes: usize) {
+        self.sent_bytes += bytes as u64;
+    }
+
+    /// Whether the next captured frame should be encoded, or skipped because the link has gone quiet.
+    pub fn may_encode(&mut self, now: Instant) -> bool {
+        while self.unacked.front().is_some_and(|&(_, _, at)| now.saturating_duration_since(at) > PRESUMED_LOST) {
+            self.unacked.pop_front();
+        }
+        let in_flight: usize = self.unacked.iter().map(|&(_, bytes, _)| bytes).sum();
+        let rtt_ms = if self.min_rtt_us == u32::MAX { 20.0 } else { self.min_rtt_us as f32 / 1000.0 };
+        let window = self.wire_kbps / 8.0 * (rtt_ms + MAX_UNACKED_MS);
+        // A handful of frames must always fit, whatever the budget (keyframes exceed the average).
+        self.unacked.len() < 4 || (in_flight as f32) < window
     }
 
     pub fn on_feedback(&mut self, fb: &FeedbackPayload, now: Instant) -> AbrDecision {
@@ -181,6 +211,10 @@ impl AbrController {
         ] {
             history.rotate_left(1);
             history[RATE_WINDOWS - 1] = latest;
+        }
+
+        while self.unacked.front().is_some_and(|f| fb.latest_packet_seq.wrapping_sub(f.0) as i32 >= 0) {
+            self.unacked.pop_front();
         }
 
         let Some(queue_us) = fb.queue_min_us else {
@@ -211,11 +245,13 @@ impl AbrController {
             && (standing > self.queue_limit_ms || queued_for > Duration::from_millis(350));
         self.queue_limit_ms += (QUEUE_BASE_MS - self.queue_limit_ms) * dt / 15.0;
 
-        // Best pair of adjacent windows: a stall inside the history must not read as low capacity.
-        let best_pair = |h: &[f32]| h.windows(2).map(|w| (w[0] + w[1]) / 2.0).fold(0.0, f32::max);
-        let delivered = best_pair(&self.recv_kbps);
+        // Best stretch of the recent past: a stall inside the history must not read as low capacity.
+        let best = |h: &[f32]| {
+            h.windows(RATE_AVERAGE).map(|w| w.iter().sum::<f32>() / RATE_AVERAGE as f32).fold(0.0, f32::max)
+        };
+        let delivered = best(&self.recv_kbps);
         // The game simply is not producing enough to say anything about the link.
-        let app_limited = best_pair(&self.sent_kbps) < best_pair(&self.offered_kbps) * 0.55;
+        let app_limited = best(&self.sent_kbps) < best(&self.offered_kbps) * 0.55;
 
         // Let the previous cut reach the client before judging it.
         let settle = Duration::from_secs_f32(0.1 + standing / 1000.0)
@@ -247,7 +283,11 @@ impl AbrController {
                 };
                 self.cut_to(next, now, standing, delivered);
             }
-        } else if self.loss_fast.min(self.loss_slow) > 0.12 && may_cut && !app_limited {
+        } else if self.loss_fast.min(self.loss_slow) > 0.12
+            && !app_limited
+            // Not the echo of an overflow the queue signal already answered.
+            && now.saturating_duration_since(self.last_cut_at) > Duration::from_millis(700)
+        {
             self.state = CongestionState::Overusing;
             self.ceiling_kbps = Some(delivered);
             self.cut_to(self.wire_kbps * (1.0 - 0.5 * self.loss_fast).max(0.6), now, standing, delivered);
@@ -347,6 +387,7 @@ mod tests {
         ms: u64,
         queue_kbit: f32,
         window: (f32, f32, u32), // received kbit, min queue ms, samples
+        seq: u32,
     }
 
     #[derive(Clone, Copy)]
@@ -371,7 +412,7 @@ mod tests {
         fn new() -> Self {
             let abr = AbrController::new(24_000, 2_500, 120_000, 90);
             let t0 = abr.last_feedback_at;
-            Self { abr, t0, ms: 0, queue_kbit: 0.0, window: (0.0, f32::MAX, 0) }
+            Self { abr, t0, ms: 0, queue_kbit: 0.0, window: (0.0, f32::MAX, 0), seq: 0 }
         }
 
         fn run(&mut self, secs: u64, c: Conditions) -> Outcome {
@@ -384,7 +425,10 @@ mod tests {
                 let wire = self.abr.wire_kbps * self.abr.drain_factor(now) * c.activity;
                 video += d.target_bitrate_kbps as f32 * c.activity / 1000.0;
                 self.queue_kbit += wire / 1000.0;
-                self.abr.on_sent((wire / 8.0) as usize);
+                if self.ms.is_multiple_of(11) {
+                    self.seq += 1;
+                    self.abr.on_frame_sent(self.seq, (wire / 8.0 * 11.0) as usize, now);
+                }
                 if !stalled {
                     let out = self.queue_kbit.min(c.capacity_kbps / 1000.0);
                     let queue_ms = self.queue_kbit / c.capacity_kbps * 1000.0;
@@ -395,12 +439,13 @@ mod tests {
                     self.window.2 += 1;
                     queues.push(queue_ms);
                 }
-                if self.ms.is_multiple_of(35) {
+                if self.ms.is_multiple_of(20) {
                     let (kbit, queue_ms, samples) = std::mem::replace(&mut self.window, (0.0, f32::MAX, 0));
                     self.abr.on_feedback(
                         &FeedbackPayload {
+                            latest_packet_seq: self.seq,
                             rtt_us: 5_000,
-                            recv_bitrate_kbps: (kbit / 0.035) as u32,
+                            recv_bitrate_kbps: (kbit / 0.020) as u32,
                             loss_permille: (c.loss * 1000.0) as u16,
                             queue_min_us: (samples > 0).then_some((queue_ms * 1000.0) as u32),
                             ..Default::default()
@@ -498,10 +543,10 @@ mod tests {
         // Someone else's download keeps 25 ms in the router's queue whatever we do.
         let mut sim = Sim::new();
         let mut now = sim.t0;
-        for _ in 0..(30_000 / 35) {
-            now += Duration::from_millis(35);
+        for seq in 0..(30_000 / 20) {
+            now += Duration::from_millis(20);
             let kbps = sim.abr.wire_kbps as u32;
-            sim.abr.on_sent((kbps as f32 * 0.035 * 125.0) as usize);
+            sim.abr.on_frame_sent(seq, (kbps as f32 * 0.020 * 125.0) as usize, now);
             sim.abr.on_feedback(
                 &FeedbackPayload {
                     rtt_us: 5_000,
@@ -513,5 +558,32 @@ mod tests {
             );
         }
         assert!(sim.abr.wire_kbps > 8_000.0, "starved to {}", sim.abr.wire_kbps);
+    }
+
+    #[test]
+    fn encoding_pauses_during_an_outage_and_resumes_after_it() {
+        let mut abr = AbrController::new(24_000, 2_500, 120_000, 90);
+        let frame = 24_000 / 8 * 11; // one frame's share of the budget
+        let mut now = Instant::now();
+        let mut sent = 0;
+        // The client hears nothing for 200 ms.
+        for seq in 1..=18 {
+            now += Duration::from_millis(11);
+            if abr.may_encode(now) {
+                abr.on_frame_sent(seq, frame, now);
+                sent = seq;
+            }
+        }
+        assert!((6..=10).contains(&sent), "sent {sent} frames into a dead link");
+        // Acknowledgement reopens the window at once...
+        let ack = FeedbackPayload { latest_packet_seq: sent, queue_min_us: Some(0), ..Default::default() };
+        abr.on_feedback(&ack, now);
+        assert!(abr.may_encode(now));
+        // ...and if everything was lost, so that nothing can ever be acknowledged, time does.
+        for seq in 100..130 {
+            abr.on_frame_sent(seq, frame, now);
+        }
+        assert!(!abr.may_encode(now));
+        assert!(abr.may_encode(now + Duration::from_millis(260)));
     }
 }

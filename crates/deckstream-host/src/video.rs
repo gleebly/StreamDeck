@@ -1,11 +1,11 @@
 use anyhow::{Context, Result, bail};
-use deckstream_proto::packet::VideoCodec;
+use deckstream_proto::{abr::AbrController, packet::VideoCodec};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc::SyncSender,
 };
@@ -57,6 +57,7 @@ impl VideoEncoder {
         initial_bitrate_kbps: u32,
         frame_tx: SyncSender<EncodedFrame>,
         frame_id_counter: Arc<std::sync::atomic::AtomicU32>,
+        abr: Arc<Mutex<AbrController>>,
     ) -> Result<Self> {
         // Tight 1000 Kb VBV/CPB keeps IDR keyframes compact (~60-130 KB) even at 6-12 Mbps on Wi-Fi!
         #[cfg(not(target_os = "windows"))]
@@ -244,6 +245,22 @@ impl VideoEncoder {
         let last_frame_elapsed_ms = Arc::new(AtomicU64::new(0));
         let frames_encoded = Arc::new(AtomicU64::new(0));
         let pipeline_failed = Arc::new(AtomicBool::new(false));
+
+        // Skip captured frames while the link is backed up. Dropping them before the encoder keeps the
+        // reference chain intact, so playback resumes without a keyframe.
+        let last_ms_probe = Arc::clone(&last_frame_elapsed_ms);
+        encoder
+            .static_pad("sink")
+            .context("Encoder has no sink pad")?
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                let now = Instant::now();
+                last_ms_probe.store((now - started_at).as_millis() as u64, Ordering::Relaxed);
+                if abr.lock().unwrap().may_encode(now) {
+                    gst::PadProbeReturn::Ok
+                } else {
+                    gst::PadProbeReturn::Drop
+                }
+            });
 
         let enc_for_cb = encoder.clone();
         let last_ms_cb = Arc::clone(&last_frame_elapsed_ms);

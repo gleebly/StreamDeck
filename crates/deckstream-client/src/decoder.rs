@@ -79,6 +79,8 @@ impl FrameMailbox {
 pub struct VideoDecoder {
     pipeline: gst::Pipeline,
     appsrc: gst_app::AppSrc,
+    codec: VideoCodec,
+    size: (u32, u32),
     decode_epoch: Instant,
     /// PTS -> metadata for frames currently inside the decoder.
     pending: Arc<Mutex<VecDeque<(u64, FrameMeta)>>>,
@@ -447,9 +449,16 @@ impl VideoDecoder {
         Ok(Self {
             pipeline,
             appsrc,
+            codec,
+            size: (expected_width, expected_height),
             decode_epoch,
             pending,
         })
+    }
+
+    /// The host may grant something other than what was requested.
+    pub fn matches(&self, codec: VideoCodec, width: u32, height: u32) -> bool {
+        self.codec == codec && self.size == (width, height)
     }
 
     pub fn push_encoded(&self, data: &[u8], meta: FrameMeta) {

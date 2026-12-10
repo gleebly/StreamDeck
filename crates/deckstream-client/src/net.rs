@@ -72,7 +72,7 @@ pub fn classify_path(addr: SocketAddr) -> &'static str {
 
 /// Sliding 256-packet sequence tracker immune to Wi-Fi packet reordering, with an adaptive
 /// evaluation horizon (`32..180` packets) so every sequence number is evaluated EXACTLY ONCE,
-/// and a 4-tick (~140ms) rolling window so small packet-count scenes don't report noisy 20% spikes.
+/// and a 7-tick (~140ms) rolling window so small packet-count scenes don't report noisy 20% spikes.
 struct LossTracker {
     initialized: bool,
     max_seq: u32,
@@ -82,7 +82,7 @@ struct LossTracker {
     lost_in_window: u32,
     total_in_window: u32,
     received_since_report: u32,
-    recent_ticks: [(u32, u32); 4],
+    recent_ticks: [(u32, u32); 7],
     recent_idx: usize,
 }
 
@@ -97,7 +97,7 @@ impl LossTracker {
             lost_in_window: 0,
             total_in_window: 0,
             received_since_report: 0,
-            recent_ticks: [(0, 0); 4],
+            recent_ticks: [(0, 0); 7],
             recent_idx: 0,
         }
     }
@@ -739,6 +739,7 @@ pub fn run_recv_loop(
             let mut window_owd_q_sum: u64 = 0;
             let mut window_owd_q_samples: u64 = 0;
             let mut window_owd_q_min: Option<u32> = None;
+            let mut last_queue_us: u32 = 0;
             let mut window_bytes: u64 = 0;
             let mut highest_seq: u32 = 0;
             let mut window_fec_recovered: u16 = 0;
@@ -848,15 +849,15 @@ pub fn run_recv_loop(
                         last_fps_tick = now;
                     }
 
-                    // Send TWCC/ABR feedback every 35ms (with fresh raw RTT + per-packet downlink OWD queue!)
-                    if now.duration_since(last_fb_at) >= Duration::from_millis(35) {
+                    // Doubles as the host's acknowledgement clock, so it must be well under a frame queue's worth.
+                    if now.duration_since(last_fb_at) >= Duration::from_millis(20) {
                         let dt_s = now.duration_since(last_fb_at).as_secs_f32().max(0.001);
                         let recv_kbps = ((window_bytes as f32 * 8.0) / dt_s / 1000.0) as u32;
                         let inst_mbps = (recv_kbps as f32) / 1000.0;
                         ewma_bitrate_mbps = if ewma_bitrate_mbps == 0.0 {
                             inst_mbps
                         } else {
-                            0.75 * ewma_bitrate_mbps + 0.25 * inst_mbps
+                            0.85 * ewma_bitrate_mbps + 0.15 * inst_mbps
                         };
                         let loss_permille = loss_tracker.take_loss_permille();
                         let avg_owd_q_us = if window_owd_q_samples > 0 {
@@ -880,9 +881,9 @@ pub fn run_recv_loop(
 
                         let inst_loss_pct = (loss_permille as f32) / 10.0;
                         ewma_hud_loss_pct = if inst_loss_pct > ewma_hud_loss_pct {
-                            0.55 * ewma_hud_loss_pct + 0.45 * inst_loss_pct
+                            0.7 * ewma_hud_loss_pct + 0.3 * inst_loss_pct
                         } else {
-                            0.85 * ewma_hud_loss_pct + 0.15 * inst_loss_pct
+                            0.91 * ewma_hud_loss_pct + 0.09 * inst_loss_pct
                         };
                         {
                             let mut st = stats.lock().unwrap();
@@ -977,13 +978,12 @@ pub fn run_recv_loop(
                         }
                     }
 
-                    // Separate expiry budgets:
-                    // - P-frames (32..110ms): enough room for 1-2 NACK RTTs through a wall before forcing an IDR!
-                    // - Keyframes (130..320ms): NEVER kill a keyframe mid-flight while NACK is healing it!
-                    let p_expiry_ms = ((ewma_jitter_us / 1000.0) * 2.5 + rtt_ms * 1.8 + 20.0)
-                        .clamp(32.0, 110.0) as u64;
-                    let kf_expiry_ms = ((ewma_jitter_us / 1000.0) * 3.0 + rtt_ms * 2.5 + 90.0)
-                        .clamp(130.0, 320.0) as u64;
+                    // How long an incomplete frame may hold up the stream. A keyframe costs a round trip plus
+                    // its own transfer, so waiting for retransmissions is worth about that much; and since
+                    // those queue behind everything already in flight, a backed-up link needs more patience.
+                    let queue_ms = last_queue_us as f32 / 1000.0;
+                    let p_expiry_ms = (rtt_ms * 2.5 + queue_ms + 35.0).clamp(50.0, 200.0) as u64;
+                    let kf_expiry_ms = (rtt_ms * 3.0 + queue_ms * 1.5 + 100.0).clamp(130.0, 350.0) as u64;
                     let mut expired = Vec::new();
                     for (&fid, f) in &inflight {
                         let limit_ms = if f.is_keyframe { kf_expiry_ms } else { p_expiry_ms };
@@ -1156,6 +1156,7 @@ pub fn run_recv_loop(
                                 let q_us = owd_tracker.observe(hdr.send_time_us, pkt_now);
                                 window_owd_q_sum += q_us as u64;
                                 window_owd_q_samples += 1;
+                                last_queue_us = q_us;
                                 window_owd_q_min = Some(window_owd_q_min.map_or(q_us, |m| m.min(q_us)));
                             }
                             latest_send_time_us = hdr.send_time_us;
@@ -1635,8 +1636,8 @@ mod tests {
         let pm = lt.take_loss_permille();
         // 10 lost out of ~236 evaluated packets (~42 permille)
         assert!(pm > 25 && pm < 65, "unexpected loss permille: {pm}");
-        // After 4 clean ticks (~140ms rolling window), loss returns to 0
-        for tick in 0..4u32 {
+        // After 7 clean ticks (~140ms rolling window), loss returns to 0
+        for tick in 0..7u32 {
             let base = 301 + tick * 60;
             for seq in base..base + 60 {
                 lt.record(seq);

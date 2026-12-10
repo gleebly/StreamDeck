@@ -166,6 +166,50 @@ fn percentile(sorted: &[f64], q: f64) -> f64 {
     sorted.get(idx).copied().unwrap_or(0.0)
 }
 
+struct Session {
+    welcome: deckstream_proto::packet::WelcomePayload,
+    stats: Arc<Mutex<net::TelemetryStats>>,
+    mailbox: Arc<decoder::FrameMailbox>,
+    video_dec: Arc<decoder::VideoDecoder>,
+}
+
+/// Builds the decoder first (it takes ~200 ms), then shakes hands: the host starts streaming the moment it
+/// answers, and anything not read right away looks like a congested link to the rate controller.
+fn open_session(
+    socket: &std::net::UdpSocket,
+    peer: SocketAddr,
+    psk: &str,
+    profile: &StreamProfile,
+) -> Result<Session> {
+    let stats = Arc::new(Mutex::new(net::TelemetryStats {
+        connected: true,
+        endpoint: peer.to_string(),
+        path_label: net::classify_path(peer).to_string(),
+        ..Default::default()
+    }));
+    let mailbox = decoder::FrameMailbox::new();
+    let start_decoder = |codec, width: u16, height: u16| {
+        decoder::VideoDecoder::start(codec, width as u32, height as u32, Arc::clone(&mailbox), Arc::clone(&stats))
+    };
+    let mut video_dec = start_decoder(profile.codec, profile.width, profile.height)?;
+    let welcome = net::handshake(
+        socket,
+        peer,
+        psk,
+        profile.width,
+        profile.height,
+        profile.fps,
+        profile.codec,
+        profile.max_bitrate_kbps,
+    )?;
+    if !video_dec.matches(welcome.codec, welcome.width as u32, welcome.height as u32) {
+        drop(video_dec);
+        video_dec = start_decoder(welcome.codec, welcome.width, welcome.height)?;
+    }
+    stats.lock().unwrap().codec = welcome.codec.name().to_string();
+    Ok(Session { welcome, stats, mailbox, video_dec: Arc::new(video_dec) })
+}
+
 fn run_headless_benchmark(
     args: &Args,
     candidates: &[SocketAddr],
@@ -180,35 +224,16 @@ fn run_headless_benchmark(
         probe_rtt.as_secs_f64() * 1000.0
     );
 
-    let welcome = net::handshake(
-        &socket,
-        peer,
-        &args.psk,
-        args.width,
-        args.height,
-        args.fps,
-        negotiated_codec,
-        args.max_bitrate,
-    )?;
-
-    let stats = Arc::new(Mutex::new(net::TelemetryStats {
-        connected: true,
-        endpoint: peer.to_string(),
-        path_label: path_label.to_string(),
-        codec: welcome.codec.name().to_string(),
-        ..Default::default()
-    }));
-
-    let mailbox = decoder::FrameMailbox::new();
+    let profile = StreamProfile {
+        width: args.width,
+        height: args.height,
+        fps: args.fps,
+        codec: negotiated_codec,
+        max_bitrate_kbps: args.max_bitrate,
+    };
+    let Session { welcome, stats, mailbox, video_dec } = open_session(&socket, peer, &args.psk, &profile)?;
     let (audio_tx, audio_rx) = mpsc::sync_channel::<audio::AudioPacket>(32);
     let (rumble_tx, _rumble_rx) = mpsc::sync_channel::<(u16, u16, u16)>(16);
-    let video_dec = Arc::new(decoder::VideoDecoder::start(
-        welcome.codec,
-        welcome.width as u32,
-        welcome.height as u32,
-        Arc::clone(&mailbox),
-        Arc::clone(&stats),
-    )?);
     let stop_flag = Arc::new(AtomicBool::new(false));
     let peer_shared = net::shared_peer(peer);
 
@@ -553,17 +578,9 @@ fn main() -> Result<()> {
         }
 
         // 3. Authenticated Streaming Session Handshake
-        let welcome = match net::handshake(
-            &socket,
-            peer,
-            &args.psk,
-            profile.width,
-            profile.height,
-            profile.fps,
-            profile.codec,
-            profile.max_bitrate_kbps,
-        ) {
-            Ok(w) => w,
+        let Session { welcome, stats, mailbox, video_dec } =
+            match open_session(&socket, peer, &args.psk, &profile) {
+            Ok(session) => session,
             Err(e) => {
                 log::error!("Handshake failed: {e}");
                 sdl_app.show_status_splash(
@@ -591,25 +608,9 @@ fn main() -> Result<()> {
             welcome.initial_bitrate_kbps
         );
 
-        let stats = Arc::new(Mutex::new(net::TelemetryStats {
-            connected: true,
-            endpoint: peer.to_string(),
-            path_label: path_label.to_string(),
-            codec: welcome.codec.name().to_string(),
-            ..Default::default()
-        }));
-
         // 4. Zero-copy hardware VA-API video decoder + Native SDL2/Opus RFC-2198 audio + Rumble haptics
-        let mailbox = decoder::FrameMailbox::new();
         let (audio_tx, audio_rx) = mpsc::sync_channel::<audio::AudioPacket>(32);
         let (rumble_tx, rumble_rx) = mpsc::sync_channel::<(u16, u16, u16)>(16);
-        let video_dec = Arc::new(decoder::VideoDecoder::start(
-            welcome.codec,
-            welcome.width as u32,
-            welcome.height as u32,
-            Arc::clone(&mailbox),
-            Arc::clone(&stats),
-        )?);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let peer_shared = net::shared_peer(peer);
 

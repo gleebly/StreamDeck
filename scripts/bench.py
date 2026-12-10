@@ -20,7 +20,7 @@ def run(a, profile, seed, port):
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     src = (f"fdsrc fd=0 blocksize={width * height * 3 // 2} ! rawvideoparse format=nv12 width={width} "
            f"height={height} framerate={a.source_fps}/1 colorimetry=bt709 ! identity sync=true")
-    env = dict(os.environ, RUST_LOG="debug")
+    env = dict(os.environ, RUST_LOG=os.environ.get("BENCH_LOG", "debug"))
     host_log = open(os.path.join(a.out, f"{profile}-{seed}.host.log"), "w")
     host = subprocess.Popen(
         [f"{BIN}/deckstream-host", "--port", str(port), "--source", "test", "--test-source", src,

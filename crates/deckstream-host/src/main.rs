@@ -489,6 +489,7 @@ async fn main() -> Result<()> {
                     cur_br,
                     s.frame_tx.clone(),
                     Arc::clone(&s.frame_id_counter),
+                    Arc::clone(&s.abr),
                 ) {
                     Ok(mut new_enc) => {
                         new_enc.request_keyframe();
@@ -611,6 +612,7 @@ async fn main() -> Result<()> {
                 // if network ever stalls >22ms, encoder forces an immediate fresh IDR keyframe!)
                 let (frame_tx, frame_rx) = mpsc::sync_channel::<video::EncodedFrame>(2);
                 let frame_id_counter = Arc::new(std::sync::atomic::AtomicU32::new(1));
+                let abr = Arc::new(Mutex::new(AbrController::new(init_br, args.min_bitrate, max_br, fps)));
                 let encoder = match video::VideoEncoder::start(
                     &video_source,
                     codec,
@@ -620,6 +622,7 @@ async fn main() -> Result<()> {
                     init_br,
                     frame_tx.clone(),
                     Arc::clone(&frame_id_counter),
+                    Arc::clone(&abr),
                 ) {
                     Ok(enc) => Arc::new(Mutex::new(enc)),
                     Err(e) if codec == VideoCodec::Hevc10 => {
@@ -634,6 +637,7 @@ async fn main() -> Result<()> {
                             init_br,
                             frame_tx.clone(),
                             Arc::clone(&frame_id_counter),
+                            Arc::clone(&abr),
                         ) {
                             Ok(enc) => Arc::new(Mutex::new(enc)),
                             Err(e2) => {
@@ -655,7 +659,6 @@ async fn main() -> Result<()> {
                     init_br
                 );
 
-                let abr = Arc::new(Mutex::new(AbrController::new(init_br, args.min_bitrate, max_br, fps)));
                 let retransmit_cache = Arc::new(Mutex::new(ShardRetransmitCache::new(4096)));
                 let stop_flag = Arc::new(AtomicBool::new(false));
                 let client_addr_shared = Arc::new(Mutex::new(peer));
@@ -749,7 +752,11 @@ async fn main() -> Result<()> {
                                     // Insert IMMEDIATELY after sending each batch so early NACKs NEVER miss the cache!
                                     cache_c.lock().unwrap().insert_batch(frame_id, batch_pkts);
                                 }
-                                abr_c.lock().unwrap().on_sent(sent_bytes);
+                                abr_c.lock().unwrap().on_frame_sent(
+                                    packet_seq.wrapping_sub(1),
+                                    sent_bytes,
+                                    Instant::now(),
+                                );
                             }
                             log::debug!("Video sender thread exited for session {session_id}");
                         })?;
@@ -812,9 +819,6 @@ async fn main() -> Result<()> {
                 };
                 let welcome_packet = encode_welcome(&welcome);
                 let _ = socket.send_to(&welcome_packet, peer);
-
-                // Force an immediate keyframe so client displays frame 1 in <30ms
-                encoder.lock().unwrap().request_keyframe();
 
                 session = Some(ActiveSession {
                     session_id,
@@ -893,7 +897,7 @@ async fn main() -> Result<()> {
                     let resent = to_send.len();
                     if resent > 0 {
                         send_udp_batch(&socket, dst, &to_send);
-                        s.abr.lock().unwrap().on_sent(to_send.iter().map(|p| p.len()).sum());
+                        s.abr.lock().unwrap().on_retransmit(to_send.iter().map(|p| p.len()).sum());
                     }
                     log::debug!("NACK frame={frame_id}: retransmitted {resent} shards");
                 }
