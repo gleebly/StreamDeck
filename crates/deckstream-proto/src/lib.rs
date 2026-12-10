@@ -3,6 +3,7 @@ pub mod crypto;
 pub mod fec;
 pub mod pacer;
 pub mod packet;
+pub mod wifi;
 
 pub const DEFAULT_PORT: u16 = 47998;
 /// Keeps total UDP datagram well under 1232 bytes (IPv6 + WireGuard/Tailscale safe, zero fragmentation).

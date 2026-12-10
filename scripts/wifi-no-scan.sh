@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Stops the Wi-Fi scans that freeze a stream for about five seconds every five minutes.
+#
+# When a network name is seen on several radios (2.4/5/6 GHz of one router count), NetworkManager has the Wi-Fi driver
+# look for a better one every 300 s, and the radio leaves the channel to do so. A profile pinned to one radio (BSSID)
+# is never scanned for. This adds such a profile next to the existing one, which stays untouched as the fallback for
+# when that radio is out of reach.
+#
+#   wifi-no-scan.sh                 pin to the strongest 5/6 GHz radio (Wi-Fi drops for a few seconds)
+#   wifi-no-scan.sh --bssid <MAC>   pin to a particular one
+#   wifi-no-scan.sh --status        show the radios and what is in use
+#   wifi-no-scan.sh --undo          back to how it was
+#
+# Run it on the PC if that is on Wi-Fi, and on the Steam Deck (there with sudo). Undone automatically on failure.
+set -euo pipefail
+
+SUFFIX=" (DeckStream)"
+IFACE="$(nmcli -t -f DEVICE,TYPE,STATE dev | awk -F: '$2=="wifi" && $3=="connected" {print $1; exit}')"
+[[ -n "$IFACE" ]] || { echo "This machine is not on Wi-Fi; nothing to do."; exit 0; }
+ACTIVE="$(nmcli -g GENERAL.CONNECTION dev show "$IFACE")"
+BASE="${ACTIVE%"$SUFFIX"}"
+PINNED="$BASE$SUFFIX"
+SSID="$(nmcli -g 802-11-wireless.ssid connection show "$BASE")"
+
+radios() { # signal freq bssid, strongest first
+  nmcli -t -e no -f SIGNAL,FREQ,BSSID,SSID dev wifi list ifname "$IFACE" --rescan "$1" |
+    awk -v ssid="$SSID" '{ split($0, f, ":"); name=substr($0, length(f[1] f[2]) + 21);
+      if (name == ssid) { sub(" MHz", "", f[2]); print f[1], f[2], f[3]":"f[4]":"f[5]":"f[6]":"f[7]":"f[8] } }' |
+    sort -rn
+}
+address() { ip -4 -br addr show "$IFACE" | awk '{print $3}'; }
+gateway_answers() {
+  local gw
+  for _ in 1 2 3 4 5 6 7 8; do
+    gw="$(ip route show default dev "$IFACE" | awk '{print $3; exit}')"
+    [[ -n "$gw" ]] && ping -c 1 -W 1 "$gw" >/dev/null 2>&1 && return 0
+    sleep 1
+  done
+  return 1
+}
+undo() {
+  nmcli -w 30 connection up "$BASE" ifname "$IFACE" >/dev/null || true
+  nmcli connection delete "$PINNED" >/dev/null 2>&1 || true
+}
+
+BSSID=""
+case "${1:-}" in
+  --status) echo "In use: $ACTIVE"; iw dev "$IFACE" link | grep -E "Connected|freq|signal"; echo "signal freq radio"; radios no; exit 0 ;;
+  --undo) undo; echo "Back on \"$BASE\"."; exit 0 ;;
+  --bssid) BSSID="${2:?--bssid needs an address}" ;;
+  "") ;;
+  *) echo "Unknown option $1"; exit 1 ;;
+esac
+
+if [[ -z "$BSSID" ]]; then
+  BSSID="$(radios yes | awk '$2 > 4900 {print $3; exit}')"
+fi
+[[ -n "$BSSID" ]] || { echo "No 5 or 6 GHz radio of \"$SSID\" in reach; leaving things as they are."; exit 1; }
+
+BEFORE="$(address)"
+PRIORITY="$(nmcli -g connection.autoconnect-priority connection show "$BASE")"
+nmcli connection show "$PINNED" >/dev/null 2>&1 || nmcli connection clone "$BASE" "$PINNED" >/dev/null
+# The same hardware address keeps the same IP address.
+nmcli connection modify "$PINNED" 802-11-wireless.bssid "$BSSID" 802-11-wireless.band "" \
+  802-11-wireless.cloned-mac-address "$(cat "/sys/class/net/$IFACE/address")" \
+  connection.autoconnect yes connection.autoconnect-priority "$((PRIORITY + 10))"
+
+if nmcli -w 30 connection up "$PINNED" ifname "$IFACE" >/dev/null && gateway_answers; then
+  echo "Pinned \"$SSID\" to $BSSID. Address $BEFORE -> $(address)"
+  iw dev "$IFACE" link | grep -E "freq|signal"
+else
+  echo "That radio did not work out; going back."
+  undo
+  exit 1
+fi

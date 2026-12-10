@@ -5,6 +5,7 @@ use deckstream_proto::{
     crypto::{InputCipher, handshake_tag, verify_handshake_tag},
     fec::{FecCodecCache, is_frame_ready},
     packet::*,
+    wifi::WifiLink,
 };
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::BTreeMap;
@@ -39,6 +40,60 @@ pub struct TelemetryStats {
     pub decoded_frames: u64,
     pub frames_dropped: u64,
     pub decoder_error: Option<String>,
+    pub wifi: Option<WifiLink>,
+    /// Since the last line of the quality log.
+    pub interval: IntervalStats,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct IntervalStats {
+    pub longest_gap_ms: f32,
+    pub gaps_over_50ms: u32,
+    pub worst_queue_ms: f32,
+}
+
+/// Follows the Wi-Fi link and writes a line about the stream every few seconds, so that a session that felt bad can
+/// be understood afterwards.
+pub fn spawn_quality_log(stats: Arc<Mutex<TelemetryStats>>, stop_flag: Arc<AtomicBool>) {
+    const EVERY_S: u32 = 5;
+    let run = move || {
+        let mut before = TelemetryStats::default();
+        for second in 1u32.. {
+            std::thread::sleep(Duration::from_secs(1));
+            if stop_flag.load(Ordering::Relaxed) {
+                return;
+            }
+            let wifi = WifiLink::current();
+            let mut live = stats.lock().unwrap();
+            live.wifi = wifi;
+            if !second.is_multiple_of(EVERY_S) {
+                continue;
+            }
+            let st = live.clone();
+            live.interval = IntervalStats::default();
+            drop(live);
+            log::info!(
+                "quality: {:.0} fps {:.1} Mbps rtt {:.1} ms queue {:.0} ms | gap {:.0} ms, {} over 50 | loss {:.1}% fec {} \
+                 nack {} dropped {} | {} | {}",
+                (st.frames_received - before.frames_received) as f32 / EVERY_S as f32,
+                st.bitrate_mbps,
+                st.rtt_ms,
+                st.interval.worst_queue_ms,
+                st.interval.longest_gap_ms,
+                st.interval.gaps_over_50ms,
+                st.loss_pct,
+                st.fec_recovered_total - before.fec_recovered_total,
+                st.nack_sent_total - before.nack_sent_total,
+                st.frames_dropped - before.frames_dropped,
+                st.path_label,
+                st.wifi.map_or("no Wi-Fi".into(), |w| w.to_string()),
+            );
+            before = st;
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("ds-quality".into()).spawn(run) {
+        log::warn!("No quality log: {e}");
+    }
 }
 
 /// Classifies the selected peer IP into a clean HUD label (LAN / DIRECT-V6 / DIRECT-V4 / TAILSCALE).
@@ -754,6 +809,7 @@ pub fn run_recv_loop(
             let mut window_owd_q_samples: u64 = 0;
             let mut window_owd_q_min: Option<u32> = None;
             let mut last_queue_us: u32 = 0;
+            let mut window_queue_max_us: u32 = 0;
             let mut window_bytes: u64 = 0;
             let mut highest_seq: u32 = 0;
             let mut newest_send_us: u32 = 0;
@@ -914,6 +970,8 @@ pub fn run_recv_loop(
                             st.rtt_ms = (rtt_us as f32) / 1000.0;
                             st.jitter_ms = ewma_jitter_us / 1000.0;
                             st.loss_pct = ewma_hud_loss_pct;
+                            let queue_ms = std::mem::take(&mut window_queue_max_us) as f32 / 1000.0;
+                            st.interval.worst_queue_ms = st.interval.worst_queue_ms.max(queue_ms);
                         }
 
                         window_bytes = 0;
@@ -1170,6 +1228,7 @@ pub fn run_recv_loop(
                                 window_owd_q_sum += q_us as u64;
                                 window_owd_q_samples += 1;
                                 last_queue_us = q_us;
+                                window_queue_max_us = window_queue_max_us.max(q_us);
                                 window_owd_q_min = Some(window_owd_q_min.map_or(q_us, |m| m.min(q_us)));
                             }
                             latest_send_time_us = hdr.send_time_us;
@@ -1320,9 +1379,17 @@ pub fn run_recv_loop(
                                     }
                                     if !waiting_for_keyframe {
                                         last_delivered_frame = deliver_id;
+                                        let gap_ms = last_delivery_at.elapsed().as_secs_f32() * 1000.0;
                                         last_delivery_at = Instant::now();
                                         fps_frame_count += 1;
-                                        stats.lock().unwrap().frames_received += 1;
+                                        {
+                                            let mut st = stats.lock().unwrap();
+                                            if st.frames_received > 0 {
+                                                st.interval.longest_gap_ms = st.interval.longest_gap_ms.max(gap_ms);
+                                                st.interval.gaps_over_50ms += u32::from(gap_ms > 50.0);
+                                            }
+                                            st.frames_received += 1;
+                                        }
                                         on_video_frame(
                                             &frame_bytes,
                                             FrameMeta {

@@ -6,6 +6,7 @@ mod launcher;
 mod net;
 mod pacing;
 mod recovery;
+mod settings;
 mod ui;
 
 use anyhow::{Context, Result};
@@ -460,7 +461,7 @@ fn main() -> Result<()> {
         height: args.height,
         fps: args.fps,
         codec: negotiated_codec,
-        max_bitrate_kbps: args.max_bitrate,
+        max_bitrate_kbps: sdl_app.settings.max_bitrate_kbps.unwrap_or(args.max_bitrate),
     };
 
     let mut mode = if args.direct {
@@ -558,6 +559,10 @@ fn main() -> Result<()> {
                     app_name,
                     profile: chosen_profile,
                 } => {
+                    if chosen_profile.max_bitrate_kbps != profile.max_bitrate_kbps {
+                        sdl_app.settings.max_bitrate_kbps = Some(chosen_profile.max_bitrate_kbps);
+                        sdl_app.settings.save();
+                    }
                     profile = chosen_profile;
                     last_selected_app_id = Some(app_id);
                     let headline = if app_id == 0 {
@@ -642,6 +647,8 @@ fn main() -> Result<()> {
             Arc::clone(&stop_flag),
         );
 
+        net::spawn_quality_log(Arc::clone(&stats), Arc::clone(&stop_flag));
+
         let input_sender = net::InputSender::new(
             Arc::clone(&socket),
             Arc::clone(&peer_shared),
@@ -666,6 +673,7 @@ fn main() -> Result<()> {
 
         stop_flag.store(true, Ordering::Relaxed);
         let _ = rx_handle.join();
+        profile.max_bitrate_kbps = sdl_app.settings.max_bitrate_kbps.unwrap_or(profile.max_bitrate_kbps);
 
         match exit_reason {
             ui::UiExitReason::UserQuit => {

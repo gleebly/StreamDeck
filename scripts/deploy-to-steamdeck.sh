@@ -115,6 +115,8 @@ cat > "$STAGE/launch-deckstream.sh" <<EOF
 set -euo pipefail
 APP_DIR="\$HOME/Applications/deckstream"
 LOG="\$APP_DIR/client.log"
+# Keep the recent past, not everything
+if [[ -f "\$LOG" && \$(stat -c %s "\$LOG") -gt 4000000 ]]; then tail -c 1000000 "\$LOG" > "\$LOG.tmp" && mv "\$LOG.tmp" "\$LOG"; fi
 echo "=== DeckStream v4.0 launch \$(date) ===" >> "\$LOG"
 
 # Keep Steam's old Scout runtime out of the way and isolate GStreamer 1.28 plugins completely
@@ -165,11 +167,14 @@ ssh "${SSH_OPTS[@]}" "$DECK_SSH" '
 echo ""
 echo "Deployed v4.0! Controls in Gaming Mode:"
 echo "  Launcher            : D-Pad/Stick:Browse | A:Launch | Y:Quality | RB:Codec (HEVC10/HEVC/AV1) | X:Refresh | B:Quit"
-echo "  Back to Launcher    : LB + RB + A (in-stream)"
+echo "  Back to Launcher    : hold LB + RB + A (in-stream)"
 echo "  Cycle HUD           : LB + RB + View (Compact -> Detailed -> Off)"
 echo "  Live Max Bitrate    : LB + RB + D-Pad Up / Down (5 / 10 / 15 / 25 / 40 / 65 / 85 / 100 / 120 Mbps)"
 echo "  Frame Pacing Mode   : LB + RB + B (Ultra Low-Lag -> Adaptive Smooth -> VSync)"
 echo "  Force Clean Refresh : LB + RB + Y"
-echo "  Reconnect / Re-race : LB + RB + X"
+echo "  Reconnect / Re-race : hold LB + RB + X"
 echo "  Shortcuts Guide     : LB + RB + Menu (Start)"
-echo "  Quit Cleanly        : LB + RB + Menu + View"
+echo "  Quit Cleanly        : hold LB + RB + Menu + View"
+echo "  HUD, bitrate and pacing choices are remembered."
+echo ""
+echo "If both hitch for a few seconds every five minutes, see scripts/wifi-no-scan.sh"

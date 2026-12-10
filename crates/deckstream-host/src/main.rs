@@ -2,6 +2,7 @@ mod audio;
 mod input;
 #[cfg(target_os = "linux")]
 mod kwin_capture;
+mod log_file;
 mod network;
 #[cfg(target_os = "linux")]
 mod portal;
@@ -20,6 +21,7 @@ use deckstream_proto::{
     fec::{FecCodecCache, parity_for},
     pacer::FramePacer,
     packet::*,
+    wifi::WifiLink,
 };
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::{HashMap, VecDeque};
@@ -301,6 +303,59 @@ struct ActiveSession {
     last_activity: Instant,
     last_heal_attempt: Instant,
     last_input_seq: u32,
+    report: QualityReport,
+}
+
+/// What the client reported since the last line in the log.
+struct QualityReport {
+    since: Instant,
+    frames_at_start: u32,
+    worst_queue_us: u32,
+    worst_loss_permille: u16,
+    lowest_target_kbps: u32,
+    silent_windows: u32,
+}
+
+impl QualityReport {
+    const EVERY: Duration = Duration::from_secs(5);
+
+    fn new(frame_id: u32) -> Self {
+        Self {
+            since: Instant::now(),
+            frames_at_start: frame_id,
+            worst_queue_us: 0,
+            worst_loss_permille: 0,
+            lowest_target_kbps: u32::MAX,
+            silent_windows: 0,
+        }
+    }
+
+    fn add(&mut self, fb: &FeedbackPayload, target_kbps: u32, frame_id: u32) {
+        self.worst_queue_us = self.worst_queue_us.max(fb.queue_min_us.unwrap_or(0));
+        self.worst_loss_permille = self.worst_loss_permille.max(fb.loss_permille);
+        self.lowest_target_kbps = self.lowest_target_kbps.min(target_kbps);
+        self.silent_windows += u32::from(fb.queue_min_us.is_none());
+        let elapsed = self.since.elapsed();
+        if elapsed < Self::EVERY {
+            return;
+        }
+        let r = std::mem::replace(self, Self::new(frame_id));
+        let fps = frame_id.wrapping_sub(r.frames_at_start) as f32 / elapsed.as_secs_f32();
+        let rtt_ms = fb.rtt_us as f32 / 1000.0;
+        // Asking the system about Wi-Fi takes milliseconds, which this loop does not have.
+        std::thread::spawn(move || {
+            log::info!(
+                "quality: {fps:.0} fps, target {:.0}M (low {:.0}M), rtt {rtt_ms:.1} ms, queue {} ms, loss {:.1}%, \
+                 {} silent | host {}",
+                target_kbps as f32 / 1000.0,
+                r.lowest_target_kbps as f32 / 1000.0,
+                r.worst_queue_us / 1000,
+                r.worst_loss_permille as f32 / 10.0,
+                r.silent_windows,
+                WifiLink::current().map_or("no Wi-Fi".into(), |w| w.to_string()),
+            );
+        });
+    }
 }
 
 impl ActiveSession {
@@ -321,7 +376,7 @@ async fn main() -> Result<()> {
     unsafe {
         timeBeginPeriod(1);
     }
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    log_file::init();
     gstreamer::init().context("Failed to initialize GStreamer")?;
 
     let args = Args::parse();
@@ -329,7 +384,8 @@ async fn main() -> Result<()> {
 
     log::info!("=== DeckStream Host ===");
     log::info!("Listening UDP port : {} (dual-stack IPv4 + IPv6)", args.port);
-    log::info!("Pairing Key (PSK)  : {psk}");
+    // Straight to the terminal: the key has no business in the log file.
+    eprintln!("Pairing Key (PSK)  : {psk}");
     log::info!(
         "Bitrate envelope   : {} - {} kbps (live ABR + Adaptive FEC)",
         args.min_bitrate,
@@ -864,6 +920,7 @@ async fn main() -> Result<()> {
                     last_activity: Instant::now(),
                     last_heal_attempt: Instant::now(),
                     last_input_seq: 0,
+                    report: QualityReport::new(0),
                 });
             }
 
@@ -878,6 +935,8 @@ async fn main() -> Result<()> {
                         .lock()
                         .unwrap()
                         .update_rate(decision.target_bitrate_kbps);
+                    let frame_id = s.frame_id_counter.load(Ordering::Relaxed);
+                    s.report.add(&fb, decision.target_bitrate_kbps, frame_id);
                     log::trace!(
                         "fb queue={:?}us recv={}kbps loss={}permille -> target={} kbps protect={:.3} {:?}",
                         fb.queue_min_us,

@@ -1,0 +1,104 @@
+//! What the system knows about the Wi-Fi link this machine is using (Linux, via `iw`; needs no privileges).
+
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WifiLink {
+    pub freq_mhz: u32,
+    pub signal_dbm: i32,
+    pub rx_mbps: f32,
+    pub tx_mbps: f32,
+}
+
+impl WifiLink {
+    /// The link behind the default route. `None` on a cable, when disconnected, or without `iw`.
+    #[cfg(target_os = "linux")]
+    pub fn current() -> Option<Self> {
+        let iface = default_route_iface(&std::fs::read_to_string("/proc/net/route").ok()?)?;
+        if !std::path::Path::new(&format!("/sys/class/net/{iface}/phy80211")).exists() {
+            return None;
+        }
+        let out = std::process::Command::new("iw")
+            .args(["dev", &iface, "link"])
+            // Ours point at the bundled GStreamer.
+            .env_remove("LD_LIBRARY_PATH")
+            .env_remove("LD_PRELOAD")
+            .output()
+            .ok()?;
+        Self::parse(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn current() -> Option<Self> {
+        None
+    }
+
+    fn parse(iw_link: &str) -> Option<Self> {
+        let field = |name: &str| {
+            let value = iw_link.lines().find_map(|l| l.trim().strip_prefix(name))?;
+            value.split_whitespace().next()?.parse::<f32>().ok()
+        };
+        Some(Self {
+            freq_mhz: field("freq:")? as u32,
+            signal_dbm: field("signal:")? as i32,
+            rx_mbps: field("rx bitrate:").unwrap_or(0.0),
+            tx_mbps: field("tx bitrate:").unwrap_or(0.0),
+        })
+    }
+
+    pub fn band(&self) -> &'static str {
+        match self.freq_mhz {
+            0..3000 => "2.4 GHz",
+            3000..5925 => "5 GHz",
+            _ => "6 GHz",
+        }
+    }
+
+    /// Below this, fades and retries interrupt a game stream whatever its bitrate.
+    pub fn is_weak(&self) -> bool {
+        self.signal_dbm <= -76
+    }
+}
+
+impl fmt::Display for WifiLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {} dBm rx {:.0}M tx {:.0}M", self.band(), self.signal_dbm, self.rx_mbps, self.tx_mbps)
+    }
+}
+
+/// Interface of the default route with the lowest metric, from `/proc/net/route`.
+#[cfg(target_os = "linux")]
+fn default_route_iface(table: &str) -> Option<String> {
+    table
+        .lines()
+        .skip(1)
+        .map(|l| l.split_whitespace().collect::<Vec<_>>())
+        .filter(|f| f.len() > 7 && f[1] == "00000000" && f[7] == "00000000")
+        .min_by_key(|f| f[6].parse::<u32>().unwrap_or(u32::MAX))
+        .map(|f| f[0].to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_iw_output() {
+        let text = "Connected to 02:00:00:00:00:01 (on wlan0)\n\tSSID: home\n\tfreq: 6295.0\n\tRX: 1 bytes (1 packets)\n\t\
+                    signal: -81 dBm\n\trx bitrate: 288.2 MBit/s 160MHz HE-MCS 1\n\ttx bitrate: 432.3 MBit/s 160MHz\n";
+        let link = WifiLink::parse(text).unwrap();
+        assert_eq!(link, WifiLink { freq_mhz: 6295, signal_dbm: -81, rx_mbps: 288.2, tx_mbps: 432.3 });
+        assert!(link.is_weak() && link.band() == "6 GHz");
+        assert_eq!(WifiLink::parse("Not connected.\n"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn picks_the_preferred_default_route() {
+        let table = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n\
+                     wlan0 00000000 0104A8C0 0003 0 0 600 00000000 0 0 0\n\
+                     eth0 00000000 0104A8C0 0003 0 0 100 00000000 0 0 0\n\
+                     eth0 0004A8C0 00000000 0001 0 0 10 00FCFFFF 0 0 0\n";
+        assert_eq!(default_route_iface(table).as_deref(), Some("eth0"));
+    }
+}

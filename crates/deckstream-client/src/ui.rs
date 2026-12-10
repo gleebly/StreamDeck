@@ -4,8 +4,10 @@ use crate::gl_video::{GlVideo, Planes};
 use crate::hud::{draw_hud_pill, draw_text, text_width};
 use crate::net::{InputSender, TelemetryStats};
 use crate::pacing::Playout;
+use crate::settings::Settings;
 use anyhow::{Result, anyhow};
 use deckstream_proto::packet::{GamepadState, InputEvent, buttons};
+use deckstream_proto::wifi::WifiLink;
 use sdl2::controller::{Axis, Button, GameController};
 use sdl2::event::Event;
 use sdl2::keyboard::Scancode;
@@ -19,11 +21,17 @@ use std::ffi::CStr;
 use std::sync::{Arc, Mutex, mpsc::Receiver};
 use std::time::{Duration, Instant};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiExitReason {
     UserQuit,
     ReconnectNeeded,
     ReturnToLauncher,
 }
+
+/// How long a shortcut that ends the stream must be held.
+const LEAVE_HOLD: Duration = Duration::from_millis(800);
+/// How long the signal must stay weak before mentioning it, once per session.
+const WEAK_WIFI_FOR: Duration = Duration::from_secs(10);
 
 const BITRATE_PRESETS_KBPS: &[u32] = &[
     5_000, 10_000, 15_000, 25_000, 40_000, 65_000, 85_000, 100_000, 120_000,
@@ -43,6 +51,10 @@ impl PacingMode {
             Self::AdaptiveSmooth => Self::Vsync,
             Self::Vsync => Self::UltraLowLag,
         }
+    }
+
+    fn from_tag(tag: &str) -> Option<Self> {
+        [Self::UltraLowLag, Self::AdaptiveSmooth, Self::Vsync].into_iter().find(|m| m.hud_tag() == tag)
     }
 
     fn hud_tag(self) -> &'static str {
@@ -70,6 +82,7 @@ pub struct SdlApp {
     pub gl_video: Option<GlVideo>,
     /// What to ask the decoder for; lowered for good if the renderer turns out not to cope.
     pub frame_output: FrameOutput,
+    pub settings: Settings,
     pub sdl: sdl2::Sdl,
     pub canvas: Canvas<Window>,
     pub event_pump: sdl2::EventPump,
@@ -166,6 +179,7 @@ impl SdlApp {
             controllers,
             frame_output,
             gl_video,
+            settings: Settings::load(),
         })
     }
 
@@ -240,6 +254,13 @@ impl SdlApp {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum HudChord {
+    Idle,
+    Pressed,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum HudMode {
     Compact,
     Detailed,
@@ -253,6 +274,10 @@ impl HudMode {
             Self::Detailed => Self::Off,
             Self::Off => Self::Compact,
         }
+    }
+
+    fn from_label(label: &str) -> Option<Self> {
+        [Self::Compact, Self::Detailed, Self::Off].into_iter().find(|m| m.label() == label)
     }
 
     fn label(self) -> &'static str {
@@ -679,9 +704,10 @@ pub fn run_ui_session(
     unsafe {
         libc::prctl(libc::PR_SET_TIMERSLACK, 1, 0, 0, 0);
     }
-    // Ensure low-lag non-VSync presentation at stream start
+    let mut pacing_mode =
+        app.settings.pacing.as_deref().and_then(PacingMode::from_tag).unwrap_or(PacingMode::AdaptiveSmooth);
     unsafe {
-        let _ = SDL_RenderSetVSync(app.canvas.raw(), 0);
+        let _ = SDL_RenderSetVSync(app.canvas.raw(), i32::from(pacing_mode == PacingMode::Vsync));
     }
 
     // Native SDL2 + libopus 48kHz stereo low-latency audio (zero GStreamer audio plugin conflicts!)
@@ -715,19 +741,16 @@ pub fn run_ui_session(
     let mut force_redraw = true;
 
     // Live Steam Deck chord state, 3-mode HUD, 3-mode Frame Pacing & toast notifications
-    let mut hud_mode = if initial_show_hud {
-        HudMode::Compact
-    } else {
-        HudMode::Off
-    };
-    let mut pacing_mode = PacingMode::AdaptiveSmooth;
+    let default_hud = if initial_show_hud { HudMode::Compact } else { HudMode::Off };
+    let mut hud_mode = app.settings.hud.as_deref().and_then(HudMode::from_label).unwrap_or(default_hud);
     let mut playout = Playout::new(Instant::now(), target_fps);
     let mut held_frames: VecDeque<(Instant, DecodedFrame)> = VecDeque::new();
-    let mut hud_chord_armed = true;
+    let mut hud_chord = HudChord::Idle;
     let mut bitrate_chord_armed = true;
     let mut keyframe_chord_armed = true;
-    let mut reconnect_chord_armed = true;
-    let mut launcher_chord_armed = true;
+    let mut leaving: Option<(UiExitReason, Instant)> = None;
+    let mut weak_wifi_since: Option<Instant> = None;
+    let mut warned_about_wifi = false;
     let mut vsync_chord_armed = true;
     let mut help_chord_armed = true;
     let mut preset_idx: usize = nearest_bitrate_preset_idx(initial_max_bitrate_kbps);
@@ -740,6 +763,22 @@ pub fn run_ui_session(
             if !st.connected {
                 app.stop_all_rumble();
                 return Ok(UiExitReason::ReconnectNeeded);
+            }
+            match st.wifi.filter(WifiLink::is_weak) {
+                Some(wifi) => {
+                    let since = *weak_wifi_since.get_or_insert_with(Instant::now);
+                    if !warned_about_wifi && has_video && since.elapsed() > WEAK_WIFI_FOR {
+                        warned_about_wifi = true;
+                        let band = wifi.band().to_ascii_uppercase();
+                        toast = Some((
+                            format!("WEAK {band} WI-FI ({} DBM): EXPECT HITCHES", wifi.signal_dbm),
+                            Instant::now(),
+                            Duration::from_secs(5),
+                        ));
+                        force_redraw = true;
+                    }
+                }
+                None => weak_wifi_since = None,
             }
             if let (Some(e), FrameOutput::DmaBuf) = (&st.decoder_error, app.frame_output) {
                 log::error!("Decoder failed with zero-copy output ({e}); reconnecting without it");
@@ -785,6 +824,8 @@ pub fn run_ui_session(
                 } => {
                     if sc == Scancode::F3 {
                         hud_mode = hud_mode.next();
+                        app.settings.hud = Some(hud_mode.label().to_string());
+                        app.settings.save();
                         toast = Some((hud_mode.label().to_string(), Instant::now(), Duration::from_secs(2)));
                         force_redraw = true;
                         continue;
@@ -920,41 +961,64 @@ pub fn run_ui_session(
             let holding_lb_rb = (gp.buttons & lb_rb) == lb_rb;
             let mut suppress_mask = 0u32;
 
-            // 1. Quit chord: LB + RB + Menu (Start) + View (Back)
-            let quit_chord = lb_rb | buttons::START | buttons::BACK;
-            if (gp.buttons & quit_chord) == quit_chord {
-                log::info!("Shortcut triggered: QUIT (LB+RB+Menu+View)");
-                app.stop_all_rumble();
-                input_sender.send_disconnect();
-                return Ok(UiExitReason::UserQuit);
-            }
-
-            // 2. Return to Game Launcher: LB + RB + A
-            if has_launcher && holding_lb_rb && (gp.buttons & buttons::A) != 0 {
-                suppress_mask |= buttons::A;
-                if launcher_chord_armed {
-                    log::info!("Shortcut triggered: RETURN TO LAUNCHER (LB+RB+A)");
-                    app.stop_all_rumble();
-                    input_sender.send_disconnect();
-                    return Ok(UiExitReason::ReturnToLauncher);
-                }
+            // 1. Leaving the stream takes a short hold: games use LB + RB too, and an accidental tap ends the game's
+            // picture. Quit: Menu + View. Launcher: A. Reconnect: X.
+            let held = |mask: u32| holding_lb_rb && (gp.buttons & mask) == mask;
+            let wanted = if held(buttons::START | buttons::BACK) {
+                Some((UiExitReason::UserQuit, "QUIT"))
+            } else if has_launcher && held(buttons::A) {
+                Some((UiExitReason::ReturnToLauncher, "GO TO THE LAUNCHER"))
+            } else if held(buttons::X) {
+                Some((UiExitReason::ReconnectNeeded, "RECONNECT"))
             } else {
-                launcher_chord_armed = true;
+                None
+            };
+            match (wanted, leaving) {
+                (Some((reason, label)), Some((pending, since))) if reason == pending => {
+                    if since.elapsed() >= LEAVE_HOLD {
+                        log::info!("Shortcut held: {label}");
+                        app.stop_all_rumble();
+                        input_sender.send_disconnect();
+                        return Ok(reason);
+                    }
+                }
+                (Some((reason, label)), _) => {
+                    leaving = Some((reason, Instant::now()));
+                    toast = Some((format!("KEEP HOLDING TO {label}"), Instant::now(), LEAVE_HOLD));
+                    force_redraw = true;
+                }
+                (None, _) => leaving = None,
+            }
+            if let Some((reason, _)) = leaving {
+                suppress_mask |= match reason {
+                    UiExitReason::UserQuit => buttons::START | buttons::BACK,
+                    UiExitReason::ReturnToLauncher => buttons::A,
+                    UiExitReason::ReconnectNeeded => buttons::X,
+                };
             }
 
-            // 3. Cycle HUD (Compact -> Detailed -> Off): LB + RB + View (Back)
-            let hud_chord = lb_rb | buttons::BACK;
-            if (gp.buttons & hud_chord) == hud_chord {
+            // 3. Cycle HUD (Compact -> Detailed -> Off): LB + RB + View (Back). Acts on release, because View may also be
+            // the first half of the quit chord.
+            let view_held = (gp.buttons & buttons::BACK) != 0;
+            if holding_lb_rb && view_held {
                 suppress_mask |= buttons::BACK;
-                if hud_chord_armed {
+                hud_chord = match hud_chord {
+                    _ if (gp.buttons & buttons::START) != 0 => HudChord::Cancelled,
+                    HudChord::Idle => HudChord::Pressed,
+                    other => other,
+                };
+            } else if !view_held {
+                if std::mem::replace(&mut hud_chord, HudChord::Idle) == HudChord::Pressed {
                     hud_mode = hud_mode.next();
+                    app.settings.hud = Some(hud_mode.label().to_string());
+                    app.settings.save();
                     toast = Some((hud_mode.label().to_string(), Instant::now(), Duration::from_secs(2)));
                     force_redraw = true;
-                    hud_chord_armed = false;
                     log::info!("Shortcut triggered: HUD -> {}", hud_mode.label());
                 }
             } else {
-                hud_chord_armed = true;
+                // Shoulder buttons let go first: keep View from the game until it is released too.
+                suppress_mask |= if hud_chord == HudChord::Idle { 0 } else { buttons::BACK };
             }
 
             // 4. Live Max Bitrate Cap: LB + RB + D-Pad Up / Down
@@ -970,6 +1034,8 @@ pub fn run_ui_session(
                     }
                     let cap = BITRATE_PRESETS_KBPS[preset_idx];
                     input_sender.send_bitrate_cap(cap);
+                    app.settings.max_bitrate_kbps = Some(cap);
+                    app.settings.save();
                     toast = Some((
                         format!("MAX BITRATE: {} MBPS", cap / 1000),
                         Instant::now(),
@@ -997,24 +1063,13 @@ pub fn run_ui_session(
                 keyframe_chord_armed = true;
             }
 
-            // 6. Instant Re-race / Reconnect Path: LB + RB + X
-            if holding_lb_rb && (gp.buttons & buttons::X) != 0 {
-                suppress_mask |= buttons::X;
-                if reconnect_chord_armed {
-                    log::info!("Shortcut triggered: RECONNECT / RE-RACE FASTEST PATH");
-                    app.stop_all_rumble();
-                    input_sender.send_disconnect();
-                    return Ok(UiExitReason::ReconnectNeeded);
-                }
-            } else {
-                reconnect_chord_armed = true;
-            }
-
             // 7. Live Frame Pacing Toggle (Ultra Low-Lag -> Adaptive Smooth -> VSync): LB + RB + B
             if holding_lb_rb && (gp.buttons & buttons::B) != 0 {
                 suppress_mask |= buttons::B;
                 if vsync_chord_armed {
                     pacing_mode = pacing_mode.next();
+                    app.settings.pacing = Some(pacing_mode.hud_tag().to_string());
+                    app.settings.save();
                     unsafe {
                         let _ = SDL_RenderSetVSync(
                             app.canvas.raw(),
@@ -1039,9 +1094,9 @@ pub fn run_ui_session(
                 suppress_mask |= buttons::START;
                 if help_chord_armed {
                     let guide = if has_launcher {
-                        "LB+RB + A:GAMES | VIEW:HUD | UP/DN:MBPS | B:VSYNC | Y:FIX | X:RECONN | VIEW+MENU:QUIT"
+                        "LB+RB + VIEW:HUD | UP/DN:MBPS | B:PACING | Y:FIX | HOLD A:GAMES | HOLD X:RECONN | HOLD VIEW+MENU:QUIT"
                     } else {
-                        "LB+RB + VIEW:HUD | UP/DN:MBPS | B:VSYNC | Y:FIX | X:RECONN | VIEW+MENU:QUIT"
+                        "LB+RB + VIEW:HUD | UP/DN:MBPS | B:PACING | Y:FIX | HOLD X:RECONN | HOLD VIEW+MENU:QUIT"
                     };
                     toast = Some((guide.to_string(), Instant::now(), Duration::from_secs(4)));
                     force_redraw = true;
@@ -1147,6 +1202,14 @@ pub fn run_ui_session(
                             mode_lbl
                         );
                         draw_hud_pill(&mut app.canvas, 12, 36, 1, &detail_line, Color::RGB(130, 190, 255));
+                        if let Some(w) = st.wifi {
+                            let line = format!(
+                                "WI-FI {} {} DBM | RX {:.0}M TX {:.0}M",
+                                w.band().to_ascii_uppercase(), w.signal_dbm, w.rx_mbps, w.tx_mbps
+                            );
+                            let color = if w.is_weak() { Color::RGB(255, 105, 97) } else { Color::RGB(130, 190, 255) };
+                            draw_hud_pill(&mut app.canvas, 12, 60, 1, &line, color);
+                        }
                     }
                 }
             } else {
@@ -1171,7 +1234,7 @@ pub fn run_ui_session(
 
             if let Some((ref msg, ts, dur)) = toast {
                 if ts.elapsed() < dur {
-                    let ty = if hud_mode == HudMode::Detailed { 62 } else { 42 };
+                    let ty = if hud_mode == HudMode::Detailed { 86 } else { 42 };
                     let tscale = if msg.len() > 36 { 1 } else { 2 };
                     draw_hud_pill(&mut app.canvas, 12, ty, tscale, msg, Color::RGB(90, 195, 255));
                 } else {
