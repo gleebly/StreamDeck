@@ -1,4 +1,4 @@
-use crate::recovery::{Ask, Evidence, shards_to_request};
+use crate::recovery::{Ask, Evidence, LinkClock, shards_to_request};
 use anyhow::{Context, Result, bail};
 use deckstream_proto::{
     DEFAULT_PORT,
@@ -677,8 +677,9 @@ struct InFlightFrame {
     base_seq: u32,
     /// Outstanding resend requests, per shard.
     asked: Vec<Option<Ask>>,
-    first_seen: Instant,
-    last_shard_at: Instant,
+    /// Both on the `LinkClock`.
+    first_seen: Duration,
+    last_shard_at: Duration,
 }
 
 pub struct InputSender {
@@ -786,6 +787,8 @@ pub fn run_recv_loop(
             // Requests for frames of which nothing has arrived.
             let mut asked_frames: BTreeMap<u32, Ask> = BTreeMap::new();
             let mut last_delivery_at = Instant::now();
+            let mut link = LinkClock::new(last_delivery_at);
+            let mut last_delivery_link = Duration::ZERO;
             let mut waiting_for_keyframe = true;
 
             let start = Instant::now();
@@ -844,9 +847,11 @@ pub fn run_recv_loop(
                         Duration::from_millis(((rtt_ms * 2.5) + 140.0).clamp(180.0, 500.0) as u64);
                     let kf_active_window =
                         Duration::from_millis(((rtt_ms * 2.0) + 70.0).clamp(90.0, 240.0) as u64);
+                    let link_now = link.at(now);
+                    let link_silent = link.is_silent(now);
                     let has_active_kf = inflight
                         .values()
-                        .any(|f| f.is_keyframe && now.duration_since(f.last_shard_at) < kf_active_window);
+                        .any(|f| f.is_keyframe && link_now.saturating_sub(f.last_shard_at) < kf_active_window);
 
                     if now.duration_since(last_packet_at) > Duration::from_millis(4500) {
                         log::warn!("Stream silent for >4.5s; signalling reconnect");
@@ -874,10 +879,11 @@ pub fn run_recv_loop(
                         }
                         last_failover_probe_at = now;
                     }
-                    if video_silent > Duration::from_millis(750)
+                    // After this long some of it is probably lost. (With only the video missing the game or the GPU
+                    // has stopped: nothing is lost, and the next frame can be shown as it is.)
+                    if all_silent > Duration::from_millis(750)
                         && now.duration_since(last_pli_at) >= pli_cooldown.max(Duration::from_millis(320))
                     {
-                        waiting_for_keyframe = true;
                         let _ = socket.send_to(
                             &encode_keyframe_req(session_id, last_delivered_frame),
                             target,
@@ -907,8 +913,10 @@ pub fn run_recv_loop(
                     }
 
                     // Only send repeat PLI while waiting for a keyframe if NO keyframe is actively arriving!
+                    // During a silence it would be lost, and then hold up the one that could get through.
                     if waiting_for_keyframe
                         && !has_active_kf
+                        && !link_silent
                         && now.duration_since(last_pli_at) >= pli_cooldown
                     {
                         let _ = socket.send_to(
@@ -1004,7 +1012,7 @@ pub fn run_recv_loop(
                     };
                     arrived = (highest_seq, newest_send_us);
                     let mut requests: Vec<(u32, Vec<u16>)> = Vec::new();
-                    if rtt_us <= 180_000 {
+                    if rtt_us <= 180_000 && !link_silent {
                         // Frames that vanished completely, e.g. a small one hit by a burst.
                         let newest = inflight
                             .iter()
@@ -1056,8 +1064,8 @@ pub fn run_recv_loop(
                     let blocked_for = inflight
                         .values()
                         .next()
-                        .map(|f| now.saturating_duration_since(f.first_seen.max(last_delivery_at)));
-                    if blocked_for.is_some_and(|t| t > Duration::from_millis(limit_ms as u64)) {
+                        .map(|f| link_now.saturating_sub(f.first_seen.max(last_delivery_link)));
+                    if !link_silent && blocked_for.is_some_and(|t| t > Duration::from_millis(limit_ms as u64)) {
                         let have = inflight.get(&next_frame).map_or((0, 0), |f| {
                             (f.shards.iter().flatten().count(), f.data_shards)
                         });
@@ -1154,6 +1162,7 @@ pub fn run_recv_loop(
                     }
                     let prev_packet_silent = last_packet_at.elapsed();
                     last_packet_at = Instant::now();
+                    link.heard(last_packet_at);
 
                     // Bidirectional Failover completion: if a backup path replies to our roaming Pong while
                     // primary path was genuinely dead (>650ms total silence), hot-swap immediately!
@@ -1266,11 +1275,11 @@ pub fn run_recv_loop(
                                     shards: vec![None; k + p],
                                     base_seq: hdr.packet_seq.wrapping_sub(hdr.shard_idx as u32),
                                     asked: vec![None; k + p],
-                                    first_seen: pkt_now,
-                                    last_shard_at: pkt_now,
+                                    first_seen: link.at(pkt_now),
+                                    last_shard_at: link.at(pkt_now),
                                 });
 
-                            entry.last_shard_at = pkt_now;
+                            entry.last_shard_at = link.at(pkt_now);
                             if let Some(slot @ None) = entry.shards.get_mut(idx) {
                                 *slot = Some(payload.to_vec());
                             }
@@ -1384,6 +1393,7 @@ pub fn run_recv_loop(
                                         last_delivered_frame = deliver_id;
                                         let gap_ms = last_delivery_at.elapsed().as_secs_f32() * 1000.0;
                                         last_delivery_at = Instant::now();
+                                        last_delivery_link = link.at(last_delivery_at);
                                         fps_frame_count += 1;
                                         {
                                             let mut st = stats.lock().unwrap();
@@ -1747,5 +1757,217 @@ mod tests {
         // Congested packet sent 110ms after start, arriving 145ms after start -> 35ms queue buildup!
         let q2 = owd.observe(base_send.wrapping_add(110_000), t0 + Duration::from_millis(145));
         assert!(q2 >= 34_000 && q2 <= 36_000, "expected ~35ms queue, got {q2}");
+    }
+
+    /// Plays the host: frames go to a real receive loop over loopback.
+    struct FakeHost {
+        socket: UdpSocket,
+        client: SocketAddr,
+        fec: FecCodecCache,
+        start: Instant,
+        seq: u32,
+        frame: u32,
+        stop: Arc<AtomicBool>,
+        stats: Arc<Mutex<TelemetryStats>>,
+        delivered: Arc<Mutex<Vec<(u32, Instant)>>>,
+        rx: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FakeHost {
+        const SESSION: u32 = 7;
+
+        fn new() -> Self {
+            let socket = UdpSocket::bind("[::1]:0").unwrap();
+            socket.set_nonblocking(true).unwrap();
+            let client = UdpSocket::bind("[::1]:0").unwrap();
+            client.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
+            let addr = client.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stats = Arc::new(Mutex::new(TelemetryStats::default()));
+            let delivered = Arc::new(Mutex::new(Vec::new()));
+            let log = delivered.clone();
+            let rx = run_recv_loop(
+                Arc::new(client),
+                shared_peer(socket.local_addr().unwrap()),
+                Vec::new(),
+                Self::SESSION,
+                VideoCodec::Hevc,
+                move |_, meta| log.lock().unwrap().push((meta.frame_id, Instant::now())),
+                |_, _, _| {},
+                |_, _, _| {},
+                stats.clone(),
+                stop.clone(),
+            );
+            Self {
+                socket,
+                client: addr,
+                fec: FecCodecCache::new(),
+                start: Instant::now(),
+                seq: 1,
+                frame: 1,
+                stop,
+                stats,
+                delivered,
+                rx: Some(rx),
+            }
+        }
+
+        /// The packets of the next frame, stamped with the time they leave the host.
+        fn encode(&mut self, keyframe: bool) -> Vec<Vec<u8>> {
+            let data = vec![self.frame as u8; 12_000];
+            let (k, p, shards) = self.fec.encode_frame(&data, 1).unwrap();
+            let packets = shards
+                .iter()
+                .enumerate()
+                .map(|(i, shard)| {
+                    let hdr = VideoShardHeader {
+                        frame_id: self.frame,
+                        packet_seq: self.seq + i as u32,
+                        send_time_us: self.start.elapsed().as_micros() as u32,
+                        frame_len: data.len() as u32,
+                        shard_idx: i as u16,
+                        data_shards: k,
+                        parity_shards: p,
+                        flags: if keyframe { VIDEO_FLAG_KEYFRAME } else { 0 },
+                    };
+                    encode_video_shard(Self::SESSION, &hdr, shard)
+                })
+                .collect();
+            self.seq += shards.len() as u32;
+            self.frame += 1;
+            packets
+        }
+
+        fn send(&self, packets: &[Vec<u8>]) {
+            for p in packets {
+                self.socket.send_to(p, self.client).unwrap();
+            }
+        }
+
+        /// Streams `n` complete frames at about 90 fps.
+        fn stream(&mut self, n: usize) {
+            for _ in 0..n {
+                let frame = self.encode(false);
+                self.send(&frame);
+                std::thread::sleep(Duration::from_millis(11));
+            }
+        }
+
+        /// Requests that reached the host since the last call: (keyframes, resends).
+        fn requests(&self) -> (usize, usize) {
+            let mut buf = [0u8; 2048];
+            let mut seen = (0, 0);
+            while let Ok(n) = self.socket.recv(&mut buf) {
+                match parse_header(&buf[..n]) {
+                    Ok((PacketType::KeyframeReq, ..)) => seen.0 += 1,
+                    Ok((PacketType::Nack, ..)) => seen.1 += 1,
+                    _ => {}
+                }
+            }
+            seen
+        }
+
+        fn delivered(&self) -> Vec<u32> {
+            self.delivered.lock().unwrap().iter().map(|&(id, _)| id).collect()
+        }
+    }
+
+    impl Drop for FakeHost {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            let _ = self.rx.take().unwrap().join();
+        }
+    }
+
+    /// A router that leaves its channel to scan holds everything back for ~210 ms, three times in a row, and
+    /// then delivers it. Nothing is lost, so nothing may be thrown away.
+    #[test]
+    fn a_silent_radio_does_not_cost_a_frame() {
+        let mut host = FakeHost::new();
+        let key = host.encode(true);
+        host.send(&key);
+        host.stream(20);
+        host.requests();
+        for _ in 0..3 {
+            let cut = host.encode(false);
+            host.send(&cut[..4]);
+            std::thread::sleep(Duration::from_millis(5));
+            let queued = host.encode(false);
+            std::thread::sleep(Duration::from_millis(205));
+            host.send(&cut[4..]);
+            host.send(&queued);
+            host.stream(2);
+        }
+        host.stream(5);
+        assert_eq!(host.requests().0, 0, "asked for a keyframe although nothing was lost");
+        assert_eq!(host.stats.lock().unwrap().frames_dropped, 0);
+        assert_eq!(host.delivered(), (1..host.frame).collect::<Vec<_>>());
+    }
+
+    /// What really was lost in the silence is asked for again afterwards, and that is enough.
+    #[test]
+    fn packets_lost_in_a_silence_are_resent() {
+        let mut host = FakeHost::new();
+        let key = host.encode(true);
+        host.send(&key);
+        host.stream(20);
+        host.requests();
+        let cut = host.encode(false);
+        host.send(&cut[..4]);
+        std::thread::sleep(Duration::from_millis(210));
+        assert_eq!(host.requests(), (0, 0), "requests sent into the silence");
+        let started = Instant::now();
+        loop {
+            host.stream(1);
+            let (keyframes, resends) = host.requests();
+            assert_eq!(keyframes, 0, "gave up instead of asking for the missing packets");
+            if resends > 0 {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_millis(100), "missing packets not asked for");
+        }
+        host.send(&cut[4..]);
+        host.stream(3);
+        assert_eq!(host.delivered(), (1..host.frame).collect::<Vec<_>>());
+    }
+
+    /// The game freezes for almost a second while the sound goes on: nothing is lost, so the next frame is shown.
+    #[test]
+    fn a_frozen_game_does_not_cost_a_keyframe() {
+        let mut host = FakeHost::new();
+        let key = host.encode(true);
+        host.send(&key);
+        host.stream(20);
+        host.requests();
+        for i in 0..90 {
+            host.send(&[encode_audio_frame(FakeHost::SESSION, i, 0, &[0; 100])]);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        host.stream(3);
+        assert_eq!(host.requests().0, 0);
+        assert_eq!(host.delivered(), (1..host.frame).collect::<Vec<_>>());
+    }
+
+    /// With packets still arriving, a frame that cannot be completed must not hold up the stream for long.
+    #[test]
+    fn a_frame_that_stays_incomplete_is_given_up_quickly() {
+        let mut host = FakeHost::new();
+        let key = host.encode(true);
+        host.send(&key);
+        host.stream(20);
+        host.requests();
+        let cut = host.encode(false);
+        host.send(&cut[..4]);
+        let started = Instant::now();
+        while host.requests().0 == 0 {
+            assert!(started.elapsed() < Duration::from_millis(250), "no keyframe requested");
+            host.stream(1);
+        }
+        let key_id = host.frame;
+        let key = host.encode(true);
+        host.send(&key);
+        host.stream(5);
+        assert_eq!(*host.delivered().last().unwrap(), host.frame - 1);
+        assert!(host.delivered().contains(&key_id));
     }
 }

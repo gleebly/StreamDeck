@@ -47,6 +47,45 @@ impl Evidence {
     }
 }
 
+/// How much of one silence counts as waiting. The host sends audio every 10 ms whatever the game does, so anything
+/// longer means the radio is away, not that packets are lost.
+const COUNTED_SILENCE: Duration = Duration::from_millis(20);
+
+/// Time during which the link could have delivered something.
+///
+/// A router that looks at other channels goes quiet for about 0.2 s, several times in a row, and then delivers what
+/// it held back. Giving up on a frame in that time throws away packets that are about to arrive, and the keyframe
+/// requested instead has to get through the next silence.
+pub struct LinkClock {
+    start: Instant,
+    heard_at: Instant,
+    silence: Duration,
+}
+
+impl LinkClock {
+    pub fn new(now: Instant) -> Self {
+        Self { start: now, heard_at: now, silence: Duration::ZERO }
+    }
+
+    /// A packet arrived.
+    pub fn heard(&mut self, now: Instant) {
+        self.silence += self.uncounted(now);
+        self.heard_at = now;
+    }
+
+    pub fn is_silent(&self, now: Instant) -> bool {
+        self.uncounted(now) > Duration::ZERO
+    }
+
+    pub fn at(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.start).saturating_sub(self.silence + self.uncounted(now))
+    }
+
+    fn uncounted(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.heard_at).saturating_sub(COUNTED_SILENCE)
+    }
+}
+
 /// Picks the shards without which the frame cannot be completed by what is still on its way, plus a spare.
 ///
 /// `base_seq` is the `packet_seq` of shard 0; `asked` remembers requests per shard between calls.
@@ -153,5 +192,22 @@ mod tests {
         let seen = Evidence { request_lands_us: 9_900, ..seen };
         assert_eq!(shards_to_request(&seen, 10, 2, base, &shards, &mut asked), [8, 9, 10]);
         assert!(shards_to_request(&seen, 10, 2, base, &shards, &mut asked).is_empty());
+    }
+
+    #[test]
+    fn link_clock_stands_still_while_nothing_arrives() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut link = LinkClock::new(t0);
+        for t in (0..=100).step_by(10) {
+            link.heard(t0 + ms(t));
+        }
+        assert_eq!(link.at(t0 + ms(110)), ms(110));
+        assert!(!link.is_silent(t0 + ms(110)));
+        assert!(link.is_silent(t0 + ms(200)));
+        assert_eq!(link.at(t0 + ms(200)), ms(120));
+        link.heard(t0 + ms(310));
+        assert!(!link.is_silent(t0 + ms(310)));
+        assert_eq!(link.at(t0 + ms(315)), ms(125));
     }
 }

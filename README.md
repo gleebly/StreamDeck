@@ -74,7 +74,7 @@ Both sides write a `quality:` line every five seconds: the host to `~/.local/sta
 | Host `capture` or `GPU` is high | The PC's graphics card or compositor was overloaded |
 | Deck `queue` is high, or host frames `held back` | Wi-Fi stalled |
 | Deck `rx` below about 130M (here: −82 dBm and weaker on 6 GHz) | Too far from the router. A third of all 5 s windows had a stall over 100 ms, against 1–5% on a better link |
-| Pairs of Wi-Fi stalls some 20 s apart, at a fixed interval | The router is checking other channels, one band after the other (every 20 minutes here). Only its own settings can stop that |
+| Pairs of Wi-Fi stalls some 20 s apart, at a fixed interval | The router is checking other channels, one band after the other (every 20 minutes here). Only its own settings can stop that. The Deck waits for what the router held back, so each should cost about 0.2 s; `dropped` above 0 in the same line means frames really were lost |
 
 ## How the picture gets to the Deck
 1. **Capture:** KWin hands over DMABufs. `RateGate` picks the frames to encode: new pictures always win over PipeWire's repeats of the last one, and games below 90 fps get proportionally more bits per frame.

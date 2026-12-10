@@ -632,8 +632,10 @@ async fn main() -> Result<()> {
         let (n, peer) = match socket.recv_from(&mut recv_buf) {
             Ok(x) => x,
             Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted
+                ) =>
             {
                 continue;
             }
