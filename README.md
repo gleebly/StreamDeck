@@ -33,7 +33,7 @@ cargo build --release
 # Or quick test pattern benchmark (no GUI dialog):
 ./target/release/deckstream-host --source test
 ```
-On first run, a random pairing key (PSK) is generated at `~/.config/deckstream/psk` and printed in the logs.
+On first run, a random pairing key (PSK) is generated at `~/.config/deckstream/psk`. The host prints it when started in a terminal, never to its log file.
 
 > **Firewall / Remote Direct UDP:** Allow UDP port `47998` on your host firewall (and forward UDP `47998` on your router or use IPv6 direct) for zero-relay remote streaming. If remote Wi-Fi blocks direct IPv4/IPv6, DeckStream automatically races your Tailscale IP too.
 
@@ -46,16 +46,31 @@ This rebuilds the client and streams at 1920×1080 by default; `--native` reques
 Then on the Steam Deck, add `~/Applications/deckstream/launch-deckstream.sh` as a **Non-Steam Game** and launch it right from Gaming Mode!
 
 ### Controls & Shortcuts
-* **Toggle Live Telemetry HUD:** `LB + RB + View (Back)` on Steam Deck, or `F3` on keyboard.
+* **Toggle Live Telemetry HUD:** `LB + RB + View (Back)` on Steam Deck, or `F3` on keyboard. `GAME nFPS` is what the game itself produces; the stream cannot look smoother than that.
 * **Frame pacing:** `LB + RB + B` cycles Adaptive Smooth (default), VSync and Ultra Low-Lag.
 * **Live bitrate cap:** `LB + RB + D-Pad Up / Down`.
-* **Quit Stream Cleanly:** `LB + RB + Menu (Start) + View (Back)` on Steam Deck, or `Ctrl + Shift + Q` on keyboard.
+* **Back to the launcher:** hold `LB + RB + A`. **Reconnect:** hold `LB + RB + X`.
+* **Quit Stream Cleanly:** hold `LB + RB + Menu (Start) + View (Back)` on Steam Deck, or `Ctrl + Shift + Q` on keyboard.
+
+The three that leave the game need to be held for most of a second, so that they do not fire by accident in play. HUD, pacing and bitrate cap are remembered in `~/.config/deckstream/client.conf` on the Deck.
 
 ### Important Steam Deck OLED & Host Tips
 1. **Steam Deck Wi-Fi Power Saving:** Enable *Settings -> System -> Enable Developer Mode*, then in *Settings -> Developer* turn **OFF** *Enable Wifi Power Management*. (Eliminates SteamOS OLED's periodic 100–300ms Wi-Fi ping spikes.)
-2. **Host Ethernet:** If your host PC can be plugged into Ethernet (`enp10s0`) or an eero node's Ethernet port instead of 5GHz Wi-Fi, you cut out half of the wireless airtime contention immediately.
-3. **Virtual 1280×800@90Hz Gaming Session:** Run `./scripts/host-launch-deck-session.sh` to run Steam Big Picture inside a locked `1280×800 @ 90Hz` Gamescope session.
-4. **Cap games at 90 fps** (or 60) when the monitor runs at 120 Hz. Uncapped, one in four frames has to be skipped, which is visible in smooth camera pans.
+2. **Host Ethernet:** With the PC on Wi-Fi too, every frame crosses the air twice. A cable from the PC to the router removes one of the two.
+3. **Wi-Fi scans:** If your router uses one name for several bands, NetworkManager scans for a better one every five minutes, and the stream stutters for about five seconds (stalls of up to 200 ms, measured here on both machines). `./scripts/wifi-no-scan.sh` stops that by pinning a second connection profile to the radio in use; run it on the PC if that is on Wi-Fi, and with `sudo` on the Deck. `--undo` reverts it. With both on Wi-Fi, keep them on different bands: 6 GHz for the Deck beat the stronger 5 GHz signal that the PC was using.
+4. **Virtual 1280×800@90Hz Gaming Session:** Run `./scripts/host-launch-deck-session.sh` to run Steam Big Picture inside a locked `1280×800 @ 90Hz` Gamescope session.
+5. **Cap games at 90 fps** (or 60) when the monitor runs at 120 Hz. Uncapped, one in four frames has to be skipped, which is visible in smooth camera pans.
+6. **Video memory:** A game that wants more than the card has freezes while the driver moves textures to system memory, and the stream faithfully shows it. Lower texture settings, or close browsers and launchers on the PC.
+
+## When it stutters
+Both sides write a `quality:` line every five seconds: the host to `~/.local/state/deckstream/host.log`, the Deck to `~/Applications/deckstream/client.log`. Times are UTC.
+
+| What the lines say | Where the problem is |
+| :--- | :--- |
+| Host `longest wait: game` is high, `capture` and `GPU` are not | The game itself stuttered |
+| Host `capture` or `GPU` is high | The PC's graphics card or compositor was overloaded |
+| Deck `queue` is high, or host frames `held back` | Wi-Fi stalled |
+| Deck signal at −76 dBm or weaker | Too far from the router; expect occasional stalls |
 
 ## How the picture gets to the Deck
 1. **Capture:** KWin hands over DMABufs. `RateGate` picks the frames to encode: new pictures always win over PipeWire's repeats of the last one, and games below 90 fps get proportionally more bits per frame.
