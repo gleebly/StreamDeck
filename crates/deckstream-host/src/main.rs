@@ -305,6 +305,9 @@ struct ActiveSession {
     last_activity: Instant,
     last_heal_attempt: Instant,
     last_input_seq: u32,
+    last_input_at: Instant,
+    /// The client keeps repeating what is held, so its silence means something.
+    repeats_input: bool,
     report: QualityReport,
 }
 
@@ -596,6 +599,18 @@ async fn main() -> Result<()> {
                         log::error!("Encoder self-heal failed (will retry in 2s): {e:?}");
                     }
                 }
+            }
+        }
+
+        // Let go of everything when the input stops coming: whoever sits at this PC needs its mouse, and no game
+        // character should run on for the eight seconds below. The client's next message restores what is held.
+        if let Some(ref mut s) = session
+            && s.repeats_input
+            && s.last_input_at.elapsed() > Duration::from_millis(700)
+        {
+            s.repeats_input = false;
+            if let Some(ref mut inp) = virtual_input {
+                inp.reset_all();
             }
         }
 
@@ -941,6 +956,8 @@ async fn main() -> Result<()> {
                     last_activity: Instant::now(),
                     last_heal_attempt: Instant::now(),
                     last_input_seq: 0,
+                    last_input_at: Instant::now(),
+                    repeats_input: false,
                     report: QualityReport::new(0),
                 });
             }
@@ -1122,6 +1139,8 @@ async fn main() -> Result<()> {
                         && let Ok(ev) = InputEvent::decode(&plain)
                     {
                         s.last_input_seq = seq;
+                        s.last_input_at = Instant::now();
+                        s.repeats_input |= matches!(ev, InputEvent::Held(_));
                         if let Some(ref mut inp) = virtual_input {
                             let _ = inp.apply(ev);
                         }

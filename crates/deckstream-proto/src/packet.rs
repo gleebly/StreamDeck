@@ -193,6 +193,32 @@ pub enum InputEvent {
     Gamepad(GamepadState),
     MouseRel { dx: i16, dy: i16, wheel_y: i8, buttons: u8 },
     Key { linux_keycode: u16, pressed: bool },
+    Held(HeldInput),
+}
+
+/// Everything held on mouse and keyboard right now. Repeated several times a second, because a release that got lost
+/// would otherwise leave the host's mouse button down for good, and with it the real mouse unusable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HeldInput {
+    pub mouse_buttons: u8,
+    /// Linux key codes; 0 is no key.
+    keys: [u16; Self::MAX_KEYS],
+}
+
+impl HeldInput {
+    pub const MAX_KEYS: usize = 12;
+
+    pub fn keys(&self) -> impl Iterator<Item = u16> + '_ {
+        self.keys.iter().copied().filter(|&k| k != 0)
+    }
+
+    pub fn set_key(&mut self, code: u16, pressed: bool) {
+        if let Some(slot) = self.keys.iter_mut().find(|k| **k == code) {
+            *slot = if pressed { code } else { 0 };
+        } else if pressed && let Some(free) = self.keys.iter_mut().find(|k| **k == 0) {
+            *free = code;
+        }
+    }
 }
 
 impl InputEvent {
@@ -219,6 +245,11 @@ impl InputEvent {
                 out.push(3);
                 out.extend_from_slice(&linux_keycode.to_le_bytes());
                 out.push(u8::from(pressed));
+            }
+            Self::Held(held) => {
+                out.push(4);
+                out.push(held.mouse_buttons);
+                held.keys().for_each(|k| out.extend_from_slice(&k.to_le_bytes()));
             }
         }
     }
@@ -253,6 +284,14 @@ impl InputEvent {
                     linux_keycode: u16::from_le_bytes(buf[1..3].try_into()?),
                     pressed: buf[3] != 0,
                 })
+            }
+            4 => {
+                ensure_len(buf, 2)?;
+                let mut held = HeldInput { mouse_buttons: buf[1], ..Default::default() };
+                for key in buf[2..].chunks_exact(2) {
+                    held.set_key(u16::from_le_bytes(key.try_into()?), true);
+                }
+                Ok(Self::Held(held))
             }
             other => bail!("unknown input event tag: {other}"),
         }
@@ -889,6 +928,25 @@ pub fn decode_launch_app_ack(body: &[u8]) -> Result<(u32, bool, [u8; 16], [u8; 1
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+
+    #[test]
+    fn held_input_survives_the_trip() {
+        let mut held = HeldInput { mouse_buttons: 5, ..Default::default() };
+        for code in [17, 42, 30, 17] {
+            held.set_key(code, true);
+        }
+        held.set_key(42, false);
+        held.set_key(99, false);
+        assert_eq!(held.keys().collect::<Vec<_>>(), [17, 30]);
+        let mut buf = Vec::new();
+        InputEvent::Held(held).encode(&mut buf);
+        let Ok(InputEvent::Held(back)) = InputEvent::decode(&buf) else { panic!("{buf:?}") };
+        assert_eq!((back.mouse_buttons, back.keys().collect::<Vec<_>>()), (5, vec![17, 30]));
+        // More fingers than anyone has, and nothing at all.
+        (1..60).for_each(|code| held.set_key(code, true));
+        assert_eq!(held.keys().count(), HeldInput::MAX_KEYS);
+        assert_eq!(InputEvent::decode(&[4, 0]).unwrap(), InputEvent::Held(HeldInput::default()));
+    }
 
     #[test]
     fn nack_roundtrip() {

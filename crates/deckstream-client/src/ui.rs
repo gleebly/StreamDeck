@@ -6,10 +6,10 @@ use crate::net::{InputSender, TelemetryStats};
 use crate::pacing::Playout;
 use crate::settings::Settings;
 use anyhow::{Result, anyhow};
-use deckstream_proto::packet::{GamepadState, InputEvent, buttons};
+use deckstream_proto::packet::{GamepadState, HeldInput, InputEvent, buttons};
 use deckstream_proto::wifi::WifiLink;
 use sdl2::controller::{Axis, Button, GameController};
-use sdl2::event::Event;
+use sdl2::event::{Event, WindowEvent};
 use sdl2::keyboard::Scancode;
 use sdl2::mouse::MouseButton;
 use sdl2::pixels::{Color, PixelFormatEnum};
@@ -730,7 +730,8 @@ pub fn run_ui_session(
     let texture_creator = app.canvas.texture_creator();
     let mut video_out = VideoOutput { creator: &texture_creator, fallback: None, in_use: [None, None] };
 
-    let mut mouse_btns: u8 = 0;
+    let mut held = HeldInput::default();
+    let mut held_sent = Instant::now();
     let mut pending_mouse_dx: i32 = 0;
     let mut pending_mouse_dy: i32 = 0;
     let mut last_mouse_sent = Instant::now();
@@ -848,6 +849,7 @@ pub fn run_ui_session(
                         return Ok(UiExitReason::ReturnToLauncher);
                     }
                     if let Some(code) = scancode_to_linux_key(sc) {
+                        held.set_key(code, true);
                         input_sender.send_input(
                             InputEvent::Key {
                                 linux_keycode: code,
@@ -861,6 +863,7 @@ pub fn run_ui_session(
                     scancode: Some(sc), ..
                 } => {
                     if let Some(code) = scancode_to_linux_key(sc) {
+                        held.set_key(code, false);
                         input_sender.send_input(
                             InputEvent::Key {
                                 linux_keycode: code,
@@ -870,15 +873,21 @@ pub fn run_ui_session(
                         );
                     }
                 }
+                // The Steam menu opened, say: whatever is let go from here on, we are not told.
+                Event::Window { win_event: WindowEvent::FocusLost, .. } => {
+                    held = HeldInput::default();
+                    input_sender.send_input(InputEvent::Held(held), true);
+                    held_sent = Instant::now();
+                }
                 Event::MouseMotion { xrel, yrel, .. } => {
                     pending_mouse_dx = pending_mouse_dx.saturating_add(xrel);
                     pending_mouse_dy = pending_mouse_dy.saturating_add(yrel);
                 }
                 Event::MouseButtonDown { mouse_btn, .. } => {
                     match mouse_btn {
-                        MouseButton::Left => mouse_btns |= 1,
-                        MouseButton::Right => mouse_btns |= 2,
-                        MouseButton::Middle => mouse_btns |= 4,
+                        MouseButton::Left => held.mouse_buttons |= 1,
+                        MouseButton::Right => held.mouse_buttons |= 2,
+                        MouseButton::Middle => held.mouse_buttons |= 4,
                         _ => {}
                     }
                     input_sender.send_input(
@@ -886,7 +895,7 @@ pub fn run_ui_session(
                             dx: pending_mouse_dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
                             dy: pending_mouse_dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
                             wheel_y: 0,
-                            buttons: mouse_btns,
+                            buttons: held.mouse_buttons,
                         },
                         true,
                     );
@@ -896,9 +905,9 @@ pub fn run_ui_session(
                 }
                 Event::MouseButtonUp { mouse_btn, .. } => {
                     match mouse_btn {
-                        MouseButton::Left => mouse_btns &= !1,
-                        MouseButton::Right => mouse_btns &= !2,
-                        MouseButton::Middle => mouse_btns &= !4,
+                        MouseButton::Left => held.mouse_buttons &= !1,
+                        MouseButton::Right => held.mouse_buttons &= !2,
+                        MouseButton::Middle => held.mouse_buttons &= !4,
                         _ => {}
                     }
                     input_sender.send_input(
@@ -906,7 +915,7 @@ pub fn run_ui_session(
                             dx: pending_mouse_dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
                             dy: pending_mouse_dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
                             wheel_y: 0,
-                            buttons: mouse_btns,
+                            buttons: held.mouse_buttons,
                         },
                         true,
                     );
@@ -920,7 +929,7 @@ pub fn run_ui_session(
                             dx: pending_mouse_dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
                             dy: pending_mouse_dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
                             wheel_y: y.clamp(-127, 127) as i8,
-                            buttons: mouse_btns,
+                            buttons: held.mouse_buttons,
                         },
                         false,
                     );
@@ -946,13 +955,18 @@ pub fn run_ui_session(
                     dx: pending_mouse_dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
                     dy: pending_mouse_dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
                     wheel_y: 0,
-                    buttons: mouse_btns,
+                    buttons: held.mouse_buttons,
                 },
                 false,
             );
             pending_mouse_dx = 0;
             pending_mouse_dy = 0;
             last_mouse_sent = Instant::now();
+        }
+
+        if held_sent.elapsed() >= Duration::from_millis(100) {
+            input_sender.send_input(InputEvent::Held(held), false);
+            held_sent = Instant::now();
         }
 
         // Poll ALL merged Steam Deck controllers + intercept DeckStream chords cleanly (no leaking to game!)
@@ -1132,6 +1146,11 @@ pub fn run_ui_session(
                 last_gp = gp;
                 last_gp_sent = Instant::now();
             }
+        } else if last_gp_sent.elapsed() >= Duration::from_millis(100) {
+            // No controller, or no longer: it may have gone with its stick pushed forward.
+            last_gp = GamepadState::default();
+            input_sender.send_input(InputEvent::Gamepad(last_gp), true);
+            last_gp_sent = Instant::now();
         }
 
         // Wakes for a new frame, for a held one coming due, or after 1 ms to poll the controls again.

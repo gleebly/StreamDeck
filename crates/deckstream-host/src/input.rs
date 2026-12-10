@@ -1,3 +1,6 @@
+use deckstream_proto::packet::HeldInput;
+use std::collections::HashSet;
+
 #[cfg(target_os = "linux")]
 mod linux_impl {
     use anyhow::{Context, Result};
@@ -211,6 +214,34 @@ mod linux_impl {
             })
         }
 
+        /// Writes to a file instead of the kernel; the function returns the button and key events since the last call.
+        #[cfg(test)]
+        pub fn recording() -> (Self, impl FnMut() -> Vec<(u16, i32)>) {
+            let path = std::env::temp_dir().join(format!("deckstream-input-{}", std::process::id()));
+            let open = || OpenOptions::new().create(true).append(true).open(&path).unwrap();
+            let input = Self {
+                gamepad: OpenOptions::new().write(true).open("/dev/null").unwrap(),
+                kb_mouse: open(),
+                last_gamepad: GamepadState::default(),
+                last_mouse_btns: 0,
+                pressed_keys: HashSet::new(),
+                ff_effects: HashMap::new(),
+            };
+            let mut log = File::open(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let events = move || {
+                let mut bytes = Vec::new();
+                log.read_to_end(&mut bytes).unwrap();
+                let field = |e: &[u8], at: usize| u16::from_ne_bytes([e[at], e[at + 1]]);
+                bytes
+                    .chunks_exact(std::mem::size_of::<InputEventRaw>())
+                    .filter(|e| field(e, 16) == EV_KEY)
+                    .map(|e| (field(e, 18), i32::from(field(e, 20))))
+                    .collect()
+            };
+            (input, events)
+        }
+
         pub fn poll_rumble(&mut self) -> Vec<(u16, u16, u16)> {
             let mut out = Vec::new();
             let ev_size = std::mem::size_of::<InputEventRaw>();
@@ -307,6 +338,17 @@ mod linux_impl {
                         &mut self.kb_mouse,
                         &[(EV_KEY, linux_keycode, i32::from(pressed))],
                     )
+                }
+                InputEvent::Held(held) => {
+                    let keys = super::key_corrections(&self.pressed_keys, &held);
+                    if held.mouse_buttons != self.last_mouse_btns || !keys.is_empty() {
+                        log::info!("Corrected mouse buttons or keys after a lost message");
+                    }
+                    self.apply_mouse(0, 0, 0, held.mouse_buttons)?;
+                    for (linux_keycode, pressed) in keys {
+                        self.apply(InputEvent::Key { linux_keycode, pressed })?;
+                    }
+                    Ok(())
                 }
             }
         }
@@ -894,6 +936,12 @@ mod windows_impl {
                     }
                     self.send_key(linux_keycode, pressed);
                 }
+                InputEvent::Held(held) => {
+                    self.apply_mouse(0, 0, 0, held.mouse_buttons);
+                    for (linux_keycode, pressed) in super::key_corrections(&self.pressed_keys, &held) {
+                        self.apply(InputEvent::Key { linux_keycode, pressed })?;
+                    }
+                }
             }
             Ok(())
         }
@@ -998,7 +1046,50 @@ mod windows_impl {
     }
 }
 
+/// Key presses and releases that bring `pressed` in line with what the client says is held.
+fn key_corrections(pressed: &HashSet<u16>, held: &HeldInput) -> Vec<(u16, bool)> {
+    let released = pressed.iter().filter(|&&code| held.keys().all(|k| k != code)).map(|&code| (code, false));
+    released.chain(held.keys().filter(|code| !pressed.contains(code)).map(|code| (code, true))).collect()
+}
+
 #[cfg(target_os = "linux")]
 pub use linux_impl::VirtualInput;
 #[cfg(target_os = "windows")]
 pub use windows_impl::VirtualInput;
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use deckstream_proto::packet::InputEvent;
+
+    fn click(buttons: u8) -> InputEvent {
+        InputEvent::MouseRel { dx: 0, dy: 0, wheel_y: 0, buttons }
+    }
+
+    #[test]
+    fn a_lost_release_does_not_leave_the_button_down() {
+        const LEFT: u16 = 0x110;
+        let (mut input, mut events) = VirtualInput::recording();
+        let mut held = HeldInput::default();
+        input.apply(click(1)).unwrap();
+        input.apply(InputEvent::Key { linux_keycode: 30, pressed: true }).unwrap();
+        assert_eq!(events(), [(LEFT, 1), (30, 1)]);
+        // Both are still held: nothing to do.
+        held.mouse_buttons = 1;
+        held.set_key(30, true);
+        input.apply(InputEvent::Held(held)).unwrap();
+        assert_eq!(events(), []);
+        // Both were let go, and neither message arrived.
+        input.apply(InputEvent::Held(HeldInput::default())).unwrap();
+        assert_eq!(events(), [(LEFT, 0), (30, 0)]);
+        // The late original changes nothing any more, nor does letting go of everything.
+        input.apply(click(0)).unwrap();
+        input.reset_all();
+        assert_eq!(events(), []);
+        // A lost press is made up for as well.
+        input.apply(InputEvent::Held(held)).unwrap();
+        assert_eq!(events(), [(LEFT, 1), (30, 1)]);
+        input.reset_all();
+        assert_eq!(events(), [(LEFT, 0), (30, 0)]);
+    }
+}
