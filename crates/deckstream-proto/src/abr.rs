@@ -8,7 +8,7 @@
 //! - No standing queue: grow, quickly when far from the last known ceiling and gently near it.
 //! - Any queue at all, including after a stall: briefly send less than the budget so it drains quickly.
 //!   This is cheap because the encoder retargets without a keyframe.
-//! - Radio silence: stop encoding once ~70 ms of video is unacknowledged. Frames skipped before the encoder
+//! - Radio silence: stop encoding once ~45 ms of video is unacknowledged. Frames skipped before the encoder
 //!   cost nothing; frames pushed into an overflowing router queue cost a freeze and a keyframe.
 //! - Loss: answered with parity, not with a lower bitrate, unless it is so heavy that nothing else explains
 //!   it but a shallow buffer overflowing.
@@ -83,8 +83,10 @@ const QUEUE_WINDOWS: usize = 5;
 const RATE_WINDOWS: usize = 10;
 /// Feedback windows hold one or two frames each, so rates need averaging over a few.
 const RATE_AVERAGE: usize = 4;
-/// Unacknowledged video beyond the round trip, in time at the current budget, before encoding pauses.
-const MAX_UNACKED_MS: f32 = 70.0;
+/// Unacknowledged video beyond the round trip, in time at the current budget, before encoding pauses. All of it has to
+/// trickle through when the signal fades. Much less, and a busy but healthy link loses frames: an acknowledgement
+/// alone can take a feedback interval plus the frame's own transmission.
+const MAX_UNACKED_MS: f32 = 45.0;
 /// Packets still unacknowledged after this long are lost, not late.
 const PRESUMED_LOST: Duration = Duration::from_millis(250);
 
