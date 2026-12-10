@@ -20,6 +20,8 @@ pub enum VideoSource {
     #[cfg(target_os = "windows")]
     WindowsDesktop,
     TestPattern,
+    /// Raw GStreamer source description supplied by the benchmark harness (`--test-source`).
+    Custom(String),
 }
 
 pub struct EncodedFrame {
@@ -89,6 +91,7 @@ impl VideoEncoder {
             VideoSource::TestPattern => {
                 "videotestsrc is-live=true pattern=ball horizontal-speed=16".to_string()
             }
+            VideoSource::Custom(desc) => desc.clone(),
         };
 
         // Long GOP (~11.4s at 90Hz) eliminates periodic 4s keyframe Wi-Fi spikes; keyframes still fire

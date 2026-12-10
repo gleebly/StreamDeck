@@ -105,6 +105,10 @@ struct Args {
     #[arg(long)]
     psk: Option<String>,
 
+    /// Benchmarking: stream this raw GStreamer source description instead of the screen
+    #[arg(long, hide = true)]
+    test_source: Option<String>,
+
     /// Disable audio streaming
     #[arg(long)]
     no_audio: bool,
@@ -322,7 +326,10 @@ async fn main() -> Result<()> {
 
     #[cfg(target_os = "windows")]
     let video_source = match args.source {
-        SourceMode::Test => video::VideoSource::TestPattern,
+        SourceMode::Test => match args.test_source.clone() {
+            Some(desc) => video::VideoSource::Custom(desc),
+            None => video::VideoSource::TestPattern,
+        },
         _ => {
             log::info!("Windows host capture active: DXGI Desktop Duplication (d3d11screencapturesrc)");
             video::VideoSource::WindowsDesktop
@@ -382,7 +389,10 @@ async fn main() -> Result<()> {
                 .context("--pipewire-node <ID> is required when --source pipewire")?;
             video::VideoSource::PipeWireNode(node)
         }
-        SourceMode::Test => video::VideoSource::TestPattern,
+        SourceMode::Test => match args.test_source.clone() {
+            Some(desc) => video::VideoSource::Custom(desc),
+            None => video::VideoSource::TestPattern,
+        },
     };
 
     let mut virtual_input = if args.no_input {

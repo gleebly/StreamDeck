@@ -94,6 +94,11 @@ struct Args {
     #[arg(long)]
     headless_bench: Option<u64>,
 
+    /// With --headless-bench: write the delivered elementary stream here, plus a `.csv` with one line
+    /// per frame (frame_id, keyframe, bytes, host send time, client receive time)
+    #[arg(long, hide = true)]
+    bench_dump: Option<std::path::PathBuf>,
+
     /// Fetch and print the host's Desktop + installed Steam games (sorted by Last Played) and exit
     #[arg(long)]
     list_apps: bool,
@@ -122,6 +127,43 @@ fn poll_splash_quit(app: &mut ui::SdlApp) -> bool {
         }
     }
     false
+}
+
+struct StreamDump {
+    start: Instant,
+    es: std::io::BufWriter<std::fs::File>,
+    csv: std::io::BufWriter<std::fs::File>,
+}
+
+impl StreamDump {
+    fn create(path: &std::path::Path) -> Result<Self> {
+        use std::io::BufWriter;
+        Ok(Self {
+            start: Instant::now(),
+            es: BufWriter::new(std::fs::File::create(path)?),
+            csv: BufWriter::new(std::fs::File::create(path.with_extension("csv"))?),
+        })
+    }
+
+    fn frame(&mut self, bytes: &[u8], m: &net::FrameMeta) {
+        use std::io::Write;
+        let _ = self.es.write_all(bytes);
+        let _ = writeln!(
+            self.csv,
+            "{},{},{},{},{}",
+            m.frame_id,
+            u8::from(m.is_keyframe),
+            bytes.len(),
+            m.send_time_us,
+            self.start.elapsed().as_micros()
+        );
+    }
+}
+
+/// `q` in 0..=1 of an already sorted slice.
+fn percentile(sorted: &[f64], q: f64) -> f64 {
+    let idx = ((sorted.len().saturating_sub(1)) as f64 * q).round() as usize;
+    sorted.get(idx).copied().unwrap_or(0.0)
 }
 
 fn run_headless_benchmark(
@@ -170,6 +212,7 @@ fn run_headless_benchmark(
     let stop_flag = Arc::new(AtomicBool::new(false));
     let peer_shared = net::shared_peer(peer);
 
+    let dump = args.bench_dump.as_deref().map(StreamDump::create).transpose()?.map(Mutex::new);
     let vdec_cb = Arc::clone(&video_dec);
     let rx_handle = net::run_recv_loop(
         Arc::clone(&socket),
@@ -177,7 +220,12 @@ fn run_headless_benchmark(
         candidates.to_vec(),
         welcome.session_id,
         welcome.codec,
-        move |bytes, is_key, after_gap| vdec_cb.push_encoded(bytes, is_key, after_gap),
+        move |bytes, meta| {
+            if let Some(d) = &dump {
+                d.lock().unwrap().frame(bytes, &meta);
+            }
+            vdec_cb.push_encoded(bytes, meta)
+        },
         move |seq, cur, prev| {
             let _ = audio_tx.try_send(audio::AudioPacket {
                 seq,
@@ -206,6 +254,10 @@ fn run_headless_benchmark(
     let mut max_y = 0u8;
     let mut min_y = 255u8;
     let mut last_dims = (0u32, 0u32);
+    let mut last_frame_at: Option<Instant> = None;
+    let mut gaps_ms: Vec<f64> = Vec::new();
+    // (local - host clock) per displayed frame; the minimum is the clock offset + best-case path delay.
+    let mut delays_ms: Vec<f64> = Vec::new();
     while start.elapsed() < Duration::from_secs(secs) {
         while audio_rx.try_recv().is_ok() {}
         if let Some(f) = mailbox.take_timeout(Duration::from_millis(25)) {
@@ -219,6 +271,13 @@ fn run_headless_benchmark(
                 );
             }
             last_dims = (f.width, f.height);
+            let now = Instant::now();
+            if let Some(prev) = last_frame_at.replace(now) {
+                gaps_ms.push((now - prev).as_secs_f64() * 1000.0);
+            }
+            if let Some(m) = f.meta {
+                delays_ms.push((start.elapsed().as_micros() as i64 - m.send_time_us as i64) as f64 / 1000.0);
+            }
             f.with_nv12_planes(|_, _, y_plane, _, _, _| {
                 for &b in y_plane.iter().step_by(97) {
                     min_y = min_y.min(b);
@@ -251,6 +310,22 @@ fn run_headless_benchmark(
         st.frames_dropped,
         min_y,
         max_y
+    );
+    gaps_ms.sort_by(f64::total_cmp);
+    delays_ms.sort_by(f64::total_cmp);
+    let best = delays_ms.first().copied().unwrap_or(0.0);
+    let frozen: f64 = gaps_ms.iter().filter(|g| **g > 50.0).map(|g| g - 1000.0 / args.fps as f64).sum();
+    println!(
+        "BENCH_FEEL added_delay_ms p50={:.1} p95={:.1} p99={:.1} | frame_gap_ms p95={:.1} p99={:.1} max={:.0} | freezes>50ms={} >100ms={} frozen_pct={:.2}",
+        percentile(&delays_ms, 0.50) - best,
+        percentile(&delays_ms, 0.95) - best,
+        percentile(&delays_ms, 0.99) - best,
+        percentile(&gaps_ms, 0.95),
+        percentile(&gaps_ms, 0.99),
+        gaps_ms.last().copied().unwrap_or(0.0),
+        gaps_ms.iter().filter(|g| **g > 50.0).count(),
+        gaps_ms.iter().filter(|g| **g > 100.0).count(),
+        (frozen / (secs as f64 * 10.0)).max(0.0)
     );
     if decoded_frames == 0 {
         anyhow::bail!("Benchmark decoded 0 frames!");
@@ -545,7 +620,7 @@ fn main() -> Result<()> {
             candidates.clone(),
             welcome.session_id,
             welcome.codec,
-            move |bytes, is_key, after_gap| vdec_cb.push_encoded(bytes, is_key, after_gap),
+            move |bytes, meta| vdec_cb.push_encoded(bytes, meta),
             move |seq, cur, prev| {
                 let _ = audio_tx.try_send(audio::AudioPacket {
                     seq,

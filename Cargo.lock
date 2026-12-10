@@ -390,6 +390,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "deckstream-netsim"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "libc",
+]
+
+[[package]]
 name = "deckstream-proto"
 version = "0.1.0"
 dependencies = [

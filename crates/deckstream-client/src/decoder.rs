@@ -1,4 +1,4 @@
-use crate::net::TelemetryStats;
+use crate::net::{FrameMeta, TelemetryStats};
 use anyhow::{Context, Result, bail};
 use deckstream_proto::packet::VideoCodec;
 use gstreamer as gst;
@@ -6,6 +6,7 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 use gstreamer_video::VideoFrameExt;
+use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,7 @@ pub struct DecodedFrame {
     info: gst_video::VideoInfo,
     pub width: u32,
     pub height: u32,
+    pub meta: Option<FrameMeta>,
 }
 
 impl DecodedFrame {
@@ -78,6 +80,8 @@ pub struct VideoDecoder {
     pipeline: gst::Pipeline,
     appsrc: gst_app::AppSrc,
     decode_epoch: Instant,
+    /// PTS -> metadata for frames currently inside the decoder.
+    pending: Arc<Mutex<VecDeque<(u64, FrameMeta)>>>,
 }
 
 fn has_element(name: &str) -> bool {
@@ -325,6 +329,8 @@ impl VideoDecoder {
 
         let decode_epoch = Instant::now();
         let stats_cb = Arc::clone(&stats);
+        let pending: Arc<Mutex<VecDeque<(u64, FrameMeta)>>> = Arc::default();
+        let pending_cb = Arc::clone(&pending);
 
         sink.set_callbacks(
             gst_app::AppSinkCallbacks::builder()
@@ -368,11 +374,20 @@ impl VideoDecoder {
                         }
                     }
 
+                    let meta = sample.buffer().and_then(|b| b.pts()).and_then(|pts| {
+                        let pts = pts.nseconds();
+                        let mut q = pending_cb.lock().unwrap();
+                        while q.front().is_some_and(|&(p, _)| p < pts) {
+                            q.pop_front();
+                        }
+                        q.front().filter(|&&(p, _)| p == pts).map(|&(_, m)| m)
+                    });
                     mailbox.publish(DecodedFrame {
                         sample,
                         info,
                         width,
                         height,
+                        meta,
                     });
                     Ok(gst::FlowSuccess::Ok)
                 })
@@ -433,17 +448,25 @@ impl VideoDecoder {
             pipeline,
             appsrc,
             decode_epoch,
+            pending,
         })
     }
 
-    pub fn push_encoded(&self, data: &[u8], is_keyframe: bool, after_gap: bool) {
+    pub fn push_encoded(&self, data: &[u8], meta: FrameMeta) {
         let now_ns = self.decode_epoch.elapsed().as_nanos() as u64;
+        {
+            let mut q = self.pending.lock().unwrap();
+            q.push_back((now_ns, meta));
+            if q.len() > 64 {
+                q.pop_front();
+            }
+        }
         let mut buf = gst::Buffer::from_slice(data.to_vec());
         if let Some(buf_ref) = buf.get_mut() {
             buf_ref.set_pts(gst::ClockTime::from_nseconds(now_ns));
-            if is_keyframe {
+            if meta.is_keyframe {
                 buf_ref.unset_flags(gst::BufferFlags::DELTA_UNIT);
-                if after_gap {
+                if meta.after_gap {
                     buf_ref.set_flags(gst::BufferFlags::DISCONT);
                 }
             } else {

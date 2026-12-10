@@ -588,6 +588,16 @@ pub fn handshake(
     bail!("Handshake timed out with {peer} (check PSK and firewall)")
 }
 
+/// What the decoder and presenter need to know about a delivered frame.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameMeta {
+    pub frame_id: u32,
+    pub is_keyframe: bool,
+    pub after_gap: bool,
+    /// Host clock when the first shard left the host.
+    pub send_time_us: u32,
+}
+
 struct InFlightFrame {
     data_shards: usize,
     parity_shards: usize,
@@ -683,7 +693,7 @@ pub fn run_recv_loop(
     candidates: Vec<SocketAddr>,
     session_id: u32,
     codec: VideoCodec,
-    on_video_frame: impl Fn(&[u8], bool, bool) + Send + 'static,
+    on_video_frame: impl Fn(&[u8], FrameMeta) + Send + 'static,
     on_audio_frame: impl Fn(u32, &[u8], Option<&[u8]>) + Send + 'static,
     on_rumble: impl Fn(u16, u16, u16) + Send + 'static,
     stats: Arc<Mutex<TelemetryStats>>,
@@ -1297,8 +1307,12 @@ pub fn run_recv_loop(
                                         stats.lock().unwrap().frames_received += 1;
                                         on_video_frame(
                                             &frame_bytes,
-                                            f.is_keyframe,
-                                            was_waiting || has_frame_gap || dropped_stale,
+                                            FrameMeta {
+                                                frame_id: deliver_id,
+                                                is_keyframe: f.is_keyframe,
+                                                after_gap: was_waiting || has_frame_gap || dropped_stale,
+                                                send_time_us: f.first_send_time_us,
+                                            },
                                         );
                                     }
                                 }

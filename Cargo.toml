@@ -4,6 +4,7 @@ members = [
     "crates/deckstream-proto",
     "crates/deckstream-host",
     "crates/deckstream-client",
+    "crates/deckstream-netsim",
 ]
 
 [workspace.package]
