@@ -29,6 +29,11 @@ const MISC_QUALITY_LEVEL: u32 = 6;
 /// Measured on VCN 4: +0.1..0.4 VMAF and +0.05..0.2 dB XPSNR over GStreamer's `target-usage=1`, slightly faster.
 const MESA_QUALITY_VBAQ: u32 = 21;
 
+/// Offset of `rc_flags` in a rate-control buffer (type tag, then six u32 fields), and its `disable_bit_stuffing`.
+/// Otherwise CBR pads simple pictures up to the target: a menu screen was 99% filler, all of it sent over Wi-Fi.
+const RC_FLAGS: std::ops::Range<usize> = 28..32;
+const DISABLE_BIT_STUFFING: u32 = 1 << 2;
+
 struct Libva {
     create_buffer: CreateBufferFn,
     render_picture: RenderPictureFn,
@@ -111,6 +116,10 @@ pub unsafe extern "C" fn vaCreateBuffer(
         let mut copy = unsafe { std::slice::from_raw_parts(data as *const u8, len) }.to_vec();
         match u32::from_ne_bytes(copy[..4].try_into().unwrap()) {
             MISC_RATE_CONTROL => {
+                if let Some(field) = copy.get_mut(RC_FLAGS) {
+                    let flags = u32::from_ne_bytes(field.try_into().unwrap()) | DISABLE_BIT_STUFFING;
+                    field.copy_from_slice(&flags.to_ne_bytes());
+                }
                 let mut live = LIVE.lock().unwrap();
                 live.template = copy.clone();
                 live.context = context;

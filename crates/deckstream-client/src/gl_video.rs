@@ -433,10 +433,14 @@ mod egl {
 
     pub struct Importer {
         display: Display,
-        create: unsafe extern "C" fn(Display, *mut c_void, u32, *mut c_void, *const i32) -> Image,
-        destroy: unsafe extern "C" fn(Display, Image) -> u32,
-        target_texture: unsafe extern "C" fn(u32, Image),
+        create: CreateImage,
+        destroy: DestroyImage,
+        target_texture: TargetTexture,
     }
+
+    type CreateImage = unsafe extern "C" fn(Display, *mut c_void, u32, *mut c_void, *const i32) -> Image;
+    type DestroyImage = unsafe extern "C" fn(Display, Image) -> u32;
+    type TargetTexture = unsafe extern "C" fn(u32, Image);
 
     impl Importer {
         /// `None` when SDL's context is not an EGL one (e.g. GLX) or the driver cannot import tiled surfaces.
@@ -471,9 +475,9 @@ mod egl {
                 let proc = |name: &CStr| Some(get_proc(name.as_ptr())).filter(|p| !p.is_null());
                 Some(Self {
                     display,
-                    create: std::mem::transmute::<*mut c_void, _>(proc(c"eglCreateImageKHR")?),
-                    destroy: std::mem::transmute::<*mut c_void, _>(proc(c"eglDestroyImageKHR")?),
-                    target_texture: std::mem::transmute::<*mut c_void, _>(proc(c"glEGLImageTargetTexture2DOES")?),
+                    create: std::mem::transmute::<*mut c_void, CreateImage>(proc(c"eglCreateImageKHR")?),
+                    destroy: std::mem::transmute::<*mut c_void, DestroyImage>(proc(c"eglDestroyImageKHR")?),
+                    target_texture: std::mem::transmute::<*mut c_void, TargetTexture>(proc(c"glEGLImageTargetTexture2DOES")?),
                 })
             }
         }
