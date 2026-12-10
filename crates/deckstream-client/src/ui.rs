@@ -664,6 +664,7 @@ fn nearest_bitrate_preset_idx(max_bitrate_kbps: u32) -> usize {
 #[allow(clippy::too_many_arguments)]
 pub fn run_ui_session(
     app: &mut SdlApp,
+    target_fps: u16,
     initial_max_bitrate_kbps: u32,
     initial_show_hud: bool,
     enable_audio: bool,
@@ -720,7 +721,7 @@ pub fn run_ui_session(
         HudMode::Off
     };
     let mut pacing_mode = PacingMode::AdaptiveSmooth;
-    let mut playout = Playout::new(Instant::now());
+    let mut playout = Playout::new(Instant::now(), target_fps);
     let mut held_frames: VecDeque<(Instant, DecodedFrame)> = VecDeque::new();
     let mut hud_chord_armed = true;
     let mut bitrate_chord_armed = true;

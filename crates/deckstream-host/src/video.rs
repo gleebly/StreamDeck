@@ -1,3 +1,4 @@
+use crate::rate_gate::RateGate;
 use anyhow::{Context, Result, bail};
 use deckstream_proto::{abr::AbrController, packet::VideoCodec};
 use gstreamer as gst;
@@ -22,6 +23,15 @@ pub enum VideoSource {
     TestPattern,
     /// Raw GStreamer source description supplied by the benchmark harness (`--test-source`).
     Custom(String),
+}
+
+impl VideoSource {
+    fn is_pipewire(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return matches!(self, Self::PipeWireFd { .. } | Self::PipeWireNode(_));
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
 }
 
 pub struct EncodedFrame {
@@ -75,6 +85,7 @@ impl FrameReceiver {
 }
 
 pub struct VideoEncoder {
+    gate: Option<Arc<Mutex<RateGate>>>,
     pipeline: gst::Pipeline,
     encoder: gst::Element,
     codec: VideoCodec,
@@ -198,9 +209,8 @@ impl VideoEncoder {
                 ),
             };
 
-            // CRITICAL KWIN STABILITY FIX:
-            // Place `videorate drop-only=true max-rate={fps}` AFTER `vapostproc` (on constant VAMemory!)
-            // so KWin direct-scanout DRM modifier renegotiations NEVER cause `videorate` to hit `not-negotiated (-4)`!
+            // With vapostproc the frame rate is limited by a pad probe (`RateGate`): unlike videorate it cannot
+            // trip over KWin renegotiating DRM modifiers, and it knows repeats from new frames.
             let use_va_post = has_element("vapostproc");
             if is_10bit && !use_va_post {
                 bail!("HEVC 10-bit (P010_10LE) requires vapostproc on host");
@@ -245,9 +255,9 @@ impl VideoEncoder {
                     if use_va_post {
                         format!(
                             "{src_desc} ! queue max-size-buffers=1 leaky=downstream ! \
-                             vapostproc qos=false ! \
+                             vapostproc name=post qos=false ! \
                              video/x-raw(memory:VAMemory),width={width},height={height},format={pixel_fmt},colorimetry={SRGB_AS_YUV} ! \
-                             {rate_cap}{va_fps_fix}{enc_desc} ! \
+                             {va_fps_fix}{enc_desc} ! \
                              appsink name=sink sync=false emit-signals=false max-buffers=1 drop=false"
                         )
                     } else {
@@ -289,6 +299,33 @@ impl VideoEncoder {
         let last_frame_elapsed_ms = Arc::new(AtomicU64::new(0));
         let frames_encoded = Arc::new(AtomicU64::new(0));
         let pipeline_failed = Arc::new(AtomicBool::new(false));
+
+        // Turned away before conversion, so a skipped frame costs no GPU work either.
+        let gate = match pipeline.by_name("post").and_then(|post| post.static_pad("sink")) {
+            Some(pad) => {
+                let gate = Arc::new(Mutex::new(RateGate::new(fps)));
+                let gate_probe = Arc::clone(&gate);
+                // Other sources allocate per frame, so the same address there means nothing.
+                let repeats_share_memory = source.is_pipewire();
+                let previous = AtomicUsize::new(0);
+                let last_ms_gate = Arc::clone(&last_frame_elapsed_ms);
+                pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                    let now = Instant::now();
+                    last_ms_gate.store((now - started_at).as_millis() as u64, Ordering::Relaxed);
+                    let memory = info
+                        .buffer()
+                        .filter(|b| b.n_memory() > 0)
+                        .map_or(0, |b| b.peek_memory(0).as_ptr() as usize);
+                    let is_repeat =
+                        previous.swap(memory, Ordering::Relaxed) == memory && memory != 0 && repeats_share_memory;
+                    let admitted = gate_probe.lock().unwrap().admit(now, is_repeat);
+                    log::trace!("{:.2} capture: repeat={is_repeat} admitted={admitted}", (now - started_at).as_secs_f64() * 1000.0);
+                    if admitted { gst::PadProbeReturn::Ok } else { gst::PadProbeReturn::Drop }
+                });
+                Some(gate)
+            }
+            None => None,
+        };
 
         // Skip captured frames while the link is backed up. Dropping them before the encoder keeps the
         // reference chain intact, so playback resumes without a keyframe.
@@ -381,6 +418,7 @@ impl VideoEncoder {
         }
 
         Ok(Self {
+            gate,
             pipeline,
             encoder,
             codec,
@@ -412,13 +450,12 @@ impl VideoEncoder {
         }
     }
 
-    pub fn current_bitrate_kbps(&self) -> u32 {
-        self.last_bitrate_kbps
-    }
-
     /// Retargets the encoder. On VA-API this is free (no keyframe, see `va_live`), so it follows every ABR
     /// decision. Elsewhere each change costs an IDR, so small steps are coalesced.
     pub fn update_rate(&mut self, bitrate_kbps: u32) {
+        // The encoder divides its bitrate by the nominal frame rate; a 60 fps game would only get two thirds.
+        let scale = self.gate.as_ref().map_or(1.0, |g| g.lock().unwrap().bits_per_frame_scale());
+        let bitrate_kbps = (f64::from(bitrate_kbps) * scale) as u32;
         let diff = bitrate_kbps.abs_diff(self.last_bitrate_kbps);
         #[cfg(target_os = "linux")]
         if diff * 100 >= self.last_bitrate_kbps && crate::va_live::set_bitrate(bitrate_kbps) {

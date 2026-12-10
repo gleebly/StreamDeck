@@ -5,6 +5,7 @@ mod kwin_capture;
 mod network;
 #[cfg(target_os = "linux")]
 mod portal;
+mod rate_gate;
 mod steam;
 #[cfg(target_os = "linux")]
 mod va_live;
@@ -487,7 +488,7 @@ async fn main() -> Result<()> {
             let needs_heal = s.encoder.lock().unwrap().needs_restart();
             if needs_heal {
                 s.last_heal_attempt = Instant::now();
-                let cur_br = s.encoder.lock().unwrap().current_bitrate_kbps();
+                let cur_br = s.abr.lock().unwrap().decision(Instant::now()).target_bitrate_kbps;
                 log::warn!(
                     "Video pipeline stalled/errored for session {} — auto-restarting hardware encoder ({}x{}@{}Hz {} @ {} kbps)...",
                     s.session_id,
