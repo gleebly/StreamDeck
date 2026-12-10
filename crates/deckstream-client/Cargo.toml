@@ -1,0 +1,19 @@
+[package]
+name = "deckstream-client"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+deckstream-proto = { path = "../deckstream-proto" }
+env_logger.workspace = true
+gstreamer.workspace = true
+gstreamer-app.workspace = true
+gstreamer-video.workspace = true
+image.workspace = true
+libc = "0.2"
+log.workspace = true
+rand.workspace = true
+sdl2 = { version = "0.37", default-features = false }
+socket2 = { version = "0.5", features = ["all"] }

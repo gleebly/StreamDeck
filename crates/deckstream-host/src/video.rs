@@ -1,0 +1,499 @@
+use anyhow::{Context, Result, bail};
+use deckstream_proto::packet::VideoCodec;
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
+use gstreamer_video as gst_video;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    mpsc::SyncSender,
+};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub enum VideoSource {
+    #[cfg(target_os = "linux")]
+    PipeWireFd { fd: i32, node_id: u32 },
+    #[cfg(target_os = "linux")]
+    PipeWireNode(u32),
+    #[cfg(target_os = "windows")]
+    WindowsDesktop,
+    TestPattern,
+}
+
+pub struct EncodedFrame {
+    pub frame_id: u32,
+    pub data: Vec<u8>,
+    pub is_keyframe: bool,
+}
+
+pub struct VideoEncoder {
+    pipeline: gst::Pipeline,
+    encoder: gst::Element,
+    codec: VideoCodec,
+    last_bitrate_kbps: u32,
+    last_rate_update: Instant,
+    last_keyframe_req: Instant,
+    pipeline_failed: Arc<AtomicBool>,
+    started_at: Instant,
+    last_frame_elapsed_ms: Arc<AtomicU64>,
+    frames_encoded: Arc<AtomicU64>,
+}
+
+fn has_element(name: &str) -> bool {
+    gst::ElementFactory::find(name).is_some()
+}
+
+impl VideoEncoder {
+    pub fn start(
+        source: &VideoSource,
+        codec: VideoCodec,
+        width: u16,
+        height: u16,
+        fps: u16,
+        initial_bitrate_kbps: u32,
+        frame_tx: SyncSender<EncodedFrame>,
+        frame_id_counter: Arc<std::sync::atomic::AtomicU32>,
+    ) -> Result<Self> {
+        // Tight 1000 Kb VBV/CPB keeps IDR keyframes compact (~60-130 KB) even at 6-12 Mbps on Wi-Fi!
+        #[cfg(not(target_os = "windows"))]
+        let initial_cpb_kb: u32 = 1_000;
+
+        let src_desc = match source {
+            #[cfg(target_os = "linux")]
+            VideoSource::PipeWireFd { fd, node_id } => {
+                // Dup the FD because GStreamer's pipewiresrc takes ownership and closes it on stop!
+                let dup_fd = unsafe { libc::dup(*fd) };
+                if dup_fd < 0 {
+                    bail!(
+                        "Failed to dup PipeWire fd {}: {}",
+                        fd,
+                        std::io::Error::last_os_error()
+                    );
+                }
+                format!("pipewiresrc fd={dup_fd} path={node_id} do-timestamp=true keepalive-time=11")
+            }
+            #[cfg(target_os = "linux")]
+            VideoSource::PipeWireNode(node_id) => {
+                format!("pipewiresrc path={node_id} do-timestamp=true keepalive-time=11")
+            }
+            #[cfg(target_os = "windows")]
+            VideoSource::WindowsDesktop => {
+                if has_element("d3d11screencapturesrc") {
+                    "d3d11screencapturesrc show-cursor=true do-timestamp=true".to_string()
+                } else {
+                    "gdiscreencapsrc cursor=true".to_string()
+                }
+            }
+            VideoSource::TestPattern => {
+                "videotestsrc is-live=true pattern=ball horizontal-speed=16".to_string()
+            }
+        };
+
+        // Long GOP (~11.4s at 90Hz) eliminates periodic 4s keyframe Wi-Fi spikes; keyframes still fire
+        // instantaneously (<15ms) on startup or on-demand via PLI whenever a frame is lost!
+        // Benchmarked on AMD VCN 4.0: 1-slice + ref-frames=2 + mbbrc=enabled + trellis=true + min/max-qp
+        // delivers +1.5 dB PSNR (~35% higher effective detail!) at the exact same CBR bitrate & speed.
+        let key_int: u32 = 1024;
+        let is_10bit = matches!(codec, VideoCodec::Hevc10);
+        let pixel_fmt = if is_10bit { "P010_10LE" } else { "NV12" };
+
+        #[cfg(target_os = "windows")]
+        let pipeline_str = {
+            let enc_desc = build_windows_encoder_desc(codec, initial_bitrate_kbps, key_int)?;
+            let rate_cap = if has_element("videorate") {
+                format!("videorate drop-only=true max-rate={fps} ! ")
+            } else {
+                String::new()
+            };
+            let use_d3d11_conv = has_element("d3d11convert") && has_element("d3d11scale");
+            match source {
+                VideoSource::TestPattern => format!(
+                    "{src_desc} ! video/x-raw,width={width},height={height},framerate={fps}/1,format=NV12,colorimetry=bt709 ! \
+                     {enc_desc} ! \
+                     appsink name=sink sync=false emit-signals=false max-buffers=1 drop=false"
+                ),
+                _ => {
+                    if use_d3d11_conv {
+                        format!(
+                            "{src_desc} ! queue max-size-buffers=1 leaky=downstream ! \
+                             d3d11convert ! d3d11scale add-borders=true ! \
+                             video/x-raw(memory:D3D11Memory),width={width},height={height},format={pixel_fmt},colorimetry=bt709 ! \
+                             {rate_cap}{enc_desc} ! \
+                             appsink name=sink sync=false emit-signals=false max-buffers=1 drop=false"
+                        )
+                    } else {
+                        format!(
+                            "{src_desc} ! queue max-size-buffers=1 leaky=downstream ! \
+                             videoscale ! videoconvert ! \
+                             video/x-raw,width={width},height={height},format={pixel_fmt},colorimetry=bt709 ! \
+                             {rate_cap}{enc_desc} ! \
+                             appsink name=sink sync=false emit-signals=false max-buffers=1 drop=false"
+                        )
+                    }
+                }
+            }
+        };
+
+        #[cfg(not(target_os = "windows"))]
+        let pipeline_str = {
+            let enc_desc = match codec {
+                VideoCodec::Av1 => format!(
+                    "vaav1enc name=enc rate-control=cbr bitrate={initial_bitrate_kbps} cpb-size={initial_cpb_kb} key-int-max={key_int} ref-frames=1 hierarchical-level=1 gf-group-size=1 num-tile-cols=2 mbbrc=enabled target-usage=2 ! av1parse ! video/x-av1,alignment=tu"
+                ),
+                VideoCodec::Hevc | VideoCodec::Hevc10 => format!(
+                    "vah265enc name=enc rate-control=cbr bitrate={initial_bitrate_kbps} cpb-size={initial_cpb_kb} b-frames=0 key-int-max={key_int} ref-frames=2 num-slices=1 mbbrc=enabled trellis=true target-usage=1 min-qp=10 max-qp=51 ! h265parse config-interval=-1 ! video/x-h265,stream-format=byte-stream,alignment=au"
+                ),
+                VideoCodec::H264 => format!(
+                    "vah264enc name=enc rate-control=cbr bitrate={initial_bitrate_kbps} cpb-size={initial_cpb_kb} b-frames=0 key-int-max={key_int} ref-frames=2 num-slices=1 mbbrc=enabled trellis=true target-usage=1 min-qp=10 max-qp=51 ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au"
+                ),
+            };
+
+            // CRITICAL KWIN STABILITY FIX:
+            // Place `videorate drop-only=true max-rate={fps}` AFTER `vapostproc` (on constant VAMemory!)
+            // so KWin direct-scanout DRM modifier renegotiations NEVER cause `videorate` to hit `not-negotiated (-4)`!
+            let use_va_post = has_element("vapostproc");
+            if is_10bit && !use_va_post {
+                bail!("HEVC 10-bit (P010_10LE) requires vapostproc on host");
+            }
+            let rate_cap = if has_element("videorate") {
+                format!("videorate drop-only=true max-rate={fps} ! ")
+            } else {
+                String::new()
+            };
+            let va_fps_fix = if has_element("capssetter") {
+                format!(
+                    "capssetter join=true caps=\"video/x-raw(memory:VAMemory),framerate={fps}/1\" ! "
+                )
+            } else {
+                String::new()
+            };
+            let raw_fps_fix = if has_element("capssetter") {
+                format!("capssetter join=true caps=\"video/x-raw,framerate={fps}/1\" ! ")
+            } else {
+                String::new()
+            };
+
+            match source {
+                VideoSource::TestPattern => {
+                    if use_va_post {
+                        format!(
+                            "{src_desc} ! video/x-raw,width={width},height={height},framerate={fps}/1,format=BGRx ! \
+                             vapostproc add-borders=true qos=false ! \
+                             video/x-raw(memory:VAMemory),width={width},height={height},format={pixel_fmt},colorimetry=bt709 ! \
+                             {va_fps_fix}{enc_desc} ! \
+                             appsink name=sink sync=false emit-signals=false max-buffers=1 drop=false"
+                        )
+                    } else {
+                        format!(
+                            "{src_desc} ! video/x-raw,width={width},height={height},framerate={fps}/1,format=NV12,colorimetry=bt709 ! \
+                             {raw_fps_fix}{enc_desc} ! \
+                             appsink name=sink sync=false emit-signals=false max-buffers=1 drop=false"
+                        )
+                    }
+                }
+                _ => {
+                    if use_va_post {
+                        format!(
+                            "{src_desc} ! queue max-size-buffers=1 leaky=downstream ! \
+                             vapostproc add-borders=true qos=false ! \
+                             video/x-raw(memory:VAMemory),width={width},height={height},format={pixel_fmt},colorimetry=bt709 ! \
+                             {rate_cap}{va_fps_fix}{enc_desc} ! \
+                             appsink name=sink sync=false emit-signals=false max-buffers=1 drop=false"
+                        )
+                    } else {
+                        format!(
+                            "{src_desc} ! queue max-size-buffers=1 leaky=downstream ! \
+                             videoscale ! videoconvert ! \
+                             video/x-raw,width={width},height={height},format=NV12,colorimetry=bt709 ! \
+                             {rate_cap}{raw_fps_fix}{enc_desc} ! \
+                             appsink name=sink sync=false emit-signals=false max-buffers=1 drop=false"
+                        )
+                    }
+                }
+            }
+        };
+
+        log::info!(
+            "Starting zero-lookahead GPU host pipeline ({}, {width}x{height}@{fps}):\n  {pipeline_str}",
+            codec.name()
+        );
+
+        let element = gst::parse::launch(&pipeline_str)
+            .with_context(|| format!("Failed to construct video pipeline: {pipeline_str}"))?;
+        let pipeline = element
+            .downcast::<gst::Pipeline>()
+            .map_err(|_| anyhow::anyhow!("Parsed element is not a gst::Pipeline"))?;
+
+        let encoder = pipeline
+            .by_name("enc")
+            .context("Encoder element 'enc' missing from pipeline")?;
+        let sink = pipeline
+            .by_name("sink")
+            .context("Sink element 'sink' missing from pipeline")?
+            .downcast::<gst_app::AppSink>()
+            .map_err(|_| anyhow::anyhow!("'sink' is not AppSink"))?;
+
+        let started_at = Instant::now();
+        let last_frame_elapsed_ms = Arc::new(AtomicU64::new(0));
+        let frames_encoded = Arc::new(AtomicU64::new(0));
+        let pipeline_failed = Arc::new(AtomicBool::new(false));
+
+        let enc_for_cb = encoder.clone();
+        let last_ms_cb = Arc::clone(&last_frame_elapsed_ms);
+        let frames_cb = Arc::clone(&frames_encoded);
+
+        sink.set_callbacks(
+            gst_app::AppSinkCallbacks::builder()
+                .new_sample(move |appsink| {
+                    let sample = appsink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
+                    let is_keyframe = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
+                    let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
+                    let frame_id = frame_id_counter.fetch_add(1, Ordering::Relaxed);
+                    last_ms_cb.store(started_at.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    frames_cb.fetch_add(1, Ordering::Relaxed);
+
+                    let frame = EncodedFrame {
+                        frame_id,
+                        data: map.as_slice().to_vec(),
+                        is_keyframe,
+                    };
+                    if frame_tx.try_send(frame).is_err()
+                        && let Some(src_pad) = enc_for_cb.static_pad("src")
+                    {
+                        let ev = gst_video::UpstreamForceKeyUnitEvent::builder()
+                            .all_headers(true)
+                            .build();
+                        let _ = src_pad.send_event(ev);
+                    }
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+
+        pipeline
+            .set_state(gst::State::Playing)
+            .context("Failed to set video encoder pipeline to PLAYING")?;
+
+        if let Some(bus) = pipeline.bus() {
+            if let Some(msg) = bus.timed_pop_filtered(
+                gst::ClockTime::from_mseconds(40),
+                &[gst::MessageType::Error],
+            ) && let gst::MessageView::Error(err) = msg.view()
+            {
+                let _ = pipeline.set_state(gst::State::Null);
+                bail!(
+                    "Video pipeline failed to start: {} ({:?})",
+                    err.error(),
+                    err.debug()
+                );
+            }
+            let bus_clone = bus.clone();
+            let failed_bus = Arc::clone(&pipeline_failed);
+            std::thread::Builder::new()
+                .name("ds-enc-bus".into())
+                .spawn(move || {
+                    for msg in bus_clone.iter_timed(gst::ClockTime::NONE) {
+                        match msg.view() {
+                            gst::MessageView::Error(err) => {
+                                log::error!(
+                                    "Host video pipeline error from {:?}: {} ({:?}) — triggering instant self-heal!",
+                                    err.src().map(|s| s.path_string()),
+                                    err.error(),
+                                    err.debug()
+                                );
+                                failed_bus.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            gst::MessageView::Warning(w) => {
+                                log::warn!("Host video pipeline warning: {}", w.error());
+                            }
+                            gst::MessageView::Eos(_) => {
+                                log::warn!("Host video pipeline EOS — triggering instant self-heal!");
+                                failed_bus.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                })
+                .ok();
+        }
+
+        Ok(Self {
+            pipeline,
+            encoder,
+            codec,
+            last_bitrate_kbps: initial_bitrate_kbps,
+            last_rate_update: Instant::now(),
+            last_keyframe_req: Instant::now() - Duration::from_secs(1),
+            pipeline_failed,
+            started_at,
+            last_frame_elapsed_ms,
+            frames_encoded,
+        })
+    }
+
+    /// Returns true if the GStreamer video pipeline hit an error/EOS or stalled for >1.5s!
+    pub fn needs_restart(&self) -> bool {
+        if self.pipeline_failed.load(Ordering::Relaxed) {
+            return true;
+        }
+        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        if now_ms < 2_000 {
+            return false; // startup grace period
+        }
+        let last_ms = self.last_frame_elapsed_ms.load(Ordering::Relaxed);
+        let frames = self.frames_encoded.load(Ordering::Relaxed);
+        if frames == 0 {
+            now_ms > 2_500
+        } else {
+            now_ms.saturating_sub(last_ms) > 1_500
+        }
+    }
+
+    pub fn current_bitrate_kbps(&self) -> u32 {
+        self.last_bitrate_kbps
+    }
+
+    /// Updates hardware VA-API bitrate decisively on congestion drops while keeping ramp-ups
+    /// spaced out (every live VA-API `bitrate` update emits an IDR frame on AMD VCN!).
+    pub fn update_rate(&mut self, bitrate_kbps: u32, _cpb_size_kb: u32) {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_rate_update);
+        let diff = bitrate_kbps.abs_diff(self.last_bitrate_kbps);
+        let pct = (diff as f32) / (self.last_bitrate_kbps.max(1) as f32);
+        let is_decrease = bitrate_kbps < self.last_bitrate_kbps;
+
+        let apply = if is_decrease {
+            (pct >= 0.18 && elapsed >= Duration::from_millis(180))
+                || ((pct >= 0.10 || diff >= 1_500) && elapsed >= Duration::from_millis(320))
+        } else {
+            (pct >= 0.14 || diff >= 3_000) && elapsed >= Duration::from_millis(1_400)
+        };
+
+        if apply {
+            self.encoder.set_property("bitrate", bitrate_kbps);
+            self.last_bitrate_kbps = bitrate_kbps;
+            self.last_rate_update = now;
+            log::debug!(
+                "Live {} ABR update: bitrate={} kbps",
+                self.codec.name(),
+                bitrate_kbps
+            );
+        }
+    }
+
+    /// Immediately applies an explicit user bitrate cap change without waiting for ABR cooldown.
+    pub fn force_update_rate(&mut self, bitrate_kbps: u32) {
+        if bitrate_kbps != self.last_bitrate_kbps {
+            self.encoder.set_property("bitrate", bitrate_kbps);
+            self.last_bitrate_kbps = bitrate_kbps;
+            self.last_rate_update = Instant::now();
+            log::info!(
+                "Applied immediate {} bitrate cap: {} kbps",
+                self.codec.name(),
+                bitrate_kbps
+            );
+        }
+    }
+
+    /// Cleanly tears down the current GStreamer pipeline (used before self-heal restart).
+    pub fn stop(&self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+
+    /// Requests an immediate IDR/keyframe from the hardware encoder (PLI),
+    /// rate-limited to >=260ms so lossy Wi-Fi never triggers back-to-back IDR keyframe storms.
+    pub fn request_keyframe(&mut self) {
+        if self.last_keyframe_req.elapsed() < Duration::from_millis(260) {
+            return;
+        }
+        self.last_keyframe_req = Instant::now();
+        if let Some(src_pad) = self.encoder.static_pad("src") {
+            let ev = gst_video::UpstreamForceKeyUnitEvent::builder()
+                .all_headers(true)
+                .build();
+            let ok = src_pad.send_event(ev);
+            log::debug!("Requested immediate keyframe (PLI): sent={ok}");
+        }
+    }
+}
+
+impl Drop for VideoEncoder {
+    fn drop(&mut self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+/// Auto-selects the fastest available Windows GPU hardware encoder (AMD AMF -> NVIDIA NVENC -> Intel QSV -> Media Foundation).
+#[cfg(target_os = "windows")]
+fn build_windows_encoder_desc(codec: VideoCodec, bitrate_kbps: u32, key_int: u32) -> Result<String> {
+    match codec {
+        VideoCodec::Hevc | VideoCodec::Hevc10 => {
+            if has_element("amfh265enc") {
+                Ok(format!(
+                    "amfh265enc name=enc usage=ultra-low-latency rate-control=cbr bitrate={bitrate_kbps} gop-size={key_int} ! h265parse config-interval=-1 ! video/x-h265,stream-format=byte-stream,alignment=au"
+                ))
+            } else if has_element("nvd3d11h265enc") {
+                Ok(format!(
+                    "nvd3d11h265enc name=enc rc-mode=cbr bitrate={bitrate_kbps} gop-size={key_int} bframes=0 zerolatency=true preset=low-latency-hq ! h265parse config-interval=-1 ! video/x-h265,stream-format=byte-stream,alignment=au"
+                ))
+            } else if has_element("nvh265enc") {
+                Ok(format!(
+                    "nvh265enc name=enc rc-mode=cbr bitrate={bitrate_kbps} gop-size={key_int} zerolatency=true preset=low-latency-hq ! h265parse config-interval=-1 ! video/x-h265,stream-format=byte-stream,alignment=au"
+                ))
+            } else if has_element("qsvh265enc") {
+                Ok(format!(
+                    "qsvh265enc name=enc rate-control=cbr bitrate={bitrate_kbps} gop-size={key_int} b-frames=0 low-latency=true ! h265parse config-interval=-1 ! video/x-h265,stream-format=byte-stream,alignment=au"
+                ))
+            } else if has_element("mfh265enc") && codec == VideoCodec::Hevc {
+                Ok(format!(
+                    "mfh265enc name=enc rc-mode=cbr bitrate={bitrate_kbps} gop-size={key_int} low-latency=true ! h265parse config-interval=-1 ! video/x-h265,stream-format=byte-stream,alignment=au"
+                ))
+            } else {
+                bail!("No Windows hardware HEVC encoder found (need amfh265enc / nvd3d11h265enc / qsvh265enc / mfh265enc)")
+            }
+        }
+        VideoCodec::Av1 => {
+            if has_element("amfav1enc") {
+                Ok(format!(
+                    "amfav1enc name=enc usage=ultra-low-latency rate-control=cbr bitrate={bitrate_kbps} gop-size={key_int} ! av1parse ! video/x-av1,alignment=tu"
+                ))
+            } else if has_element("nvd3d11av1enc") {
+                Ok(format!(
+                    "nvd3d11av1enc name=enc rc-mode=cbr bitrate={bitrate_kbps} gop-size={key_int} zerolatency=true ! av1parse ! video/x-av1,alignment=tu"
+                ))
+            } else if has_element("qsvav1enc") {
+                Ok(format!(
+                    "qsvav1enc name=enc rate-control=cbr bitrate={bitrate_kbps} gop-size={key_int} low-latency=true ! av1parse ! video/x-av1,alignment=tu"
+                ))
+            } else {
+                bail!("No Windows hardware AV1 encoder found (need amfav1enc / nvd3d11av1enc / qsvav1enc)")
+            }
+        }
+        VideoCodec::H264 => {
+            if has_element("amfh264enc") {
+                Ok(format!(
+                    "amfh264enc name=enc usage=ultra-low-latency rate-control=cbr bitrate={bitrate_kbps} gop-size={key_int} ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au"
+                ))
+            } else if has_element("nvd3d11h264enc") {
+                Ok(format!(
+                    "nvd3d11h264enc name=enc rc-mode=cbr bitrate={bitrate_kbps} gop-size={key_int} bframes=0 zerolatency=true preset=low-latency-hq ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au"
+                ))
+            } else if has_element("qsvh264enc") {
+                Ok(format!(
+                    "qsvh264enc name=enc rate-control=cbr bitrate={bitrate_kbps} gop-size={key_int} b-frames=0 low-latency=true ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au"
+                ))
+            } else if has_element("mfh264enc") {
+                Ok(format!(
+                    "mfh264enc name=enc rc-mode=cbr bitrate={bitrate_kbps} gop-size={key_int} low-latency=true ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au"
+                ))
+            } else {
+                bail!("No Windows hardware H.264 encoder found")
+            }
+        }
+    }
+}

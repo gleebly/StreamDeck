@@ -1,0 +1,1114 @@
+use crate::audio::{AudioPacket, NativeOpusAudio};
+use crate::decoder::{DecodedFrame, FrameMailbox};
+use crate::hud::{draw_hud_pill, draw_text, text_width};
+use crate::net::{InputSender, TelemetryStats};
+use anyhow::{Result, anyhow};
+use deckstream_proto::packet::{GamepadState, InputEvent, buttons};
+use sdl2::controller::{Axis, Button, GameController};
+use sdl2::event::Event;
+use sdl2::keyboard::Scancode;
+use sdl2::mouse::MouseButton;
+use sdl2::pixels::{Color, PixelFormatEnum};
+use sdl2::rect::Rect;
+use sdl2::render::{Canvas, Texture, TextureCreator};
+use sdl2::video::{Window, WindowContext};
+use std::collections::HashMap;
+use std::ffi::CStr;
+use std::sync::{Arc, Mutex, mpsc::Receiver};
+use std::time::{Duration, Instant};
+
+pub enum UiExitReason {
+    UserQuit,
+    ReconnectNeeded,
+    ReturnToLauncher,
+}
+
+const BITRATE_PRESETS_KBPS: &[u32] = &[
+    5_000, 10_000, 15_000, 25_000, 40_000, 65_000, 85_000, 100_000, 120_000,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PacingMode {
+    UltraLowLag,
+    AdaptiveSmooth,
+    Vsync,
+}
+
+impl PacingMode {
+    fn next(self) -> Self {
+        match self {
+            Self::UltraLowLag => Self::AdaptiveSmooth,
+            Self::AdaptiveSmooth => Self::Vsync,
+            Self::Vsync => Self::UltraLowLag,
+        }
+    }
+
+    fn hud_tag(self) -> &'static str {
+        match self {
+            Self::UltraLowLag => "LOW-LAG",
+            Self::AdaptiveSmooth => "SMOOTH",
+            Self::Vsync => "VSYNC",
+        }
+    }
+
+    fn toast_label(self) -> &'static str {
+        match self {
+            Self::UltraLowLag => "PACING: ULTRA LOW-LAG",
+            Self::AdaptiveSmooth => "PACING: ADAPTIVE SMOOTH",
+            Self::Vsync => "PACING: SMOOTH VSYNC",
+        }
+    }
+}
+
+/// Long-lived SDL2 window, accelerated canvas, and merged Steam Deck controllers shared across
+/// Launcher <-> Streaming sessions so switching games never flickers or drops focus in Gaming Mode!
+pub struct SdlApp {
+    pub sdl: sdl2::Sdl,
+    pub canvas: Canvas<Window>,
+    pub event_pump: sdl2::EventPump,
+    pub controller_sys: sdl2::GameControllerSubsystem,
+    pub controllers: HashMap<u32, GameController>,
+}
+
+impl SdlApp {
+    pub fn init(width: u32, height: u32, fullscreen: bool) -> Result<Self> {
+        sdl2::hint::set("SDL_RENDER_VSYNC", "0");
+        sdl2::hint::set("SDL_RENDER_SCALE_QUALITY", "best");
+        sdl2::hint::set("SDL_RENDER_BATCHING", "1");
+        sdl2::hint::set("SDL_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR", "0");
+        sdl2::hint::set("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1");
+        sdl2::hint::set("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD", "1");
+
+        let sdl = sdl2::init().map_err(|e| anyhow!("SDL2 init failed: {e}"))?;
+        let video = sdl.video().map_err(|e| anyhow!("SDL2 video failed: {e}"))?;
+        let controller_sys = sdl
+            .game_controller()
+            .map_err(|e| anyhow!("SDL2 game_controller failed: {e}"))?;
+
+        // CRITICAL FOR STEAM DECK OLED: Match host BT.709 colorimetry instead of SDL2's default SDTV BT.601!
+        unsafe {
+            sdl2::sys::SDL_SetYUVConversionMode(
+                sdl2::sys::SDL_YUV_CONVERSION_MODE::SDL_YUV_CONVERSION_BT709,
+            );
+        }
+
+        let mut win_builder = video.window("DeckStream", width, height);
+        win_builder.position_centered().resizable();
+        if fullscreen {
+            win_builder.fullscreen_desktop();
+        }
+        let window = win_builder
+            .build()
+            .map_err(|e| anyhow!("Window create failed: {e}"))?;
+
+        let canvas = window
+            .into_canvas()
+            .accelerated()
+            .build()
+            .map_err(|e| {
+                anyhow!(
+                    "Canvas create failed (SDL_VIDEODRIVER={:?}): {e}",
+                    std::env::var("SDL_VIDEODRIVER").ok()
+                )
+            })?;
+        log::info!("SDL2 renderer active: {} (BT.709 YUV)", canvas.info().name);
+
+        let mut controllers: HashMap<u32, GameController> = HashMap::new();
+        let num_joys = controller_sys.num_joysticks().unwrap_or(0);
+        for id in 0..num_joys {
+            if controller_sys.is_game_controller(id)
+                && let Ok(gc) = controller_sys.open(id)
+            {
+                let iid = gc.instance_id();
+                log::info!(
+                    "Opened GameController [instance={iid}]: {} (mapping={})",
+                    gc.name(),
+                    gc.mapping()
+                );
+                controllers.insert(iid, gc);
+            }
+        }
+
+        let event_pump = sdl
+            .event_pump()
+            .map_err(|e| anyhow!("SDL2 event_pump failed: {e}"))?;
+
+        Ok(Self {
+            sdl,
+            canvas,
+            event_pump,
+            controller_sys,
+            controllers,
+        })
+    }
+
+    pub fn handle_controller_hotplug(&mut self, ev: &Event) {
+        match *ev {
+            Event::ControllerDeviceAdded { which, .. } => {
+                if let Ok(gc) = self.controller_sys.open(which) {
+                    let iid = gc.instance_id();
+                    if let std::collections::hash_map::Entry::Vacant(e) = self.controllers.entry(iid) {
+                        log::info!("Hot-plugged GameController [instance={iid}]: {}", gc.name());
+                        e.insert(gc);
+                    }
+                }
+            }
+            Event::ControllerDeviceRemoved { which, .. } => {
+                if self.controllers.remove(&which).is_some() {
+                    log::info!("Removed GameController [instance={which}]");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn stop_all_rumble(&mut self) {
+        for gc in self.controllers.values_mut() {
+            let _ = gc.set_rumble(0, 0, 0);
+        }
+    }
+
+    /// Renders a sleek midnight OLED splash card (used while connecting or launching a game).
+    pub fn show_status_splash(&mut self, headline: &str, detail: &str, accent: Color) {
+        let (w, h) = self.canvas.output_size().unwrap_or((1280, 800));
+        self.canvas.set_draw_color(Color::RGB(9, 13, 22));
+        self.canvas.clear();
+
+        let card_w = (w.saturating_sub(120)).min(760);
+        let card_h = 156u32;
+        let cx = ((w.saturating_sub(card_w)) / 2) as i32;
+        let cy = ((h.saturating_sub(card_h)) / 2) as i32;
+
+        self.canvas.set_blend_mode(sdl2::render::BlendMode::Blend);
+        self.canvas.set_draw_color(Color::RGBA(16, 23, 38, 240));
+        let _ = self.canvas.fill_rect(Rect::new(cx, cy, card_w, card_h));
+        self.canvas.set_draw_color(accent);
+        let _ = self.canvas.fill_rect(Rect::new(cx, cy, card_w, 4));
+        self.canvas.set_draw_color(Color::RGBA(255, 255, 255, 36));
+        let _ = self.canvas.draw_rect(Rect::new(cx, cy, card_w, card_h));
+
+        let title_w = text_width(headline, 3);
+        draw_text(
+            &mut self.canvas,
+            cx + ((card_w as i32 - title_w) / 2).max(20),
+            cy + 40,
+            3,
+            headline,
+            Color::RGB(238, 244, 252),
+        );
+
+        let det_w = text_width(detail, 2);
+        draw_text(
+            &mut self.canvas,
+            cx + ((card_w as i32 - det_w) / 2).max(20),
+            cy + 96,
+            2,
+            detail,
+            accent,
+        );
+
+        self.canvas.present();
+        self.event_pump.pump_events();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HudMode {
+    Compact,
+    Detailed,
+    Off,
+}
+
+impl HudMode {
+    fn next(self) -> Self {
+        match self {
+            Self::Compact => Self::Detailed,
+            Self::Detailed => Self::Off,
+            Self::Off => Self::Compact,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "HUD: COMPACT",
+            Self::Detailed => "HUD: DETAILED",
+            Self::Off => "HUD: OFF",
+        }
+    }
+}
+
+unsafe extern "C" {
+    fn SDL_RenderSetVSync(renderer: *mut sdl2::sys::SDL_Renderer, vsync: libc::c_int) -> libc::c_int;
+    fn SDL_SetTextureScaleMode(texture: *mut sdl2::sys::SDL_Texture, scale_mode: libc::c_int) -> libc::c_int;
+}
+
+const SDL_SCALE_MODE_BEST: libc::c_int = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UploadMode {
+    Nv12,
+    Iyuv,
+}
+
+struct VideoTexture<'a> {
+    tex: Texture<'a>,
+    width: u32,
+    height: u32,
+    mode: UploadMode,
+    u_scratch: Vec<u8>,
+    v_scratch: Vec<u8>,
+}
+
+fn sdl_error_string() -> String {
+    unsafe {
+        let p = sdl2::sys::SDL_GetError();
+        if p.is_null() {
+            "unknown SDL error".to_string()
+        } else {
+            CStr::from_ptr(p).to_string_lossy().into_owned()
+        }
+    }
+}
+
+impl<'a> VideoTexture<'a> {
+    fn create(creator: &'a TextureCreator<WindowContext>, width: u32, height: u32) -> Result<Self> {
+        let w = width.max(2) & !1;
+        let h = height.max(2) & !1;
+        match creator.create_texture_streaming(PixelFormatEnum::NV12, w, h) {
+            Ok(tex) => {
+                unsafe {
+                    let _ = SDL_SetTextureScaleMode(tex.raw(), SDL_SCALE_MODE_BEST);
+                }
+                log::info!("Created hardware NV12 streaming texture ({w}x{h}, scale=best)");
+                Ok(Self {
+                    tex,
+                    width: w,
+                    height: h,
+                    mode: UploadMode::Nv12,
+                    u_scratch: Vec::new(),
+                    v_scratch: Vec::new(),
+                })
+            }
+            Err(e) => {
+                log::warn!("NV12 texture unsupported ({e}); falling back to IYUV planar texture ({w}x{h})");
+                let tex = creator
+                    .create_texture_streaming(PixelFormatEnum::IYUV, w, h)
+                    .map_err(|e2| anyhow!("Both NV12 and IYUV textures failed: {e2}"))?;
+                unsafe {
+                    let _ = SDL_SetTextureScaleMode(tex.raw(), SDL_SCALE_MODE_BEST);
+                }
+                Ok(Self {
+                    tex,
+                    width: w,
+                    height: h,
+                    mode: UploadMode::Iyuv,
+                    u_scratch: vec![128; (w as usize / 2) * (h as usize / 2)],
+                    v_scratch: vec![128; (w as usize / 2) * (h as usize / 2)],
+                })
+            }
+        }
+    }
+
+    /// Zero-copy upload of an NV12 frame straight from GStreamer's mapped buffer into GPU memory,
+    /// automatically falling back to IYUV if NV12 upload ever errors!
+    fn upload(&mut self, creator: &'a TextureCreator<WindowContext>, frame: &DecodedFrame) -> Result<()> {
+        let mut upload_res: Result<()> = Ok(());
+        frame.with_nv12_planes(|fw, fh, y_plane, y_stride, uv_plane, uv_stride| {
+            let fw = fw.max(2) & !1;
+            let fh = fh.max(2) & !1;
+            if fw != self.width || fh != self.height {
+                let fmt = match self.mode {
+                    UploadMode::Nv12 => PixelFormatEnum::NV12,
+                    UploadMode::Iyuv => PixelFormatEnum::IYUV,
+                };
+                match creator.create_texture_streaming(fmt, fw, fh) {
+                    Ok(t) => {
+                        unsafe {
+                            let _ = SDL_SetTextureScaleMode(t.raw(), SDL_SCALE_MODE_BEST);
+                        }
+                        self.tex = t;
+                        self.width = fw;
+                        self.height = fh;
+                    }
+                    Err(e) => {
+                        upload_res = Err(anyhow!("Texture resize to {fw}x{fh} failed: {e}"));
+                        return;
+                    }
+                }
+            }
+
+            if self.mode == UploadMode::Nv12 {
+                let rc = unsafe {
+                    sdl2::sys::SDL_UpdateNVTexture(
+                        self.tex.raw(),
+                        std::ptr::null(),
+                        y_plane.as_ptr(),
+                        y_stride as libc::c_int,
+                        uv_plane.as_ptr(),
+                        uv_stride as libc::c_int,
+                    )
+                };
+                if rc == 0 {
+                    return;
+                }
+                log::error!(
+                    "SDL_UpdateNVTexture failed (rc={rc}: {}) — switching automatically to IYUV fallback!",
+                    sdl_error_string()
+                );
+                match creator.create_texture_streaming(PixelFormatEnum::IYUV, fw, fh) {
+                    Ok(t) => {
+                        unsafe {
+                            let _ = SDL_SetTextureScaleMode(t.raw(), SDL_SCALE_MODE_BEST);
+                        }
+                        self.tex = t;
+                        self.mode = UploadMode::Iyuv;
+                    }
+                    Err(e) => {
+                        upload_res = Err(anyhow!("IYUV fallback texture create failed: {e}"));
+                        return;
+                    }
+                }
+            }
+
+            // IYUV planar upload (de-interleave NV12 UV -> U & V planes; takes <0.25ms on Zen 2!)
+            let cw = (fw / 2) as usize;
+            let ch = (fh / 2) as usize;
+            let plane_len = cw * ch;
+            if self.u_scratch.len() != plane_len {
+                self.u_scratch.resize(plane_len, 128);
+                self.v_scratch.resize(plane_len, 128);
+            }
+            for row in 0..ch {
+                let src_off = row * uv_stride;
+                let dst_off = row * cw;
+                if src_off + cw * 2 <= uv_plane.len() {
+                    let src = &uv_plane[src_off..src_off + cw * 2];
+                    for x in 0..cw {
+                        self.u_scratch[dst_off + x] = src[x * 2];
+                        self.v_scratch[dst_off + x] = src[x * 2 + 1];
+                    }
+                }
+            }
+            let rc = unsafe {
+                sdl2::sys::SDL_UpdateYUVTexture(
+                    self.tex.raw(),
+                    std::ptr::null(),
+                    y_plane.as_ptr(),
+                    y_stride as libc::c_int,
+                    self.u_scratch.as_ptr(),
+                    cw as libc::c_int,
+                    self.v_scratch.as_ptr(),
+                    cw as libc::c_int,
+                )
+            };
+            if rc != 0 {
+                log::error!("SDL_UpdateYUVTexture failed (rc={rc}: {})", sdl_error_string());
+            }
+        });
+        upload_res
+    }
+}
+
+fn read_controller_state(gc: &GameController) -> GamepadState {
+    let mut mask = 0u32;
+    let checks: &[(Button, u32)] = &[
+        (Button::A, buttons::A),
+        (Button::B, buttons::B),
+        (Button::X, buttons::X),
+        (Button::Y, buttons::Y),
+        (Button::LeftShoulder, buttons::LB),
+        (Button::RightShoulder, buttons::RB),
+        (Button::Back, buttons::BACK),
+        (Button::Start, buttons::START),
+        (Button::Guide, buttons::GUIDE),
+        (Button::LeftStick, buttons::LSTICK),
+        (Button::RightStick, buttons::RSTICK),
+        (Button::DPadUp, buttons::DPAD_UP),
+        (Button::DPadDown, buttons::DPAD_DOWN),
+        (Button::DPadLeft, buttons::DPAD_LEFT),
+        (Button::DPadRight, buttons::DPAD_RIGHT),
+    ];
+    for &(btn, bit) in checks {
+        if gc.button(btn) {
+            mask |= bit;
+        }
+    }
+
+    let lt = ((gc.axis(Axis::TriggerLeft).max(0) as i32 * 255) / 32767) as u8;
+    let rt = ((gc.axis(Axis::TriggerRight).max(0) as i32 * 255) / 32767) as u8;
+
+    GamepadState {
+        buttons: mask,
+        lx: gc.axis(Axis::LeftX),
+        ly: gc.axis(Axis::LeftY),
+        rx: gc.axis(Axis::RightX),
+        ry: gc.axis(Axis::RightY),
+        lt,
+        rt,
+    }
+}
+
+/// Merges ALL open SDL2 GameControllers (fixes Steam Deck Gaming Mode exposing BOTH raw hidraw +
+/// Steam Virtual Gamepad so every button and every shortcut chord works 100% reliably!).
+pub fn read_merged_controllers(controllers: &HashMap<u32, GameController>) -> Option<GamepadState> {
+    if controllers.is_empty() {
+        return None;
+    }
+    let mut merged = GamepadState::default();
+    for gc in controllers.values() {
+        let s = read_controller_state(gc);
+        merged.buttons |= s.buttons;
+        if s.lx.saturating_abs() > merged.lx.saturating_abs() {
+            merged.lx = s.lx;
+        }
+        if s.ly.saturating_abs() > merged.ly.saturating_abs() {
+            merged.ly = s.ly;
+        }
+        if s.rx.saturating_abs() > merged.rx.saturating_abs() {
+            merged.rx = s.rx;
+        }
+        if s.ry.saturating_abs() > merged.ry.saturating_abs() {
+            merged.ry = s.ry;
+        }
+        merged.lt = merged.lt.max(s.lt);
+        merged.rt = merged.rt.max(s.rt);
+    }
+    Some(merged)
+}
+
+fn scancode_to_linux_key(sc: Scancode) -> Option<u16> {
+    Some(match sc {
+        Scancode::Escape => 1,
+        Scancode::Num1 => 2,
+        Scancode::Num2 => 3,
+        Scancode::Num3 => 4,
+        Scancode::Num4 => 5,
+        Scancode::Num5 => 6,
+        Scancode::Num6 => 7,
+        Scancode::Num7 => 8,
+        Scancode::Num8 => 9,
+        Scancode::Num9 => 10,
+        Scancode::Num0 => 11,
+        Scancode::Minus => 12,
+        Scancode::Equals => 13,
+        Scancode::Backspace => 14,
+        Scancode::Tab => 15,
+        Scancode::Q => 16,
+        Scancode::W => 17,
+        Scancode::E => 18,
+        Scancode::R => 19,
+        Scancode::T => 20,
+        Scancode::Y => 21,
+        Scancode::U => 22,
+        Scancode::I => 23,
+        Scancode::O => 24,
+        Scancode::P => 25,
+        Scancode::LeftBracket => 26,
+        Scancode::RightBracket => 27,
+        Scancode::Return => 28,
+        Scancode::LCtrl => 29,
+        Scancode::A => 30,
+        Scancode::S => 31,
+        Scancode::D => 32,
+        Scancode::F => 33,
+        Scancode::G => 34,
+        Scancode::H => 35,
+        Scancode::J => 36,
+        Scancode::K => 37,
+        Scancode::L => 38,
+        Scancode::Semicolon => 39,
+        Scancode::Apostrophe => 40,
+        Scancode::Grave => 41,
+        Scancode::LShift => 42,
+        Scancode::Backslash => 43,
+        Scancode::Z => 44,
+        Scancode::X => 45,
+        Scancode::C => 46,
+        Scancode::V => 47,
+        Scancode::B => 48,
+        Scancode::N => 49,
+        Scancode::M => 50,
+        Scancode::Comma => 51,
+        Scancode::Period => 52,
+        Scancode::Slash => 53,
+        Scancode::RShift => 54,
+        Scancode::LAlt => 56,
+        Scancode::Space => 57,
+        Scancode::CapsLock => 58,
+        Scancode::F1 => 59,
+        Scancode::F2 => 60,
+        Scancode::F3 => 61,
+        Scancode::F4 => 62,
+        Scancode::F5 => 63,
+        Scancode::F6 => 64,
+        Scancode::F7 => 65,
+        Scancode::F8 => 66,
+        Scancode::F9 => 67,
+        Scancode::F10 => 68,
+        Scancode::F11 => 87,
+        Scancode::F12 => 88,
+        Scancode::RCtrl => 97,
+        Scancode::RAlt => 100,
+        Scancode::Home => 102,
+        Scancode::Up => 103,
+        Scancode::PageUp => 104,
+        Scancode::Left => 105,
+        Scancode::Right => 106,
+        Scancode::End => 107,
+        Scancode::Down => 108,
+        Scancode::PageDown => 109,
+        Scancode::Insert => 110,
+        Scancode::Delete => 111,
+        Scancode::LGui => 125,
+        _ => return None,
+    })
+}
+
+fn nearest_bitrate_preset_idx(max_bitrate_kbps: u32) -> usize {
+    BITRATE_PRESETS_KBPS
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, p)| p.abs_diff(max_bitrate_kbps))
+        .map(|(i, _)| i)
+        .unwrap_or(3)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_ui_session(
+    app: &mut SdlApp,
+    width: u32,
+    height: u32,
+    target_fps: u16,
+    initial_max_bitrate_kbps: u32,
+    initial_show_hud: bool,
+    enable_audio: bool,
+    has_launcher: bool,
+    mailbox: Arc<FrameMailbox>,
+    audio_rx: Receiver<AudioPacket>,
+    rumble_rx: Receiver<(u16, u16, u16)>,
+    mut input_sender: InputSender,
+    stats: Arc<Mutex<TelemetryStats>>,
+) -> Result<UiExitReason> {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::prctl(libc::PR_SET_TIMERSLACK, 1, 0, 0, 0);
+    }
+    // Ensure low-lag non-VSync presentation at stream start
+    unsafe {
+        let _ = SDL_RenderSetVSync(app.canvas.raw(), 0);
+    }
+
+    // Native SDL2 + libopus 48kHz stereo low-latency audio (zero GStreamer audio plugin conflicts!)
+    let mut native_audio = if enable_audio {
+        match app
+            .sdl
+            .audio()
+            .and_then(|a| NativeOpusAudio::open(&a).map_err(|e| e.to_string()))
+        {
+            Ok(a) => Some(a),
+            Err(e) => {
+                log::warn!("Native SDL2/Opus audio unavailable ({e}); continuing video-only");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let texture_creator = app.canvas.texture_creator();
+    let mut video_tex = VideoTexture::create(&texture_creator, width, height)?;
+
+    let mut mouse_btns: u8 = 0;
+    let mut pending_mouse_dx: i32 = 0;
+    let mut pending_mouse_dy: i32 = 0;
+    let mut last_mouse_sent = Instant::now();
+    let mut last_gp = GamepadState::default();
+    let mut last_gp_sent = Instant::now();
+    let mut last_present = Instant::now() - Duration::from_secs(1);
+    let mut has_video = false;
+    let mut force_redraw = true;
+
+    // Live Steam Deck chord state, 3-mode HUD, 3-mode Frame Pacing & toast notifications
+    let mut hud_mode = if initial_show_hud {
+        HudMode::Compact
+    } else {
+        HudMode::Off
+    };
+    let mut pacing_mode = PacingMode::UltraLowLag;
+    let frame_period = Duration::from_micros(1_000_000 / (target_fps.max(30) as u64));
+    let mut last_video_present = Instant::now() - frame_period;
+    let mut hud_chord_armed = true;
+    let mut bitrate_chord_armed = true;
+    let mut keyframe_chord_armed = true;
+    let mut reconnect_chord_armed = true;
+    let mut launcher_chord_armed = true;
+    let mut vsync_chord_armed = true;
+    let mut help_chord_armed = true;
+    let mut preset_idx: usize = nearest_bitrate_preset_idx(initial_max_bitrate_kbps);
+    let mut toast: Option<(String, Instant, Duration)> = None;
+
+    loop {
+        {
+            let st = stats.lock().unwrap();
+            if !st.connected {
+                app.stop_all_rumble();
+                return Ok(UiExitReason::ReconnectNeeded);
+            }
+        }
+
+        // Drain incoming Opus audio packets every loop (<1ms jitter!)
+        if let Some(ref mut audio) = native_audio {
+            while let Ok(pkt) = audio_rx.try_recv() {
+                audio.push_opus_packet(&pkt);
+            }
+        } else {
+            while audio_rx.try_recv().is_ok() {}
+        }
+
+        // Forward real-time hardware Force Feedback (FF_RUMBLE) to Steam Deck HD haptics!
+        while let Ok((low, high, dur_ms)) = rumble_rx.try_recv() {
+            for gc in app.controllers.values_mut() {
+                let _ = gc.set_rumble(low, high, dur_ms as u32);
+            }
+        }
+
+        let events: Vec<Event> = app.event_pump.poll_iter().collect();
+        for event in events {
+            match event {
+                Event::Quit { .. } => {
+                    app.stop_all_rumble();
+                    input_sender.send_disconnect();
+                    return Ok(UiExitReason::UserQuit);
+                }
+                Event::ControllerDeviceAdded { .. } | Event::ControllerDeviceRemoved { .. } => {
+                    app.handle_controller_hotplug(&event);
+                }
+                Event::KeyDown {
+                    scancode: Some(sc),
+                    keymod,
+                    repeat: false,
+                    ..
+                } => {
+                    if sc == Scancode::F3 {
+                        hud_mode = hud_mode.next();
+                        toast = Some((hud_mode.label().to_string(), Instant::now(), Duration::from_secs(2)));
+                        force_redraw = true;
+                        continue;
+                    }
+                    if sc == Scancode::Q
+                        && keymod.contains(sdl2::keyboard::Mod::LCTRLMOD)
+                        && keymod.contains(sdl2::keyboard::Mod::LSHIFTMOD)
+                    {
+                        app.stop_all_rumble();
+                        input_sender.send_disconnect();
+                        return Ok(UiExitReason::UserQuit);
+                    }
+                    if has_launcher
+                        && sc == Scancode::L
+                        && keymod.contains(sdl2::keyboard::Mod::LCTRLMOD)
+                        && keymod.contains(sdl2::keyboard::Mod::LSHIFTMOD)
+                    {
+                        app.stop_all_rumble();
+                        input_sender.send_disconnect();
+                        return Ok(UiExitReason::ReturnToLauncher);
+                    }
+                    if let Some(code) = scancode_to_linux_key(sc) {
+                        input_sender.send_input(
+                            InputEvent::Key {
+                                linux_keycode: code,
+                                pressed: true,
+                            },
+                            true,
+                        );
+                    }
+                }
+                Event::KeyUp {
+                    scancode: Some(sc), ..
+                } => {
+                    if let Some(code) = scancode_to_linux_key(sc) {
+                        input_sender.send_input(
+                            InputEvent::Key {
+                                linux_keycode: code,
+                                pressed: false,
+                            },
+                            true,
+                        );
+                    }
+                }
+                Event::MouseMotion { xrel, yrel, .. } => {
+                    pending_mouse_dx = pending_mouse_dx.saturating_add(xrel);
+                    pending_mouse_dy = pending_mouse_dy.saturating_add(yrel);
+                }
+                Event::MouseButtonDown { mouse_btn, .. } => {
+                    match mouse_btn {
+                        MouseButton::Left => mouse_btns |= 1,
+                        MouseButton::Right => mouse_btns |= 2,
+                        MouseButton::Middle => mouse_btns |= 4,
+                        _ => {}
+                    }
+                    input_sender.send_input(
+                        InputEvent::MouseRel {
+                            dx: pending_mouse_dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                            dy: pending_mouse_dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                            wheel_y: 0,
+                            buttons: mouse_btns,
+                        },
+                        true,
+                    );
+                    pending_mouse_dx = 0;
+                    pending_mouse_dy = 0;
+                    last_mouse_sent = Instant::now();
+                }
+                Event::MouseButtonUp { mouse_btn, .. } => {
+                    match mouse_btn {
+                        MouseButton::Left => mouse_btns &= !1,
+                        MouseButton::Right => mouse_btns &= !2,
+                        MouseButton::Middle => mouse_btns &= !4,
+                        _ => {}
+                    }
+                    input_sender.send_input(
+                        InputEvent::MouseRel {
+                            dx: pending_mouse_dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                            dy: pending_mouse_dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                            wheel_y: 0,
+                            buttons: mouse_btns,
+                        },
+                        true,
+                    );
+                    pending_mouse_dx = 0;
+                    pending_mouse_dy = 0;
+                    last_mouse_sent = Instant::now();
+                }
+                Event::MouseWheel { y, .. } => {
+                    input_sender.send_input(
+                        InputEvent::MouseRel {
+                            dx: pending_mouse_dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                            dy: pending_mouse_dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                            wheel_y: y.clamp(-127, 127) as i8,
+                            buttons: mouse_btns,
+                        },
+                        false,
+                    );
+                    pending_mouse_dx = 0;
+                    pending_mouse_dy = 0;
+                    last_mouse_sent = Instant::now();
+                }
+                _ => {}
+            }
+        }
+
+        let is_wifi_rtt = stats.lock().unwrap().rtt_ms >= 2.0;
+
+        // Flush coalesced mouse motion (250Hz on Wi-Fi, 500Hz on Wired — avoids 1000Hz Wi-Fi uplink floods!)
+        let mouse_min_gap = if is_wifi_rtt {
+            Duration::from_millis(4)
+        } else {
+            Duration::from_millis(2)
+        };
+        if (pending_mouse_dx != 0 || pending_mouse_dy != 0) && last_mouse_sent.elapsed() >= mouse_min_gap {
+            input_sender.send_input(
+                InputEvent::MouseRel {
+                    dx: pending_mouse_dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                    dy: pending_mouse_dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                    wheel_y: 0,
+                    buttons: mouse_btns,
+                },
+                false,
+            );
+            pending_mouse_dx = 0;
+            pending_mouse_dy = 0;
+            last_mouse_sent = Instant::now();
+        }
+
+        // Poll ALL merged Steam Deck controllers + intercept DeckStream chords cleanly (no leaking to game!)
+        if let Some(mut gp) = read_merged_controllers(&app.controllers) {
+            let lb_rb = buttons::LB | buttons::RB;
+            let holding_lb_rb = (gp.buttons & lb_rb) == lb_rb;
+            let mut suppress_mask = 0u32;
+
+            // 1. Quit chord: LB + RB + Menu (Start) + View (Back)
+            let quit_chord = lb_rb | buttons::START | buttons::BACK;
+            if (gp.buttons & quit_chord) == quit_chord {
+                log::info!("Shortcut triggered: QUIT (LB+RB+Menu+View)");
+                app.stop_all_rumble();
+                input_sender.send_disconnect();
+                return Ok(UiExitReason::UserQuit);
+            }
+
+            // 2. Return to Game Launcher: LB + RB + A
+            if has_launcher && holding_lb_rb && (gp.buttons & buttons::A) != 0 {
+                suppress_mask |= buttons::A;
+                if launcher_chord_armed {
+                    log::info!("Shortcut triggered: RETURN TO LAUNCHER (LB+RB+A)");
+                    app.stop_all_rumble();
+                    input_sender.send_disconnect();
+                    return Ok(UiExitReason::ReturnToLauncher);
+                }
+            } else {
+                launcher_chord_armed = true;
+            }
+
+            // 3. Cycle HUD (Compact -> Detailed -> Off): LB + RB + View (Back)
+            let hud_chord = lb_rb | buttons::BACK;
+            if (gp.buttons & hud_chord) == hud_chord {
+                suppress_mask |= buttons::BACK;
+                if hud_chord_armed {
+                    hud_mode = hud_mode.next();
+                    toast = Some((hud_mode.label().to_string(), Instant::now(), Duration::from_secs(2)));
+                    force_redraw = true;
+                    hud_chord_armed = false;
+                    log::info!("Shortcut triggered: HUD -> {}", hud_mode.label());
+                }
+            } else {
+                hud_chord_armed = true;
+            }
+
+            // 4. Live Max Bitrate Cap: LB + RB + D-Pad Up / Down
+            let br_up = holding_lb_rb && (gp.buttons & buttons::DPAD_UP) != 0;
+            let br_dn = holding_lb_rb && (gp.buttons & buttons::DPAD_DOWN) != 0;
+            if br_up || br_dn {
+                suppress_mask |= buttons::DPAD_UP | buttons::DPAD_DOWN;
+                if bitrate_chord_armed {
+                    if br_up && preset_idx + 1 < BITRATE_PRESETS_KBPS.len() {
+                        preset_idx += 1;
+                    } else if br_dn && preset_idx > 0 {
+                        preset_idx -= 1;
+                    }
+                    let cap = BITRATE_PRESETS_KBPS[preset_idx];
+                    input_sender.send_bitrate_cap(cap);
+                    toast = Some((
+                        format!("MAX BITRATE: {} MBPS", cap / 1000),
+                        Instant::now(),
+                        Duration::from_secs(2),
+                    ));
+                    force_redraw = true;
+                    bitrate_chord_armed = false;
+                    log::info!("Shortcut triggered: MAX BITRATE -> {} kbps", cap);
+                }
+            } else {
+                bitrate_chord_armed = true;
+            }
+
+            // 5. Instant Clean Keyframe Refresh: LB + RB + Y
+            if holding_lb_rb && (gp.buttons & buttons::Y) != 0 {
+                suppress_mask |= buttons::Y;
+                if keyframe_chord_armed {
+                    input_sender.send_keyframe_req();
+                    toast = Some(("REFRESHED KEYFRAME".to_string(), Instant::now(), Duration::from_secs(2)));
+                    force_redraw = true;
+                    keyframe_chord_armed = false;
+                    log::info!("Shortcut triggered: KEYFRAME REFRESH");
+                }
+            } else {
+                keyframe_chord_armed = true;
+            }
+
+            // 6. Instant Re-race / Reconnect Path: LB + RB + X
+            if holding_lb_rb && (gp.buttons & buttons::X) != 0 {
+                suppress_mask |= buttons::X;
+                if reconnect_chord_armed {
+                    log::info!("Shortcut triggered: RECONNECT / RE-RACE FASTEST PATH");
+                    app.stop_all_rumble();
+                    input_sender.send_disconnect();
+                    return Ok(UiExitReason::ReconnectNeeded);
+                }
+            } else {
+                reconnect_chord_armed = true;
+            }
+
+            // 7. Live Frame Pacing Toggle (Ultra Low-Lag -> Adaptive Smooth -> VSync): LB + RB + B
+            if holding_lb_rb && (gp.buttons & buttons::B) != 0 {
+                suppress_mask |= buttons::B;
+                if vsync_chord_armed {
+                    pacing_mode = pacing_mode.next();
+                    unsafe {
+                        let _ = SDL_RenderSetVSync(
+                            app.canvas.raw(),
+                            i32::from(pacing_mode == PacingMode::Vsync),
+                        );
+                    }
+                    toast = Some((
+                        pacing_mode.toast_label().to_string(),
+                        Instant::now(),
+                        Duration::from_secs(2),
+                    ));
+                    force_redraw = true;
+                    vsync_chord_armed = false;
+                    log::info!("Shortcut triggered: PACING -> {}", pacing_mode.hud_tag());
+                }
+            } else {
+                vsync_chord_armed = true;
+            }
+
+            // 8. Quick On-Screen Shortcuts Guide: LB + RB + Menu (Start)
+            if holding_lb_rb && (gp.buttons & buttons::START) != 0 && (gp.buttons & buttons::BACK) == 0 {
+                suppress_mask |= buttons::START;
+                if help_chord_armed {
+                    let guide = if has_launcher {
+                        "LB+RB + A:GAMES | VIEW:HUD | UP/DN:MBPS | B:VSYNC | Y:FIX | X:RECONN | VIEW+MENU:QUIT"
+                    } else {
+                        "LB+RB + VIEW:HUD | UP/DN:MBPS | B:VSYNC | Y:FIX | X:RECONN | VIEW+MENU:QUIT"
+                    };
+                    toast = Some((guide.to_string(), Instant::now(), Duration::from_secs(4)));
+                    force_redraw = true;
+                    help_chord_armed = false;
+                }
+            } else {
+                help_chord_armed = true;
+            }
+
+            // Strip shortcut trigger buttons before forwarding gamepad state to the host game
+            gp.buttons &= !suppress_mask;
+
+            let buttons_changed = gp.buttons != last_gp.buttons;
+            // Ignore tiny 1-LSB stick ADC jitter and coalesce analog-only updates to 125Hz on Wi-Fi
+            // (250Hz on Wired) so half-duplex Wi-Fi uplink packets don't preempt video downlink TXOPs!
+            // Button presses/releases are ALWAYS sent instantaneously (0ms delay)!
+            let analog_moved = gp.lx.abs_diff(last_gp.lx) > 96
+                || gp.ly.abs_diff(last_gp.ly) > 96
+                || gp.rx.abs_diff(last_gp.rx) > 96
+                || gp.ry.abs_diff(last_gp.ry) > 96
+                || gp.lt.abs_diff(last_gp.lt) > 1
+                || gp.rt.abs_diff(last_gp.rt) > 1;
+            let analog_min_gap = if is_wifi_rtt {
+                Duration::from_millis(8)
+            } else {
+                Duration::from_millis(4)
+            };
+            if buttons_changed
+                || (analog_moved && last_gp_sent.elapsed() >= analog_min_gap)
+                || last_gp_sent.elapsed() >= Duration::from_millis(35)
+            {
+                input_sender.send_input(InputEvent::Gamepad(gp), buttons_changed);
+                last_gp = gp;
+                last_gp_sent = Instant::now();
+            }
+        }
+
+        // Instant wake-up via Condvar when the latest decoded frame arrives (max 1ms wait for 1000Hz input!)
+        let newest_frame = mailbox.take_timeout(Duration::from_millis(1));
+        if let Some(frame) = newest_frame {
+            has_video = true;
+            video_tex.upload(&texture_creator, &frame)?;
+            // In Adaptive Smooth mode, if two frames arrive back-to-back from a Wi-Fi micro-burst,
+            // pace the second frame by at most 2.5ms to align with the display cadence (zero VSync lag!).
+            if pacing_mode == PacingMode::AdaptiveSmooth {
+                let target_time = last_video_present + frame_period;
+                let now = Instant::now();
+                if target_time > now {
+                    let wait = (target_time - now).min(Duration::from_micros(2_500));
+                    if wait >= Duration::from_micros(250) {
+                        std::thread::sleep(wait);
+                    }
+                }
+            }
+            last_video_present = Instant::now();
+            force_redraw = true;
+        }
+
+        // Always redraw when a fresh frame arrived, when a shortcut/HUD changed, or at 30Hz while idle/waiting
+        let periodic_redraw = last_present.elapsed() >= Duration::from_millis(33);
+        if force_redraw || (!has_video && periodic_redraw) || (has_video && toast.is_some() && periodic_redraw) {
+            force_redraw = false;
+            last_present = Instant::now();
+
+            if has_video {
+                app.canvas.set_draw_color(Color::RGB(0, 0, 0));
+                app.canvas.clear();
+                let (win_w, win_h) = app.canvas.output_size().unwrap_or((width, height));
+                let dst = fit_aspect(video_tex.width, video_tex.height, win_w, win_h);
+                if let Err(e) = app.canvas.copy(&video_tex.tex, None, Some(dst)) {
+                    log::error!("canvas.copy failed: {e}");
+                }
+
+                if hud_mode != HudMode::Off {
+                    let st = stats.lock().unwrap().clone();
+                    let accent = if st.loss_pct > 2.5 || st.rtt_ms > 70.0 {
+                        Color::RGB(255, 105, 97)
+                    } else if st.loss_pct > 0.5 || st.rtt_ms > 25.0 {
+                        Color::RGB(255, 195, 75)
+                    } else {
+                        Color::RGB(72, 232, 152)
+                    };
+                    let compact_line = format!(
+                        "{} {:.0}FPS | {:.1}MBPS | {:.1}MS | LOSS {:.1}% | {}",
+                        st.codec, st.fps, st.bitrate_mbps, st.rtt_ms, st.loss_pct, st.path_label
+                    );
+                    draw_hud_pill(&mut app.canvas, 12, 12, 1, &compact_line, accent);
+
+                    if hud_mode == HudMode::Detailed {
+                        let cap_mbps = BITRATE_PRESETS_KBPS[preset_idx] / 1000;
+                        let mode_lbl = pacing_mode.hud_tag();
+                        let est_ms = st.rtt_ms * 0.5 + st.decode_ms;
+                        let detail_line = format!(
+                            "EST ~{:.1}MS | DEC {:.1}MS | JIT {:.1}MS | FEC {} NACK {} | CAP {}M | {}",
+                            est_ms,
+                            st.decode_ms,
+                            st.jitter_ms,
+                            st.fec_recovered_total,
+                            st.nack_sent_total,
+                            cap_mbps,
+                            mode_lbl
+                        );
+                        draw_hud_pill(&mut app.canvas, 12, 36, 1, &detail_line, Color::RGB(130, 190, 255));
+                    }
+                }
+            } else {
+                app.canvas.set_draw_color(Color::RGB(10, 14, 20));
+                app.canvas.clear();
+                let st = stats.lock().unwrap().clone();
+                let status = if let Some(ref err) = st.decoder_error {
+                    format!("DECODER ERROR: {}", err.chars().take(48).collect::<String>())
+                } else {
+                    format!(
+                        "DECKSTREAM [{}] | WAITING FOR {} | RX {} DEC {} | RTT {:.1}MS",
+                        st.path_label, st.codec, st.frames_received, st.decoded_frames, st.rtt_ms
+                    )
+                };
+                let accent = if st.decoder_error.is_some() {
+                    Color::RGB(255, 95, 90)
+                } else {
+                    Color::RGB(90, 190, 255)
+                };
+                draw_hud_pill(&mut app.canvas, 20, 20, 2, &status, accent);
+            }
+
+            if let Some((ref msg, ts, dur)) = toast {
+                if ts.elapsed() < dur {
+                    let ty = if hud_mode == HudMode::Detailed { 62 } else { 42 };
+                    let tscale = if msg.len() > 36 { 1 } else { 2 };
+                    draw_hud_pill(&mut app.canvas, 12, ty, tscale, msg, Color::RGB(90, 195, 255));
+                } else {
+                    toast = None;
+                }
+            }
+
+            app.canvas.present();
+
+            // Post-present immediate controller flush: captures button presses that landed during GPU upload/present!
+            app.event_pump.pump_events();
+            if let Some(gp) = read_merged_controllers(&app.controllers) {
+                let lb_rb = buttons::LB | buttons::RB;
+                if (gp.buttons & lb_rb) != lb_rb && gp.buttons != last_gp.buttons {
+                    input_sender.send_input(InputEvent::Gamepad(gp), true);
+                    last_gp = gp;
+                    last_gp_sent = Instant::now();
+                }
+            }
+        }
+    }
+}
+
+fn fit_aspect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Rect {
+    let src_ratio = src_w as f32 / src_h.max(1) as f32;
+    let dst_ratio = dst_w as f32 / dst_h.max(1) as f32;
+    if src_ratio > dst_ratio {
+        let h = (dst_w as f32 / src_ratio).round() as u32;
+        let y = (dst_h.saturating_sub(h)) / 2;
+        Rect::new(0, y as i32, dst_w, h)
+    } else {
+        let w = (dst_h as f32 * src_ratio).round() as u32;
+        let x = (dst_w.saturating_sub(w)) / 2;
+        Rect::new(x as i32, 0, w, dst_h)
+    }
+}

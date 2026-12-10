@@ -1,0 +1,979 @@
+use crate::PROTOCOL_VERSION;
+use crate::crypto::ensure_len;
+use anyhow::{Result, bail};
+
+pub const MAGIC: [u8; 2] = *b"DS";
+pub const HEADER_LEN: usize = 8; // magic(2) + ver(1) + type(1) + session_id(4)
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum VideoCodec {
+    Av1 = 1,
+    Hevc = 2,
+    H264 = 3,
+    /// 10-bit HEVC Main10 (P010_10LE) — eliminates 8-bit OLED shadow/sky banding!
+    Hevc10 = 4,
+}
+
+impl VideoCodec {
+    pub fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            1 => Ok(Self::Av1),
+            2 => Ok(Self::Hevc),
+            3 => Ok(Self::H264),
+            4 => Ok(Self::Hevc10),
+            _ => bail!("unknown codec id: {v}"),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Av1 => "AV1",
+            Self::Hevc => "HEVC",
+            Self::H264 => "H264",
+            Self::Hevc10 => "HEVC10",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PacketType {
+    Ping = 1,
+    Pong = 2,
+    Hello = 3,
+    Welcome = 4,
+    VideoShard = 5,
+    AudioFrame = 6,
+    InputEncrypted = 7,
+    Feedback = 8,
+    KeyframeReq = 9,
+    Disconnect = 10,
+    Nack = 11,
+    SetBitrateCap = 12,
+    /// RFC-2198-style audio packet carrying current Opus frame + previous Opus frame for 0-extra-packet-rate loss healing!
+    AudioFrameRedundant = 13,
+    /// Host -> Client hardware Force Feedback / Rumble event (low-freq + high-freq motor magnitudes + duration ms).
+    Rumble = 14,
+    /// Client -> Host authenticated request for Desktop + installed Steam games sorted by Last Played.
+    AppListReq = 15,
+    /// Host -> Client chunked response carrying serialized `LauncherAppList`.
+    AppListChunk = 16,
+    /// Client -> Host authenticated request for a game's cover art JPEG thumbnail.
+    CoverArtReq = 17,
+    /// Host -> Client chunked JPEG thumbnail payload.
+    CoverArtChunk = 18,
+    /// Client -> Host authenticated request to launch (or resume) a Steam game (or 0 = Desktop).
+    LaunchApp = 19,
+    /// Host -> Client acknowledgement for `LaunchApp`.
+    LaunchAppAck = 20,
+}
+
+impl PacketType {
+    pub fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            1 => Ok(Self::Ping),
+            2 => Ok(Self::Pong),
+            3 => Ok(Self::Hello),
+            4 => Ok(Self::Welcome),
+            5 => Ok(Self::VideoShard),
+            6 => Ok(Self::AudioFrame),
+            7 => Ok(Self::InputEncrypted),
+            8 => Ok(Self::Feedback),
+            9 => Ok(Self::KeyframeReq),
+            10 => Ok(Self::Disconnect),
+            11 => Ok(Self::Nack),
+            12 => Ok(Self::SetBitrateCap),
+            13 => Ok(Self::AudioFrameRedundant),
+            14 => Ok(Self::Rumble),
+            15 => Ok(Self::AppListReq),
+            16 => Ok(Self::AppListChunk),
+            17 => Ok(Self::CoverArtReq),
+            18 => Ok(Self::CoverArtChunk),
+            19 => Ok(Self::LaunchApp),
+            20 => Ok(Self::LaunchAppAck),
+            _ => bail!("unknown packet type: {v}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HelloPayload {
+    pub width: u16,
+    pub height: u16,
+    pub fps: u16,
+    pub preferred_codec: VideoCodec,
+    pub max_bitrate_kbps: u32,
+    pub nonce: [u8; 16],
+    pub auth_tag: [u8; 16],
+}
+
+#[derive(Debug, Clone)]
+pub struct WelcomePayload {
+    pub session_id: u32,
+    pub width: u16,
+    pub height: u16,
+    pub fps: u16,
+    pub codec: VideoCodec,
+    pub initial_bitrate_kbps: u32,
+    pub nonce: [u8; 16],
+    pub auth_tag: [u8; 16],
+}
+
+pub const VIDEO_FLAG_KEYFRAME: u8 = 1 << 0;
+
+#[derive(Debug, Clone)]
+pub struct VideoShardHeader {
+    pub frame_id: u32,
+    pub packet_seq: u32,
+    pub send_time_us: u32,
+    pub frame_len: u32,
+    pub shard_idx: u16,
+    pub data_shards: u16,
+    pub parity_shards: u16,
+    pub flags: u8,
+}
+
+impl VideoShardHeader {
+    pub const LEN: usize = 4 + 4 + 4 + 4 + 2 + 2 + 2 + 1; // 23 bytes
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FeedbackPayload {
+    pub latest_packet_seq: u32,
+    pub echo_send_time_us: u32,
+    pub rtt_us: u32,
+    pub delay_delta_us: i32,
+    pub recv_bitrate_kbps: u32,
+    pub loss_permille: u16,
+    pub fec_recovered: u16,
+    pub client_fps_x10: u16,
+}
+
+impl FeedbackPayload {
+    pub const LEN: usize = 4 + 4 + 4 + 4 + 4 + 2 + 2 + 2; // 26 bytes
+}
+
+/// Bitmask for standard Xbox 360 / Steam Deck gamepad buttons.
+pub mod buttons {
+    pub const A: u32 = 1 << 0;
+    pub const B: u32 = 1 << 1;
+    pub const X: u32 = 1 << 2;
+    pub const Y: u32 = 1 << 3;
+    pub const LB: u32 = 1 << 4;
+    pub const RB: u32 = 1 << 5;
+    pub const BACK: u32 = 1 << 6;
+    pub const START: u32 = 1 << 7;
+    pub const GUIDE: u32 = 1 << 8;
+    pub const LSTICK: u32 = 1 << 9;
+    pub const RSTICK: u32 = 1 << 10;
+    pub const DPAD_UP: u32 = 1 << 11;
+    pub const DPAD_DOWN: u32 = 1 << 12;
+    pub const DPAD_LEFT: u32 = 1 << 13;
+    pub const DPAD_RIGHT: u32 = 1 << 14;
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GamepadState {
+    pub buttons: u32,
+    pub lx: i16,
+    pub ly: i16,
+    pub rx: i16,
+    pub ry: i16,
+    pub lt: u8,
+    pub rt: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputEvent {
+    Gamepad(GamepadState),
+    MouseRel { dx: i16, dy: i16, wheel_y: i8, buttons: u8 },
+    Key { linux_keycode: u16, pressed: bool },
+}
+
+impl InputEvent {
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        match *self {
+            Self::Gamepad(g) => {
+                out.push(1);
+                out.extend_from_slice(&g.buttons.to_le_bytes());
+                out.extend_from_slice(&g.lx.to_le_bytes());
+                out.extend_from_slice(&g.ly.to_le_bytes());
+                out.extend_from_slice(&g.rx.to_le_bytes());
+                out.extend_from_slice(&g.ry.to_le_bytes());
+                out.push(g.lt);
+                out.push(g.rt);
+            }
+            Self::MouseRel { dx, dy, wheel_y, buttons } => {
+                out.push(2);
+                out.extend_from_slice(&dx.to_le_bytes());
+                out.extend_from_slice(&dy.to_le_bytes());
+                out.push(wheel_y as u8);
+                out.push(buttons);
+            }
+            Self::Key { linux_keycode, pressed } => {
+                out.push(3);
+                out.extend_from_slice(&linux_keycode.to_le_bytes());
+                out.push(u8::from(pressed));
+            }
+        }
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self> {
+        ensure_len(buf, 1)?;
+        match buf[0] {
+            1 => {
+                ensure_len(buf, 15)?;
+                Ok(Self::Gamepad(GamepadState {
+                    buttons: u32::from_le_bytes(buf[1..5].try_into()?),
+                    lx: i16::from_le_bytes(buf[5..7].try_into()?),
+                    ly: i16::from_le_bytes(buf[7..9].try_into()?),
+                    rx: i16::from_le_bytes(buf[9..11].try_into()?),
+                    ry: i16::from_le_bytes(buf[11..13].try_into()?),
+                    lt: buf[13],
+                    rt: buf[14],
+                }))
+            }
+            2 => {
+                ensure_len(buf, 7)?;
+                Ok(Self::MouseRel {
+                    dx: i16::from_le_bytes(buf[1..3].try_into()?),
+                    dy: i16::from_le_bytes(buf[3..5].try_into()?),
+                    wheel_y: buf[5] as i8,
+                    buttons: buf[6],
+                })
+            }
+            3 => {
+                ensure_len(buf, 4)?;
+                Ok(Self::Key {
+                    linux_keycode: u16::from_le_bytes(buf[1..3].try_into()?),
+                    pressed: buf[3] != 0,
+                })
+            }
+            other => bail!("unknown input event tag: {other}"),
+        }
+    }
+}
+
+pub fn write_header(buf: &mut Vec<u8>, ptype: PacketType, session_id: u32) {
+    buf.extend_from_slice(&MAGIC);
+    buf.push(PROTOCOL_VERSION);
+    buf.push(ptype as u8);
+    buf.extend_from_slice(&session_id.to_le_bytes());
+}
+
+pub fn parse_header(buf: &[u8]) -> Result<(PacketType, u32, &[u8])> {
+    ensure_len(buf, HEADER_LEN)?;
+    if buf[0..2] != MAGIC {
+        bail!("bad magic");
+    }
+    if buf[2] != PROTOCOL_VERSION {
+        bail!("unsupported protocol version {}", buf[2]);
+    }
+    let ptype = PacketType::from_u8(buf[3])?;
+    let session_id = u32::from_le_bytes(buf[4..8].try_into()?);
+    Ok((ptype, session_id, &buf[HEADER_LEN..]))
+}
+
+pub fn encode_ping(session_id: u32, client_time_us: u64) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_LEN + 8);
+    write_header(&mut buf, PacketType::Ping, session_id);
+    buf.extend_from_slice(&client_time_us.to_le_bytes());
+    buf
+}
+
+/// Encodes a Pong reply optionally carrying the host's live direct endpoints (LAN, IPv6, Public IPv4)
+/// so remote clients bootstrapping over Tailscale can discover & race fresh direct paths automatically.
+pub fn encode_pong_with_endpoints(
+    session_id: u32,
+    echo_time_us: u64,
+    endpoints: &[std::net::SocketAddr],
+) -> Vec<u8> {
+    let count = endpoints.len().min(6);
+    let mut buf = Vec::with_capacity(HEADER_LEN + 9 + count * 19);
+    write_header(&mut buf, PacketType::Pong, session_id);
+    buf.extend_from_slice(&echo_time_us.to_le_bytes());
+    buf.push(count as u8);
+    for ep in endpoints.iter().take(count) {
+        match ep {
+            std::net::SocketAddr::V4(v4) => {
+                buf.push(4);
+                buf.extend_from_slice(&v4.ip().octets());
+                buf.extend_from_slice(&v4.port().to_le_bytes());
+            }
+            std::net::SocketAddr::V6(v6) => {
+                buf.push(6);
+                buf.extend_from_slice(&v6.ip().octets());
+                buf.extend_from_slice(&v6.port().to_le_bytes());
+            }
+        }
+    }
+    buf
+}
+
+pub fn encode_pong(session_id: u32, echo_time_us: u64) -> Vec<u8> {
+    encode_pong_with_endpoints(session_id, echo_time_us, &[])
+}
+
+pub fn decode_ping_pong(body: &[u8]) -> Result<u64> {
+    ensure_len(body, 8)?;
+    Ok(u64::from_le_bytes(body[0..8].try_into()?))
+}
+
+pub fn decode_pong_endpoints(body: &[u8]) -> Result<(u64, Vec<std::net::SocketAddr>)> {
+    let echo = decode_ping_pong(body)?;
+    let mut eps = Vec::new();
+    if body.len() <= 8 {
+        return Ok((echo, eps));
+    }
+    let count = body[8] as usize;
+    let mut pos = 9;
+    for _ in 0..count {
+        if pos >= body.len() {
+            break;
+        }
+        match body[pos] {
+            4 => {
+                if pos + 7 > body.len() {
+                    break;
+                }
+                let ip = std::net::Ipv4Addr::new(
+                    body[pos + 1],
+                    body[pos + 2],
+                    body[pos + 3],
+                    body[pos + 4],
+                );
+                let port = u16::from_le_bytes([body[pos + 5], body[pos + 6]]);
+                eps.push(std::net::SocketAddr::V4(std::net::SocketAddrV4::new(ip, port)));
+                pos += 7;
+            }
+            6 => {
+                if pos + 19 > body.len() {
+                    break;
+                }
+                let octets: [u8; 16] = body[pos + 1..pos + 17].try_into()?;
+                let ip = std::net::Ipv6Addr::from(octets);
+                let port = u16::from_le_bytes([body[pos + 17], body[pos + 18]]);
+                eps.push(std::net::SocketAddr::V6(std::net::SocketAddrV6::new(ip, port, 0, 0)));
+                pos += 19;
+            }
+            _ => break,
+        }
+    }
+    Ok((echo, eps))
+}
+
+/// Selective NACK requesting immediate retransmission of specific missing shards for `frame_id`.
+pub fn encode_nack(session_id: u32, frame_id: u32, missing_shards: &[u16]) -> Vec<u8> {
+    let count = missing_shards.len().min(32);
+    let mut buf = Vec::with_capacity(HEADER_LEN + 5 + count * 2);
+    write_header(&mut buf, PacketType::Nack, session_id);
+    buf.extend_from_slice(&frame_id.to_le_bytes());
+    buf.push(count as u8);
+    for &idx in missing_shards.iter().take(count) {
+        buf.extend_from_slice(&idx.to_le_bytes());
+    }
+    buf
+}
+
+pub fn decode_nack(body: &[u8]) -> Result<(u32, Vec<u16>)> {
+    ensure_len(body, 5)?;
+    let frame_id = u32::from_le_bytes(body[0..4].try_into()?);
+    let count = body[4] as usize;
+    ensure_len(body, 5 + count * 2)?;
+    let mut shards = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = 5 + i * 2;
+        shards.push(u16::from_le_bytes([body[off], body[off + 1]]));
+    }
+    Ok((frame_id, shards))
+}
+
+/// Live client-side max bitrate cap adjustment (e.g., LB+RB+D-Pad Up/Down on Steam Deck).
+pub fn encode_set_bitrate_cap(session_id: u32, max_bitrate_kbps: u32) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_LEN + 4);
+    write_header(&mut buf, PacketType::SetBitrateCap, session_id);
+    buf.extend_from_slice(&max_bitrate_kbps.to_le_bytes());
+    buf
+}
+
+pub fn decode_set_bitrate_cap(body: &[u8]) -> Result<u32> {
+    ensure_len(body, 4)?;
+    Ok(u32::from_le_bytes(body[0..4].try_into()?))
+}
+
+pub fn encode_hello(p: &HelloPayload) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_LEN + 43);
+    write_header(&mut buf, PacketType::Hello, 0);
+    buf.extend_from_slice(&p.width.to_le_bytes());
+    buf.extend_from_slice(&p.height.to_le_bytes());
+    buf.extend_from_slice(&p.fps.to_le_bytes());
+    buf.push(p.preferred_codec as u8);
+    buf.extend_from_slice(&p.max_bitrate_kbps.to_le_bytes());
+    buf.extend_from_slice(&p.nonce);
+    buf.extend_from_slice(&p.auth_tag);
+    buf
+}
+
+pub fn decode_hello(body: &[u8]) -> Result<HelloPayload> {
+    ensure_len(body, 43)?;
+    let mut nonce = [0u8; 16];
+    let mut auth_tag = [0u8; 16];
+    nonce.copy_from_slice(&body[11..27]);
+    auth_tag.copy_from_slice(&body[27..43]);
+    Ok(HelloPayload {
+        width: u16::from_le_bytes(body[0..2].try_into()?),
+        height: u16::from_le_bytes(body[2..4].try_into()?),
+        fps: u16::from_le_bytes(body[4..6].try_into()?),
+        preferred_codec: VideoCodec::from_u8(body[6])?,
+        max_bitrate_kbps: u32::from_le_bytes(body[7..11].try_into()?),
+        nonce,
+        auth_tag,
+    })
+}
+
+pub fn encode_welcome(p: &WelcomePayload) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_LEN + 47);
+    write_header(&mut buf, PacketType::Welcome, p.session_id);
+    buf.extend_from_slice(&p.width.to_le_bytes());
+    buf.extend_from_slice(&p.height.to_le_bytes());
+    buf.extend_from_slice(&p.fps.to_le_bytes());
+    buf.push(p.codec as u8);
+    buf.extend_from_slice(&p.initial_bitrate_kbps.to_le_bytes());
+    buf.extend_from_slice(&p.nonce);
+    buf.extend_from_slice(&p.auth_tag);
+    buf
+}
+
+pub fn decode_welcome(session_id: u32, body: &[u8]) -> Result<WelcomePayload> {
+    ensure_len(body, 43)?;
+    let mut nonce = [0u8; 16];
+    let mut auth_tag = [0u8; 16];
+    nonce.copy_from_slice(&body[11..27]);
+    auth_tag.copy_from_slice(&body[27..43]);
+    Ok(WelcomePayload {
+        session_id,
+        width: u16::from_le_bytes(body[0..2].try_into()?),
+        height: u16::from_le_bytes(body[2..4].try_into()?),
+        fps: u16::from_le_bytes(body[4..6].try_into()?),
+        codec: VideoCodec::from_u8(body[6])?,
+        initial_bitrate_kbps: u32::from_le_bytes(body[7..11].try_into()?),
+        nonce,
+        auth_tag,
+    })
+}
+
+pub fn encode_video_shard(session_id: u32, hdr: &VideoShardHeader, payload: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_LEN + VideoShardHeader::LEN + payload.len());
+    write_header(&mut buf, PacketType::VideoShard, session_id);
+    buf.extend_from_slice(&hdr.frame_id.to_le_bytes());
+    buf.extend_from_slice(&hdr.packet_seq.to_le_bytes());
+    buf.extend_from_slice(&hdr.send_time_us.to_le_bytes());
+    buf.extend_from_slice(&hdr.frame_len.to_le_bytes());
+    buf.extend_from_slice(&hdr.shard_idx.to_le_bytes());
+    buf.extend_from_slice(&hdr.data_shards.to_le_bytes());
+    buf.extend_from_slice(&hdr.parity_shards.to_le_bytes());
+    buf.push(hdr.flags);
+    buf.extend_from_slice(payload);
+    buf
+}
+
+pub fn decode_video_shard(body: &[u8]) -> Result<(VideoShardHeader, &[u8])> {
+    ensure_len(body, VideoShardHeader::LEN)?;
+    let hdr = VideoShardHeader {
+        frame_id: u32::from_le_bytes(body[0..4].try_into()?),
+        packet_seq: u32::from_le_bytes(body[4..8].try_into()?),
+        send_time_us: u32::from_le_bytes(body[8..12].try_into()?),
+        frame_len: u32::from_le_bytes(body[12..16].try_into()?),
+        shard_idx: u16::from_le_bytes(body[16..18].try_into()?),
+        data_shards: u16::from_le_bytes(body[18..20].try_into()?),
+        parity_shards: u16::from_le_bytes(body[20..22].try_into()?),
+        flags: body[22],
+    };
+    Ok((hdr, &body[VideoShardHeader::LEN..]))
+}
+
+pub fn encode_audio_frame(session_id: u32, seq: u32, timestamp_us: u32, opus_data: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_LEN + 8 + opus_data.len());
+    write_header(&mut buf, PacketType::AudioFrame, session_id);
+    buf.extend_from_slice(&seq.to_le_bytes());
+    buf.extend_from_slice(&timestamp_us.to_le_bytes());
+    buf.extend_from_slice(opus_data);
+    buf
+}
+
+pub fn decode_audio_frame(body: &[u8]) -> Result<(u32, u32, &[u8])> {
+    ensure_len(body, 8)?;
+    let seq = u32::from_le_bytes(body[0..4].try_into()?);
+    let ts = u32::from_le_bytes(body[4..8].try_into()?);
+    Ok((seq, ts, &body[8..]))
+}
+
+/// Encodes current Opus audio frame + optional previous frame piggybacked inside the same UDP datagram
+/// (RFC-2198 style: heals any single Wi-Fi packet drop losslessly with 0 extra packets/sec!).
+pub fn encode_audio_frame_redundant(
+    session_id: u32,
+    seq: u32,
+    timestamp_us: u32,
+    cur_opus: &[u8],
+    prev_opus: Option<&[u8]>,
+) -> Vec<u8> {
+    let prev = prev_opus.unwrap_or(&[]);
+    let mut buf = Vec::with_capacity(HEADER_LEN + 10 + cur_opus.len() + prev.len());
+    write_header(&mut buf, PacketType::AudioFrameRedundant, session_id);
+    buf.extend_from_slice(&seq.to_le_bytes());
+    buf.extend_from_slice(&timestamp_us.to_le_bytes());
+    buf.extend_from_slice(&(cur_opus.len() as u16).to_le_bytes());
+    buf.extend_from_slice(cur_opus);
+    buf.extend_from_slice(prev);
+    buf
+}
+
+pub fn decode_audio_frame_redundant(body: &[u8]) -> Result<(u32, u32, &[u8], Option<&[u8]>)> {
+    ensure_len(body, 10)?;
+    let seq = u32::from_le_bytes(body[0..4].try_into()?);
+    let ts = u32::from_le_bytes(body[4..8].try_into()?);
+    let cur_len = u16::from_le_bytes(body[8..10].try_into()?) as usize;
+    ensure_len(body, 10 + cur_len)?;
+    let cur = &body[10..10 + cur_len];
+    let rest = &body[10 + cur_len..];
+    let prev = if rest.is_empty() { None } else { Some(rest) };
+    Ok((seq, ts, cur, prev))
+}
+
+pub fn encode_input_encrypted(session_id: u32, seq: u32, ciphertext: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_LEN + 4 + ciphertext.len());
+    write_header(&mut buf, PacketType::InputEncrypted, session_id);
+    buf.extend_from_slice(&seq.to_le_bytes());
+    buf.extend_from_slice(ciphertext);
+    buf
+}
+
+pub fn decode_input_encrypted(body: &[u8]) -> Result<(u32, &[u8])> {
+    ensure_len(body, 4)?;
+    let seq = u32::from_le_bytes(body[0..4].try_into()?);
+    Ok((seq, &body[4..]))
+}
+
+pub fn encode_feedback(session_id: u32, fb: &FeedbackPayload) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_LEN + FeedbackPayload::LEN);
+    write_header(&mut buf, PacketType::Feedback, session_id);
+    buf.extend_from_slice(&fb.latest_packet_seq.to_le_bytes());
+    buf.extend_from_slice(&fb.echo_send_time_us.to_le_bytes());
+    buf.extend_from_slice(&fb.rtt_us.to_le_bytes());
+    buf.extend_from_slice(&fb.delay_delta_us.to_le_bytes());
+    buf.extend_from_slice(&fb.recv_bitrate_kbps.to_le_bytes());
+    buf.extend_from_slice(&fb.loss_permille.to_le_bytes());
+    buf.extend_from_slice(&fb.fec_recovered.to_le_bytes());
+    buf.extend_from_slice(&fb.client_fps_x10.to_le_bytes());
+    buf
+}
+
+pub fn decode_feedback(body: &[u8]) -> Result<FeedbackPayload> {
+    ensure_len(body, FeedbackPayload::LEN)?;
+    Ok(FeedbackPayload {
+        latest_packet_seq: u32::from_le_bytes(body[0..4].try_into()?),
+        echo_send_time_us: u32::from_le_bytes(body[4..8].try_into()?),
+        rtt_us: u32::from_le_bytes(body[8..12].try_into()?),
+        delay_delta_us: i32::from_le_bytes(body[12..16].try_into()?),
+        recv_bitrate_kbps: u32::from_le_bytes(body[16..20].try_into()?),
+        loss_permille: u16::from_le_bytes(body[20..22].try_into()?),
+        fec_recovered: u16::from_le_bytes(body[22..24].try_into()?),
+        client_fps_x10: u16::from_le_bytes(body[24..26].try_into()?),
+    })
+}
+
+pub fn encode_keyframe_req(session_id: u32, last_good_frame_id: u32) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_LEN + 4);
+    write_header(&mut buf, PacketType::KeyframeReq, session_id);
+    buf.extend_from_slice(&last_good_frame_id.to_le_bytes());
+    buf
+}
+
+pub fn decode_keyframe_req(body: &[u8]) -> Result<u32> {
+    ensure_len(body, 4)?;
+    Ok(u32::from_le_bytes(body[0..4].try_into()?))
+}
+
+pub fn encode_disconnect(session_id: u32) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_LEN);
+    write_header(&mut buf, PacketType::Disconnect, session_id);
+    buf
+}
+
+/// Encodes a hardware gamepad rumble command (Host -> Steam Deck HD haptics).
+pub fn encode_rumble(session_id: u32, low_freq: u16, high_freq: u16, duration_ms: u16) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_LEN + 6);
+    write_header(&mut buf, PacketType::Rumble, session_id);
+    buf.extend_from_slice(&low_freq.to_le_bytes());
+    buf.extend_from_slice(&high_freq.to_le_bytes());
+    buf.extend_from_slice(&duration_ms.to_le_bytes());
+    buf
+}
+
+pub fn decode_rumble(body: &[u8]) -> Result<(u16, u16, u16)> {
+    ensure_len(body, 6)?;
+    let low = u16::from_le_bytes(body[0..2].try_into()?);
+    let high = u16::from_le_bytes(body[2..4].try_into()?);
+    let dur = u16::from_le_bytes(body[4..6].try_into()?);
+    Ok((low, high, dur))
+}
+
+// ============================================================================
+// Moonlight-style Launcher Protocol (PSK-authenticated, MTU-safe over UDP)
+// ============================================================================
+
+pub const LAUNCHER_CHUNK_SIZE: usize = 1080;
+pub const COVER_WANT_ALL: u16 = 0xFFFF;
+pub const APP_FLAG_HAS_COVER: u8 = 1 << 0;
+pub const APP_FLAG_IS_RUNNING: u8 = 1 << 1;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LauncherApp {
+    /// `0` = Desktop; non-zero = Steam AppID
+    pub app_id: u32,
+    pub name: String,
+    /// Unix epoch seconds (`0` = never played / Desktop)
+    pub last_played: u64,
+    pub has_cover: bool,
+    pub is_running: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LauncherAppList {
+    pub host_name: String,
+    pub running_app_id: u32,
+    pub apps: Vec<LauncherApp>,
+}
+
+impl LauncherAppList {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64 + self.apps.len() * 40);
+        let host_b = self.host_name.as_bytes();
+        let host_len = host_b.len().min(u16::MAX as usize) as u16;
+        out.extend_from_slice(&host_len.to_le_bytes());
+        out.extend_from_slice(&host_b[..host_len as usize]);
+        out.extend_from_slice(&self.running_app_id.to_le_bytes());
+        let count = self.apps.len().min(u16::MAX as usize) as u16;
+        out.extend_from_slice(&count.to_le_bytes());
+        for app in self.apps.iter().take(count as usize) {
+            out.extend_from_slice(&app.app_id.to_le_bytes());
+            out.extend_from_slice(&app.last_played.to_le_bytes());
+            let mut flags = 0u8;
+            if app.has_cover {
+                flags |= APP_FLAG_HAS_COVER;
+            }
+            if app.is_running {
+                flags |= APP_FLAG_IS_RUNNING;
+            }
+            out.push(flags);
+            let nb = app.name.as_bytes();
+            let nlen = nb.len().min(256) as u16;
+            out.extend_from_slice(&nlen.to_le_bytes());
+            out.extend_from_slice(&nb[..nlen as usize]);
+        }
+        out
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self> {
+        ensure_len(buf, 8)?;
+        let mut pos = 0usize;
+        let host_len = u16::from_le_bytes(buf[pos..pos + 2].try_into()?) as usize;
+        pos += 2;
+        ensure_len(buf, pos + host_len + 6)?;
+        let host_name = String::from_utf8_lossy(&buf[pos..pos + host_len]).into_owned();
+        pos += host_len;
+        let running_app_id = u32::from_le_bytes(buf[pos..pos + 4].try_into()?);
+        pos += 4;
+        let count = u16::from_le_bytes(buf[pos..pos + 2].try_into()?) as usize;
+        pos += 2;
+        let mut apps = Vec::with_capacity(count.min(1024));
+        for _ in 0..count {
+            ensure_len(buf, pos + 15)?;
+            let app_id = u32::from_le_bytes(buf[pos..pos + 4].try_into()?);
+            pos += 4;
+            let last_played = u64::from_le_bytes(buf[pos..pos + 8].try_into()?);
+            pos += 8;
+            let flags = buf[pos];
+            pos += 1;
+            let nlen = u16::from_le_bytes(buf[pos..pos + 2].try_into()?) as usize;
+            pos += 2;
+            ensure_len(buf, pos + nlen)?;
+            let name = String::from_utf8_lossy(&buf[pos..pos + nlen]).into_owned();
+            pos += nlen;
+            apps.push(LauncherApp {
+                app_id,
+                name,
+                last_played,
+                has_cover: (flags & APP_FLAG_HAS_COVER) != 0,
+                is_running: (flags & APP_FLAG_IS_RUNNING) != 0,
+            });
+        }
+        Ok(Self {
+            host_name,
+            running_app_id,
+            apps,
+        })
+    }
+}
+
+pub fn encode_app_list_req(nonce: &[u8; 16], auth_tag: &[u8; 16]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_LEN + 32);
+    write_header(&mut buf, PacketType::AppListReq, 0);
+    buf.extend_from_slice(nonce);
+    buf.extend_from_slice(auth_tag);
+    buf
+}
+
+pub fn decode_app_list_req(body: &[u8]) -> Result<([u8; 16], [u8; 16])> {
+    ensure_len(body, 32)?;
+    let mut nonce = [0u8; 16];
+    let mut auth_tag = [0u8; 16];
+    nonce.copy_from_slice(&body[0..16]);
+    auth_tag.copy_from_slice(&body[16..32]);
+    Ok((nonce, auth_tag))
+}
+
+pub fn encode_app_list_chunk(
+    nonce: &[u8; 16],
+    chunk_idx: u16,
+    total_chunks: u16,
+    data: &[u8],
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_LEN + 20 + data.len());
+    write_header(&mut buf, PacketType::AppListChunk, 0);
+    buf.extend_from_slice(nonce);
+    buf.extend_from_slice(&chunk_idx.to_le_bytes());
+    buf.extend_from_slice(&total_chunks.to_le_bytes());
+    buf.extend_from_slice(data);
+    buf
+}
+
+pub fn decode_app_list_chunk(body: &[u8]) -> Result<([u8; 16], u16, u16, &[u8])> {
+    ensure_len(body, 20)?;
+    let mut nonce = [0u8; 16];
+    nonce.copy_from_slice(&body[0..16]);
+    let chunk_idx = u16::from_le_bytes(body[16..18].try_into()?);
+    let total_chunks = u16::from_le_bytes(body[18..20].try_into()?);
+    Ok((nonce, chunk_idx, total_chunks, &body[20..]))
+}
+
+pub fn encode_cover_art_req(
+    app_id: u32,
+    want_chunk: u16,
+    nonce: &[u8; 16],
+    auth_tag: &[u8; 16],
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_LEN + 38);
+    write_header(&mut buf, PacketType::CoverArtReq, 0);
+    buf.extend_from_slice(&app_id.to_le_bytes());
+    buf.extend_from_slice(&want_chunk.to_le_bytes());
+    buf.extend_from_slice(nonce);
+    buf.extend_from_slice(auth_tag);
+    buf
+}
+
+pub fn decode_cover_art_req(body: &[u8]) -> Result<(u32, u16, [u8; 16], [u8; 16])> {
+    ensure_len(body, 38)?;
+    let app_id = u32::from_le_bytes(body[0..4].try_into()?);
+    let want_chunk = u16::from_le_bytes(body[4..6].try_into()?);
+    let mut nonce = [0u8; 16];
+    let mut auth_tag = [0u8; 16];
+    nonce.copy_from_slice(&body[6..22]);
+    auth_tag.copy_from_slice(&body[22..38]);
+    Ok((app_id, want_chunk, nonce, auth_tag))
+}
+
+pub fn encode_cover_art_chunk(
+    app_id: u32,
+    chunk_idx: u16,
+    total_chunks: u16,
+    total_len: u32,
+    data: &[u8],
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_LEN + 12 + data.len());
+    write_header(&mut buf, PacketType::CoverArtChunk, 0);
+    buf.extend_from_slice(&app_id.to_le_bytes());
+    buf.extend_from_slice(&chunk_idx.to_le_bytes());
+    buf.extend_from_slice(&total_chunks.to_le_bytes());
+    buf.extend_from_slice(&total_len.to_le_bytes());
+    buf.extend_from_slice(data);
+    buf
+}
+
+pub fn decode_cover_art_chunk(body: &[u8]) -> Result<(u32, u16, u16, u32, &[u8])> {
+    ensure_len(body, 12)?;
+    let app_id = u32::from_le_bytes(body[0..4].try_into()?);
+    let chunk_idx = u16::from_le_bytes(body[4..6].try_into()?);
+    let total_chunks = u16::from_le_bytes(body[6..8].try_into()?);
+    let total_len = u32::from_le_bytes(body[8..12].try_into()?);
+    Ok((app_id, chunk_idx, total_chunks, total_len, &body[12..]))
+}
+
+pub fn encode_launch_app(app_id: u32, nonce: &[u8; 16], auth_tag: &[u8; 16]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_LEN + 36);
+    write_header(&mut buf, PacketType::LaunchApp, 0);
+    buf.extend_from_slice(&app_id.to_le_bytes());
+    buf.extend_from_slice(nonce);
+    buf.extend_from_slice(auth_tag);
+    buf
+}
+
+pub fn decode_launch_app(body: &[u8]) -> Result<(u32, [u8; 16], [u8; 16])> {
+    ensure_len(body, 36)?;
+    let app_id = u32::from_le_bytes(body[0..4].try_into()?);
+    let mut nonce = [0u8; 16];
+    let mut auth_tag = [0u8; 16];
+    nonce.copy_from_slice(&body[4..20]);
+    auth_tag.copy_from_slice(&body[20..36]);
+    Ok((app_id, nonce, auth_tag))
+}
+
+pub fn encode_launch_app_ack(
+    app_id: u32,
+    ok: bool,
+    nonce: &[u8; 16],
+    auth_tag: &[u8; 16],
+    message: &str,
+) -> Vec<u8> {
+    let mb = message.as_bytes();
+    let mlen = mb.len().min(256) as u16;
+    let mut buf = Vec::with_capacity(HEADER_LEN + 39 + mlen as usize);
+    write_header(&mut buf, PacketType::LaunchAppAck, 0);
+    buf.extend_from_slice(&app_id.to_le_bytes());
+    buf.push(u8::from(ok));
+    buf.extend_from_slice(nonce);
+    buf.extend_from_slice(auth_tag);
+    buf.extend_from_slice(&mlen.to_le_bytes());
+    buf.extend_from_slice(&mb[..mlen as usize]);
+    buf
+}
+
+pub fn decode_launch_app_ack(body: &[u8]) -> Result<(u32, bool, [u8; 16], [u8; 16], String)> {
+    ensure_len(body, 39)?;
+    let app_id = u32::from_le_bytes(body[0..4].try_into()?);
+    let ok = body[4] != 0;
+    let mut nonce = [0u8; 16];
+    let mut auth_tag = [0u8; 16];
+    nonce.copy_from_slice(&body[5..21]);
+    auth_tag.copy_from_slice(&body[21..37]);
+    let mlen = u16::from_le_bytes(body[37..39].try_into()?) as usize;
+    ensure_len(body, 39 + mlen)?;
+    let msg = String::from_utf8_lossy(&body[39..39 + mlen]).into_owned();
+    Ok((app_id, ok, nonce, auth_tag, msg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+
+    #[test]
+    fn nack_roundtrip() {
+        let pkt = encode_nack(77, 1234, &[2, 5, 19]);
+        let (pt, sid, body) = parse_header(&pkt).unwrap();
+        assert_eq!(pt, PacketType::Nack);
+        assert_eq!(sid, 77);
+        let (fid, shards) = decode_nack(body).unwrap();
+        assert_eq!(fid, 1234);
+        assert_eq!(shards, vec![2, 5, 19]);
+    }
+
+    #[test]
+    fn pong_endpoints_roundtrip() {
+        let eps = vec![
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 5, 13), 47998)),
+            SocketAddr::V6(SocketAddrV6::new(
+                "2403:581b:8899::1".parse::<Ipv6Addr>().unwrap(),
+                47998,
+                0,
+                0,
+            )),
+        ];
+        let pkt = encode_pong_with_endpoints(0, 999_123, &eps);
+        let (pt, _, body) = parse_header(&pkt).unwrap();
+        assert_eq!(pt, PacketType::Pong);
+        let (ts, decoded) = decode_pong_endpoints(body).unwrap();
+        assert_eq!(ts, 999_123);
+        assert_eq!(decoded, eps);
+    }
+
+    #[test]
+    fn redundant_audio_roundtrip() {
+        let pkt = encode_audio_frame_redundant(42, 10, 5000, &[1, 2, 3, 4], Some(&[9, 8, 7]));
+        let (pt, sid, body) = parse_header(&pkt).unwrap();
+        assert_eq!(pt, PacketType::AudioFrameRedundant);
+        assert_eq!(sid, 42);
+        let (seq, ts, cur, prev) = decode_audio_frame_redundant(body).unwrap();
+        assert_eq!(seq, 10);
+        assert_eq!(ts, 5000);
+        assert_eq!(cur, &[1, 2, 3, 4]);
+        assert_eq!(prev, Some(&[9u8, 8, 7][..]));
+    }
+
+    #[test]
+    fn rumble_roundtrip() {
+        let pkt = encode_rumble(99, 45_000, 18_500, 350);
+        let (pt, sid, body) = parse_header(&pkt).unwrap();
+        assert_eq!(pt, PacketType::Rumble);
+        assert_eq!(sid, 99);
+        assert_eq!(decode_rumble(body).unwrap(), (45_000, 18_500, 350));
+    }
+
+    #[test]
+    fn launcher_protocol_roundtrip() {
+        let list = LauncherAppList {
+            host_name: "cachyos".to_string(),
+            running_app_id: 730,
+            apps: vec![
+                LauncherApp {
+                    app_id: 0,
+                    name: "Desktop".to_string(),
+                    last_played: 0,
+                    has_cover: false,
+                    is_running: false,
+                },
+                LauncherApp {
+                    app_id: 730,
+                    name: "Counter-Strike 2".to_string(),
+                    last_played: 1_796_483_749,
+                    has_cover: true,
+                    is_running: true,
+                },
+            ],
+        };
+        let encoded = list.encode();
+        let decoded = LauncherAppList::decode(&encoded).unwrap();
+        assert_eq!(decoded, list);
+
+        let nonce = [7u8; 16];
+        let tag = [9u8; 16];
+        let req = encode_app_list_req(&nonce, &tag);
+        let (pt, _, body) = parse_header(&req).unwrap();
+        assert_eq!(pt, PacketType::AppListReq);
+        assert_eq!(decode_app_list_req(body).unwrap(), (nonce, tag));
+
+        let ack = encode_launch_app_ack(730, true, &nonce, &tag, "Launching Counter-Strike 2");
+        let (pt, _, body) = parse_header(&ack).unwrap();
+        assert_eq!(pt, PacketType::LaunchAppAck);
+        let (aid, ok, rn, rt, msg) = decode_launch_app_ack(body).unwrap();
+        assert_eq!((aid, ok, rn, rt, msg.as_str()), (730, true, nonce, tag, "Launching Counter-Strike 2"));
+
+        // Verify 10-bit HEVC10 codec wire roundtrip in Hello & Welcome
+        let hello = HelloPayload {
+            width: 1920,
+            height: 1080,
+            fps: 90,
+            preferred_codec: VideoCodec::Hevc10,
+            max_bitrate_kbps: 120_000,
+            nonce,
+            auth_tag: tag,
+        };
+        let hpkt = encode_hello(&hello);
+        let (pt, _, hbody) = parse_header(&hpkt).unwrap();
+        assert_eq!(pt, PacketType::Hello);
+        let hdec = decode_hello(hbody).unwrap();
+        assert_eq!(hdec.preferred_codec, VideoCodec::Hevc10);
+        assert_eq!(hdec.max_bitrate_kbps, 120_000);
+    }
+}

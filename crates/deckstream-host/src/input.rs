@@ -1,0 +1,1004 @@
+#[cfg(target_os = "linux")]
+mod linux_impl {
+    use anyhow::{Context, Result};
+    use deckstream_proto::packet::{GamepadState, InputEvent, buttons};
+    use std::collections::{HashMap, HashSet};
+    use std::fs::{File, OpenOptions};
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    const EV_SYN: u16 = 0x00;
+    const EV_KEY: u16 = 0x01;
+    const EV_REL: u16 = 0x02;
+    const EV_ABS: u16 = 0x03;
+    const EV_FF: u16 = 0x15;
+    const EV_UINPUT: u16 = 0x101;
+    const SYN_REPORT: u16 = 0x00;
+
+    const FF_RUMBLE: u16 = 0x50;
+    const UI_FF_UPLOAD: u16 = 0x01;
+    const UI_FF_ERASE: u16 = 0x02;
+
+    const REL_X: u16 = 0x00;
+    const REL_Y: u16 = 0x01;
+    const REL_WHEEL: u16 = 0x08;
+
+    const BTN_LEFT: u16 = 0x110;
+    const BTN_RIGHT: u16 = 0x111;
+    const BTN_MIDDLE: u16 = 0x112;
+
+    const BTN_SOUTH: u16 = 0x130;
+    const BTN_EAST: u16 = 0x131;
+    const BTN_NORTH: u16 = 0x133;
+    const BTN_WEST: u16 = 0x134;
+    const BTN_TL: u16 = 0x136;
+    const BTN_TR: u16 = 0x137;
+    const BTN_SELECT: u16 = 0x13a;
+    const BTN_START: u16 = 0x13b;
+    const BTN_MODE: u16 = 0x13c;
+    const BTN_THUMBL: u16 = 0x13d;
+    const BTN_THUMBR: u16 = 0x13e;
+
+    const ABS_X: u16 = 0x00;
+    const ABS_Y: u16 = 0x01;
+    const ABS_Z: u16 = 0x02;
+    const ABS_RX: u16 = 0x03;
+    const ABS_RY: u16 = 0x04;
+    const ABS_RZ: u16 = 0x05;
+    const ABS_HAT0X: u16 = 0x10;
+    const ABS_HAT0Y: u16 = 0x11;
+
+    const BUS_USB: u16 = 0x03;
+
+    const UI_DEV_CREATE: libc::c_ulong = 0x5501;
+    const UI_DEV_DESTROY: libc::c_ulong = 0x5502;
+    const UI_SET_EVBIT: libc::c_ulong = 0x40045564;
+    const UI_SET_KEYBIT: libc::c_ulong = 0x40045565;
+    const UI_SET_RELBIT: libc::c_ulong = 0x40045566;
+    const UI_SET_ABSBIT: libc::c_ulong = 0x40045567;
+    const UI_SET_FFBIT: libc::c_ulong = 0x4004556b;
+    const UI_DEV_SETUP: libc::c_ulong = 0x405c5503;
+    const UI_ABS_SETUP: libc::c_ulong = 0x401c5504;
+    const UI_BEGIN_FF_UPLOAD: libc::c_ulong = 0xc06855c8;
+    const UI_END_FF_UPLOAD: libc::c_ulong = 0x406855c9;
+    const UI_BEGIN_FF_ERASE: libc::c_ulong = 0xc00c55ca;
+    const UI_END_FF_ERASE: libc::c_ulong = 0x400c55cb;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FfEffectRaw {
+        type_: u16,
+        id: i16,
+        direction: u16,
+        trigger_button: u16,
+        trigger_interval: u16,
+        replay_length: u16,
+        replay_delay: u16,
+        _pad: u16,
+        u: [u8; 32],
+    }
+
+    #[repr(C)]
+    struct UinputFfUpload {
+        request_id: u32,
+        retval: i32,
+        effect: FfEffectRaw,
+        old: FfEffectRaw,
+    }
+
+    #[repr(C)]
+    struct UinputFfErase {
+        request_id: u32,
+        retval: i32,
+        effect_id: u32,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct StoredRumble {
+        low_freq: u16,
+        high_freq: u16,
+        duration_ms: u16,
+    }
+
+    #[repr(C)]
+    struct InputId {
+        bustype: u16,
+        vendor: u16,
+        product: u16,
+        version: u16,
+    }
+
+    #[repr(C)]
+    struct UinputSetup {
+        id: InputId,
+        name: [u8; 80],
+        ff_effects_max: u32,
+    }
+
+    #[repr(C)]
+    struct InputAbsinfo {
+        value: i32,
+        minimum: i32,
+        maximum: i32,
+        fuzz: i32,
+        flat: i32,
+        resolution: i32,
+    }
+
+    #[repr(C)]
+    struct UinputAbsSetup {
+        code: u16,
+        absinfo: InputAbsinfo,
+    }
+
+    #[repr(C)]
+    struct InputEventRaw {
+        tv_sec: libc::time_t,
+        tv_usec: libc::suseconds_t,
+        type_: u16,
+        code: u16,
+        value: i32,
+    }
+
+    fn ioctl_int(fd: i32, req: libc::c_ulong, val: libc::c_int) -> Result<()> {
+        let ret = unsafe { libc::ioctl(fd, req, val) };
+        if ret < 0 {
+            return Err(std::io::Error::last_os_error()).context("uinput ioctl failed");
+        }
+        Ok(())
+    }
+
+    fn write_events(file: &mut File, events: &[(u16, u16, i32)]) -> Result<()> {
+        let mut bytes = Vec::with_capacity((events.len() + 1) * std::mem::size_of::<InputEventRaw>());
+        for &(t, c, v) in events {
+            let ev = InputEventRaw {
+                tv_sec: 0,
+                tv_usec: 0,
+                type_: t,
+                code: c,
+                value: v,
+            };
+            let slice = unsafe {
+                std::slice::from_raw_parts(
+                    (&ev as *const InputEventRaw) as *const u8,
+                    std::mem::size_of::<InputEventRaw>(),
+                )
+            };
+            bytes.extend_from_slice(slice);
+        }
+        let syn = InputEventRaw {
+            tv_sec: 0,
+            tv_usec: 0,
+            type_: EV_SYN,
+            code: SYN_REPORT,
+            value: 0,
+        };
+        let slice = unsafe {
+            std::slice::from_raw_parts(
+                (&syn as *const InputEventRaw) as *const u8,
+                std::mem::size_of::<InputEventRaw>(),
+            )
+        };
+        bytes.extend_from_slice(slice);
+        file.write_all(&bytes)?;
+        Ok(())
+    }
+
+    pub struct VirtualInput {
+        gamepad: File,
+        kb_mouse: File,
+        last_gamepad: GamepadState,
+        last_mouse_btns: u8,
+        pressed_keys: HashSet<u16>,
+        ff_effects: HashMap<i16, StoredRumble>,
+    }
+
+    impl VirtualInput {
+        pub fn new() -> Result<Self> {
+            let gamepad = create_virtual_gamepad().context("create virtual Xbox 360 gamepad")?;
+            let kb_mouse = create_virtual_kb_mouse().context("create virtual mouse/keyboard")?;
+            log::info!(
+                "Created kernel uinput devices (Xbox 360 Controller + FF_RUMBLE Haptics + Mouse/Keyboard)"
+            );
+            Ok(Self {
+                gamepad,
+                kb_mouse,
+                last_gamepad: GamepadState::default(),
+                last_mouse_btns: 0,
+                pressed_keys: HashSet::new(),
+                ff_effects: HashMap::new(),
+            })
+        }
+
+        pub fn poll_rumble(&mut self) -> Vec<(u16, u16, u16)> {
+            let mut out = Vec::new();
+            let ev_size = std::mem::size_of::<InputEventRaw>();
+            let mut raw_buf = [0u8; 24];
+            if ev_size != raw_buf.len() {
+                return out;
+            }
+            let fd = self.gamepad.as_raw_fd();
+
+            for _ in 0..32 {
+                match self.gamepad.read(&mut raw_buf) {
+                    Ok(n) if n == ev_size => {
+                        let ev: InputEventRaw =
+                            unsafe { std::ptr::read(raw_buf.as_ptr() as *const InputEventRaw) };
+                        match ev.type_ {
+                            EV_UINPUT if ev.code == UI_FF_UPLOAD => {
+                                let mut upload: UinputFfUpload = unsafe { std::mem::zeroed() };
+                                upload.request_id = ev.value as u32;
+                                if unsafe { libc::ioctl(fd, UI_BEGIN_FF_UPLOAD, &mut upload) } == 0 {
+                                    if upload.effect.type_ == FF_RUMBLE {
+                                        let low =
+                                            u16::from_ne_bytes([upload.effect.u[0], upload.effect.u[1]]);
+                                        let high =
+                                            u16::from_ne_bytes([upload.effect.u[2], upload.effect.u[3]]);
+                                        let dur = if upload.effect.replay_length == 0 {
+                                            1500
+                                        } else {
+                                            upload.effect.replay_length
+                                        };
+                                        self.ff_effects.insert(
+                                            upload.effect.id,
+                                            StoredRumble {
+                                                low_freq: low,
+                                                high_freq: high,
+                                                duration_ms: dur,
+                                            },
+                                        );
+                                    }
+                                    upload.retval = 0;
+                                    unsafe {
+                                        libc::ioctl(fd, UI_END_FF_UPLOAD, &mut upload);
+                                    }
+                                }
+                            }
+                            EV_UINPUT if ev.code == UI_FF_ERASE => {
+                                let mut erase: UinputFfErase = unsafe { std::mem::zeroed() };
+                                erase.request_id = ev.value as u32;
+                                if unsafe { libc::ioctl(fd, UI_BEGIN_FF_ERASE, &mut erase) } == 0 {
+                                    self.ff_effects.remove(&(erase.effect_id as i16));
+                                    erase.retval = 0;
+                                    unsafe {
+                                        libc::ioctl(fd, UI_END_FF_ERASE, &mut erase);
+                                    }
+                                }
+                            }
+                            EV_FF => {
+                                let eff_id = ev.code as i16;
+                                if ev.value > 0 {
+                                    if let Some(r) = self.ff_effects.get(&eff_id) {
+                                        out.push((r.low_freq, r.high_freq, r.duration_ms));
+                                    }
+                                } else {
+                                    out.push((0, 0, 0));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            out
+        }
+
+        pub fn apply(&mut self, event: InputEvent) -> Result<()> {
+            match event {
+                InputEvent::Gamepad(g) => self.apply_gamepad(g),
+                InputEvent::MouseRel {
+                    dx,
+                    dy,
+                    wheel_y,
+                    buttons: btns,
+                } => self.apply_mouse(dx, dy, wheel_y, btns),
+                InputEvent::Key {
+                    linux_keycode,
+                    pressed,
+                } => {
+                    if pressed {
+                        self.pressed_keys.insert(linux_keycode);
+                    } else {
+                        self.pressed_keys.remove(&linux_keycode);
+                    }
+                    write_events(
+                        &mut self.kb_mouse,
+                        &[(EV_KEY, linux_keycode, i32::from(pressed))],
+                    )
+                }
+            }
+        }
+
+        fn apply_gamepad(&mut self, g: GamepadState) -> Result<()> {
+            let prev = self.last_gamepad;
+            let mut evs = Vec::with_capacity(24);
+
+            let btn_map: &[(u32, u16)] = &[
+                (buttons::A, BTN_SOUTH),
+                (buttons::B, BTN_EAST),
+                (buttons::X, BTN_NORTH),
+                (buttons::Y, BTN_WEST),
+                (buttons::LB, BTN_TL),
+                (buttons::RB, BTN_TR),
+                (buttons::BACK, BTN_SELECT),
+                (buttons::START, BTN_START),
+                (buttons::GUIDE, BTN_MODE),
+                (buttons::LSTICK, BTN_THUMBL),
+                (buttons::RSTICK, BTN_THUMBR),
+            ];
+
+            for &(mask, code) in btn_map {
+                let now_on = (g.buttons & mask) != 0;
+                let prev_on = (prev.buttons & mask) != 0;
+                if now_on != prev_on {
+                    evs.push((EV_KEY, code, i32::from(now_on)));
+                }
+            }
+
+            let hat_x = i32::from((g.buttons & buttons::DPAD_RIGHT) != 0)
+                - i32::from((g.buttons & buttons::DPAD_LEFT) != 0);
+            let prev_hat_x = i32::from((prev.buttons & buttons::DPAD_RIGHT) != 0)
+                - i32::from((prev.buttons & buttons::DPAD_LEFT) != 0);
+            if hat_x != prev_hat_x {
+                evs.push((EV_ABS, ABS_HAT0X, hat_x));
+            }
+
+            let hat_y = i32::from((g.buttons & buttons::DPAD_DOWN) != 0)
+                - i32::from((g.buttons & buttons::DPAD_UP) != 0);
+            let prev_hat_y = i32::from((prev.buttons & buttons::DPAD_DOWN) != 0)
+                - i32::from((prev.buttons & buttons::DPAD_UP) != 0);
+            if hat_y != prev_hat_y {
+                evs.push((EV_ABS, ABS_HAT0Y, hat_y));
+            }
+
+            if g.lx != prev.lx {
+                evs.push((EV_ABS, ABS_X, g.lx as i32));
+            }
+            if g.ly != prev.ly {
+                evs.push((EV_ABS, ABS_Y, g.ly as i32));
+            }
+            if g.rx != prev.rx {
+                evs.push((EV_ABS, ABS_RX, g.rx as i32));
+            }
+            if g.ry != prev.ry {
+                evs.push((EV_ABS, ABS_RY, g.ry as i32));
+            }
+            if g.lt != prev.lt {
+                evs.push((EV_ABS, ABS_Z, g.lt as i32));
+            }
+            if g.rt != prev.rt {
+                evs.push((EV_ABS, ABS_RZ, g.rt as i32));
+            }
+
+            self.last_gamepad = g;
+            if !evs.is_empty() {
+                write_events(&mut self.gamepad, &evs)?;
+            }
+            Ok(())
+        }
+
+        fn apply_mouse(&mut self, dx: i16, dy: i16, wheel_y: i8, btns: u8) -> Result<()> {
+            let mut evs = Vec::with_capacity(8);
+            if dx != 0 {
+                evs.push((EV_REL, REL_X, dx as i32));
+            }
+            if dy != 0 {
+                evs.push((EV_REL, REL_Y, dy as i32));
+            }
+            if wheel_y != 0 {
+                evs.push((EV_REL, REL_WHEEL, wheel_y as i32));
+            }
+            for (bit, code) in [(1u8, BTN_LEFT), (2u8, BTN_RIGHT), (4u8, BTN_MIDDLE)] {
+                let now_on = (btns & bit) != 0;
+                let prev_on = (self.last_mouse_btns & bit) != 0;
+                if now_on != prev_on {
+                    evs.push((EV_KEY, code, i32::from(now_on)));
+                }
+            }
+            self.last_mouse_btns = btns;
+            if !evs.is_empty() {
+                write_events(&mut self.kb_mouse, &evs)?;
+            }
+            Ok(())
+        }
+
+        pub fn reset_all(&mut self) {
+            let _ = self.apply_gamepad(GamepadState::default());
+            let _ = self.apply_mouse(0, 0, 0, 0);
+            if !self.pressed_keys.is_empty() {
+                let release: Vec<(u16, u16, i32)> = self
+                    .pressed_keys
+                    .drain()
+                    .map(|code| (EV_KEY, code, 0))
+                    .collect();
+                let _ = write_events(&mut self.kb_mouse, &release);
+            }
+        }
+    }
+
+    impl Drop for VirtualInput {
+        fn drop(&mut self) {
+            self.reset_all();
+            unsafe {
+                libc::ioctl(self.gamepad.as_raw_fd(), UI_DEV_DESTROY);
+                libc::ioctl(self.kb_mouse.as_raw_fd(), UI_DEV_DESTROY);
+            }
+        }
+    }
+
+    fn create_virtual_gamepad() -> Result<File> {
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open("/dev/uinput")?;
+        let fd = f.as_raw_fd();
+
+        ioctl_int(fd, UI_SET_EVBIT, EV_KEY as i32)?;
+        ioctl_int(fd, UI_SET_EVBIT, EV_ABS as i32)?;
+        let ff_ok = ioctl_int(fd, UI_SET_EVBIT, EV_FF as i32).is_ok()
+            && ioctl_int(fd, UI_SET_FFBIT, FF_RUMBLE as i32).is_ok();
+
+        for btn in [
+            BTN_SOUTH, BTN_EAST, BTN_NORTH, BTN_WEST, BTN_TL, BTN_TR, BTN_SELECT, BTN_START,
+            BTN_MODE, BTN_THUMBL, BTN_THUMBR,
+        ] {
+            ioctl_int(fd, UI_SET_KEYBIT, btn as i32)?;
+        }
+
+        let abs_configs: &[(u16, i32, i32, i32, i32)] = &[
+            (ABS_X, -32768, 32767, 0, 0),
+            (ABS_Y, -32768, 32767, 0, 0),
+            (ABS_RX, -32768, 32767, 0, 0),
+            (ABS_RY, -32768, 32767, 0, 0),
+            (ABS_Z, 0, 255, 0, 0),
+            (ABS_RZ, 0, 255, 0, 0),
+            (ABS_HAT0X, -1, 1, 0, 0),
+            (ABS_HAT0Y, -1, 1, 0, 0),
+        ];
+
+        for &(code, min, max, fuzz, flat) in abs_configs {
+            ioctl_int(fd, UI_SET_ABSBIT, code as i32)?;
+            let abs = UinputAbsSetup {
+                code,
+                absinfo: InputAbsinfo {
+                    value: 0,
+                    minimum: min,
+                    maximum: max,
+                    fuzz,
+                    flat,
+                    resolution: 0,
+                },
+            };
+            let ret = unsafe { libc::ioctl(fd, UI_ABS_SETUP, &abs) };
+            if ret < 0 {
+                return Err(std::io::Error::last_os_error()).context("UI_ABS_SETUP failed");
+            }
+        }
+
+        let mut name = [0u8; 80];
+        let label = b"DeckStream Xbox 360 Controller";
+        name[..label.len()].copy_from_slice(label);
+        let setup = UinputSetup {
+            id: InputId {
+                bustype: BUS_USB,
+                vendor: 0x045e,
+                product: 0x028e,
+                version: 0x0110,
+            },
+            name,
+            ff_effects_max: if ff_ok { 16 } else { 0 },
+        };
+        let ret = unsafe { libc::ioctl(fd, UI_DEV_SETUP, &setup) };
+        if ret < 0 {
+            return Err(std::io::Error::last_os_error()).context("UI_DEV_SETUP gamepad failed");
+        }
+        let ret = unsafe { libc::ioctl(fd, UI_DEV_CREATE) };
+        if ret < 0 {
+            return Err(std::io::Error::last_os_error()).context("UI_DEV_CREATE gamepad failed");
+        }
+        Ok(f)
+    }
+
+    fn create_virtual_kb_mouse() -> Result<File> {
+        let f = OpenOptions::new().write(true).open("/dev/uinput")?;
+        let fd = f.as_raw_fd();
+
+        ioctl_int(fd, UI_SET_EVBIT, EV_KEY as i32)?;
+        ioctl_int(fd, UI_SET_EVBIT, EV_REL as i32)?;
+        ioctl_int(fd, UI_SET_RELBIT, REL_X as i32)?;
+        ioctl_int(fd, UI_SET_RELBIT, REL_Y as i32)?;
+        ioctl_int(fd, UI_SET_RELBIT, REL_WHEEL as i32)?;
+
+        for btn in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE] {
+            ioctl_int(fd, UI_SET_KEYBIT, btn as i32)?;
+        }
+        for key in 1..=248 {
+            ioctl_int(fd, UI_SET_KEYBIT, key)?;
+        }
+
+        let mut name = [0u8; 80];
+        let label = b"DeckStream Virtual Keyboard/Mouse";
+        name[..label.len()].copy_from_slice(label);
+        let setup = UinputSetup {
+            id: InputId {
+                bustype: BUS_USB,
+                vendor: 0x1209,
+                product: 0x0001,
+                version: 0x0001,
+            },
+            name,
+            ff_effects_max: 0,
+        };
+        let ret = unsafe { libc::ioctl(fd, UI_DEV_SETUP, &setup) };
+        if ret < 0 {
+            return Err(std::io::Error::last_os_error()).context("UI_DEV_SETUP kb_mouse failed");
+        }
+        let ret = unsafe { libc::ioctl(fd, UI_DEV_CREATE) };
+        if ret < 0 {
+            return Err(std::io::Error::last_os_error()).context("UI_DEV_CREATE kb_mouse failed");
+        }
+        Ok(f)
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows_impl {
+    use anyhow::Result;
+    use deckstream_proto::packet::{GamepadState, InputEvent, buttons};
+    use std::collections::HashSet;
+    use std::ffi::{c_char, c_int, c_uint, c_void};
+    use std::sync::{Arc, Mutex};
+
+    const INPUT_MOUSE: u32 = 0;
+    const INPUT_KEYBOARD: u32 = 1;
+
+    const MOUSEEVENTF_MOVE: u32 = 0x0001;
+    const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
+    const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
+    const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
+    const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
+    const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
+    const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
+    const MOUSEEVENTF_WHEEL: u32 = 0x0800;
+
+    const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
+    const KEYEVENTF_KEYUP: u32 = 0x0002;
+    const KEYEVENTF_SCANCODE: u32 = 0x0008;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MouseInput {
+        dx: i32,
+        dy: i32,
+        mouse_data: u32,
+        dw_flags: u32,
+        time: u32,
+        dw_extra_info: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct KeybdInput {
+        w_vk: u16,
+        w_scan: u16,
+        dw_flags: u32,
+        time: u32,
+        dw_extra_info: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    union InputUnion {
+        mi: MouseInput,
+        ki: KeybdInput,
+        _pad: [u8; 32],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct WinInput {
+        type_: u32,
+        u: InputUnion,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SendInput(c_inputs: c_uint, p_inputs: *const WinInput, cb_size: c_int) -> c_uint;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryA(lp_lib_file_name: *const c_char) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> c_int;
+    }
+
+    // Dynamic ViGEmClient.dll ABI (Xbox 360 virtual controller + Force Feedback rumble!)
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct XusbReport {
+        w_buttons: u16,
+        b_left_trigger: u8,
+        b_right_trigger: u8,
+        s_thumb_lx: i16,
+        s_thumb_ly: i16,
+        s_thumb_rx: i16,
+        s_thumb_ry: i16,
+    }
+
+    type VigemAllocFn = unsafe extern "C" fn() -> *mut c_void;
+    type VigemFreeFn = unsafe extern "C" fn(*mut c_void);
+    type VigemConnectFn = unsafe extern "C" fn(*mut c_void) -> u32;
+    type VigemDisconnectFn = unsafe extern "C" fn(*mut c_void);
+    type VigemTargetAllocFn = unsafe extern "C" fn() -> *mut c_void;
+    type VigemTargetFreeFn = unsafe extern "C" fn(*mut c_void);
+    type VigemTargetAddFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32;
+    type VigemTargetRemoveFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32;
+    type VigemX360UpdateFn = unsafe extern "C" fn(*mut c_void, *mut c_void, XusbReport) -> u32;
+    type VigemX360NotifCb = unsafe extern "system" fn(*mut c_void, *mut c_void, u8, u8, u8, *mut c_void);
+    type VigemX360RegNotifFn =
+        unsafe extern "C" fn(*mut c_void, *mut c_void, VigemX360NotifCb, *mut c_void) -> u32;
+
+    const VIGEM_ERROR_NONE: u32 = 0x2000_0000;
+
+    unsafe extern "system" fn vigem_rumble_cb(
+        _client: *mut c_void,
+        _target: *mut c_void,
+        large_motor: u8,
+        small_motor: u8,
+        _led_number: u8,
+        user_data: *mut c_void,
+    ) {
+        if !user_data.is_null() {
+            let queue = unsafe { &*(user_data as *const Mutex<Vec<(u16, u16, u16)>>) };
+            if let Ok(mut q) = queue.lock() {
+                let low = (large_motor as u16) * 257;
+                let high = (small_motor as u16) * 257;
+                let dur = if low == 0 && high == 0 { 0 } else { 1500 };
+                if q.len() < 32 {
+                    q.push((low, high, dur));
+                }
+            }
+        }
+    }
+
+    struct VigemPad {
+        dll: *mut c_void,
+        client: *mut c_void,
+        target: *mut c_void,
+        update_fn: VigemX360UpdateFn,
+        remove_fn: VigemTargetRemoveFn,
+        target_free_fn: VigemTargetFreeFn,
+        disconnect_fn: VigemDisconnectFn,
+        free_fn: VigemFreeFn,
+        rumble_queue: Arc<Mutex<Vec<(u16, u16, u16)>>>,
+        _rumble_raw_ptr: *const Mutex<Vec<(u16, u16, u16)>>,
+    }
+
+    impl VigemPad {
+        fn try_open() -> Option<Self> {
+            unsafe {
+                let dll = LoadLibraryA(c"ViGEmClient.dll".as_ptr());
+                if dll.is_null() {
+                    return None;
+                }
+                let sym = |name: &std::ffi::CStr| -> Option<*mut c_void> {
+                    let p = GetProcAddress(dll, name.as_ptr());
+                    if p.is_null() { None } else { Some(p) }
+                };
+                let (Some(alloc_p), Some(free_p), Some(conn_p), Some(disc_p), Some(talloc_p), Some(tfree_p), Some(tadd_p), Some(trem_p), Some(upd_p)) = (
+                    sym(c"vigem_alloc"),
+                    sym(c"vigem_free"),
+                    sym(c"vigem_connect"),
+                    sym(c"vigem_disconnect"),
+                    sym(c"vigem_target_x360_alloc"),
+                    sym(c"vigem_target_free"),
+                    sym(c"vigem_target_add"),
+                    sym(c"vigem_target_remove"),
+                    sym(c"vigem_target_x360_update"),
+                ) else {
+                    FreeLibrary(dll);
+                    return None;
+                };
+
+                let alloc_fn: VigemAllocFn = std::mem::transmute(alloc_p);
+                let free_fn: VigemFreeFn = std::mem::transmute(free_p);
+                let conn_fn: VigemConnectFn = std::mem::transmute(conn_p);
+                let disconnect_fn: VigemDisconnectFn = std::mem::transmute(disc_p);
+                let talloc_fn: VigemTargetAllocFn = std::mem::transmute(talloc_p);
+                let target_free_fn: VigemTargetFreeFn = std::mem::transmute(tfree_p);
+                let tadd_fn: VigemTargetAddFn = std::mem::transmute(tadd_p);
+                let remove_fn: VigemTargetRemoveFn = std::mem::transmute(trem_p);
+                let update_fn: VigemX360UpdateFn = std::mem::transmute(upd_p);
+
+                let client = alloc_fn();
+                if client.is_null() || conn_fn(client) != VIGEM_ERROR_NONE {
+                    if !client.is_null() {
+                        free_fn(client);
+                    }
+                    FreeLibrary(dll);
+                    return None;
+                }
+                let target = talloc_fn();
+                if target.is_null() || tadd_fn(client, target) != VIGEM_ERROR_NONE {
+                    if !target.is_null() {
+                        target_free_fn(target);
+                    }
+                    disconnect_fn(client);
+                    free_fn(client);
+                    FreeLibrary(dll);
+                    return None;
+                }
+
+                let rumble_queue = Arc::new(Mutex::new(Vec::new()));
+                let rumble_raw_ptr = Arc::as_ptr(&rumble_queue);
+                if let Some(reg_p) = sym(c"vigem_target_x360_register_notification") {
+                    let reg_fn: VigemX360RegNotifFn = std::mem::transmute(reg_p);
+                    let _ = reg_fn(client, target, vigem_rumble_cb, rumble_raw_ptr as *mut c_void);
+                }
+
+                Some(Self {
+                    dll,
+                    client,
+                    target,
+                    update_fn,
+                    remove_fn,
+                    target_free_fn,
+                    disconnect_fn,
+                    free_fn,
+                    rumble_queue,
+                    _rumble_raw_ptr: rumble_raw_ptr,
+                })
+            }
+        }
+
+        fn update(&self, g: GamepadState) {
+            let mut wb: u16 = 0;
+            let map: &[(u32, u16)] = &[
+                (buttons::DPAD_UP, 0x0001),
+                (buttons::DPAD_DOWN, 0x0002),
+                (buttons::DPAD_LEFT, 0x0004),
+                (buttons::DPAD_RIGHT, 0x0008),
+                (buttons::START, 0x0010),
+                (buttons::BACK, 0x0020),
+                (buttons::LSTICK, 0x0040),
+                (buttons::RSTICK, 0x0080),
+                (buttons::LB, 0x0100),
+                (buttons::RB, 0x0200),
+                (buttons::GUIDE, 0x0400),
+                (buttons::A, 0x1000),
+                (buttons::B, 0x2000),
+                (buttons::X, 0x4000),
+                (buttons::Y, 0x8000),
+            ];
+            for &(src, dst) in map {
+                if (g.buttons & src) != 0 {
+                    wb |= dst;
+                }
+            }
+            // Note: XInput Y-axis is inverted (+up) compared to SDL2/Linux (+down)!
+            let rep = XusbReport {
+                w_buttons: wb,
+                b_left_trigger: g.lt,
+                b_right_trigger: g.rt,
+                s_thumb_lx: g.lx,
+                s_thumb_ly: g.ly.saturating_neg(),
+                s_thumb_rx: g.rx,
+                s_thumb_ry: g.ry.saturating_neg(),
+            };
+            unsafe {
+                let _ = (self.update_fn)(self.client, self.target, rep);
+            }
+        }
+
+        fn poll_rumble(&self) -> Vec<(u16, u16, u16)> {
+            if let Ok(mut q) = self.rumble_queue.lock() {
+                std::mem::take(&mut *q)
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    impl Drop for VigemPad {
+        fn drop(&mut self) {
+            self.update(GamepadState::default());
+            unsafe {
+                let _ = (self.remove_fn)(self.client, self.target);
+                (self.target_free_fn)(self.target);
+                (self.disconnect_fn)(self.client);
+                (self.free_fn)(self.client);
+                FreeLibrary(self.dll);
+            }
+        }
+    }
+
+    /// Maps Linux evdev keycode to `(win_ps2_scancode, is_extended)`.
+    fn linux_key_to_win_scan(code: u16) -> Option<(u16, bool)> {
+        // Evdev keycodes 1..=88 match AT/PS2 Set-1 scancodes 1-to-1!
+        if (1..=88).contains(&code) {
+            return Some((code, false));
+        }
+        Some(match code {
+            97 => (0x1D, true),  // RCtrl
+            100 => (0x38, true), // RAlt
+            102 => (0x47, true), // Home
+            103 => (0x48, true), // Up
+            104 => (0x49, true), // PageUp
+            105 => (0x4B, true), // Left
+            106 => (0x4D, true), // Right
+            107 => (0x4F, true), // End
+            108 => (0x50, true), // Down
+            109 => (0x51, true), // PageDown
+            110 => (0x52, true), // Insert
+            111 => (0x53, true), // Delete
+            125 => (0x5B, true), // LWin / Super
+            _ => return None,
+        })
+    }
+
+    pub struct VirtualInput {
+        vigem: Option<VigemPad>,
+        last_mouse_btns: u8,
+        pressed_keys: HashSet<u16>,
+    }
+
+    impl VirtualInput {
+        pub fn new() -> Result<Self> {
+            let vigem = VigemPad::try_open();
+            if vigem.is_some() {
+                log::info!("Windows Input active: Win32 SendInput + ViGEmBus Xbox 360 Controller + Rumble");
+            } else {
+                log::warn!(
+                    "Windows Input active: Win32 SendInput (Mouse/Keyboard). Put ViGEmClient.dll beside deckstream-host.exe + install ViGEmBus for virtual Xbox 360 controller!"
+                );
+            }
+            Ok(Self {
+                vigem,
+                last_mouse_btns: 0,
+                pressed_keys: HashSet::new(),
+            })
+        }
+
+        pub fn poll_rumble(&mut self) -> Vec<(u16, u16, u16)> {
+            self.vigem
+                .as_ref()
+                .map(|v| v.poll_rumble())
+                .unwrap_or_default()
+        }
+
+        pub fn apply(&mut self, event: InputEvent) -> Result<()> {
+            match event {
+                InputEvent::Gamepad(g) => {
+                    if let Some(ref v) = self.vigem {
+                        v.update(g);
+                    }
+                }
+                InputEvent::MouseRel {
+                    dx,
+                    dy,
+                    wheel_y,
+                    buttons: btns,
+                } => self.apply_mouse(dx, dy, wheel_y, btns),
+                InputEvent::Key {
+                    linux_keycode,
+                    pressed,
+                } => {
+                    if pressed {
+                        self.pressed_keys.insert(linux_keycode);
+                    } else {
+                        self.pressed_keys.remove(&linux_keycode);
+                    }
+                    self.send_key(linux_keycode, pressed);
+                }
+            }
+            Ok(())
+        }
+
+        fn send_key(&self, linux_keycode: u16, pressed: bool) {
+            let Some((scan, ext)) = linux_key_to_win_scan(linux_keycode) else {
+                return;
+            };
+            let mut flags = KEYEVENTF_SCANCODE;
+            if ext {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            if !pressed {
+                flags |= KEYEVENTF_KEYUP;
+            }
+            let inp = WinInput {
+                type_: INPUT_KEYBOARD,
+                u: InputUnion {
+                    ki: KeybdInput {
+                        w_vk: 0,
+                        w_scan: scan,
+                        dw_flags: flags,
+                        time: 0,
+                        dw_extra_info: 0,
+                    },
+                },
+            };
+            unsafe {
+                SendInput(1, &inp, std::mem::size_of::<WinInput>() as c_int);
+            }
+        }
+
+        fn apply_mouse(&mut self, dx: i16, dy: i16, wheel_y: i8, btns: u8) {
+            let mut flags: u32 = 0;
+            let mut data: u32 = 0;
+            if dx != 0 || dy != 0 {
+                flags |= MOUSEEVENTF_MOVE;
+            }
+            if wheel_y != 0 {
+                flags |= MOUSEEVENTF_WHEEL;
+                data = ((wheel_y as i32) * 120) as u32;
+            }
+            let prev = self.last_mouse_btns;
+            if (btns & 1) != (prev & 1) {
+                flags |= if (btns & 1) != 0 {
+                    MOUSEEVENTF_LEFTDOWN
+                } else {
+                    MOUSEEVENTF_LEFTUP
+                };
+            }
+            if (btns & 2) != (prev & 2) {
+                flags |= if (btns & 2) != 0 {
+                    MOUSEEVENTF_RIGHTDOWN
+                } else {
+                    MOUSEEVENTF_RIGHTUP
+                };
+            }
+            if (btns & 4) != (prev & 4) {
+                flags |= if (btns & 4) != 0 {
+                    MOUSEEVENTF_MIDDLEDOWN
+                } else {
+                    MOUSEEVENTF_MIDDLEUP
+                };
+            }
+            self.last_mouse_btns = btns;
+            if flags != 0 {
+                let inp = WinInput {
+                    type_: INPUT_MOUSE,
+                    u: InputUnion {
+                        mi: MouseInput {
+                            dx: dx as i32,
+                            dy: dy as i32,
+                            mouse_data: data,
+                            dw_flags: flags,
+                            time: 0,
+                            dw_extra_info: 0,
+                        },
+                    },
+                };
+                unsafe {
+                    SendInput(1, &inp, std::mem::size_of::<WinInput>() as c_int);
+                }
+            }
+        }
+
+        pub fn reset_all(&mut self) {
+            if let Some(ref v) = self.vigem {
+                v.update(GamepadState::default());
+            }
+            self.apply_mouse(0, 0, 0, 0);
+            let held: Vec<u16> = self.pressed_keys.drain().collect();
+            for code in held {
+                self.send_key(code, false);
+            }
+        }
+    }
+
+    impl Drop for VirtualInput {
+        fn drop(&mut self) {
+            self.reset_all();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use linux_impl::VirtualInput;
+#[cfg(target_os = "windows")]
+pub use windows_impl::VirtualInput;

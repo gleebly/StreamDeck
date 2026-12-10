@@ -1,0 +1,10 @@
+pub mod abr;
+pub mod crypto;
+pub mod fec;
+pub mod pacer;
+pub mod packet;
+
+pub const DEFAULT_PORT: u16 = 47998;
+/// Keeps total UDP datagram well under 1232 bytes (IPv6 + WireGuard/Tailscale safe, zero fragmentation).
+pub const MAX_SHARD_PAYLOAD: usize = 1140;
+pub const PROTOCOL_VERSION: u8 = 1;

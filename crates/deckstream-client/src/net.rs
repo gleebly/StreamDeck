@@ -1,0 +1,1649 @@
+use anyhow::{Context, Result, bail};
+use deckstream_proto::{
+    DEFAULT_PORT,
+    crypto::{InputCipher, handshake_tag, verify_handshake_tag},
+    fec::{FecCodecCache, is_frame_ready, missing_data_shards_for_nack},
+    packet::*,
+};
+use socket2::{Domain, Protocol, Socket, Type};
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, ToSocketAddrs, UdpSocket};
+#[cfg(target_os = "linux")]
+use std::net::{Ipv4Addr, SocketAddrV4};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Default)]
+pub struct TelemetryStats {
+    pub connected: bool,
+    pub endpoint: String,
+    pub path_label: String,
+    pub codec: String,
+    pub fps: f32,
+    pub bitrate_mbps: f32,
+    pub rtt_ms: f32,
+    pub decode_ms: f32,
+    pub jitter_ms: f32,
+    pub loss_pct: f32,
+    pub fec_recovered_total: u64,
+    pub nack_sent_total: u64,
+    pub frames_received: u64,
+    pub decoded_frames: u64,
+    pub frames_dropped: u64,
+    pub decoder_error: Option<String>,
+}
+
+/// Classifies the selected peer IP into a clean HUD label (LAN / DIRECT-V6 / DIRECT-V4 / TAILSCALE).
+pub fn classify_path(addr: SocketAddr) -> &'static str {
+    let ip = match addr.ip() {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        other => other,
+    };
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            if v4.is_loopback() || v4.is_private() {
+                "LAN"
+            } else if o[0] == 100 && (o[1] & 0xC0) == 64 {
+                "TAILSCALE"
+            } else {
+                "DIRECT-V4"
+            }
+        }
+        IpAddr::V6(v6) => {
+            let s0 = v6.segments()[0];
+            if v6.is_loopback() {
+                "LAN"
+            } else if s0 == 0xfd7a {
+                "TAILSCALE"
+            } else if (s0 & 0xfe00) == 0xfc00 || (s0 & 0xffc0) == 0xfe80 {
+                "LAN-V6"
+            } else {
+                "DIRECT-V6"
+            }
+        }
+    }
+}
+
+/// Sliding 256-packet sequence tracker immune to Wi-Fi packet reordering, with an adaptive
+/// evaluation horizon (`32..180` packets) so every sequence number is evaluated EXACTLY ONCE,
+/// and a 4-tick (~140ms) rolling window so small packet-count scenes don't report noisy 20% spikes.
+struct LossTracker {
+    initialized: bool,
+    max_seq: u32,
+    eval_seq: u32,
+    horizon: u32,
+    bitmap: [u64; 4],
+    lost_in_window: u32,
+    total_in_window: u32,
+    received_since_report: u32,
+    recent_ticks: [(u32, u32); 4],
+    recent_idx: usize,
+}
+
+impl LossTracker {
+    fn new() -> Self {
+        Self {
+            initialized: false,
+            max_seq: 0,
+            eval_seq: 0,
+            horizon: 64,
+            bitmap: [0; 4],
+            lost_in_window: 0,
+            total_in_window: 0,
+            received_since_report: 0,
+            recent_ticks: [(0, 0); 4],
+            recent_idx: 0,
+        }
+    }
+
+    fn get_bit(&self, age: u32) -> bool {
+        let idx = (age / 64) as usize;
+        let bit = age % 64;
+        (self.bitmap[idx] & (1u64 << bit)) != 0
+    }
+
+    fn set_bit(&mut self, age: u32) {
+        let idx = (age / 64) as usize;
+        let bit = age % 64;
+        self.bitmap[idx] |= 1u64 << bit;
+    }
+
+    fn shift_bitmap_up(&mut self, steps: u32) {
+        if steps >= 256 {
+            self.bitmap = [0; 4];
+            return;
+        }
+        for _ in 0..steps {
+            let c0 = self.bitmap[0] >> 63;
+            let c1 = self.bitmap[1] >> 63;
+            let c2 = self.bitmap[2] >> 63;
+            self.bitmap[3] = (self.bitmap[3] << 1) | c2;
+            self.bitmap[2] = (self.bitmap[2] << 1) | c1;
+            self.bitmap[1] = (self.bitmap[1] << 1) | c0;
+            self.bitmap[0] <<= 1;
+        }
+    }
+
+    fn evaluate_up_to_horizon(&mut self) {
+        loop {
+            let dist = self.max_seq.wrapping_sub(self.eval_seq) as i32;
+            if dist < self.horizon as i32 {
+                break;
+            }
+            let age = dist as u32;
+            if self.total_in_window < 10_000 {
+                self.total_in_window += 1;
+                let received = if age < 256 { self.get_bit(age) } else { false };
+                if !received {
+                    self.lost_in_window += 1;
+                }
+            }
+            self.eval_seq = self.eval_seq.wrapping_add(1);
+        }
+    }
+
+    fn record(&mut self, seq: u32) {
+        self.received_since_report = self.received_since_report.saturating_add(1);
+        if !self.initialized {
+            self.initialized = true;
+            self.max_seq = seq;
+            self.eval_seq = seq;
+            self.bitmap = [0; 4];
+            self.set_bit(0);
+            return;
+        }
+
+        let diff = seq.wrapping_sub(self.max_seq) as i32;
+        if diff > 0 {
+            let steps = diff as u32;
+            // First evaluate any packets that would fall past the 256-bit bitmap edge!
+            let min_keep = seq.wrapping_sub(255);
+            let mut safety = 0u32;
+            while (min_keep.wrapping_sub(self.eval_seq) as i32) > 0 && safety < 512 {
+                let age = self.max_seq.wrapping_sub(self.eval_seq);
+                if self.total_in_window < 10_000 {
+                    self.total_in_window += 1;
+                    let received = if age < 256 { self.get_bit(age) } else { false };
+                    if !received {
+                        self.lost_in_window += 1;
+                    }
+                }
+                self.eval_seq = self.eval_seq.wrapping_add(1);
+                safety += 1;
+            }
+            if safety >= 512 {
+                self.eval_seq = min_keep;
+            }
+
+            self.shift_bitmap_up(steps);
+            self.max_seq = seq;
+            self.set_bit(0);
+            self.evaluate_up_to_horizon();
+        } else {
+            let age = (-diff) as u32;
+            if age < 256 {
+                self.set_bit(age);
+            }
+        }
+    }
+
+    fn take_loss_permille(&mut self) -> u16 {
+        // Adapt reorder horizon to ~35ms of packet flow (32..180 packets)
+        if self.received_since_report > 0 {
+            self.horizon = self.received_since_report.clamp(32, 180);
+            self.received_since_report = 0;
+            if self.initialized {
+                self.evaluate_up_to_horizon();
+            }
+        }
+        self.recent_ticks[self.recent_idx] = (self.lost_in_window, self.total_in_window);
+        self.recent_idx = (self.recent_idx + 1) % self.recent_ticks.len();
+        self.lost_in_window = 0;
+        self.total_in_window = 0;
+
+        let mut sum_lost = 0u64;
+        let mut sum_total = 0u64;
+        for &(l, t) in &self.recent_ticks {
+            sum_lost += l as u64;
+            sum_total += t as u64;
+        }
+        if sum_total > 0 {
+            ((sum_lost * 1000) / sum_total).min(1000) as u16
+        } else {
+            0
+        }
+    }
+}
+
+/// Measures downlink one-way queueing delay on EVERY received video shard using a 4-bucket 20s
+/// sliding minimum clock-offset baseline (works even during packet loss & keyframe waits!).
+struct OwdQueueTracker {
+    epoch: Instant,
+    unwrapped_send_us: u64,
+    last_raw_send_us: Option<u32>,
+    buckets: [(u64, i64); 4],
+}
+
+impl OwdQueueTracker {
+    fn new(now: Instant) -> Self {
+        Self {
+            epoch: now,
+            unwrapped_send_us: 0,
+            last_raw_send_us: None,
+            buckets: [(u64::MAX, i64::MAX); 4],
+        }
+    }
+
+    fn observe(&mut self, raw_send_time_us: u32, now: Instant) -> u32 {
+        let local_us = now.duration_since(self.epoch).as_micros() as i64;
+        let host_us = match self.last_raw_send_us {
+            None => {
+                self.last_raw_send_us = Some(raw_send_time_us);
+                self.unwrapped_send_us = raw_send_time_us as u64;
+                self.unwrapped_send_us
+            }
+            Some(prev) => {
+                let delta = raw_send_time_us.wrapping_sub(prev) as i32;
+                if delta >= 0 {
+                    self.unwrapped_send_us = self.unwrapped_send_us.wrapping_add(delta as u64);
+                    self.last_raw_send_us = Some(raw_send_time_us);
+                    self.unwrapped_send_us
+                } else {
+                    // Out-of-order / NACK retransmitted shard: compute its host timestamp without moving cursor back
+                    self.unwrapped_send_us.saturating_sub((-delta) as u64)
+                }
+            }
+        };
+
+        let offset = local_us - (host_us as i64);
+        let b_idx = now.duration_since(self.epoch).as_millis() as u64 / 5_000;
+        let slot = (b_idx % 4) as usize;
+        if self.buckets[slot].0 != b_idx {
+            self.buckets[slot] = (b_idx, offset);
+        } else if offset < self.buckets[slot].1 {
+            self.buckets[slot].1 = offset;
+        }
+
+        let mut min_off = i64::MAX;
+        for &(idx, v) in &self.buckets {
+            if idx != u64::MAX && b_idx.saturating_sub(idx) < 4 && v < min_off {
+                min_off = v;
+            }
+        }
+        if min_off == i64::MAX {
+            0
+        } else {
+            (offset - min_off).clamp(0, 500_000) as u32
+        }
+    }
+}
+
+pub fn resolve_endpoints(hosts: &[String], default_port: u16) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    for h in hosts {
+        let candidate = if h.starts_with('[') && h.contains("]:") {
+            h.clone()
+        } else if h.contains(':') && !h.starts_with('[') && h.matches(':').count() > 1 {
+            format!("[{h}]:{default_port}")
+        } else if h.contains(':') {
+            h.clone()
+        } else {
+            format!("{h}:{default_port}")
+        };
+
+        if let Ok(addrs) = candidate.to_socket_addrs() {
+            for a in addrs {
+                if !out.contains(&a) {
+                    out.push(a);
+                }
+            }
+        } else {
+            log::warn!("Could not resolve host endpoint '{h}'");
+        }
+    }
+    out
+}
+
+pub fn create_dual_stack_client_socket() -> Result<UdpSocket> {
+    let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_only_v6(false)?;
+    let _ = sock.set_recv_buffer_size(8 * 1024 * 1024);
+    let _ = sock.set_send_buffer_size(1 * 1024 * 1024);
+    // Keep default WMM Best-Effort (AC_BE) so client uplink packets don't trigger AC_VO
+    // unaggregated medium-preemption collisions against our own video downlink on half-duplex Wi-Fi!
+    let bind_addr = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0);
+    sock.bind(&bind_addr.into())?;
+    let std_sock: UdpSocket = sock.into();
+    std_sock.set_read_timeout(Some(Duration::from_millis(2)))?;
+    Ok(std_sock)
+}
+
+#[cfg(target_os = "linux")]
+fn sockaddr_to_std(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
+    match storage.ss_family as libc::c_int {
+        libc::AF_INET => {
+            let sin = unsafe { &*(storage as *const _ as *const libc::sockaddr_in) };
+            let ip = Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes());
+            let port = u16::from_be(sin.sin_port);
+            Some(SocketAddr::V4(SocketAddrV4::new(ip, port)))
+        }
+        libc::AF_INET6 => {
+            let sin6 = unsafe { &*(storage as *const _ as *const libc::sockaddr_in6) };
+            let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+            let port = u16::from_be(sin6.sin6_port);
+            Some(SocketAddr::V6(SocketAddrV6::new(
+                ip,
+                port,
+                sin6.sin6_flowinfo,
+                sin6.sin6_scope_id,
+            )))
+        }
+        _ => None,
+    }
+}
+
+/// Zero-allocation Linux `recvmmsg()` batch UDP receiver: drains up to 32 packets in ONE syscall!
+#[cfg(target_os = "linux")]
+struct BatchReceiver {
+    bufs: Vec<[u8; 2048]>,
+    addrs: Vec<libc::sockaddr_storage>,
+    iovs: Vec<libc::iovec>,
+    msgs: Vec<libc::mmsghdr>,
+}
+
+#[cfg(target_os = "linux")]
+impl BatchReceiver {
+    const BATCH: usize = 32;
+
+    fn new() -> Self {
+        let bufs = vec![[0u8; 2048]; Self::BATCH];
+        let addrs = vec![unsafe { std::mem::zeroed() }; Self::BATCH];
+        let iovs = vec![unsafe { std::mem::zeroed() }; Self::BATCH];
+        let msgs = vec![unsafe { std::mem::zeroed() }; Self::BATCH];
+        Self {
+            bufs,
+            addrs,
+            iovs,
+            msgs,
+        }
+    }
+
+    fn recv_batch(&mut self, sock: &UdpSocket) -> usize {
+        for i in 0..Self::BATCH {
+            self.iovs[i].iov_base = self.bufs[i].as_mut_ptr() as *mut libc::c_void;
+            self.iovs[i].iov_len = self.bufs[i].len();
+            self.msgs[i].msg_hdr.msg_name = &mut self.addrs[i] as *mut _ as *mut libc::c_void;
+            self.msgs[i].msg_hdr.msg_namelen =
+                std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            self.msgs[i].msg_hdr.msg_iov = &mut self.iovs[i] as *mut libc::iovec;
+            self.msgs[i].msg_hdr.msg_iovlen = 1;
+            self.msgs[i].msg_hdr.msg_control = std::ptr::null_mut();
+            self.msgs[i].msg_hdr.msg_controllen = 0;
+            self.msgs[i].msg_hdr.msg_flags = 0;
+            self.msgs[i].msg_len = 0;
+        }
+        // MSG_WAITFORONE: blocks up to socket SO_RCVTIMEO (2ms) for the FIRST packet, then immediately
+        // drains all remaining queued packets in the kernel ring without waiting!
+        let n = unsafe {
+            libc::recvmmsg(
+                sock.as_raw_fd(),
+                self.msgs.as_mut_ptr(),
+                Self::BATCH as libc::c_uint,
+                libc::MSG_WAITFORONE,
+                std::ptr::null_mut(),
+            )
+        };
+        if n > 0 { n as usize } else { 0 }
+    }
+
+    fn packet(&self, idx: usize) -> Option<(&[u8], SocketAddr)> {
+        let len = (self.msgs[idx].msg_len as usize).min(self.bufs[idx].len());
+        let addr = sockaddr_to_std(&self.addrs[idx])?;
+        Some((&self.bufs[idx][..len], addr))
+    }
+}
+
+fn to_v6_mapped(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(_) => addr,
+        SocketAddr::V4(v4) => {
+            SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
+        }
+    }
+}
+
+/// Two-stage Happy-Eyeballs endpoint racer with Live Endpoint Discovery:
+/// 1. Sends instant UDP probes to all configured endpoints (LAN, IPv6, Tailscale) with NO sleep delay.
+/// 2. When the host replies (even over Tailscale!), its `Pong` advertises fresh live Global IPv6,
+///    Public IPv4 (UPnP), and LAN IPs — which are immediately probed too so ISP IP changes never break direct play!
+/// 3. Selects the single lowest-RTT reachable path automatically.
+pub fn race_endpoints(socket: &UdpSocket, candidates: &[SocketAddr]) -> Result<(SocketAddr, Duration)> {
+    if candidates.is_empty() {
+        bail!("No valid host endpoints provided");
+    }
+
+    let start = Instant::now();
+    let mut probed: Vec<SocketAddr> = candidates.iter().map(|&c| to_v6_mapped(c)).collect();
+
+    let ping0 = encode_ping(0, start.elapsed().as_micros() as u64);
+    for &c in &probed {
+        let _ = socket.send_to(&ping0, c);
+    }
+
+    let mut best: Option<(SocketAddr, Duration)> = None;
+    let mut sent_wave1 = false;
+    let mut sent_wave2 = false;
+    let mut discovered_extra = false;
+    let mut deadline = Instant::now() + Duration::from_millis(600);
+    let mut buf = [0u8; 512];
+
+    while Instant::now() < deadline {
+        let have_lan = best.is_some_and(|(bp, _)| classify_path(bp) == "LAN");
+        if !sent_wave1 && start.elapsed() >= Duration::from_millis(120) {
+            // Always retry if we don't have a direct LAN reply yet (prevents getting stuck on Tailscale
+            // when a single initial LAN ping/ARP packet drops over next-room Wi-Fi!)
+            if !have_lan || best.is_none_or(|(_, r)| r > Duration::from_millis(12)) {
+                let ping1 = encode_ping(0, start.elapsed().as_micros() as u64);
+                for &c in &probed {
+                    let _ = socket.send_to(&ping1, c);
+                }
+            }
+            sent_wave1 = true;
+        }
+        if !sent_wave2 && start.elapsed() >= Duration::from_millis(260) {
+            if !have_lan {
+                let ping2 = encode_ping(0, start.elapsed().as_micros() as u64);
+                for &c in &probed {
+                    if classify_path(c) != "TAILSCALE" {
+                        let _ = socket.send_to(&ping2, c);
+                    }
+                }
+            }
+            sent_wave2 = true;
+        }
+
+        if let Ok((n, peer)) = socket.recv_from(&mut buf)
+            && let Ok((PacketType::Pong, _, body)) = parse_header(&buf[..n])
+            && let Ok((sent_us, extra_eps)) = decode_pong_endpoints(body)
+        {
+            let rtt_us = (start.elapsed().as_micros() as u64).saturating_sub(sent_us);
+            let rtt = Duration::from_micros(rtt_us);
+            let label = classify_path(peer);
+            log::info!(
+                "Probe reply from {peer} [{label}] in {:.2} ms (advertised {} live endpoints)",
+                rtt.as_secs_f64() * 1000.0,
+                extra_eps.len()
+            );
+
+            // Strongly prefer direct LAN / Direct IPv6 over Tailscale (avoids WireGuard CPU + 1280 MTU overhead)
+            let is_better = match best {
+                None => true,
+                Some((bp, br)) => {
+                    let old_label = classify_path(bp);
+                    let new_direct = label != "TAILSCALE";
+                    let old_direct = old_label != "TAILSCALE";
+                    if label == "LAN" && old_label == "TAILSCALE" {
+                        rtt <= br + Duration::from_millis(15)
+                    } else if label == "TAILSCALE" && old_label == "LAN" {
+                        rtt + Duration::from_millis(15) < br
+                    } else if new_direct && !old_direct {
+                        rtt <= br + Duration::from_millis(6)
+                    } else if !new_direct && old_direct {
+                        rtt + Duration::from_millis(6) < br
+                    } else {
+                        rtt < br
+                    }
+                }
+            };
+            if is_better {
+                best = Some((peer, rtt));
+            }
+
+            let mut newly_added = Vec::new();
+            for ep in extra_eps {
+                let mapped = to_v6_mapped(ep);
+                if !probed.contains(&mapped) {
+                    probed.push(mapped);
+                    newly_added.push(mapped);
+                }
+            }
+            if !newly_added.is_empty() {
+                discovered_extra = true;
+                let ping_disc = encode_ping(0, start.elapsed().as_micros() as u64);
+                for ep in newly_added {
+                    log::info!("Probing live-discovered host endpoint {ep}...");
+                    let _ = socket.send_to(&ping_disc, ep);
+                }
+                let ext_deadline = Instant::now() + Duration::from_millis(220);
+                if ext_deadline > deadline {
+                    deadline = ext_deadline;
+                }
+            }
+
+            if label == "LAN" && rtt < Duration::from_millis(5) {
+                break;
+            }
+            if discovered_extra && label == "DIRECT-V6" && rtt < Duration::from_millis(25) {
+                break;
+            }
+        }
+    }
+
+    best.context("No host responded to UDP probes (is deckstream-host running and port 47998 open?)")
+}
+
+pub fn handshake(
+    socket: &UdpSocket,
+    peer: SocketAddr,
+    psk: &str,
+    width: u16,
+    height: u16,
+    fps: u16,
+    codec: VideoCodec,
+    max_bitrate_kbps: u32,
+) -> Result<WelcomePayload> {
+    let nonce: [u8; 16] = rand::random();
+    let auth_tag = handshake_tag(psk, &nonce, b"HELLO");
+    let hello = HelloPayload {
+        width,
+        height,
+        fps,
+        preferred_codec: codec,
+        max_bitrate_kbps,
+        nonce,
+        auth_tag,
+    };
+    let pkt = encode_hello(&hello);
+    let target = to_v6_mapped(peer);
+
+    let mut buf = [0u8; 512];
+    for attempt in 0..5 {
+        socket.send_to(&pkt, target)?;
+        let deadline = Instant::now() + Duration::from_millis(750);
+        while Instant::now() < deadline {
+            if let Ok((n, _from)) = socket.recv_from(&mut buf)
+                && let Ok((PacketType::Welcome, sid, body)) = parse_header(&buf[..n])
+                && let Ok(welcome) = decode_welcome(sid, body)
+            {
+                if !verify_handshake_tag(
+                    psk,
+                    &welcome.nonce,
+                    &welcome.session_id.to_le_bytes(),
+                    &welcome.auth_tag,
+                ) {
+                    bail!("Host failed PSK verification (wrong PSK?)");
+                }
+                return Ok(welcome);
+            }
+        }
+        log::debug!("Handshake retry {}/5...", attempt + 1);
+    }
+
+    bail!("Handshake timed out with {peer} (check PSK and firewall)")
+}
+
+struct InFlightFrame {
+    data_shards: usize,
+    parity_shards: usize,
+    frame_len: usize,
+    is_keyframe: bool,
+    first_send_time_us: u32,
+    shards: Vec<Option<Vec<u8>>>,
+    highest_shard_idx: usize,
+    first_seen: Instant,
+    last_shard_at: Instant,
+    last_nack_at: Option<Instant>,
+    nack_attempts: u8,
+}
+
+pub struct InputSender {
+    socket: Arc<UdpSocket>,
+    peer: Arc<Mutex<SocketAddr>>,
+    session_id: u32,
+    cipher: InputCipher,
+    seq: u32,
+    stats: Arc<Mutex<TelemetryStats>>,
+}
+
+impl InputSender {
+    pub fn new(
+        socket: Arc<UdpSocket>,
+        peer: Arc<Mutex<SocketAddr>>,
+        session_id: u32,
+        psk: &str,
+        stats: Arc<Mutex<TelemetryStats>>,
+    ) -> Self {
+        Self {
+            socket,
+            peer,
+            session_id,
+            cipher: InputCipher::new(psk, session_id),
+            seq: 1,
+            stats,
+        }
+    }
+
+    fn current_peer(&self) -> SocketAddr {
+        *self.peer.lock().unwrap()
+    }
+
+    pub fn send_input(&mut self, event: InputEvent, redundant_if_wifi: bool) {
+        let mut plain = Vec::with_capacity(20);
+        event.encode(&mut plain);
+        if let Ok(ct) = self.cipher.seal(self.seq, self.session_id, &plain) {
+            let pkt = encode_input_encrypted(self.session_id, self.seq, &ct);
+            let dst = self.current_peer();
+            let _ = self.socket.send_to(&pkt, dst);
+            if redundant_if_wifi {
+                let st = self.stats.lock().unwrap();
+                if st.rtt_ms > 2.0 || st.loss_pct > 0.3 {
+                    let _ = self.socket.send_to(&pkt, dst);
+                }
+            }
+            self.seq = self.seq.wrapping_add(1);
+        }
+    }
+
+    pub fn send_bitrate_cap(&self, max_kbps: u32) {
+        let pkt = encode_set_bitrate_cap(self.session_id, max_kbps);
+        let _ = self.socket.send_to(&pkt, self.current_peer());
+    }
+
+    pub fn send_keyframe_req(&self) {
+        let pkt = encode_keyframe_req(self.session_id, 0);
+        let _ = self.socket.send_to(&pkt, self.current_peer());
+    }
+
+    pub fn send_disconnect(&self) {
+        let pkt = encode_disconnect(self.session_id);
+        let _ = self.socket.send_to(&pkt, self.current_peer());
+    }
+}
+
+pub fn shared_peer(peer: SocketAddr) -> Arc<Mutex<SocketAddr>> {
+    Arc::new(Mutex::new(to_v6_mapped(peer)))
+}
+
+/// High-priority UDP receive loop with:
+/// - Instant Multi-Block MTU-Safe Reed-Solomon FEC recovery
+/// - Sub-5ms Fast Selective NACK retransmission BEFORE frames expire
+/// - Seamless zero-drop live path upgrade (Tailscale -> Direct IPv6 / LAN mid-game!)
+/// - Hardware Force Feedback / Rumble delivery
+/// - Video-only stall watchdog + strict reference-chain continuity guard
+#[allow(clippy::too_many_arguments)]
+pub fn run_recv_loop(
+    socket: Arc<UdpSocket>,
+    peer_shared: Arc<Mutex<SocketAddr>>,
+    candidates: Vec<SocketAddr>,
+    session_id: u32,
+    codec: VideoCodec,
+    on_video_frame: impl Fn(&[u8], bool, bool) + Send + 'static,
+    on_audio_frame: impl Fn(u32, &[u8], Option<&[u8]>) + Send + 'static,
+    on_rumble: impl Fn(u16, u16, u16) + Send + 'static,
+    stats: Arc<Mutex<TelemetryStats>>,
+    stop_flag: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    let mut target = *peer_shared.lock().unwrap();
+    let mut path_label = classify_path(target).to_string();
+    let mut probe_pool: Vec<SocketAddr> = candidates.into_iter().map(to_v6_mapped).collect();
+    std::thread::Builder::new()
+        .name("ds-net-rx".into())
+        .spawn(move || {
+            #[cfg(target_os = "linux")]
+            unsafe {
+                libc::prctl(libc::PR_SET_TIMERSLACK, 1, 0, 0, 0);
+            }
+            let mut fec = FecCodecCache::new();
+            let mut loss_tracker = LossTracker::new();
+            let mut owd_tracker = OwdQueueTracker::new(Instant::now());
+            let mut inflight: BTreeMap<u32, InFlightFrame> = BTreeMap::new();
+            let mut last_delivered_frame: u32 = 0;
+            let mut last_gap_nack: (u32, Instant, u8) = (0, Instant::now(), 0);
+            let mut waiting_for_keyframe = true;
+
+            let start = Instant::now();
+            let mut last_packet_at = Instant::now();
+            let mut last_video_at = Instant::now();
+            let mut last_ping_at = Instant::now() - Duration::from_secs(1);
+            let mut last_upgrade_probe_at = Instant::now();
+            let mut last_failover_probe_at = Instant::now() - Duration::from_secs(1);
+            let mut last_timer_tick = Instant::now() - Duration::from_millis(5);
+            let mut last_fb_at = Instant::now();
+            let mut last_fps_tick = Instant::now();
+
+            // Host already forces an IDR on Welcome; wait a brief 220ms before sending a startup PLI
+            // unless nothing arrives, avoiding double-keyframe startup bursts on Wi-Fi!
+            let mut last_pli_at = Instant::now();
+
+            let mut rtt_us: u32 = 5_000;
+            let mut latest_rtt_sample_us: u32 = 5_000;
+            let mut ewma_jitter_us: f32 = 1_500.0;
+            let mut prev_frame_send_us: Option<u32> = None;
+            let mut prev_frame_recv_us: Option<u64> = None;
+            let mut window_owd_q_sum: u64 = 0;
+            let mut window_owd_q_samples: u64 = 0;
+            let mut window_bytes: u64 = 0;
+            let mut highest_seq: u32 = 0;
+            let mut window_fec_recovered: u16 = 0;
+            let mut latest_send_time_us: u32 = 0;
+
+            let mut fps_frame_count: u32 = 0;
+            let mut current_fps: f32 = 0.0;
+            let mut ewma_bitrate_mbps: f32 = 0.0;
+            let mut ewma_hud_loss_pct: f32 = 0.0;
+
+            #[cfg(target_os = "linux")]
+            let mut batch_rx = BatchReceiver::new();
+            #[cfg(not(target_os = "linux"))]
+            let mut buf = vec![0u8; 65536];
+
+            while !stop_flag.load(Ordering::Relaxed) {
+                let now = Instant::now();
+
+                // Run periodic timers & NACK/expiry scans at ~500Hz (every 2ms) instead of 7,200x/sec!
+                if now.duration_since(last_timer_tick) >= Duration::from_millis(2) {
+                    last_timer_tick = now;
+
+                    let rtt_ms = (rtt_us as f32) / 1000.0;
+                    // Adaptive PLI cooldown prevents keyframe storms over congested next-room Wi-Fi!
+                    let pli_cooldown =
+                        Duration::from_millis(((rtt_ms * 2.5) + 140.0).clamp(180.0, 500.0) as u64);
+                    let kf_active_window =
+                        Duration::from_millis(((rtt_ms * 2.0) + 70.0).clamp(90.0, 240.0) as u64);
+                    let has_active_kf = inflight
+                        .values()
+                        .any(|f| f.is_keyframe && now.duration_since(f.last_shard_at) < kf_active_window);
+
+                    if now.duration_since(last_packet_at) > Duration::from_millis(4500) {
+                        log::warn!("Stream silent for >4.5s; signalling reconnect");
+                        stats.lock().unwrap().connected = false;
+                        break;
+                    }
+                    // Video-specific watchdog + Bidirectional Zero-Drop Live Failover:
+                    // - 4.5s/5.0s disconnect tolerance survives brief eero/mesh Wi-Fi node roams cleanly!
+                    // - If ALL packets go silent >800ms, probe backup paths (LAN/IPv6/Tailscale) to hot-swap!
+                    let all_silent = now.duration_since(last_packet_at);
+                    let video_silent = now.duration_since(last_video_at);
+                    if video_silent > Duration::from_millis(5000) {
+                        log::warn!("Video stream silent for >5.0s; signalling reconnect");
+                        stats.lock().unwrap().connected = false;
+                        break;
+                    }
+                    if all_silent > Duration::from_millis(800)
+                        && now.duration_since(last_failover_probe_at) >= Duration::from_millis(400)
+                    {
+                        let roam_ping = encode_ping(session_id, start.elapsed().as_micros() as u64);
+                        for &cand in &probe_pool {
+                            if cand != target {
+                                let _ = socket.send_to(&roam_ping, cand);
+                            }
+                        }
+                        last_failover_probe_at = now;
+                    }
+                    if video_silent > Duration::from_millis(750)
+                        && now.duration_since(last_pli_at) >= pli_cooldown.max(Duration::from_millis(320))
+                    {
+                        waiting_for_keyframe = true;
+                        let _ = socket.send_to(
+                            &encode_keyframe_req(session_id, last_delivered_frame),
+                            target,
+                        );
+                        last_pli_at = now;
+                    }
+
+                    // 60ms Ping cadence gives AbrController's 3-sample median filter fresh RTT samples!
+                    if now.duration_since(last_ping_at) >= Duration::from_millis(60) {
+                        let ping = encode_ping(session_id, start.elapsed().as_micros() as u64);
+                        let _ = socket.send_to(&ping, target);
+                        last_ping_at = now;
+                    }
+
+                    // Seamless zero-drop live path upgrade: if on TAILSCALE, probe direct paths every 8s
+                    if path_label == "TAILSCALE"
+                        && now.duration_since(last_upgrade_probe_at) >= Duration::from_secs(8)
+                    {
+                        let probe = encode_ping(0, start.elapsed().as_micros() as u64);
+                        let _ = socket.send_to(&probe, target);
+                        for &cand in &probe_pool {
+                            if cand != target && classify_path(cand) != "TAILSCALE" {
+                                let _ = socket.send_to(&probe, cand);
+                            }
+                        }
+                        last_upgrade_probe_at = now;
+                    }
+
+                    // Only send repeat PLI while waiting for a keyframe if NO keyframe is actively arriving!
+                    if waiting_for_keyframe
+                        && !has_active_kf
+                        && now.duration_since(last_pli_at) >= pli_cooldown
+                    {
+                        let _ = socket.send_to(
+                            &encode_keyframe_req(session_id, last_delivered_frame),
+                            target,
+                        );
+                        last_pli_at = now;
+                    }
+
+                    if now.duration_since(last_fps_tick) >= Duration::from_millis(500) {
+                        let dt = now.duration_since(last_fps_tick).as_secs_f32();
+                        current_fps = (fps_frame_count as f32) / dt;
+                        fps_frame_count = 0;
+                        last_fps_tick = now;
+                    }
+
+                    // Send TWCC/ABR feedback every 35ms (with fresh raw RTT + per-packet downlink OWD queue!)
+                    if now.duration_since(last_fb_at) >= Duration::from_millis(35) {
+                        let dt_s = now.duration_since(last_fb_at).as_secs_f32().max(0.001);
+                        let recv_kbps = ((window_bytes as f32 * 8.0) / dt_s / 1000.0) as u32;
+                        let inst_mbps = (recv_kbps as f32) / 1000.0;
+                        ewma_bitrate_mbps = if ewma_bitrate_mbps == 0.0 {
+                            inst_mbps
+                        } else {
+                            0.75 * ewma_bitrate_mbps + 0.25 * inst_mbps
+                        };
+                        let loss_permille = loss_tracker.take_loss_permille();
+                        let avg_owd_q_us = if window_owd_q_samples > 0 {
+                            (window_owd_q_sum / window_owd_q_samples).min(i32::MAX as u64) as i32
+                        } else {
+                            0
+                        };
+
+                        let fb = FeedbackPayload {
+                            latest_packet_seq: highest_seq,
+                            echo_send_time_us: latest_send_time_us,
+                            rtt_us: latest_rtt_sample_us,
+                            delay_delta_us: avg_owd_q_us,
+                            recv_bitrate_kbps: recv_kbps,
+                            loss_permille,
+                            fec_recovered: window_fec_recovered,
+                            client_fps_x10: (current_fps * 10.0) as u16,
+                        };
+                        let _ = socket.send_to(&encode_feedback(session_id, &fb), target);
+
+                        let inst_loss_pct = (loss_permille as f32) / 10.0;
+                        ewma_hud_loss_pct = if inst_loss_pct > ewma_hud_loss_pct {
+                            0.55 * ewma_hud_loss_pct + 0.45 * inst_loss_pct
+                        } else {
+                            0.85 * ewma_hud_loss_pct + 0.15 * inst_loss_pct
+                        };
+                        {
+                            let mut st = stats.lock().unwrap();
+                            st.connected = true;
+                            st.endpoint = target.to_string();
+                            st.path_label = path_label.clone();
+                            st.codec = codec.name().to_string();
+                            st.fps = current_fps;
+                            st.bitrate_mbps = ewma_bitrate_mbps;
+                            st.rtt_ms = (rtt_us as f32) / 1000.0;
+                            st.jitter_ms = ewma_jitter_us / 1000.0;
+                            st.loss_pct = ewma_hud_loss_pct;
+                        }
+
+                        window_bytes = 0;
+                        window_owd_q_sum = 0;
+                        window_owd_q_samples = 0;
+                        window_fec_recovered = 0;
+                        last_fb_at = now;
+                    }
+
+                    // Selective NACK check:
+                    // - Wait past the host's 4.5-6.5ms pacing window (or until parity/newer frame arrives)
+                    //   so we don't fire premature NACKs before FEC parity shards even arrive!
+                    // - Keep NACK active up to 90ms RTT for P-frames and 180ms RTT (3 attempts) for keyframes!
+                    let nack_trigger_ms = ((rtt_us / 2000) + 6).clamp(7, 15) as u64;
+                    let nack_retry_ms = ((rtt_us / 1000) + 6).clamp(10, 45) as u64;
+                    let max_inflight_fid = inflight.keys().next_back().copied().unwrap_or(0);
+                    for (&fid, f) in &mut inflight {
+                        let max_attempts = if f.is_keyframe { 3 } else { 2 };
+                        let max_rtt_us = if f.is_keyframe { 180_000 } else { 90_000 };
+                        if (waiting_for_keyframe && !f.is_keyframe)
+                            || f.nack_attempts >= max_attempts
+                            || rtt_us > max_rtt_us
+                        {
+                            continue;
+                        }
+                        let age_ms = now.duration_since(f.first_seen).as_millis() as u64;
+                        let behind_newer = fid < max_inflight_fid;
+                        let saw_parity = f.highest_shard_idx >= f.data_shards;
+                        let ready_for_retry = f.last_nack_at.is_none_or(|t| {
+                            now.duration_since(t) >= Duration::from_millis(nack_retry_ms)
+                        });
+
+                        if ready_for_retry && (behind_newer || saw_parity || age_ms >= nack_trigger_ms) {
+                            let scan_limit = if behind_newer || saw_parity || age_ms >= nack_trigger_ms + 8 {
+                                f.data_shards
+                            } else {
+                                f.highest_shard_idx.min(f.data_shards)
+                            };
+                            let missing = missing_data_shards_for_nack(
+                                f.data_shards,
+                                f.parity_shards,
+                                &f.shards,
+                                scan_limit,
+                                24,
+                            );
+                            if !missing.is_empty() {
+                                let nack = encode_nack(session_id, fid, &missing);
+                                let _ = socket.send_to(&nack, target);
+                                f.last_nack_at = Some(now);
+                                f.nack_attempts += 1;
+                                stats.lock().unwrap().nack_sent_total += 1;
+                            }
+                        }
+                    }
+
+                    // Missing-frame speculative NACK: if Frame N+1 arrived but ZERO shards of Frame N
+                    // arrived yet (e.g. a small 1-3 shard P-frame wiped out by a 3-packet Wi-Fi burst),
+                    // NACK Frame N's first shards directly so it heals in 1 RTT without forcing an IDR!
+                    if !waiting_for_keyframe
+                        && last_delivered_frame != 0
+                        && rtt_us <= 90_000
+                        && let Some((&first_fid, first_f)) = inflight.iter().next()
+                    {
+                        let expected_fid = last_delivered_frame.wrapping_add(1);
+                        if first_fid > expected_fid
+                            && now.duration_since(first_f.first_seen)
+                                >= Duration::from_millis(nack_trigger_ms)
+                        {
+                            let same_fid = last_gap_nack.0 == expected_fid;
+                            let attempts = if same_fid { last_gap_nack.2 } else { 0 };
+                            let ready = !same_fid
+                                || now.duration_since(last_gap_nack.1)
+                                    >= Duration::from_millis(nack_retry_ms);
+                            if attempts < 2 && ready {
+                                let nack = encode_nack(session_id, expected_fid, &[0, 1, 2, 3, 4, 5]);
+                                let _ = socket.send_to(&nack, target);
+                                last_gap_nack = (expected_fid, now, attempts + 1);
+                                stats.lock().unwrap().nack_sent_total += 1;
+                            }
+                        }
+                    }
+
+                    // Separate expiry budgets:
+                    // - P-frames (32..110ms): enough room for 1-2 NACK RTTs through a wall before forcing an IDR!
+                    // - Keyframes (130..320ms): NEVER kill a keyframe mid-flight while NACK is healing it!
+                    let p_expiry_ms = ((ewma_jitter_us / 1000.0) * 2.5 + rtt_ms * 1.8 + 20.0)
+                        .clamp(32.0, 110.0) as u64;
+                    let kf_expiry_ms = ((ewma_jitter_us / 1000.0) * 3.0 + rtt_ms * 2.5 + 90.0)
+                        .clamp(130.0, 320.0) as u64;
+                    let mut expired = Vec::new();
+                    for (&fid, f) in &inflight {
+                        let limit_ms = if f.is_keyframe { kf_expiry_ms } else { p_expiry_ms };
+                        if now.duration_since(f.first_seen) > Duration::from_millis(limit_ms) {
+                            expired.push(fid);
+                        }
+                    }
+                    if !expired.is_empty() {
+                        for fid in expired {
+                            inflight.remove(&fid);
+                            stats.lock().unwrap().frames_dropped += 1;
+                        }
+                        waiting_for_keyframe = true;
+                        let kf_still_active = inflight.values().any(|f| {
+                            f.is_keyframe && now.duration_since(f.last_shard_at) < kf_active_window
+                        });
+                        if !kf_still_active && now.duration_since(last_pli_at) >= pli_cooldown {
+                            let _ = socket.send_to(
+                                &encode_keyframe_req(session_id, last_delivered_frame),
+                                target,
+                            );
+                            last_pli_at = now;
+                        }
+                    }
+                    if waiting_for_keyframe {
+                        inflight.retain(|_, f| f.is_keyframe);
+                    }
+                }
+
+                // Drain up to 32 UDP datagrams in ONE Linux `recvmmsg` syscall!
+                #[cfg(target_os = "linux")]
+                let count = batch_rx.recv_batch(&socket);
+                #[cfg(not(target_os = "linux"))]
+                let single_pkt = socket.recv_from(&mut buf).ok();
+                #[cfg(not(target_os = "linux"))]
+                let count = usize::from(single_pkt.is_some());
+
+                for pkt_idx in 0..count {
+                    #[cfg(target_os = "linux")]
+                    let Some((pkt_bytes, from)) = batch_rx.packet(pkt_idx) else {
+                        continue;
+                    };
+                    #[cfg(not(target_os = "linux"))]
+                    let (pkt_bytes, from) = {
+                        let _ = pkt_idx;
+                        let (n, f) = single_pkt.unwrap();
+                        (&buf[..n], f)
+                    };
+                    let n = pkt_bytes.len();
+                    let (ptype, pkt_sid, body) = match parse_header(pkt_bytes) {
+                        Ok(h) => h,
+                        Err(_) => continue,
+                    };
+
+                    // Handle live background path-upgrade probe replies (pkt_sid == 0)
+                    if pkt_sid == 0 && ptype == PacketType::Pong {
+                        if let Ok((sent_us, extra_eps)) = decode_pong_endpoints(body) {
+                            for ep in extra_eps {
+                                let m = to_v6_mapped(ep);
+                                if !probe_pool.contains(&m) {
+                                    probe_pool.push(m);
+                                    if classify_path(m) != "TAILSCALE" {
+                                        let p = encode_ping(0, start.elapsed().as_micros() as u64);
+                                        let _ = socket.send_to(&p, m);
+                                    }
+                                }
+                            }
+                            let from_mapped = to_v6_mapped(from);
+                            let new_label = classify_path(from_mapped);
+                            if new_label != "TAILSCALE" && from_mapped != target {
+                                let probe_rtt_us = (start.elapsed().as_micros() as u64)
+                                    .saturating_sub(sent_us)
+                                    as u32;
+                                if probe_rtt_us < rtt_us.saturating_add(3_000) || new_label == "LAN"
+                                {
+                                    log::info!(
+                                        "Live path upgrade: {} [{}] -> {} [{}] ({:.2} ms) — zero-drop hot-swap!",
+                                        target,
+                                        path_label,
+                                        from_mapped,
+                                        new_label,
+                                        probe_rtt_us as f64 / 1000.0
+                                    );
+                                    target = from_mapped;
+                                    path_label = new_label.to_string();
+                                    *peer_shared.lock().unwrap() = target;
+                                    let roam_ping =
+                                        encode_ping(session_id, start.elapsed().as_micros() as u64);
+                                    let _ = socket.send_to(&roam_ping, target);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    if pkt_sid != session_id {
+                        continue;
+                    }
+                    let prev_packet_silent = last_packet_at.elapsed();
+                    last_packet_at = Instant::now();
+
+                    // Bidirectional Failover completion: if a backup path replies to our roaming Pong while
+                    // primary path was genuinely dead (>650ms total silence), hot-swap immediately!
+                    let from_mapped = to_v6_mapped(from);
+                    if from_mapped != target
+                        && ptype == PacketType::Pong
+                        && prev_packet_silent > Duration::from_millis(650)
+                    {
+                        let new_label = classify_path(from_mapped);
+                        log::info!(
+                            "Bidirectional live failover: {} [{}] -> {} [{}]!",
+                            target,
+                            path_label,
+                            from_mapped,
+                            new_label
+                        );
+                        target = from_mapped;
+                        path_label = new_label.to_string();
+                        *peer_shared.lock().unwrap() = target;
+                        let _ = socket.send_to(
+                            &encode_keyframe_req(session_id, last_delivered_frame),
+                            target,
+                        );
+                    }
+
+                    match ptype {
+                        PacketType::Pong => {
+                            if let Ok(sent_us) = decode_ping_pong(body) {
+                                let sample = (start.elapsed().as_micros() as u64)
+                                    .saturating_sub(sent_us)
+                                    as u32;
+                                latest_rtt_sample_us = sample;
+                                rtt_us = ((rtt_us as u64 * 3 + sample as u64) / 4) as u32;
+                            }
+                        }
+
+                        PacketType::Rumble => {
+                            if let Ok((low, high, dur)) = decode_rumble(body) {
+                                on_rumble(low, high, dur);
+                            }
+                        }
+
+                        PacketType::AudioFrame => {
+                            if let Ok((seq, _ts, opus)) = decode_audio_frame(body) {
+                                on_audio_frame(seq, opus, None);
+                            }
+                        }
+
+                        PacketType::AudioFrameRedundant => {
+                            if let Ok((seq, _ts, cur, prev)) = decode_audio_frame_redundant(body) {
+                                on_audio_frame(seq, cur, prev);
+                            }
+                        }
+
+                        PacketType::VideoShard => {
+                            let pkt_now = Instant::now();
+                            last_video_at = pkt_now;
+                            let (hdr, payload) = match decode_video_shard(body) {
+                                Ok(x) => x,
+                                Err(_) => continue,
+                            };
+                            window_bytes += n as u64;
+                            loss_tracker.record(hdr.packet_seq);
+                            let is_fresh_seq = highest_seq == 0
+                                || (hdr.packet_seq.wrapping_sub(highest_seq) as i32) > 0;
+                            if is_fresh_seq {
+                                highest_seq = hdr.packet_seq;
+                                // Measure exact downlink one-way queueing delay on every fresh packet!
+                                // (Excludes NACK retransmits whose send_time_us is intentionally older!)
+                                let q_us = owd_tracker.observe(hdr.send_time_us, pkt_now);
+                                window_owd_q_sum += q_us as u64;
+                                window_owd_q_samples += 1;
+                            }
+                            latest_send_time_us = hdr.send_time_us;
+
+                            if hdr.frame_id <= last_delivered_frame {
+                                continue;
+                            }
+
+                            let is_key = (hdr.flags & VIDEO_FLAG_KEYFRAME) != 0;
+                            if waiting_for_keyframe && !is_key {
+                                continue;
+                            }
+
+                            let k = hdr.data_shards as usize;
+                            let p = hdr.parity_shards as usize;
+                            let idx = hdr.shard_idx as usize;
+                            if k == 0 || idx >= k + p {
+                                continue;
+                            }
+
+                            let entry =
+                                inflight.entry(hdr.frame_id).or_insert_with(|| InFlightFrame {
+                                    data_shards: k,
+                                    parity_shards: p,
+                                    frame_len: hdr.frame_len as usize,
+                                    is_keyframe: is_key,
+                                    first_send_time_us: hdr.send_time_us,
+                                    shards: vec![None; k + p],
+                                    highest_shard_idx: 0,
+                                    first_seen: pkt_now,
+                                    last_shard_at: pkt_now,
+                                    last_nack_at: None,
+                                    nack_attempts: 0,
+                                });
+
+                            entry.last_shard_at = pkt_now;
+                            if idx > entry.highest_shard_idx {
+                                entry.highest_shard_idx = idx;
+                            }
+                            if entry.shards[idx].is_none() {
+                                entry.shards[idx] = Some(payload.to_vec());
+                            }
+
+                            // Deliver ready frames in strict contiguous frame_id order:
+                            // CRITICAL FOR WI-FI: if Frame N+1 completes before Frame N arrives (due to
+                            // a 5-15ms Wi-Fi retry/reordering), HOLD Frame N+1 in `inflight` until either
+                            // Frame N arrives OR Frame N+1 ages out past `p_expiry_ms` — NEVER immediately
+                            // declare a gap and fire a PLI keyframe bomb on a 2ms-reordered P-frame!
+                            loop {
+                                let Some((&first_fid, first_f)) = inflight.iter().next() else {
+                                    break;
+                                };
+                                let ready_keyframe = inflight
+                                    .iter()
+                                    .rev()
+                                    .find(|(_, f)| {
+                                        f.is_keyframe
+                                            && is_frame_ready(
+                                                f.data_shards,
+                                                f.parity_shards,
+                                                &f.shards,
+                                            )
+                                    })
+                                    .map(|(&id, _)| id);
+
+                                let contiguous = waiting_for_keyframe
+                                    || last_delivered_frame == 0
+                                    || first_fid == last_delivered_frame.wrapping_add(1);
+                                let ready = contiguous
+                                    && is_frame_ready(
+                                        first_f.data_shards,
+                                        first_f.parity_shards,
+                                        &first_f.shards,
+                                    );
+
+                                let deliver_id = if let Some(kf_id) = ready_keyframe {
+                                    kf_id
+                                } else if ready {
+                                    first_fid
+                                } else {
+                                    break;
+                                };
+
+                                let mut f = inflight.remove(&deliver_id).unwrap();
+                                let stale: Vec<u32> = inflight
+                                    .keys()
+                                    .copied()
+                                    .filter(|&id| id < deliver_id)
+                                    .collect();
+                                let dropped_stale = !stale.is_empty();
+                                for id in stale {
+                                    inflight.remove(&id);
+                                    stats.lock().unwrap().frames_dropped += 1;
+                                }
+
+                                let recv_us = start.elapsed().as_micros() as u64;
+                                if let (Some(ps), Some(pr)) =
+                                    (prev_frame_send_us, prev_frame_recv_us)
+                                {
+                                    let ds = f.first_send_time_us.wrapping_sub(ps) as i32;
+                                    let dr = recv_us.saturating_sub(pr) as i32;
+                                    if ds > 0 && ds < 150_000 && dr >= 0 && dr < 250_000 {
+                                        let delta = dr - ds;
+                                        ewma_jitter_us =
+                                            0.88 * ewma_jitter_us + 0.12 * (delta.abs() as f32);
+                                    }
+                                }
+                                prev_frame_send_us = Some(f.first_send_time_us);
+                                prev_frame_recv_us = Some(recv_us);
+
+                                if let Ok((frame_bytes, was_recovered)) = fec.decode_frame(
+                                    f.data_shards,
+                                    f.parity_shards,
+                                    f.frame_len,
+                                    &mut f.shards,
+                                ) {
+                                    if was_recovered {
+                                        window_fec_recovered =
+                                            window_fec_recovered.saturating_add(1);
+                                        stats.lock().unwrap().fec_recovered_total += 1;
+                                    }
+                                    let has_frame_gap = last_delivered_frame != 0
+                                        && deliver_id != last_delivered_frame.wrapping_add(1);
+                                    let was_waiting = waiting_for_keyframe;
+                                    if (dropped_stale || has_frame_gap) && !f.is_keyframe {
+                                        waiting_for_keyframe = true;
+                                        inflight.retain(|_, fr| fr.is_keyframe);
+                                        let rtt_ms = (rtt_us as f32) / 1000.0;
+                                        let pli_cd = Duration::from_millis(
+                                            ((rtt_ms * 2.5) + 140.0).clamp(180.0, 500.0) as u64,
+                                        );
+                                        let kf_in_flight = inflight.values().any(|fr| fr.is_keyframe);
+                                        if !kf_in_flight
+                                            && Instant::now().duration_since(last_pli_at) >= pli_cd
+                                        {
+                                            let _ = socket.send_to(
+                                                &encode_keyframe_req(
+                                                    session_id,
+                                                    last_delivered_frame,
+                                                ),
+                                                target,
+                                            );
+                                            last_pli_at = Instant::now();
+                                        }
+                                    }
+                                    if f.is_keyframe {
+                                        waiting_for_keyframe = false;
+                                    }
+                                    if !waiting_for_keyframe {
+                                        last_delivered_frame = deliver_id;
+                                        fps_frame_count += 1;
+                                        stats.lock().unwrap().frames_received += 1;
+                                        on_video_frame(
+                                            &frame_bytes,
+                                            f.is_keyframe,
+                                            was_waiting || has_frame_gap || dropped_stale,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        _ => {}
+                    }
+                }
+            }
+        })
+        .expect("spawn ds-net-rx")
+}
+
+pub fn default_port() -> u16 {
+    DEFAULT_PORT
+}
+
+/// Fetches Desktop + all installed Steam games (sorted by Last Played) from the host over UDP.
+pub fn fetch_app_list(
+    socket: &UdpSocket,
+    peer: SocketAddr,
+    psk: &str,
+) -> Result<LauncherAppList> {
+    let target = to_v6_mapped(peer);
+    let mut buf = [0u8; 2048];
+
+    for attempt in 0..4 {
+        let nonce: [u8; 16] = rand::random();
+        let tag = handshake_tag(psk, &nonce, b"APPLIST");
+        let req = encode_app_list_req(&nonce, &tag);
+        socket.send_to(&req, target)?;
+
+        let mut chunks: Vec<Option<Vec<u8>>> = Vec::new();
+        let mut total_expected: Option<usize> = None;
+        let deadline = Instant::now() + Duration::from_millis(650);
+
+        while Instant::now() < deadline {
+            if let Ok((n, _from)) = socket.recv_from(&mut buf)
+                && let Ok((PacketType::AppListChunk, _, body)) = parse_header(&buf[..n])
+                && let Ok((rx_nonce, idx, total, data)) = decode_app_list_chunk(body)
+                && rx_nonce == nonce
+            {
+                let total = total as usize;
+                let idx = idx as usize;
+                if total == 0 || idx >= total || total > 256 {
+                    continue;
+                }
+                if total_expected.is_none() {
+                    total_expected = Some(total);
+                    chunks = vec![None; total];
+                }
+                if chunks.len() == total && chunks[idx].is_none() {
+                    chunks[idx] = Some(data.to_vec());
+                }
+                if !chunks.is_empty() && chunks.iter().all(|c| c.is_some()) {
+                    let mut combined = Vec::new();
+                    for c in chunks.into_iter().flatten() {
+                        combined.extend_from_slice(&c);
+                    }
+                    return LauncherAppList::decode(&combined);
+                }
+            }
+        }
+        log::debug!("AppListReq retry {}/4...", attempt + 1);
+    }
+
+    bail!("Timed out fetching Steam game list from {peer}")
+}
+
+/// Asks the host to launch (or resume) a Steam game (`app_id > 0`) or prepare Desktop (`app_id == 0`).
+pub fn launch_remote_app(
+    socket: &UdpSocket,
+    peer: SocketAddr,
+    psk: &str,
+    app_id: u32,
+) -> Result<String> {
+    let target = to_v6_mapped(peer);
+    let nonce: [u8; 16] = rand::random();
+    let tag = handshake_tag(psk, &nonce, &app_id.to_le_bytes());
+    let req = encode_launch_app(app_id, &nonce, &tag);
+    let mut buf = [0u8; 1024];
+
+    for attempt in 0..4 {
+        socket.send_to(&req, target)?;
+        let deadline = Instant::now() + Duration::from_millis(650);
+        while Instant::now() < deadline {
+            if let Ok((n, _from)) = socket.recv_from(&mut buf)
+                && let Ok((PacketType::LaunchAppAck, _, body)) = parse_header(&buf[..n])
+                && let Ok((rx_id, ok, rx_nonce, rx_tag, msg)) = decode_launch_app_ack(body)
+                && rx_id == app_id
+                && rx_nonce == nonce
+            {
+                if !verify_handshake_tag(psk, &nonce, b"LAUNCH_ACK", &rx_tag) {
+                    bail!("Host failed LaunchAppAck PSK verification");
+                }
+                if !ok {
+                    bail!("{msg}");
+                }
+                return Ok(msg);
+            }
+        }
+        log::debug!("LaunchApp retry {}/4 for app_id={app_id}...", attempt + 1);
+    }
+
+    bail!("Timed out waiting for host to launch app_id={app_id}")
+}
+
+pub struct DecodedCover {
+    pub app_id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<u8>,
+}
+
+fn cover_cache_path(app_id: u32) -> std::path::PathBuf {
+    #[cfg(target_os = "windows")]
+    let base = std::env::var("LOCALAPPDATA")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".into());
+    #[cfg(target_os = "windows")]
+    return std::path::PathBuf::from(base)
+        .join("deckstream")
+        .join("covers")
+        .join(format!("{app_id}.jpg"));
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+        std::path::PathBuf::from(home)
+            .join(".cache/deckstream/covers")
+            .join(format!("{app_id}.jpg"))
+    }
+}
+
+fn decode_jpeg_to_rgb(app_id: u32, jpeg: &[u8]) -> Option<DecodedCover> {
+    let img = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg).ok()?;
+    let rgb = img.to_rgb8();
+    let (width, height) = rgb.dimensions();
+    Some(DecodedCover {
+        app_id,
+        width,
+        height,
+        rgb: rgb.into_raw(),
+    })
+}
+
+/// Spawns a lightweight background thread that loads cached covers from disk immediately and
+/// fetches any missing Steam cover JPEGs from the host over UDP with chunk-level retransmit.
+pub fn spawn_cover_fetcher(
+    peer: SocketAddr,
+    psk: String,
+    app_ids: Vec<u32>,
+    stop_flag: Arc<AtomicBool>,
+) -> std::sync::mpsc::Receiver<DecodedCover> {
+    let (tx, rx) = std::sync::mpsc::channel::<DecodedCover>();
+    let target = to_v6_mapped(peer);
+
+    std::thread::Builder::new()
+        .name("ds-cover-rx".into())
+        .spawn(move || {
+            let mut missing = Vec::new();
+            for aid in app_ids {
+                if stop_flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                if aid == 0 {
+                    continue;
+                }
+                let cache_p = cover_cache_path(aid);
+                if let Ok(bytes) = std::fs::read(&cache_p)
+                    && let Some(decoded) = decode_jpeg_to_rgb(aid, &bytes)
+                {
+                    let _ = tx.send(decoded);
+                    continue;
+                }
+                missing.push(aid);
+            }
+
+            if missing.is_empty() {
+                return;
+            }
+            let Ok(sock) = create_dual_stack_client_socket() else {
+                return;
+            };
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(25)));
+            if let Some(parent) = cover_cache_path(0).parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+
+            let mut buf = [0u8; 2048];
+            for aid in missing {
+                if stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let nonce: [u8; 16] = rand::random();
+                let tag = handshake_tag(&psk, &nonce, &aid.to_le_bytes());
+
+                let mut chunks: Vec<Option<Vec<u8>>> = Vec::new();
+                let mut total_expected: Option<usize> = None;
+                let mut total_len: usize = 0;
+                let mut no_cover = false;
+
+                let req_all = encode_cover_art_req(aid, COVER_WANT_ALL, &nonce, &tag);
+                let _ = sock.send_to(&req_all, target);
+
+                let overall_deadline = Instant::now() + Duration::from_millis(900);
+                let mut last_req_at = Instant::now();
+
+                while Instant::now() < overall_deadline && !stop_flag.load(Ordering::Relaxed) {
+                    match sock.recv_from(&mut buf) {
+                        Ok((n, _)) => {
+                            if let Ok((PacketType::CoverArtChunk, _, body)) = parse_header(&buf[..n])
+                                && let Ok((rx_aid, idx, total, tlen, data)) = decode_cover_art_chunk(body)
+                                && rx_aid == aid
+                            {
+                                if total == 0 {
+                                    no_cover = true;
+                                    break;
+                                }
+                                let total = total as usize;
+                                let idx = idx as usize;
+                                if idx >= total || total > 256 {
+                                    continue;
+                                }
+                                if total_expected.is_none() {
+                                    total_expected = Some(total);
+                                    total_len = tlen as usize;
+                                    chunks = vec![None; total];
+                                }
+                                if chunks.len() == total && chunks[idx].is_none() {
+                                    chunks[idx] = Some(data.to_vec());
+                                }
+                                if !chunks.is_empty() && chunks.iter().all(|c| c.is_some()) {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            // Selectively re-request any missing chunks after 120ms
+                            if last_req_at.elapsed() >= Duration::from_millis(120) {
+                                last_req_at = Instant::now();
+                                if total_expected.is_none() {
+                                    let _ = sock.send_to(&req_all, target);
+                                } else {
+                                    for (i, slot) in chunks.iter().enumerate() {
+                                        if slot.is_none() {
+                                            let r = encode_cover_art_req(aid, i as u16, &nonce, &tag);
+                                            let _ = sock.send_to(&r, target);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !no_cover && !chunks.is_empty() && chunks.iter().all(|c| c.is_some()) {
+                    let mut jpeg = Vec::with_capacity(total_len);
+                    for c in chunks.into_iter().flatten() {
+                        jpeg.extend_from_slice(&c);
+                    }
+                    if total_len > 0 && jpeg.len() > total_len {
+                        jpeg.truncate(total_len);
+                    }
+                    let _ = std::fs::write(cover_cache_path(aid), &jpeg);
+                    if let Some(decoded) = decode_jpeg_to_rgb(aid, &jpeg) {
+                        let _ = tx.send(decoded);
+                    }
+                }
+            }
+        })
+        .ok();
+
+    rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loss_tracker_handles_reordering_without_false_loss() {
+        let mut lt = LossTracker::new();
+        // Establish high packet rate (~150 pkts/window -> horizon adapts to 150)
+        for seq in 1..=200 {
+            lt.record(seq);
+        }
+        assert_eq!(lt.take_loss_permille(), 0);
+
+        // Deliver 201..=350 while skipping seq 210..215, then deliver 210..215 late (within 150-pkt horizon!)
+        for seq in 201..=340 {
+            if !(210..=215).contains(&seq) {
+                lt.record(seq);
+            }
+        }
+        for seq in 210..=215 {
+            lt.record(seq);
+        }
+        // Advance past them so they are all evaluated
+        for seq in 341..=500 {
+            lt.record(seq);
+        }
+        assert_eq!(lt.take_loss_permille(), 0);
+    }
+
+    #[test]
+    fn loss_tracker_counts_exact_loss_once_per_seq() {
+        let mut lt = LossTracker::new();
+        // Drop exactly 10 out of 100 packets (10% = 100 permille)
+        for seq in 1..=300 {
+            if seq > 100 && seq <= 200 && seq % 10 == 0 {
+                continue;
+            }
+            lt.record(seq);
+        }
+        let pm = lt.take_loss_permille();
+        // 10 lost out of ~236 evaluated packets (~42 permille)
+        assert!(pm > 25 && pm < 65, "unexpected loss permille: {pm}");
+        // After 4 clean ticks (~140ms rolling window), loss returns to 0
+        for tick in 0..4u32 {
+            let base = 301 + tick * 60;
+            for seq in base..base + 60 {
+                lt.record(seq);
+            }
+            let _ = lt.take_loss_permille();
+        }
+        assert_eq!(lt.take_loss_permille(), 0);
+    }
+
+    #[test]
+    fn owd_queue_tracker_measures_buildup_and_handles_u32_wrap() {
+        let t0 = Instant::now();
+        let mut owd = OwdQueueTracker::new(t0);
+        // Simulate host send_time_us right near u32::MAX wraparound!
+        let base_send = u32::MAX - 50_000;
+        let q0 = owd.observe(base_send, t0);
+        assert_eq!(q0, 0);
+
+        // Clean packet 100ms later (wraps across u32::MAX cleanly!)
+        let q1 = owd.observe(base_send.wrapping_add(100_000), t0 + Duration::from_millis(100));
+        assert!(q1 < 500, "clean packet should have ~0 queue, got {q1}");
+
+        // Congested packet sent 110ms after start, arriving 145ms after start -> 35ms queue buildup!
+        let q2 = owd.observe(base_send.wrapping_add(110_000), t0 + Duration::from_millis(145));
+        assert!(q2 >= 34_000 && q2 <= 36_000, "expected ~35ms queue, got {q2}");
+    }
+}

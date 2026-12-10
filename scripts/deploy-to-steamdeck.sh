@@ -1,0 +1,175 @@
+#!/usr/bin/env bash
+# Deploy DeckStream client + self-contained Zen-2-safe hardware VA-API bundle to your Steam Deck OLED.
+# Usage:
+#   ./scripts/deploy-to-steamdeck.sh deck@steamdeck [--codec av1|hevc] [--supersample]
+set -euo pipefail
+
+if [[ $# -lt 1 ]]; then
+  echo "Usage: $0 <deck@host> [--lan-ip <IP>] [--remote-ip <IP>] [--ipv6 <IPv6>] [--codec av1|hevc] [--supersample]"
+  exit 1
+fi
+
+DECK_SSH="$1"
+shift
+
+LAN_IP=""
+REMOTE_IP=""
+REMOTE_V6=""
+IPV6_IP=""
+CODEC="hevc10"
+WIDTH=1280
+HEIGHT=800
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --lan-ip) LAN_IP="$2"; shift 2 ;;
+    --remote-ip) REMOTE_IP="$2"; shift 2 ;;
+    --ipv6) IPV6_IP="$2"; shift 2 ;;
+    --codec) CODEC="$2"; shift 2 ;;
+    --supersample) WIDTH=1920; HEIGHT=1080; shift ;;
+    *) echo "Unknown arg: $1"; exit 1 ;;
+  esac
+done
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+BIN="$ROOT_DIR/target/release/deckstream-client"
+PSK_FILE="$HOME/.config/deckstream/psk"
+
+if [[ ! -x "$BIN" ]]; then
+  echo "Building release client binary first..."
+  (cd "$ROOT_DIR" && cargo build --release -p deckstream-client)
+fi
+
+if [[ ! -f "$PSK_FILE" ]]; then
+  echo "Generating pairing key at $PSK_FILE..."
+  mkdir -p "$(dirname "$PSK_FILE")"
+  head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$PSK_FILE"
+  echo "" >> "$PSK_FILE"
+  chmod 600 "$PSK_FILE"
+fi
+PSK="$(tr -d ' \r\n' < "$PSK_FILE")"
+
+# Auto-detect ALL host paths (LAN + Global IPv6 + Tailscale IPv4 & IPv6)
+# Note: Even if your ISP rotates your IPv6/IPv4 later, pinging Tailscale discovers your host's
+# fresh live direct endpoints automatically inside the Pong reply!
+if [[ -z "$LAN_IP" ]]; then
+  LAN_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -n1 || true)"
+fi
+if [[ -z "$REMOTE_IP" ]] && command -v tailscale >/dev/null 2>&1; then
+  REMOTE_IP="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
+  REMOTE_V6="$(tailscale ip -6 2>/dev/null | head -n1 || true)"
+fi
+if [[ -z "$IPV6_IP" ]]; then
+  IPV6_IP="$(ip -6 addr show scope global 2>/dev/null | awk '/inet6/ && !/fd[0-9a-f][0-9a-f]:/ {sub(/\/.*/, "", $2); print $2; exit}' || true)"
+fi
+
+HOST_FLAGS=""
+[[ -n "$LAN_IP" ]] && HOST_FLAGS+=" --host $LAN_IP"
+[[ -n "$IPV6_IP" ]] && HOST_FLAGS+=" --host [$IPV6_IP]:47998"
+[[ -n "$REMOTE_IP" ]] && HOST_FLAGS+=" --host $REMOTE_IP"
+[[ -n "$REMOTE_V6" ]] && HOST_FLAGS+=" --host [$REMOTE_V6]:47998"
+
+echo "Staging Zen-2-safe SteamOS bundle (client + complete isolated GStreamer 1.28 VA-API plugins)..."
+STAGE="$(mktemp -d /tmp/deckstream-bundle.XXXXXX)"
+CTL="/tmp/ds-ssh-$$.sock"
+SSH_OPTS=(-o ControlMaster=auto -o "ControlPath=$CTL" -o ControlPersist=30)
+trap 'ssh -o "ControlPath=$CTL" -O exit "$DECK_SSH" 2>/dev/null || true; rm -rf "$STAGE" "$CTL"' EXIT
+
+mkdir -p "$STAGE/lib" "$STAGE/gst-plugins"
+cp "$BIN" "$STAGE/deckstream-client"
+
+# Include ALL 11 GStreamer 1.28 libs required by libgstva.so & libgstvideoparsersbad.so
+# (including libgstpbutils/audio/tag — all verified 0 AVX-512 instructions!).
+# Strictly EXCLUDE liborc & libopus (CachyOS znver4 AVX-512 builds!) so SteamOS uses its native Zen 2 copies!
+for lib in \
+  libgstreamer-1.0.so.0 \
+  libgstbase-1.0.so.0 \
+  libgstvideo-1.0.so.0 \
+  libgstapp-1.0.so.0 \
+  libgstallocators-1.0.so.0 \
+  libgstcodecparsers-1.0.so.0 \
+  libgstcodecs-1.0.so.0 \
+  libgstva-1.0.so.0 \
+  libgstpbutils-1.0.so.0 \
+  libgstaudio-1.0.so.0 \
+  libgsttag-1.0.so.0; do
+  if [[ -f "/usr/lib/$lib" ]]; then
+    cp -L "/usr/lib/$lib" "$STAGE/lib/"
+  fi
+done
+
+for plug in \
+  libgstcoreelements.so \
+  libgstapp.so \
+  libgstvideoparsersbad.so \
+  libgstvideoconvertscale.so \
+  libgstva.so; do
+  if [[ -f "/usr/lib/gstreamer-1.0/$plug" ]]; then
+    cp -L "/usr/lib/gstreamer-1.0/$plug" "$STAGE/gst-plugins/"
+  fi
+done
+
+cat > "$STAGE/launch-deckstream.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+APP_DIR="\$HOME/Applications/deckstream"
+LOG="\$APP_DIR/client.log"
+echo "=== DeckStream v4.0 launch \$(date) ===" >> "\$LOG"
+
+# Keep Steam's old Scout runtime out of the way and isolate GStreamer 1.28 plugins completely
+# (audio uses native SDL2 + SteamOS's Zen 2 libopus.so.0 directly!)
+unset LD_PRELOAD SDL_VIDEODRIVER
+export LD_LIBRARY_PATH="\$APP_DIR/lib"
+export GST_PLUGIN_SYSTEM_PATH=""
+export GST_PLUGIN_PATH="\$APP_DIR/gst-plugins"
+export GST_REGISTRY_1_0="\$APP_DIR/gst-registry.bin"
+export RUST_LOG="\${RUST_LOG:-info}"
+
+exec "\$APP_DIR/deckstream-client" \\
+  $HOST_FLAGS \\
+  --psk "$PSK" \\
+  --codec "$CODEC" \\
+  --width $WIDTH --height $HEIGHT --fps 90 \\
+  --max-bitrate 65000 \\
+  --fullscreen >> "\$LOG" 2>&1
+EOF
+chmod +x "$STAGE/deckstream-client" "$STAGE/launch-deckstream.sh"
+
+echo "Deploying DeckStream v4.0 bundle ($(du -sh "$STAGE" | awk '{print $1}')) to $DECK_SSH (${WIDTH}x${HEIGHT}@90Hz ${CODEC^^})..."
+echo "  Endpoints to race:$HOST_FLAGS"
+
+ssh "${SSH_OPTS[@]}" "$DECK_SSH" "mkdir -p ~/Applications/deckstream && rm -rf ~/Applications/deckstream/lib ~/Applications/deckstream/gst-plugins ~/Applications/deckstream/gst-registry.bin"
+tar -C "$STAGE" -cf - . | ssh "${SSH_OPTS[@]}" "$DECK_SSH" "tar -C ~/Applications/deckstream -xf -"
+
+echo ""
+echo "Verifying isolated hardware VA-API decoders, symbols, native libopus & Wi-Fi power save on Steam Deck..."
+ssh "${SSH_OPTS[@]}" "$DECK_SSH" '
+  APP="$HOME/Applications/deckstream"
+  echo "--- Missing shared libs check ---"
+  LD_LIBRARY_PATH="$APP/lib" ldd "$APP/gst-plugins/"*.so "$APP/deckstream-client" 2>/dev/null | grep "not found" || echo "  ALL shared libraries resolved cleanly!"
+  echo "--- Hardware VA-API plugins ---"
+  LD_LIBRARY_PATH="$APP/lib" GST_PLUGIN_SYSTEM_PATH="" GST_PLUGIN_PATH="$APP/gst-plugins" GST_REGISTRY_1_0="$APP/gst-registry.bin" \
+    gst-inspect-1.0 2>/dev/null | grep -E "vaav1dec|vah265dec|vah264dec|vapostproc|av1parse|h265parse" || echo "  WARNING: gst-inspect-1.0 missing or VA-API plugins did not register!"
+  ls -la /usr/lib/libopus.so.0 2>/dev/null || echo "  (Note: /usr/lib/libopus.so.0 not found)"
+  echo "--- Steam Deck Wi-Fi Power Management ---"
+  PS="$(iw dev wlan0 get power_save 2>/dev/null || true)"
+  if echo "$PS" | grep -qi "on"; then
+    echo "  WARNING: Steam Deck Wi-Fi Power Save is ON ($PS)!"
+    echo "  -> On Steam Deck: Settings -> Developer -> Turn OFF \"Enable WiFi Power Management\" to eliminate 20-80ms Wi-Fi lag spikes!"
+  elif [[ -n "$PS" ]]; then
+    echo "  OK: $PS (lowest Wi-Fi latency!)"
+  fi
+' || true
+
+echo ""
+echo "Deployed v4.0! Controls in Gaming Mode:"
+echo "  Launcher            : D-Pad/Stick:Browse | A:Launch | Y:Quality | RB:Codec (HEVC10/HEVC/AV1) | X:Refresh | B:Quit"
+echo "  Back to Launcher    : LB + RB + A (in-stream)"
+echo "  Cycle HUD           : LB + RB + View (Compact -> Detailed -> Off)"
+echo "  Live Max Bitrate    : LB + RB + D-Pad Up / Down (5 / 10 / 15 / 25 / 40 / 65 / 85 / 100 / 120 Mbps)"
+echo "  Frame Pacing Mode   : LB + RB + B (Ultra Low-Lag -> Adaptive Smooth -> VSync)"
+echo "  Force Clean Refresh : LB + RB + Y"
+echo "  Reconnect / Re-race : LB + RB + X"
+echo "  Shortcuts Guide     : LB + RB + Menu (Start)"
+echo "  Quit Cleanly        : LB + RB + Menu + View"

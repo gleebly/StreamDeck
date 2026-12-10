@@ -1,0 +1,23 @@
+[package]
+name = "deckstream-host"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+deckstream-proto = { path = "../deckstream-proto" }
+env_logger.workspace = true
+gstreamer.workspace = true
+gstreamer-app.workspace = true
+gstreamer-video.workspace = true
+image.workspace = true
+libc = "0.2"
+log.workspace = true
+rand.workspace = true
+serde.workspace = true
+socket2 = { version = "0.5", features = ["all"] }
+tokio.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus.workspace = true

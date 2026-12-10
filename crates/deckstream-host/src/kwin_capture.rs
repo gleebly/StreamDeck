@@ -1,0 +1,616 @@
+use anyhow::{Result, bail};
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::ptr;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+#[repr(C)]
+struct WlDisplay {
+    _private: [u8; 0],
+}
+#[repr(C)]
+struct WlProxy {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct WlMessage {
+    name: *const c_char,
+    signature: *const c_char,
+    types: *const *const WlInterface,
+}
+
+#[repr(C)]
+struct WlInterface {
+    name: *const c_char,
+    version: c_int,
+    method_count: c_int,
+    methods: *const WlMessage,
+    event_count: c_int,
+    events: *const WlMessage,
+}
+
+// SAFETY: WlInterface / WlMessage contain only static immutable protocol metadata pointers.
+unsafe impl Sync for WlInterface {}
+unsafe impl Sync for WlMessage {}
+
+#[link(name = "wayland-client")]
+unsafe extern "C" {
+    static wl_registry_interface: WlInterface;
+    static wl_output_interface: WlInterface;
+
+    fn wl_display_connect(name: *const c_char) -> *mut WlDisplay;
+    fn wl_display_disconnect(display: *mut WlDisplay);
+    fn wl_display_roundtrip(display: *mut WlDisplay) -> c_int;
+    fn wl_display_dispatch_pending(display: *mut WlDisplay) -> c_int;
+    fn wl_display_flush(display: *mut WlDisplay) -> c_int;
+    fn wl_display_get_fd(display: *mut WlDisplay) -> c_int;
+    fn wl_display_read_events(display: *mut WlDisplay) -> c_int;
+    fn wl_display_prepare_read(display: *mut WlDisplay) -> c_int;
+    fn wl_display_cancel_read(display: *mut WlDisplay);
+    fn wl_display_get_error(display: *mut WlDisplay) -> c_int;
+
+    fn wl_proxy_marshal_constructor(
+        proxy: *mut WlProxy,
+        opcode: u32,
+        interface: *const WlInterface,
+        ...
+    ) -> *mut WlProxy;
+    fn wl_proxy_marshal_constructor_versioned(
+        proxy: *mut WlProxy,
+        opcode: u32,
+        interface: *const WlInterface,
+        version: u32,
+        ...
+    ) -> *mut WlProxy;
+    fn wl_proxy_marshal(proxy: *mut WlProxy, opcode: u32, ...);
+    fn wl_proxy_add_listener(
+        proxy: *mut WlProxy,
+        implementation: *const *const c_void,
+        data: *mut c_void,
+    ) -> c_int;
+    fn wl_proxy_destroy(proxy: *mut WlProxy);
+}
+
+// Static Wayland protocol descriptors for `zkde_screencast_unstable_v1` and `kde_output_order_v1`.
+static STREAM_REQUESTS: [WlMessage; 1] = [WlMessage {
+    name: c"close".as_ptr(),
+    signature: c"".as_ptr(),
+    types: ptr::null(),
+}];
+static STREAM_EVENTS: [WlMessage; 4] = [
+    WlMessage {
+        name: c"closed".as_ptr(),
+        signature: c"".as_ptr(),
+        types: ptr::null(),
+    },
+    WlMessage {
+        name: c"created".as_ptr(),
+        signature: c"u".as_ptr(),
+        types: ptr::null(),
+    },
+    WlMessage {
+        name: c"failed".as_ptr(),
+        signature: c"s".as_ptr(),
+        types: ptr::null(),
+    },
+    WlMessage {
+        name: c"serial".as_ptr(),
+        signature: c"uu".as_ptr(),
+        types: ptr::null(),
+    },
+];
+static ZKDE_SCREENCAST_STREAM_INTERFACE: WlInterface = WlInterface {
+    name: c"zkde_screencast_stream_unstable_v1".as_ptr(),
+    version: 6,
+    method_count: 1,
+    methods: STREAM_REQUESTS.as_ptr(),
+    event_count: 4,
+    events: STREAM_EVENTS.as_ptr(),
+};
+
+// Static type array for stream_output(new_id stream, object wl_output, uint pointer)
+// Note: we initialize the pointer to `wl_output_interface` at runtime in a OnceLock-safe static wrapper.
+struct SyncTypes([*const WlInterface; 3]);
+unsafe impl Sync for SyncTypes {}
+
+struct SyncFnTable<const N: usize>([*const c_void; N]);
+unsafe impl<const N: usize> Sync for SyncFnTable<N> {}
+
+static ORDER_REQUESTS: [WlMessage; 1] = [WlMessage {
+    name: c"destroy".as_ptr(),
+    signature: c"".as_ptr(),
+    types: ptr::null(),
+}];
+static ORDER_EVENTS: [WlMessage; 2] = [
+    WlMessage {
+        name: c"output".as_ptr(),
+        signature: c"s".as_ptr(),
+        types: ptr::null(),
+    },
+    WlMessage {
+        name: c"done".as_ptr(),
+        signature: c"".as_ptr(),
+        types: ptr::null(),
+    },
+];
+static KDE_OUTPUT_ORDER_INTERFACE: WlInterface = WlInterface {
+    name: c"kde_output_order_v1".as_ptr(),
+    version: 1,
+    method_count: 1,
+    methods: ORDER_REQUESTS.as_ptr(),
+    event_count: 2,
+    events: ORDER_EVENTS.as_ptr(),
+};
+
+struct OutputEntry {
+    proxy: *mut WlProxy,
+    name: String,
+}
+
+struct CaptureState {
+    outputs: Vec<Box<OutputEntry>>,
+    ordered_names: Vec<String>,
+    sc_mgr: *mut WlProxy,
+    sc_iface: Box<WlInterface>,
+    _sc_msgs: Box<[WlMessage; 3]>,
+    _sc_types: Box<SyncTypes>,
+    order_mgr: *mut WlProxy,
+    node_id: Option<u32>,
+    error: Option<String>,
+    closed: bool,
+}
+
+unsafe extern "C" fn out_geometry(
+    _d: *mut c_void,
+    _o: *mut WlProxy,
+    _x: i32,
+    _y: i32,
+    _pw: i32,
+    _ph: i32,
+    _sub: i32,
+    _make: *const c_char,
+    _model: *const c_char,
+    _tr: i32,
+) {
+}
+unsafe extern "C" fn out_mode(_d: *mut c_void, _o: *mut WlProxy, _f: u32, _w: i32, _h: i32, _r: i32) {}
+unsafe extern "C" fn out_done(_d: *mut c_void, _o: *mut WlProxy) {}
+unsafe extern "C" fn out_scale(_d: *mut c_void, _o: *mut WlProxy, _f: i32) {}
+unsafe extern "C" fn out_name(data: *mut c_void, _o: *mut WlProxy, name: *const c_char) {
+    if !data.is_null() && !name.is_null() {
+        let entry = unsafe { &mut *(data as *mut OutputEntry) };
+        entry.name = unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned();
+    }
+}
+unsafe extern "C" fn out_desc(_d: *mut c_void, _o: *mut WlProxy, _desc: *const c_char) {}
+
+static OUT_LISTENER: SyncFnTable<6> = SyncFnTable([
+    out_geometry as *const c_void,
+    out_mode as *const c_void,
+    out_done as *const c_void,
+    out_scale as *const c_void,
+    out_name as *const c_void,
+    out_desc as *const c_void,
+]);
+
+unsafe extern "C" fn order_output(data: *mut c_void, _p: *mut WlProxy, name: *const c_char) {
+    if !data.is_null() && !name.is_null() {
+        let st = unsafe { &mut *(data as *mut CaptureState) };
+        let s = unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned();
+        if !st.ordered_names.contains(&s) {
+            st.ordered_names.push(s);
+        }
+    }
+}
+unsafe extern "C" fn order_done(_data: *mut c_void, _p: *mut WlProxy) {}
+static ORDER_LISTENER: SyncFnTable<2> =
+    SyncFnTable([order_output as *const c_void, order_done as *const c_void]);
+
+unsafe extern "C" fn sc_closed(data: *mut c_void, _p: *mut WlProxy) {
+    if !data.is_null() {
+        let st = unsafe { &mut *(data as *mut CaptureState) };
+        st.closed = true;
+    }
+}
+unsafe extern "C" fn sc_created(data: *mut c_void, _p: *mut WlProxy, node: u32) {
+    if !data.is_null() {
+        let st = unsafe { &mut *(data as *mut CaptureState) };
+        st.node_id = Some(node);
+    }
+}
+unsafe extern "C" fn sc_failed(data: *mut c_void, _p: *mut WlProxy, err: *const c_char) {
+    if !data.is_null() {
+        let st = unsafe { &mut *(data as *mut CaptureState) };
+        let msg = if err.is_null() {
+            "unknown KWin screencast failure".to_string()
+        } else {
+            unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned()
+        };
+        st.error = Some(msg);
+    }
+}
+unsafe extern "C" fn sc_serial(_data: *mut c_void, _p: *mut WlProxy, _hi: u32, _lo: u32) {}
+
+static STREAM_LISTENER: SyncFnTable<4> = SyncFnTable([
+    sc_closed as *const c_void,
+    sc_created as *const c_void,
+    sc_failed as *const c_void,
+    sc_serial as *const c_void,
+]);
+
+unsafe extern "C" fn reg_global(
+    data: *mut c_void,
+    reg: *mut WlProxy,
+    name: u32,
+    iface: *const c_char,
+    ver: u32,
+) {
+    if data.is_null() || iface.is_null() {
+        return;
+    }
+    let st = unsafe { &mut *(data as *mut CaptureState) };
+    let iface_str = unsafe { CStr::from_ptr(iface) }.to_string_lossy();
+    match iface_str.as_ref() {
+        "wl_output" => {
+            let bind_ver = ver.min(4);
+            let proxy = unsafe {
+                wl_proxy_marshal_constructor_versioned(
+                    reg,
+                    0, // wl_registry::bind
+                    &wl_output_interface,
+                    bind_ver,
+                    name,
+                    wl_output_interface.name,
+                    bind_ver,
+                    ptr::null::<c_void>(),
+                )
+            };
+            if !proxy.is_null() {
+                let mut entry = Box::new(OutputEntry {
+                    proxy,
+                    name: String::new(),
+                });
+                let entry_ptr = entry.as_mut() as *mut OutputEntry as *mut c_void;
+                unsafe {
+                    wl_proxy_add_listener(proxy, OUT_LISTENER.0.as_ptr(), entry_ptr);
+                }
+                st.outputs.push(entry);
+            }
+        }
+        "zkde_screencast_unstable_v1" => {
+            let bind_ver = ver.min(6);
+            let sc_iface_ptr = st.sc_iface.as_ref() as *const WlInterface;
+            let proxy = unsafe {
+                wl_proxy_marshal_constructor_versioned(
+                    reg,
+                    0,
+                    sc_iface_ptr,
+                    bind_ver,
+                    name,
+                    (*sc_iface_ptr).name,
+                    bind_ver,
+                    ptr::null::<c_void>(),
+                )
+            };
+            st.sc_mgr = proxy;
+        }
+        "kde_output_order_v1" => {
+            let proxy = unsafe {
+                wl_proxy_marshal_constructor_versioned(
+                    reg,
+                    0,
+                    &KDE_OUTPUT_ORDER_INTERFACE,
+                    1,
+                    name,
+                    KDE_OUTPUT_ORDER_INTERFACE.name,
+                    1u32,
+                    ptr::null::<c_void>(),
+                )
+            };
+            if !proxy.is_null() {
+                unsafe {
+                    wl_proxy_add_listener(proxy, ORDER_LISTENER.0.as_ptr(), data);
+                }
+                st.order_mgr = proxy;
+            }
+        }
+        _ => {}
+    }
+}
+
+unsafe extern "C" fn reg_remove(_data: *mut c_void, _reg: *mut WlProxy, _name: u32) {}
+static REG_LISTENER: SyncFnTable<2> =
+    SyncFnTable([reg_global as *const c_void, reg_remove as *const c_void]);
+
+/// Holds an active zero-popup KWin Wayland PipeWire screencast stream open in the background.
+pub struct KwinCapture {
+    pub node_id: u32,
+    pub output_name: String,
+    stop_flag: Arc<AtomicBool>,
+    closed_flag: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl KwinCapture {
+    /// Returns true if KWin closed this screencast stream (e.g. monitor sleep/DPMS/replug)
+    /// so the host can seamlessly reopen a fresh PipeWire node.
+    pub fn is_closed(&self) -> bool {
+        self.closed_flag.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for KwinCapture {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Opens a direct KWin PipeWire screencast stream of the primary/main monitor (or `--monitor <NAME>`)
+/// via `kde_output_order_v1` + `zkde_screencast_unstable_v1` — with **ZERO confirmation dialogs**!
+pub fn open_kwin_primary_screencast(preferred_monitor: Option<&str>) -> Result<KwinCapture> {
+    let preferred = preferred_monitor.map(|s| s.to_string());
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(u32, String)>>(1);
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop_flag);
+    let closed_flag = Arc::new(AtomicBool::new(false));
+    let closed_bg = Arc::clone(&closed_flag);
+
+    let handle = std::thread::Builder::new()
+        .name("ds-kwin-wl".into())
+        .spawn(move || {
+            let dpy = unsafe { wl_display_connect(ptr::null()) };
+            if dpy.is_null() {
+                let _ = tx.send(Err(anyhow::anyhow!(
+                    "wl_display_connect failed (is Wayland running?)"
+                )));
+                return;
+            }
+
+            let sc_types = Box::new(SyncTypes([
+                &ZKDE_SCREENCAST_STREAM_INTERFACE as *const WlInterface,
+                unsafe { &wl_output_interface as *const WlInterface },
+                ptr::null(),
+            ]));
+            let sc_msgs = Box::new([
+                WlMessage {
+                    name: c"stream_output".as_ptr(),
+                    signature: c"nou".as_ptr(),
+                    types: sc_types.0.as_ptr(),
+                },
+                WlMessage {
+                    name: c"stream_window".as_ptr(),
+                    signature: c"nsu".as_ptr(),
+                    types: ptr::null(),
+                },
+                WlMessage {
+                    name: c"destroy".as_ptr(),
+                    signature: c"".as_ptr(),
+                    types: ptr::null(),
+                },
+            ]);
+            let sc_iface = Box::new(WlInterface {
+                name: c"zkde_screencast_unstable_v1".as_ptr(),
+                version: 6,
+                method_count: 3,
+                methods: sc_msgs.as_ptr(),
+                event_count: 0,
+                events: ptr::null(),
+            });
+
+            let mut state = Box::new(CaptureState {
+                outputs: Vec::new(),
+                ordered_names: Vec::new(),
+                sc_mgr: ptr::null_mut(),
+                sc_iface,
+                _sc_msgs: sc_msgs,
+                _sc_types: sc_types,
+                order_mgr: ptr::null_mut(),
+                node_id: None,
+                error: None,
+                closed: false,
+            });
+            let state_ptr = state.as_mut() as *mut CaptureState as *mut c_void;
+
+            // wl_display::get_registry (opcode 1)
+            let reg = unsafe {
+                wl_proxy_marshal_constructor(
+                    dpy as *mut WlProxy,
+                    1,
+                    &wl_registry_interface,
+                    ptr::null::<c_void>(),
+                )
+            };
+            if reg.is_null() {
+                unsafe { wl_display_disconnect(dpy) };
+                let _ = tx.send(Err(anyhow::anyhow!("wl_display_get_registry failed")));
+                return;
+            }
+
+            unsafe {
+                wl_proxy_add_listener(reg, REG_LISTENER.0.as_ptr(), state_ptr);
+                wl_display_roundtrip(dpy);
+                wl_display_roundtrip(dpy);
+            }
+
+            if state.sc_mgr.is_null() {
+                unsafe {
+                    wl_proxy_destroy(reg);
+                    wl_display_disconnect(dpy);
+                }
+                let _ = tx.send(Err(anyhow::anyhow!(
+                    "zkde_screencast_unstable_v1 not exposed by Wayland compositor"
+                )));
+                return;
+            }
+
+            // Pick preferred monitor, else KWin's primary/main monitor (first in `kde_output_order_v1`)!
+            let desired_name = preferred
+                .or_else(|| state.ordered_names.first().cloned())
+                .unwrap_or_default();
+
+            let chosen = state
+                .outputs
+                .iter()
+                .find(|o| !desired_name.is_empty() && o.name == desired_name)
+                .or_else(|| state.outputs.first());
+
+            let Some(out) = chosen else {
+                unsafe {
+                    wl_proxy_destroy(reg);
+                    wl_display_disconnect(dpy);
+                }
+                let _ = tx.send(Err(anyhow::anyhow!("No Wayland outputs found")));
+                return;
+            };
+            let chosen_name = out.name.clone();
+            let chosen_proxy = out.proxy;
+
+            // Request stream_output(new_id, wl_output, pointer=2 [embedded cursor])
+            let stream = unsafe {
+                wl_proxy_marshal_constructor(
+                    state.sc_mgr,
+                    0,
+                    &ZKDE_SCREENCAST_STREAM_INTERFACE,
+                    ptr::null::<c_void>(),
+                    chosen_proxy,
+                    2u32 as c_uint,
+                )
+            };
+            if stream.is_null() {
+                unsafe {
+                    wl_proxy_destroy(reg);
+                    wl_display_disconnect(dpy);
+                }
+                let _ = tx.send(Err(anyhow::anyhow!("zkde_screencast stream_output returned null")));
+                return;
+            }
+            unsafe {
+                wl_proxy_add_listener(stream, STREAM_LISTENER.0.as_ptr(), state_ptr);
+                wl_display_flush(dpy);
+            }
+
+            // Wait up to 2s via poll() for KWin's async PipeWire node creation (returns in ~2-15ms normally!)
+            let fd = unsafe { wl_display_get_fd(dpy) };
+            let wait_start = std::time::Instant::now();
+            while wait_start.elapsed() < std::time::Duration::from_secs(2) {
+                if state.node_id.is_some() || state.error.is_some() || state.closed {
+                    break;
+                }
+                unsafe {
+                    while wl_display_prepare_read(dpy) != 0 {
+                        wl_display_dispatch_pending(dpy);
+                    }
+                    wl_display_flush(dpy);
+                    let mut pfd = libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let pr = libc::poll(&mut pfd, 1, 25);
+                    if pr > 0 {
+                        if wl_display_read_events(dpy) < 0 {
+                            let err = wl_display_get_error(dpy);
+                            state.error = Some(format!("Wayland protocol error {err}"));
+                            break;
+                        }
+                        wl_display_dispatch_pending(dpy);
+                    } else {
+                        wl_display_cancel_read(dpy);
+                    }
+                }
+            }
+
+            let Some(node_id) = state.node_id else {
+                let msg = state
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "KWin did not emit screencast PipeWire node_id".to_string());
+                unsafe {
+                    wl_proxy_marshal(stream, 0);
+                    wl_display_roundtrip(dpy);
+                    wl_proxy_destroy(stream);
+                    wl_proxy_destroy(reg);
+                    wl_display_disconnect(dpy);
+                }
+                let _ = tx.send(Err(anyhow::anyhow!("{msg}")));
+                return;
+            };
+
+            let _ = tx.send(Ok((node_id, chosen_name)));
+
+            // Keep the Wayland connection alive so KWin keeps the PipeWire node active!
+            while !stop_bg.load(Ordering::Relaxed) && !state.closed {
+                unsafe {
+                    while wl_display_prepare_read(dpy) != 0 {
+                        wl_display_dispatch_pending(dpy);
+                    }
+                    wl_display_flush(dpy);
+                    let mut pfd = libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let pr = libc::poll(&mut pfd, 1, 100);
+                    if pr > 0 {
+                        if wl_display_read_events(dpy) < 0 {
+                            state.closed = true;
+                            break;
+                        }
+                        wl_display_dispatch_pending(dpy);
+                    } else {
+                        wl_display_cancel_read(dpy);
+                    }
+                }
+            }
+            closed_bg.store(true, Ordering::Relaxed);
+
+            unsafe {
+                wl_proxy_marshal(stream, 0); // close
+                wl_display_flush(dpy);
+                wl_proxy_destroy(stream);
+                if !state.order_mgr.is_null() {
+                    wl_proxy_marshal(state.order_mgr, 0);
+                    wl_proxy_destroy(state.order_mgr);
+                }
+                wl_proxy_marshal(state.sc_mgr, 2); // destroy
+                wl_proxy_destroy(state.sc_mgr);
+                for o in &state.outputs {
+                    wl_proxy_destroy(o.proxy);
+                }
+                wl_proxy_destroy(reg);
+                wl_display_disconnect(dpy);
+            }
+            let _ = CString::new("done");
+        })?;
+
+    match rx.recv() {
+        Ok(Ok((node_id, output_name))) => {
+            log::info!(
+                "Zero-popup KWin ScreenCast active on main monitor '{output_name}' (PipeWire node_id={node_id})"
+            );
+            Ok(KwinCapture {
+                node_id,
+                output_name,
+                stop_flag,
+                closed_flag,
+                handle: Some(handle),
+            })
+        }
+        Ok(Err(e)) => {
+            stop_flag.store(true, Ordering::Relaxed);
+            let _ = handle.join();
+            Err(e)
+        }
+        Err(_) => {
+            stop_flag.store(true, Ordering::Relaxed);
+            let _ = handle.join();
+            bail!("KWin Wayland thread exited unexpectedly")
+        }
+    }
+}
