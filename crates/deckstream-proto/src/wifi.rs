@@ -79,7 +79,7 @@ fn default_route_iface(table: &str) -> Option<String> {
         .map(|f| f[0].to_string())
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
