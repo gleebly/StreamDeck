@@ -3,6 +3,7 @@ use crate::decoder::{DecodedFrame, FrameMailbox, FrameOutput};
 use crate::gl_video::{GlVideo, Planes};
 use crate::hud::{draw_hud_pill, draw_text, text_width};
 use crate::net::{InputSender, TelemetryStats};
+use crate::pacing::Playout;
 use anyhow::{Result, anyhow};
 use deckstream_proto::packet::{GamepadState, InputEvent, buttons};
 use sdl2::controller::{Axis, Button, GameController};
@@ -13,7 +14,7 @@ use sdl2::pixels::{Color, PixelFormatEnum};
 use sdl2::rect::Rect;
 use sdl2::render::{Canvas, Texture, TextureCreator};
 use sdl2::video::{Window, WindowContext};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::CStr;
 use std::sync::{Arc, Mutex, mpsc::Receiver};
 use std::time::{Duration, Instant};
@@ -663,7 +664,6 @@ fn nearest_bitrate_preset_idx(max_bitrate_kbps: u32) -> usize {
 #[allow(clippy::too_many_arguments)]
 pub fn run_ui_session(
     app: &mut SdlApp,
-    target_fps: u16,
     initial_max_bitrate_kbps: u32,
     initial_show_hud: bool,
     enable_audio: bool,
@@ -719,9 +719,9 @@ pub fn run_ui_session(
     } else {
         HudMode::Off
     };
-    let mut pacing_mode = PacingMode::UltraLowLag;
-    let frame_period = Duration::from_micros(1_000_000 / (target_fps.max(30) as u64));
-    let mut last_video_present = Instant::now() - frame_period;
+    let mut pacing_mode = PacingMode::AdaptiveSmooth;
+    let mut playout = Playout::new(Instant::now());
+    let mut held_frames: VecDeque<(Instant, DecodedFrame)> = VecDeque::new();
     let mut hud_chord_armed = true;
     let mut bitrate_chord_armed = true;
     let mut keyframe_chord_armed = true;
@@ -1078,10 +1078,21 @@ pub fn run_ui_session(
             }
         }
 
-        // Instant wake-up via Condvar when the latest decoded frame arrives (max 1ms wait for 1000Hz input!)
-        let newest_frame = mailbox.take_timeout(Duration::from_millis(1));
+        // Wakes for a new frame, for a held one coming due, or after 1 ms to poll the controls again.
+        let next_due = held_frames.front().map(|(due, _)| due.saturating_duration_since(Instant::now()));
+        let wait = next_due.unwrap_or(Duration::MAX).min(Duration::from_millis(1));
+        if let Some(frame) = mailbox.take_timeout(wait) {
+            let now = Instant::now();
+            let due = frame.meta.map_or(now, |m| playout.due(m.send_time_us, now));
+            held_frames.push_back((if pacing_mode == PacingMode::AdaptiveSmooth { due } else { now }, frame));
+        }
         let mut upload_time = None;
-        if let Some(frame) = newest_frame {
+        let mut newest_due = None;
+        // The decoder has few surfaces to spare, so never sit on more than two.
+        while held_frames.len() > 2 || held_frames.front().is_some_and(|(due, _)| *due <= Instant::now()) {
+            newest_due = held_frames.pop_front();
+        }
+        if let Some((_, frame)) = newest_due {
             has_video = true;
             let started = Instant::now();
             if !video_out.show(app, frame)? {
@@ -1090,19 +1101,6 @@ pub fn run_ui_session(
                 return Ok(UiExitReason::ReconnectNeeded);
             }
             upload_time = Some(started.elapsed());
-            // In Adaptive Smooth mode, if two frames arrive back-to-back from a Wi-Fi micro-burst,
-            // pace the second frame by at most 2.5ms to align with the display cadence (zero VSync lag!).
-            if pacing_mode == PacingMode::AdaptiveSmooth {
-                let target_time = last_video_present + frame_period;
-                let now = Instant::now();
-                if target_time > now {
-                    let wait = (target_time - now).min(Duration::from_micros(2_500));
-                    if wait >= Duration::from_micros(250) {
-                        std::thread::sleep(wait);
-                    }
-                }
-            }
-            last_video_present = Instant::now();
             force_redraw = true;
         }
 

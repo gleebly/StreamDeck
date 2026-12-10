@@ -4,6 +4,7 @@ mod gl_video;
 mod hud;
 mod launcher;
 mod net;
+mod pacing;
 mod recovery;
 mod ui;
 
@@ -651,7 +652,6 @@ fn main() -> Result<()> {
 
         let exit_reason = ui::run_ui_session(
             &mut sdl_app,
-            welcome.fps,
             profile.max_bitrate_kbps,
             !args.no_hud,
             !args.no_audio,
