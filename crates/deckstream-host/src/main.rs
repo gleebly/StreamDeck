@@ -13,10 +13,10 @@ mod video;
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
 use deckstream_proto::{
-    DEFAULT_PORT,
+    DEFAULT_PORT, MAX_SHARD_PAYLOAD,
     abr::AbrController,
     crypto::{InputCipher, handshake_tag, verify_handshake_tag},
-    fec::FecCodecCache,
+    fec::{FecCodecCache, parity_for},
     pacer::FramePacer,
     packet::*,
 };
@@ -655,7 +655,7 @@ async fn main() -> Result<()> {
                     init_br
                 );
 
-                let abr = Arc::new(Mutex::new(AbrController::new(init_br, args.min_bitrate, max_br)));
+                let abr = Arc::new(Mutex::new(AbrController::new(init_br, args.min_bitrate, max_br, fps)));
                 let retransmit_cache = Arc::new(Mutex::new(ShardRetransmitCache::new(4096)));
                 let stop_flag = Arc::new(AtomicBool::new(false));
                 let client_addr_shared = Arc::new(Mutex::new(peer));
@@ -687,18 +687,15 @@ async fn main() -> Result<()> {
                                 };
                                 let frame_id = frame.frame_id;
 
-                                let decision = abr_c.lock().unwrap().current_decision();
-                                // Keyframes always get strong FEC armor on Wi-Fi / WAN (>= 22%)
-                                let fec_ratio = if frame.is_keyframe
-                                    && decision.link_class != deckstream_proto::abr::LinkClass::Wired
-                                {
-                                    decision.fec_ratio.max(0.22)
-                                } else {
-                                    decision.fec_ratio
-                                };
+                                let decision = abr_c.lock().unwrap().decision(Instant::now());
+                                let parity = parity_for(
+                                    frame.data.len().div_ceil(MAX_SHARD_PAYLOAD),
+                                    decision.protect_loss,
+                                    frame.is_keyframe,
+                                );
 
                                 let (data_shards, parity_shards, shards) =
-                                    match fec.encode_frame(&frame.data, fec_ratio) {
+                                    match fec.encode_frame(&frame.data, parity) {
                                         Ok(x) => x,
                                         Err(e) => {
                                             log::warn!("FEC encode error: {e}");
@@ -717,6 +714,7 @@ async fn main() -> Result<()> {
                                 let frame_len = frame.data.len() as u32;
 
                                 let mut next_send = Instant::now();
+                                let mut sent_bytes = 0usize;
 
                                 for (batch_i, chunk) in shards.chunks(plan.batch_size).enumerate() {
                                     if batch_i > 0 && !plan.batch_spacing.is_zero() {
@@ -747,9 +745,11 @@ async fn main() -> Result<()> {
                                         .map(|(_, b)| b.as_slice())
                                         .collect();
                                     send_udp_batch(&sock, dst, &slices);
+                                    sent_bytes += slices.iter().map(|p| p.len()).sum::<usize>();
                                     // Insert IMMEDIATELY after sending each batch so early NACKs NEVER miss the cache!
                                     cache_c.lock().unwrap().insert_batch(frame_id, batch_pkts);
                                 }
+                                abr_c.lock().unwrap().on_sent(sent_bytes);
                             }
                             log::debug!("Video sender thread exited for session {session_id}");
                         })?;
@@ -851,6 +851,15 @@ async fn main() -> Result<()> {
                         .lock()
                         .unwrap()
                         .update_rate(decision.target_bitrate_kbps);
+                    log::trace!(
+                        "fb queue={:?}us recv={}kbps loss={}permille -> target={} kbps protect={:.3} {:?}",
+                        fb.queue_min_us,
+                        fb.recv_bitrate_kbps,
+                        fb.loss_permille,
+                        decision.target_bitrate_kbps,
+                        decision.protect_loss,
+                        decision.state
+                    );
                 }
             }
 
@@ -858,16 +867,10 @@ async fn main() -> Result<()> {
                 if let Some(ref mut s) = session
                     && s.session_id == pkt_sid
                 {
-                    let now = Instant::now();
-                    s.last_activity = now;
-                    // After the initial 1.5s connect grace period, a PLI means a frame failed both
-                    // FEC and NACK — step down wire bitrate & boost FEC BEFORE emitting the IDR!
+                    s.last_activity = Instant::now();
+                    // Requests in the first moments are just the client waiting for its first frame.
                     if s.started_at.elapsed() >= Duration::from_millis(1500) {
-                        let decision = s.abr.lock().unwrap().on_keyframe_loss_pli(now);
-                        s.encoder
-                            .lock()
-                            .unwrap()
-                            .update_rate(decision.target_bitrate_kbps);
+                        s.abr.lock().unwrap().on_keyframe_request();
                     }
                     s.encoder.lock().unwrap().request_keyframe();
                 }
@@ -890,6 +893,7 @@ async fn main() -> Result<()> {
                     let resent = to_send.len();
                     if resent > 0 {
                         send_udp_batch(&socket, dst, &to_send);
+                        s.abr.lock().unwrap().on_sent(to_send.iter().map(|p| p.len()).sum());
                     }
                     log::debug!("NACK frame={frame_id}: retransmitted {resent} shards");
                 }
@@ -905,7 +909,7 @@ async fn main() -> Result<()> {
                     let decision = {
                         let mut abr = s.abr.lock().unwrap();
                         abr.set_max_bitrate_kbps(clamped);
-                        abr.current_decision()
+                        abr.decision(Instant::now())
                     };
                     s.encoder
                         .lock()

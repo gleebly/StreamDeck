@@ -148,10 +148,14 @@ pub struct FeedbackPayload {
     pub loss_permille: u16,
     pub fec_recovered: u16,
     pub client_fps_x10: u16,
+    /// Smallest downlink queueing delay of any packet in this window. `None`: no video packet arrived.
+    pub queue_min_us: Option<u32>,
 }
 
 impl FeedbackPayload {
-    pub const LEN: usize = 4 + 4 + 4 + 4 + 4 + 2 + 2 + 2; // 26 bytes
+    /// Without `queue_min_us`, which older clients do not send.
+    const BASE_LEN: usize = 4 + 4 + 4 + 4 + 4 + 2 + 2 + 2;
+    pub const LEN: usize = Self::BASE_LEN + 4;
 }
 
 /// Bitmask for standard Xbox 360 / Steam Deck gamepad buttons.
@@ -566,20 +570,27 @@ pub fn encode_feedback(session_id: u32, fb: &FeedbackPayload) -> Vec<u8> {
     buf.extend_from_slice(&fb.loss_permille.to_le_bytes());
     buf.extend_from_slice(&fb.fec_recovered.to_le_bytes());
     buf.extend_from_slice(&fb.client_fps_x10.to_le_bytes());
+    buf.extend_from_slice(&fb.queue_min_us.unwrap_or(u32::MAX).to_le_bytes());
     buf
 }
 
 pub fn decode_feedback(body: &[u8]) -> Result<FeedbackPayload> {
-    ensure_len(body, FeedbackPayload::LEN)?;
+    ensure_len(body, FeedbackPayload::BASE_LEN)?;
+    let delay_delta_us = i32::from_le_bytes(body[12..16].try_into()?);
+    let queue_min_us = match body.get(FeedbackPayload::BASE_LEN..FeedbackPayload::LEN) {
+        Some(b) => Some(u32::from_le_bytes(b.try_into()?)).filter(|&q| q != u32::MAX),
+        None => Some(delay_delta_us.max(0) as u32),
+    };
     Ok(FeedbackPayload {
         latest_packet_seq: u32::from_le_bytes(body[0..4].try_into()?),
         echo_send_time_us: u32::from_le_bytes(body[4..8].try_into()?),
         rtt_us: u32::from_le_bytes(body[8..12].try_into()?),
-        delay_delta_us: i32::from_le_bytes(body[12..16].try_into()?),
+        delay_delta_us,
         recv_bitrate_kbps: u32::from_le_bytes(body[16..20].try_into()?),
         loss_permille: u16::from_le_bytes(body[20..22].try_into()?),
         fec_recovered: u16::from_le_bytes(body[22..24].try_into()?),
         client_fps_x10: u16::from_le_bytes(body[24..26].try_into()?),
+        queue_min_us,
     })
 }
 
@@ -896,6 +907,19 @@ mod tests {
         let (ts, decoded) = decode_pong_endpoints(body).unwrap();
         assert_eq!(ts, 999_123);
         assert_eq!(decoded, eps);
+    }
+
+    #[test]
+    fn feedback_roundtrip_and_old_client_compat() {
+        for queue_min_us in [Some(0), Some(12_345), None] {
+            let fb = FeedbackPayload { rtt_us: 7, delay_delta_us: 900, queue_min_us, ..Default::default() };
+            let pkt = encode_feedback(3, &fb);
+            let (_, _, body) = parse_header(&pkt).unwrap();
+            assert_eq!(decode_feedback(body).unwrap().queue_min_us, queue_min_us);
+            // A client without the field falls back to its average queue delay.
+            let old = decode_feedback(&body[..FeedbackPayload::BASE_LEN]).unwrap();
+            assert_eq!(old.queue_min_us, Some(900));
+        }
     }
 
     #[test]

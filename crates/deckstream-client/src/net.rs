@@ -738,6 +738,7 @@ pub fn run_recv_loop(
             let mut prev_frame_recv_us: Option<u64> = None;
             let mut window_owd_q_sum: u64 = 0;
             let mut window_owd_q_samples: u64 = 0;
+            let mut window_owd_q_min: Option<u32> = None;
             let mut window_bytes: u64 = 0;
             let mut highest_seq: u32 = 0;
             let mut window_fec_recovered: u16 = 0;
@@ -873,6 +874,7 @@ pub fn run_recv_loop(
                             loss_permille,
                             fec_recovered: window_fec_recovered,
                             client_fps_x10: (current_fps * 10.0) as u16,
+                            queue_min_us: window_owd_q_min.take(),
                         };
                         let _ = socket.send_to(&encode_feedback(session_id, &fb), target);
 
@@ -1154,6 +1156,7 @@ pub fn run_recv_loop(
                                 let q_us = owd_tracker.observe(hdr.send_time_us, pkt_now);
                                 window_owd_q_sum += q_us as u64;
                                 window_owd_q_samples += 1;
+                                window_owd_q_min = Some(window_owd_q_min.map_or(q_us, |m| m.min(q_us)));
                             }
                             latest_send_time_us = hdr.send_time_us;
 

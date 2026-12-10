@@ -1,4 +1,19 @@
+//! Congestion control and FEC budgeting (runs on the host, fed by client feedback every ~35 ms).
+//!
+//! The one question that matters on Wi-Fi is "is this our fault?". Random loss, jitter and 10-60 ms MAC
+//! stalls happen at any bitrate, and cutting quality does not make them go away. What does mean "too fast"
+//! is a *standing* queue: one whose minimum delay over ~100 ms never returns to zero. So:
+//!
+//! - Standing queue: drop just below the rate the link actually delivered while it was saturated.
+//! - No standing queue: grow, quickly when far from the last known ceiling and gently near it.
+//! - Any queue at all, including after a stall: briefly send less than the budget so it drains quickly.
+//!   This is cheap because the encoder retargets without a keyframe.
+//! - Loss: answered with parity, not with a lower bitrate, unless it is so heavy that nothing else explains
+//!   it but a shallow buffer overflowing.
+
+use crate::fec::parity_for;
 use crate::packet::FeedbackPayload;
+use crate::{MAX_SHARD_PAYLOAD, VIDEO_SHARD_OVERHEAD};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,371 +27,311 @@ pub enum CongestionState {
 pub enum LinkClass {
     /// Wired Ethernet / loopback (< 1.5 ms min RTT)
     Wired,
-    /// Home Wi-Fi / Double-hop Wi-Fi (1.5 .. 16 ms min RTT)
+    /// Home Wi-Fi, possibly two hops (1.5 .. 18 ms min RTT)
     WifiLan,
-    /// Remote WAN / Cellular / Hotel Wi-Fi (> 16 ms min RTT)
+    /// Remote WAN / cellular / hotel Wi-Fi (> 18 ms min RTT)
     RemoteWan,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct AbrDecision {
+    /// Encoder target: the wire budget minus parity and packet headers.
     pub target_bitrate_kbps: u32,
-    pub cpb_size_kb: u32,
-    pub fec_ratio: f32,
+    /// Loss rate to protect against (see `fec::parity_for`). Zero means "no parity needed".
+    pub protect_loss: f32,
     pub state: CongestionState,
     pub link_class: LinkClass,
-    pub is_lan_like: bool,
 }
 
-/// 4-bucket sliding 20-second minimum filter (BBR-style) so `min_rtt_us` adapts cleanly
-/// when moving between rooms WITHOUT ever getting poisoned by a momentary congestion spike!
+/// Minimum over a sliding ~20 s window, so the baseline follows you between rooms but a congestion
+/// spike can never become the baseline.
 #[derive(Debug, Clone)]
-struct MinWindowFilter {
+struct MinWindow {
     epoch: Instant,
-    bucket_ms: u64,
     buckets: [(u64, u32); 4],
 }
 
-impl MinWindowFilter {
-    fn new(now: Instant, bucket_ms: u64) -> Self {
-        Self {
-            epoch: now,
-            bucket_ms: bucket_ms.max(1_000),
-            buckets: [(u64::MAX, u32::MAX); 4],
-        }
+impl MinWindow {
+    fn new(now: Instant) -> Self {
+        Self { epoch: now, buckets: [(u64::MAX, u32::MAX); 4] }
     }
 
     fn observe(&mut self, val: u32, now: Instant) -> u32 {
-        if val == 0 {
-            return self.current_min(now);
-        }
-        let b_idx = now.duration_since(self.epoch).as_millis() as u64 / self.bucket_ms;
-        let slot = (b_idx % 4) as usize;
-        if self.buckets[slot].0 != b_idx {
-            self.buckets[slot] = (b_idx, val);
-        } else if val < self.buckets[slot].1 {
-            self.buckets[slot].1 = val;
-        }
-        self.current_min(now)
-    }
-
-    fn current_min(&self, now: Instant) -> u32 {
-        let cur_idx = now.duration_since(self.epoch).as_millis() as u64 / self.bucket_ms;
-        let mut best = u32::MAX;
-        for &(idx, v) in &self.buckets {
-            if idx != u64::MAX && cur_idx.saturating_sub(idx) < 4 && v < best {
-                best = v;
-            }
-        }
-        best
+        let cur = now.duration_since(self.epoch).as_secs() / 5;
+        let slot = &mut self.buckets[(cur % 4) as usize];
+        *slot = if slot.0 == cur { (cur, slot.1.min(val)) } else { (cur, val) };
+        self.buckets
+            .iter()
+            .filter(|(idx, _)| *idx != u64::MAX && cur - idx < 4)
+            .map(|&(_, v)| v)
+            .min()
+            .unwrap_or(val)
     }
 }
 
-/// BBR-inspired Queue-Minimizing ABR + Wire-Budgeted Proactive Adaptive FEC controller.
-///
-/// Hardened for multi-room double-hop Wi-Fi (`PC Wi-Fi -> Router -> Steam Deck Wi-Fi`) AND WAN:
-/// - Tracks total **wire bitrate** (`video + FEC`), dividing encoder bitrate by `(1 + fec_ratio)`
-///   so ramping up FEC under loss NEVER increases total Wi-Fi wire traffic!
-/// - Uses BOTH 3-sample median RTT queueing delay AND per-packet downlink one-way queueing delay
-///   (`fb.delay_delta_us`) so downlink Wi-Fi bufferbloat is detected within 35ms even if pings drop
-///   or frames are incomplete.
-/// - Uses a 4-bucket sliding 20s `MinWindowFilter` so `min_rtt_us` adapts smoothly when walking
-///   to another room without ever being poisoned by a congestion spike.
-/// - Remembers a BBR-style `soft_ceiling_kbps` after backoff so bitrate locks smoothly right below
-///   the room's clean Wi-Fi ceiling instead of oscillating into bufferbloat every 1.5s.
-/// - Reacts immediately to unrecovered frame drops (`on_keyframe_loss_pli`) by stepping down wire
-///   bitrate and raising FEC protection.
+/// A queue below this is normal frame serialization and scheduling noise.
+const QUEUE_BASE_MS: f32 = 9.0;
+/// Share of the measured capacity to settle at: the rest is what drains the queue after a stall.
+const SETTLE: f32 = 0.86;
+const QUEUE_WINDOWS: usize = 3;
+const RATE_WINDOWS: usize = 5;
+
 pub struct AbrController {
-    min_bitrate_kbps: u32,
-    max_bitrate_kbps: u32,
-    /// Total UDP wire budget (video + FEC parity).
-    wire_bitrate_kbps: f32,
-    fec_ratio: f32,
+    min_kbps: f32,
+    max_kbps: f32,
+    initial_kbps: f32,
+    fps: f32,
+    /// Sustained budget for everything on the wire: video, parity and headers.
+    wire_kbps: f32,
+    /// Delivery rate seen the last time the link was saturated.
+    ceiling_kbps: Option<f32>,
 
-    min_rtt_win: MinWindowFilter,
+    /// Minimum queueing delay (ms) of the last few windows that contained packets, newest last.
+    queue_ms: [f32; QUEUE_WINDOWS],
+    recv_kbps: [f32; RATE_WINDOWS],
+    sent_kbps: [f32; RATE_WINDOWS],
+    /// What the encoder was allowed to send in each of those windows.
+    offered_kbps: [f32; RATE_WINDOWS],
+    sent_bytes: u64,
+    /// Raised when repeated cuts do not shrink the queue: it then belongs to someone else's traffic, and
+    /// yielding to it forever would starve the stream. Decays back over ~15 s.
+    queue_limit_ms: f32,
+    /// Since when the queue has been non-trivial without a break.
+    queued_since: Option<Instant>,
+    futile_cuts: u8,
+    last_cut_queue_ms: f32,
+    kbps_before_cuts: f32,
+    last_packets_at: Instant,
+
+    min_rtt_win: MinWindow,
     min_rtt_us: u32,
-    qdelay_hist: [u32; 3],
-    qdelay_idx: usize,
-    owd_hist: [u32; 3],
-    owd_idx: usize,
-    ewma_loss: f32,
-    overuse_streak: u8,
-    clean_streak: u16,
+    loss_fast: f32,
+    loss_slow: f32,
 
-    soft_ceiling: Option<(f32, Instant)>,
-    last_decrease_at: Instant,
-    last_increase_at: Instant,
-    last_pli_backoff_at: Instant,
-    probe_cooldown_until: Instant,
+    last_feedback_at: Instant,
+    last_cut_at: Instant,
     state: CongestionState,
 }
 
-fn median3(a: u32, b: u32, c: u32) -> u32 {
-    let mut v = [a, b, c];
-    v.sort_unstable();
-    v[1]
-}
-
 impl AbrController {
-    pub fn new(initial_kbps: u32, min_kbps: u32, max_kbps: u32) -> Self {
+    pub fn new(initial_kbps: u32, min_kbps: u32, max_kbps: u32, fps: u16) -> Self {
         let now = Instant::now();
-        let min_b = min_kbps.max(2_000);
-        let max_b = max_kbps.max(min_b);
+        let min = min_kbps.max(2_000) as f32;
+        let max = (max_kbps as f32).max(min);
+        let initial = (initial_kbps as f32).clamp(min, max);
         Self {
-            min_bitrate_kbps: min_b,
-            max_bitrate_kbps: max_b,
-            wire_bitrate_kbps: initial_kbps.clamp(min_b, max_b) as f32,
-            fec_ratio: 0.10,
-            min_rtt_win: MinWindowFilter::new(now, 5_000),
+            min_kbps: min,
+            max_kbps: max,
+            initial_kbps: initial,
+            fps: fps.max(24) as f32,
+            wire_kbps: initial,
+            ceiling_kbps: None,
+            queue_ms: [0.0; QUEUE_WINDOWS],
+            recv_kbps: [0.0; RATE_WINDOWS],
+            sent_kbps: [0.0; RATE_WINDOWS],
+            offered_kbps: [initial; RATE_WINDOWS],
+            sent_bytes: 0,
+            queue_limit_ms: QUEUE_BASE_MS,
+            queued_since: None,
+            futile_cuts: 0,
+            last_cut_queue_ms: f32::MAX,
+            kbps_before_cuts: initial,
+            last_packets_at: now,
+            min_rtt_win: MinWindow::new(now),
             min_rtt_us: u32::MAX,
-            qdelay_hist: [0; 3],
-            qdelay_idx: 0,
-            owd_hist: [0; 3],
-            owd_idx: 0,
-            ewma_loss: 0.0,
-            overuse_streak: 0,
-            clean_streak: 0,
-            soft_ceiling: None,
-            last_decrease_at: now - Duration::from_secs(2),
-            last_increase_at: now,
-            last_pli_backoff_at: now - Duration::from_secs(2),
-            probe_cooldown_until: now,
+            loss_fast: 0.0,
+            loss_slow: 0.0,
+            last_feedback_at: now,
+            last_cut_at: now,
             state: CongestionState::Normal,
         }
     }
 
     pub fn link_class(&self) -> LinkClass {
-        if self.min_rtt_us < 1_500 {
-            LinkClass::Wired
-        } else if self.min_rtt_us <= 18_000 || self.min_rtt_us == u32::MAX {
-            LinkClass::WifiLan
-        } else {
-            LinkClass::RemoteWan
+        match self.min_rtt_us {
+            0..1_500 => LinkClass::Wired,
+            1_500..=18_000 | u32::MAX => LinkClass::WifiLan,
+            _ => LinkClass::RemoteWan,
         }
     }
 
-    /// Called when the client requests an emergency keyframe (PLI) after a dropped frame failed both
-    /// FEC and NACK. Steps down wire bitrate decisively and boosts FEC so the recovery keyframe lands cleanly!
-    pub fn on_keyframe_loss_pli(&mut self, now: Instant) -> AbrDecision {
-        if now.duration_since(self.last_pli_backoff_at) >= Duration::from_millis(600) {
-            self.last_pli_backoff_at = now;
-            self.state = CongestionState::Overusing;
-            self.clean_streak = 0;
-            let prev = self.wire_bitrate_kbps;
-            self.soft_ceiling = Some((
-                (prev * 0.85).max(self.min_bitrate_kbps as f32),
-                now + Duration::from_secs(12),
-            ));
-            self.wire_bitrate_kbps = (prev * 0.82)
-                .clamp(self.min_bitrate_kbps as f32, self.max_bitrate_kbps as f32);
-            self.fec_ratio = self.fec_ratio.max(0.18).min(0.35);
-            self.last_decrease_at = now;
-            self.last_increase_at = now;
-            self.probe_cooldown_until = now + Duration::from_secs(3);
-        }
-        self.current_decision()
+    /// A frame was lost beyond what FEC and retransmission could repair. Protect the recovery keyframe and
+    /// what follows it; the queue signal alone decides whether the bitrate was at fault.
+    pub fn on_keyframe_request(&mut self) {
+        self.loss_slow = self.loss_slow.max(0.03);
+    }
+
+    /// Every video datagram the host puts on the wire, retransmissions included.
+    pub fn on_sent(&mut self, bytes: usize) {
+        self.sent_bytes += bytes as u64;
     }
 
     pub fn on_feedback(&mut self, fb: &FeedbackPayload, now: Instant) -> AbrDecision {
+        let dt = now.saturating_duration_since(self.last_feedback_at).as_secs_f32().clamp(0.005, 0.2);
+        self.last_feedback_at = now;
         if fb.rtt_us > 0 {
             self.min_rtt_us = self.min_rtt_win.observe(fb.rtt_us, now);
         }
-
-        let raw_qdelay = if self.min_rtt_us < u32::MAX && fb.rtt_us >= self.min_rtt_us {
-            fb.rtt_us - self.min_rtt_us
-        } else {
-            0
-        };
-        self.qdelay_hist[self.qdelay_idx] = raw_qdelay;
-        self.qdelay_idx = (self.qdelay_idx + 1) % 3;
-        let med_qdelay_us = median3(self.qdelay_hist[0], self.qdelay_hist[1], self.qdelay_hist[2]);
-
-        // Downlink one-way queueing delay (measured on every received video shard, immune to ping loss!)
-        let raw_owd_q = fb.delay_delta_us.max(0) as u32;
-        self.owd_hist[self.owd_idx] = raw_owd_q;
-        self.owd_idx = (self.owd_idx + 1) % 3;
-        let med_owd_us = median3(self.owd_hist[0], self.owd_hist[1], self.owd_hist[2]);
-
-        let effective_qdelay_us = med_qdelay_us.max(med_owd_us);
-
-        let loss = (fb.loss_permille as f32) / 1000.0;
-        // Fast attack on sudden loss bursts, smooth decay on clean intervals
-        self.ewma_loss = if loss > self.ewma_loss {
-            0.55 * self.ewma_loss + 0.45 * loss
-        } else {
-            0.80 * self.ewma_loss + 0.20 * loss
-        };
-
-        // Distinguish real Wi-Fi congestion (queue buildup or heavy >=6% tail-drop) from mild
-        // random RF/wall interference (1-4% loss with <12ms queue):
-        // - Real congestion: cut wire bitrate decisively!
-        // - Mild RF loss without queue buildup: HOLD wire bitrate & ramp FEC armor (FEC + NACK heal it
-        //   at full sharpness instead of needlessly crushing bitrate down to 2.5 Mbps!).
-        let severe_loss = loss >= 0.060
-            || (loss >= 0.020 && effective_qdelay_us > 12_000)
-            || (loss >= 0.045 && self.ewma_loss >= 0.035);
-        let heavy_queue = effective_qdelay_us > 35_000;
-        let delay_overuse = effective_qdelay_us > 16_000;
-        let mild_queue = effective_qdelay_us > 8_000
-            || loss > 0.004
-            || self.ewma_loss >= 0.012
-            || fb.fec_recovered >= 2;
-
-        if severe_loss || delay_overuse {
-            self.overuse_streak = self.overuse_streak.saturating_add(1);
-            self.clean_streak = 0;
-        } else {
-            self.overuse_streak = 0;
-            if loss == 0.0 && fb.fec_recovered == 0 && effective_qdelay_us < 8_000 {
-                self.clean_streak = self.clean_streak.saturating_add(1);
-            } else {
-                self.clean_streak = 0;
-            }
+        let sent = std::mem::take(&mut self.sent_bytes) as f32 / 125.0 / dt;
+        let offered = self.wire_kbps * self.drain_factor(now);
+        for (history, latest) in [
+            (&mut self.recv_kbps, fb.recv_bitrate_kbps as f32),
+            (&mut self.sent_kbps, sent),
+            (&mut self.offered_kbps, offered),
+        ] {
+            history.rotate_left(1);
+            history[RATE_WINDOWS - 1] = latest;
         }
 
-        if severe_loss || heavy_queue || self.overuse_streak >= 2 {
+        let Some(queue_us) = fb.queue_min_us else {
+            // Nothing arrived: a stall in progress. It says nothing about capacity; `drain_factor` already
+            // throttles the encoder while it lasts.
+            self.state = CongestionState::Hold;
+            return self.decision(now);
+        };
+        self.last_packets_at = now;
+        self.queue_ms.rotate_left(1);
+        self.queue_ms[QUEUE_WINDOWS - 1] = queue_us as f32 / 1000.0;
+
+        let loss = fb.loss_permille as f32 / 1000.0;
+        self.loss_fast += (loss - self.loss_fast) * (dt / 0.12).min(1.0);
+        let tau = if loss > self.loss_slow { 0.8 } else { 8.0 };
+        self.loss_slow += (loss - self.loss_slow) * (dt / tau).min(1.0);
+
+        let standing = self.queue_ms.iter().copied().fold(f32::MAX, f32::min);
+        let draining = self.queue_ms[QUEUE_WINDOWS - 1] < self.queue_ms[0] * 0.75;
+        let queued_for = if standing < self.queue_limit_ms * 0.5 {
+            self.queued_since = None;
+            Duration::ZERO
+        } else {
+            now.saturating_duration_since(*self.queued_since.get_or_insert(now))
+        };
+        // A small queue is tolerable for a moment, a persistent one is simply latency.
+        let congested = !draining
+            && (standing > self.queue_limit_ms || queued_for > Duration::from_millis(350));
+        self.queue_limit_ms += (QUEUE_BASE_MS - self.queue_limit_ms) * dt / 15.0;
+
+        // Best pair of adjacent windows: a stall inside the history must not read as low capacity.
+        let best_pair = |h: &[f32]| h.windows(2).map(|w| (w[0] + w[1]) / 2.0).fold(0.0, f32::max);
+        let delivered = best_pair(&self.recv_kbps);
+        // The game simply is not producing enough to say anything about the link.
+        let app_limited = best_pair(&self.sent_kbps) < best_pair(&self.offered_kbps) * 0.55;
+
+        // Let the previous cut reach the client before judging it.
+        let settle = Duration::from_secs_f32(0.1 + standing / 1000.0)
+            + Duration::from_micros(if self.min_rtt_us == u32::MAX { 0 } else { self.min_rtt_us as u64 });
+        let may_cut = now.saturating_duration_since(self.last_cut_at) >= settle;
+
+        if congested {
             self.state = CongestionState::Overusing;
-            if now.duration_since(self.last_decrease_at) >= Duration::from_millis(180) {
-                let prev = self.wire_bitrate_kbps;
-                let factor = if severe_loss {
-                    (1.0 - 0.85 * loss.max(self.ewma_loss)).clamp(0.68, 0.86)
-                } else if heavy_queue {
-                    0.78
-                } else {
-                    0.86
-                };
-                let mut next = prev * factor;
-                // App-limited guard (BBR-style): only treat `recv_bitrate_kbps` as a link ceiling
-                // when the encoder was actually sending substantial traffic (>=45% of wire budget),
-                // otherwise a single jitter spike on a quiet menu/desktop screen would crush bitrate to floor!
-                if fb.recv_bitrate_kbps > 0
-                    && (severe_loss || heavy_queue)
-                    && (fb.recv_bitrate_kbps as f32) >= prev * 0.45
-                {
-                    let cap = ((fb.recv_bitrate_kbps as f32) * 0.92).max(prev * 0.65);
-                    if cap < next {
-                        next = cap;
-                    }
+            if may_cut {
+                let futile = standing > self.last_cut_queue_ms * 0.8;
+                if !futile {
+                    self.futile_cuts = 0;
                 }
-                self.soft_ceiling = Some((
-                    (prev * 0.88).max(self.min_bitrate_kbps as f32),
-                    now + Duration::from_secs(12),
-                ));
-                self.wire_bitrate_kbps =
-                    next.clamp(self.min_bitrate_kbps as f32, self.max_bitrate_kbps as f32);
-                log::debug!(
-                    "ABR cut {:.0}->{:.0} kbps [{}] rtt={}us min_rtt={}us med_q={}us med_owd={}us loss={:.1}% ewma_loss={:.1}% recv={}kbps",
-                    prev,
-                    self.wire_bitrate_kbps,
-                    if severe_loss { "loss" } else if heavy_queue { "heavy_queue" } else { "delay_streak" },
-                    fb.rtt_us,
-                    self.min_rtt_us,
-                    med_qdelay_us,
-                    med_owd_us,
-                    loss * 100.0,
-                    self.ewma_loss * 100.0,
-                    fb.recv_bitrate_kbps
-                );
-                self.last_decrease_at = now;
-                self.last_increase_at = now;
-                let cooldown_ms = if severe_loss || heavy_queue { 2800 } else { 2000 };
-                self.probe_cooldown_until = now + Duration::from_millis(cooldown_ms);
+                if self.futile_cuts == 0 {
+                    self.kbps_before_cuts = self.wire_kbps;
+                }
+                self.futile_cuts += 1;
+                self.last_cut_queue_ms = standing;
+                let next = if self.futile_cuts > 5 {
+                    self.queue_limit_ms = (standing * 2.2).min(120.0);
+                    self.futile_cuts = 0;
+                    self.ceiling_kbps = None;
+                    self.kbps_before_cuts * 0.9
+                } else if app_limited {
+                    self.wire_kbps * 0.95
+                } else {
+                    self.ceiling_kbps = Some(delivered);
+                    (delivered * SETTLE).min(self.wire_kbps * 0.97).max(self.wire_kbps * 0.3)
+                };
+                self.cut_to(next, now, standing, delivered);
             }
-        } else if mild_queue {
+        } else if self.loss_fast.min(self.loss_slow) > 0.12 && may_cut && !app_limited {
+            self.state = CongestionState::Overusing;
+            self.ceiling_kbps = Some(delivered);
+            self.cut_to(self.wire_kbps * (1.0 - 0.5 * self.loss_fast).max(0.6), now, standing, delivered);
+        } else if standing > self.queue_limit_ms * 0.5 || (app_limited && self.wire_kbps >= self.initial_kbps) {
             self.state = CongestionState::Hold;
         } else {
             self.state = CongestionState::Normal;
-            let active_ceiling = self
-                .soft_ceiling
-                .and_then(|(c, exp)| if now < exp { Some(c) } else { None });
-            let above_ceiling = active_ceiling.is_some_and(|c| self.wire_bitrate_kbps >= c);
-            let min_inc_gap = if above_ceiling {
-                Duration::from_millis(600)
-            } else {
-                match self.link_class() {
-                    LinkClass::Wired => Duration::from_millis(180),
-                    LinkClass::WifiLan => Duration::from_millis(220),
-                    LinkClass::RemoteWan => Duration::from_millis(260),
-                }
-            };
-
-            if now >= self.probe_cooldown_until
-                && now.duration_since(self.last_increase_at) >= min_inc_gap
-            {
-                let next = if above_ceiling {
-                    // Gently probe above recent Wi-Fi cliff without triggering another bufferbloat spike
-                    self.wire_bitrate_kbps * 1.025 + 250.0
-                } else {
-                    match self.link_class() {
-                        LinkClass::Wired => self.wire_bitrate_kbps * 1.15 + 2_500.0,
-                        LinkClass::WifiLan => self.wire_bitrate_kbps * 1.08 + 800.0,
-                        LinkClass::RemoteWan => self.wire_bitrate_kbps * 1.05 + 500.0,
-                    }
-                };
-                self.wire_bitrate_kbps =
-                    next.clamp(self.min_bitrate_kbps as f32, self.max_bitrate_kbps as f32);
-                self.last_increase_at = now;
-            }
+            self.futile_cuts = 0;
+            self.last_cut_queue_ms = f32::MAX;
+            self.wire_kbps =
+                (self.wire_kbps * (1.0 + self.growth_per_s() * dt)).clamp(self.min_kbps, self.max_kbps);
         }
+        self.decision(now)
+    }
 
-        // Proactive Wi-Fi FEC Shield:
-        // - Wired/loopback (<1.5ms RTT & 0% loss): 0% FEC
-        // - Home Wi-Fi (1.5..18ms RTT): 10% initially, slimming to 6% after ~6s of 0% loss & 0 FEC heals
-        // - Remote WAN (>18ms RTT): 12% baseline, dynamically scaling up to 35% on heavy loss
-        let baseline_fec: f32 = match self.link_class() {
-            LinkClass::Wired => 0.0,
-            LinkClass::WifiLan => {
-                if self.clean_streak > 170 {
-                    0.06
-                } else {
-                    0.10
-                }
-            }
-            LinkClass::RemoteWan => 0.12,
-        };
-        let loss_fec = if self.ewma_loss > 0.002 || loss > 0.003 || fb.fec_recovered > 0 {
-            let base = if fb.fec_recovered > 0 { 0.12 } else { 0.10 };
-            (self.ewma_loss.max(loss) * 2.8 + base).clamp(base, 0.35)
-        } else {
-            0.0
-        };
-        let target_fec = baseline_fec.max(loss_fec);
+    fn cut_to(&mut self, next: f32, now: Instant, standing: f32, delivered: f32) {
+        log::debug!(
+            "ABR cut {:.0} -> {next:.0} kbps (queue {standing:.1} ms, limit {:.1}, delivered {delivered:.0}, loss {:.1}%)",
+            self.wire_kbps,
+            self.queue_limit_ms,
+            self.loss_fast * 100.0
+        );
+        self.wire_kbps = next.clamp(self.min_kbps, self.max_kbps);
+        self.last_cut_at = now;
+    }
 
-        if target_fec > self.fec_ratio {
-            self.fec_ratio = target_fec;
-        } else {
-            self.fec_ratio = self.fec_ratio * 0.96 + target_fec * 0.04;
-            if self.fec_ratio < 0.01 {
-                self.fec_ratio = 0.0;
-            }
+    /// Fraction per second. Fast while far below the last ceiling, gentle around it, then fast again once
+    /// the link has evidently improved.
+    fn growth_per_s(&mut self) -> f32 {
+        const FAST: f32 = 0.8;
+        const GENTLE: f32 = 0.06;
+        let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t.clamp(0.0, 1.0);
+        let Some(ceiling) = self.ceiling_kbps else {
+            return if self.link_class() == LinkClass::Wired { 2.0 } else { FAST };
+        };
+        let x = self.wire_kbps / ceiling.max(1.0);
+        if x > 1.25 {
+            self.ceiling_kbps = None;
         }
-
-        self.current_decision()
+        if x < 0.95 { lerp(FAST, GENTLE, (x - 0.65) / 0.2) } else { lerp(GENTLE, 0.5, (x - 1.03) / 0.2) }
     }
 
     pub fn set_max_bitrate_kbps(&mut self, max_kbps: u32) {
-        self.max_bitrate_kbps = max_kbps.max(self.min_bitrate_kbps);
-        if self.wire_bitrate_kbps > self.max_bitrate_kbps as f32 {
-            self.wire_bitrate_kbps = self.max_bitrate_kbps as f32;
-        }
+        self.max_kbps = (max_kbps as f32).max(self.min_kbps);
+        self.wire_kbps = self.wire_kbps.min(self.max_kbps);
     }
 
-    pub fn current_decision(&self) -> AbrDecision {
-        // CRITICAL: Subtract FEC parity overhead from the video encoder target so that
-        // `encoder_bitrate * (1 + fec_ratio) <= wire_bitrate_kbps`!
-        let enc_kbps = (self.wire_bitrate_kbps / (1.0 + self.fec_ratio))
-            .round()
-            .clamp(self.min_bitrate_kbps as f32, self.max_bitrate_kbps as f32) as u32;
-        let cpb_size_kb = ((enc_kbps as f64 * 0.045).round() as u32).clamp(600, 1_500);
+    /// How far below the budget to run right now so that whatever is queued drains within ~150 ms.
+    fn drain_factor(&self, now: Instant) -> f32 {
+        let silent_ms = now.saturating_duration_since(self.last_packets_at).as_secs_f32() * 1000.0;
+        let stalled_ms = if silent_ms > 45.0 { silent_ms } else { 0.0 };
+        let backlog = self.queue_ms[QUEUE_WINDOWS - 1] + stalled_ms;
+        // A queue we have decided to live with must not throttle us either.
+        let tolerated = self.queue_limit_ms - QUEUE_BASE_MS + 4.0;
+        (1.0 - (backlog - tolerated).max(0.0) / 150.0).clamp(0.2, 1.0)
+    }
+
+    pub fn decision(&self, now: Instant) -> AbrDecision {
         let link_class = self.link_class();
-        let is_lan_like = link_class != LinkClass::RemoteWan && self.ewma_loss < 0.005;
+        // Even a clean Wi-Fi link loses the odd packet; parity is cheaper than waiting for a retransmission.
+        let floor = match link_class {
+            LinkClass::Wired => 0.0,
+            LinkClass::WifiLan => 0.002,
+            LinkClass::RemoteWan => 0.005,
+        };
+        let observed = self.loss_slow.max(self.loss_fast);
+        let protect_loss = if observed < 0.0005 { floor } else { observed.max(floor) }.min(0.25);
+
+        let wire = self.wire_kbps * self.drain_factor(now);
+        // Parity depends on shards per frame, which depends on what parity leaves over: two steps converge.
+        let shard = MAX_SHARD_PAYLOAD as f32;
+        let header = shard / (shard + VIDEO_SHARD_OVERHEAD as f32);
+        let total_shards = wire * header * 125.0 / self.fps / shard;
+        let mut data = total_shards;
+        for _ in 0..3 {
+            let parity = parity_for(data.ceil() as usize, protect_loss, false) as f32;
+            data = total_shards * data / (data + parity);
+        }
+        let encoder = wire * header * data / total_shards;
         AbrDecision {
-            target_bitrate_kbps: enc_kbps,
-            cpb_size_kb,
-            fec_ratio: self.fec_ratio,
+            target_bitrate_kbps: encoder.clamp(self.min_kbps * 0.5, self.max_kbps) as u32,
+            protect_loss,
             state: self.state,
             link_class,
-            is_lan_like,
         }
     }
 }
@@ -385,201 +340,178 @@ impl AbrController {
 mod tests {
     use super::*;
 
-    #[test]
-    fn abr_ignores_isolated_wifi_spike_but_backs_off_on_sustained_queue() {
-        let mut abr = AbrController::new(40_000, 6_000, 100_000);
-        let t0 = Instant::now();
+    /// Fluid model of one bottleneck queue, in virtual time.
+    struct Sim {
+        abr: AbrController,
+        t0: Instant,
+        ms: u64,
+        queue_kbit: f32,
+        window: (f32, f32, u32), // received kbit, min queue ms, samples
+    }
 
-        let clean = FeedbackPayload {
-            rtt_us: 4_000,
-            delay_delta_us: 1_000,
-            loss_permille: 0,
-            recv_bitrate_kbps: 40_000,
-            ..Default::default()
-        };
-        let d0 = abr.on_feedback(&clean, t0);
-        assert_eq!(d0.state, CongestionState::Normal);
-        assert_eq!(d0.link_class, LinkClass::WifiLan);
-        assert!(d0.fec_ratio >= 0.06);
+    #[derive(Clone, Copy)]
+    struct Conditions {
+        capacity_kbps: f32,
+        loss: f32,
+        /// (every, for) in ms: total radio silence.
+        stall: Option<(u64, u64)>,
+        /// Fraction of its target the encoder actually produces (menus, dark loading screens).
+        activity: f32,
+    }
 
-        // Single isolated Wi-Fi beacon spike (+35ms) -> median filter ignores it!
-        let spike = FeedbackPayload {
-            rtt_us: 39_000,
-            delay_delta_us: 4_000,
-            loss_permille: 0,
-            recv_bitrate_kbps: 40_000,
-            ..Default::default()
-        };
-        let d_spike = abr.on_feedback(&spike, t0 + Duration::from_millis(50));
-        assert_ne!(d_spike.state, CongestionState::Overusing);
+    const CLEAN: Conditions = Conditions { capacity_kbps: 50_000.0, loss: 0.0, stall: None, activity: 1.0 };
 
-        // Real sustained congestion (+30ms queue + 5% loss)
-        let congested = FeedbackPayload {
-            rtt_us: 34_000,
-            delay_delta_us: 14_000,
-            loss_permille: 50,
-            recv_bitrate_kbps: 24_000,
-            ..Default::default()
-        };
-        let _ = abr.on_feedback(&congested, t0 + Duration::from_millis(200));
-        let d1 = abr.on_feedback(&congested, t0 + Duration::from_millis(240));
-        assert_eq!(d1.state, CongestionState::Overusing);
-        assert!(d1.target_bitrate_kbps < 35_000);
-        assert!(d1.fec_ratio >= 0.18);
+    struct Outcome {
+        avg_wire_kbps: f32,
+        p95_queue_ms: f32,
+        video_kbps: f32,
+    }
 
-        // After cooldown, link recovers cleanly and ramps back up
-        let mut t = t0 + Duration::from_millis(3200);
-        let mut last = d1;
-        for _ in 0..16 {
-            last = abr.on_feedback(&clean, t);
-            t += Duration::from_millis(250);
+    impl Sim {
+        fn new() -> Self {
+            let abr = AbrController::new(24_000, 2_500, 120_000, 90);
+            let t0 = abr.last_feedback_at;
+            Self { abr, t0, ms: 0, queue_kbit: 0.0, window: (0.0, f32::MAX, 0) }
         }
-        assert_eq!(last.state, CongestionState::Normal);
-        assert!(last.target_bitrate_kbps > d1.target_bitrate_kbps);
+
+        fn run(&mut self, secs: u64, c: Conditions) -> Outcome {
+            let (mut sent, mut video, mut queues) = (0.0f32, 0.0f32, Vec::new());
+            for _ in 0..secs * 1000 {
+                self.ms += 1;
+                let now = self.t0 + Duration::from_millis(self.ms);
+                let d = self.abr.decision(now);
+                let stalled = c.stall.is_some_and(|(every, len)| self.ms % every < len);
+                let wire = self.abr.wire_kbps * self.abr.drain_factor(now) * c.activity;
+                video += d.target_bitrate_kbps as f32 * c.activity / 1000.0;
+                self.queue_kbit += wire / 1000.0;
+                self.abr.on_sent((wire / 8.0) as usize);
+                if !stalled {
+                    let out = self.queue_kbit.min(c.capacity_kbps / 1000.0);
+                    let queue_ms = self.queue_kbit / c.capacity_kbps * 1000.0;
+                    self.queue_kbit -= out;
+                    sent += out;
+                    self.window.0 += out * (1.0 - c.loss);
+                    self.window.1 = self.window.1.min(queue_ms);
+                    self.window.2 += 1;
+                    queues.push(queue_ms);
+                }
+                if self.ms.is_multiple_of(35) {
+                    let (kbit, queue_ms, samples) = std::mem::replace(&mut self.window, (0.0, f32::MAX, 0));
+                    self.abr.on_feedback(
+                        &FeedbackPayload {
+                            rtt_us: 5_000,
+                            recv_bitrate_kbps: (kbit / 0.035) as u32,
+                            loss_permille: (c.loss * 1000.0) as u16,
+                            queue_min_us: (samples > 0).then_some((queue_ms * 1000.0) as u32),
+                            ..Default::default()
+                        },
+                        now,
+                    );
+                }
+            }
+            queues.sort_by(f32::total_cmp);
+            let n = (secs * 1000) as f32;
+            Outcome {
+                avg_wire_kbps: sent / n * 1000.0,
+                p95_queue_ms: queues[queues.len() * 95 / 100],
+                video_kbps: video / n * 1000.0,
+            }
+        }
     }
 
     #[test]
-    fn abr_subtracts_fec_from_encoder_budget() {
-        let mut abr = AbrController::new(25_000, 2_500, 65_000);
-        let t0 = Instant::now();
-        let d_clean = abr.on_feedback(
-            &FeedbackPayload {
-                rtt_us: 6_000,
-                recv_bitrate_kbps: 25_000,
-                ..Default::default()
-            },
-            t0,
-        );
-        // Encoder bitrate * (1 + fec_ratio) must never exceed wire budget (~25 Mbps)
-        let wire_est = (d_clean.target_bitrate_kbps as f32) * (1.0 + d_clean.fec_ratio);
-        assert!(wire_est <= 25_500.0, "wire_est={wire_est}");
-
-        // Under 8% loss, FEC ramps up AND total wire traffic strictly drops!
-        let d_loss = abr.on_feedback(
-            &FeedbackPayload {
-                rtt_us: 12_000,
-                loss_permille: 80,
-                recv_bitrate_kbps: 20_000,
-                ..Default::default()
-            },
-            t0 + Duration::from_millis(220),
-        );
-        assert!(d_loss.fec_ratio >= 0.25);
-        let wire_after = (d_loss.target_bitrate_kbps as f32) * (1.0 + d_loss.fec_ratio);
-        assert!(
-            wire_after < wire_est * 0.85,
-            "adding FEC must reduce net wire traffic: before={wire_est}, after={wire_after}"
-        );
+    fn fills_a_clean_link_without_bufferbloat() {
+        let mut sim = Sim::new();
+        sim.run(6, CLEAN);
+        let o = sim.run(20, CLEAN);
+        assert!(o.avg_wire_kbps > 42_000.0, "wasted capacity: {}", o.avg_wire_kbps);
+        assert!(o.p95_queue_ms < 14.0, "standing queue: {} ms", o.p95_queue_ms);
     }
 
     #[test]
-    fn abr_reacts_to_downlink_owd_queue_even_with_flat_rtt() {
-        let mut abr = AbrController::new(40_000, 2_500, 65_000);
-        let t0 = Instant::now();
-        let base = abr.on_feedback(
-            &FeedbackPayload {
-                rtt_us: 8_000,
-                delay_delta_us: 1_000,
-                recv_bitrate_kbps: 40_000,
-                ..Default::default()
-            },
-            t0,
-        );
-        // Ping RTT stays flat (e.g. ping dropped!), but per-packet OWD queue jumps to 45ms!
-        let bloated = FeedbackPayload {
-            rtt_us: 8_000,
-            delay_delta_us: 45_000,
-            recv_bitrate_kbps: 22_000,
-            ..Default::default()
-        };
-        let _ = abr.on_feedback(&bloated, t0 + Duration::from_millis(50));
-        let d = abr.on_feedback(&bloated, t0 + Duration::from_millis(220));
-        assert_eq!(d.state, CongestionState::Overusing);
-        assert!(d.target_bitrate_kbps < base.target_bitrate_kbps);
+    fn interference_loss_does_not_cost_bitrate() {
+        // The case that used to collapse a 400 Mbps link to the 2.5 Mbps floor.
+        let mut sim = Sim::new();
+        let c = Conditions { capacity_kbps: 400_000.0, loss: 0.05, stall: Some((900, 30)), activity: 1.0 };
+        sim.run(6, c);
+        let o = sim.run(10, c);
+        assert!(o.avg_wire_kbps > 80_000.0, "collapsed to {}", o.avg_wire_kbps);
+        assert!(sim.abr.decision(sim.t0 + Duration::from_millis(sim.ms)).protect_loss >= 0.045);
     }
 
     #[test]
-    fn abr_min_rtt_window_never_poisoned_by_congestion_spike() {
-        let mut abr = AbrController::new(30_000, 2_500, 65_000);
-        let t0 = Instant::now();
-        // Clean baseline at 5ms RTT across 0..18s
-        for s in (0..18).step_by(3) {
-            let _ = abr.on_feedback(
+    fn radio_stalls_do_not_cost_bitrate() {
+        let mut sim = Sim::new();
+        let c = Conditions { stall: Some((600, 40)), ..CLEAN };
+        sim.run(6, c);
+        let o = sim.run(20, c);
+        // 40 ms of every 600 are unusable, so ~46.7 Mbps is the physical limit.
+        assert!(o.avg_wire_kbps > 34_000.0, "got {}", o.avg_wire_kbps);
+    }
+
+    #[test]
+    fn capacity_collapse_is_followed_within_half_a_second() {
+        let mut sim = Sim::new();
+        sim.run(8, CLEAN);
+        let slow = Conditions { capacity_kbps: 12_000.0, ..CLEAN };
+        sim.run(1, slow);
+        let o = sim.run(4, slow);
+        assert!(o.p95_queue_ms < 25.0, "queue never drained: {} ms", o.p95_queue_ms);
+        assert!(o.avg_wire_kbps > 8_500.0, "over-corrected to {}", o.avg_wire_kbps);
+        // ...and the bitrate returns once the link does.
+        sim.run(5, CLEAN);
+        let back = sim.run(4, CLEAN);
+        assert!(back.avg_wire_kbps > 38_000.0, "stuck at {}", back.avg_wire_kbps);
+    }
+
+    #[test]
+    fn quiet_scene_keeps_its_budget_for_the_next_busy_one() {
+        let mut sim = Sim::new();
+        sim.run(8, CLEAN);
+        let before = sim.abr.wire_kbps;
+        sim.run(10, Conditions { activity: 0.05, stall: Some((700, 35)), ..CLEAN });
+        assert!(sim.abr.wire_kbps > before * 0.8, "{before} -> {}", sim.abr.wire_kbps);
+        assert!(sim.abr.wire_kbps < before * 1.3, "grew blind: {before} -> {}", sim.abr.wire_kbps);
+    }
+
+    #[test]
+    fn parity_and_headers_come_out_of_the_wire_budget() {
+        let mut sim = Sim::new();
+        let c = Conditions { loss: 0.04, ..CLEAN };
+        sim.run(6, c);
+        let o = sim.run(5, c);
+        assert!(o.video_kbps < o.avg_wire_kbps * 0.93, "parity not budgeted");
+        assert!(o.video_kbps > o.avg_wire_kbps * 0.70, "too much parity: {} of {}", o.video_kbps, o.avg_wire_kbps);
+    }
+
+    #[test]
+    fn user_cap_applies_immediately() {
+        let mut sim = Sim::new();
+        sim.run(5, CLEAN);
+        sim.abr.set_max_bitrate_kbps(10_000);
+        let now = sim.t0 + Duration::from_millis(sim.ms);
+        assert!(sim.abr.decision(now).target_bitrate_kbps <= 10_000);
+    }
+
+    #[test]
+    fn foreign_traffic_in_the_same_queue_does_not_starve_the_stream() {
+        // Someone else's download keeps 25 ms in the router's queue whatever we do.
+        let mut sim = Sim::new();
+        let mut now = sim.t0;
+        for _ in 0..(30_000 / 35) {
+            now += Duration::from_millis(35);
+            let kbps = sim.abr.wire_kbps as u32;
+            sim.abr.on_sent((kbps as f32 * 0.035 * 125.0) as usize);
+            sim.abr.on_feedback(
                 &FeedbackPayload {
                     rtt_us: 5_000,
-                    recv_bitrate_kbps: 30_000,
+                    recv_bitrate_kbps: kbps,
+                    queue_min_us: Some(25_000),
                     ..Default::default()
                 },
-                t0 + Duration::from_secs(s),
+                now,
             );
         }
-        // At t=26s (past old 25s hard reset!), hit 55ms RTT congestion -> min_rtt still remembers 5ms from t=15s!
-        let _ = abr.on_feedback(
-            &FeedbackPayload {
-                rtt_us: 55_000,
-                recv_bitrate_kbps: 20_000,
-                ..Default::default()
-            },
-            t0 + Duration::from_secs(26),
-        );
-        let d = abr.on_feedback(
-            &FeedbackPayload {
-                rtt_us: 55_000,
-                recv_bitrate_kbps: 20_000,
-                ..Default::default()
-            },
-            t0 + Duration::from_secs(26) + Duration::from_millis(220),
-        );
-        assert_eq!(d.state, CongestionState::Overusing);
-    }
-
-    #[test]
-    fn abr_pli_steps_down_bitrate_and_boosts_fec() {
-        let mut abr = AbrController::new(35_000, 2_500, 65_000);
-        let t0 = Instant::now();
-        let before = abr.current_decision();
-        let after = abr.on_keyframe_loss_pli(t0 + Duration::from_secs(2));
-        assert_eq!(after.state, CongestionState::Overusing);
-        assert!(after.fec_ratio >= 0.18);
-        assert!(after.target_bitrate_kbps < before.target_bitrate_kbps);
-    }
-
-    #[test]
-    fn abr_holds_bitrate_and_boosts_fec_on_mild_rf_loss_without_queue() {
-        let mut abr = AbrController::new(24_000, 2_500, 65_000);
-        let t0 = Instant::now();
-        // Establish 8ms baseline RTT
-        let _ = abr.on_feedback(
-            &FeedbackPayload {
-                rtt_us: 8_000,
-                delay_delta_us: 1_000,
-                recv_bitrate_kbps: 24_000,
-                ..Default::default()
-            },
-            t0,
-        );
-        // 3% random RF loss through a wall, but NO queueing delay (RTT still 10ms, OWD queue 2ms)
-        let mut last = abr.current_decision();
-        for i in 1..=6 {
-            last = abr.on_feedback(
-                &FeedbackPayload {
-                    rtt_us: 10_000,
-                    delay_delta_us: 2_000,
-                    loss_permille: 30,
-                    fec_recovered: 2,
-                    recv_bitrate_kbps: 23_000,
-                    ..Default::default()
-                },
-                t0 + Duration::from_millis(i * 220),
-            );
-        }
-        // Should HOLD wire bitrate (not crash to floor!) while ramping FEC >= 18%
-        assert_eq!(last.state, CongestionState::Hold);
-        assert!(last.fec_ratio >= 0.18, "fec={}", last.fec_ratio);
-        assert!(
-            last.target_bitrate_kbps >= 18_000,
-            "mild RF loss without queue shouldn't crush bitrate: got {}",
-            last.target_bitrate_kbps
-        );
+        assert!(sim.abr.wire_kbps > 8_000.0, "starved to {}", sim.abr.wire_kbps);
     }
 }

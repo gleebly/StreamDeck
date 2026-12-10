@@ -9,6 +9,23 @@ use std::collections::HashMap;
 const MAX_BLOCK_DATA_SHARDS: usize = 160;
 const MAX_BLOCK_TOTAL_SHARDS: usize = 250;
 
+/// Parity shards needed to ride out packet loss rate `loss` on a frame of `data_shards`.
+///
+/// Expected losses plus two standard deviations, with the variance widened because Wi-Fi drops packets in
+/// short runs. Unlike a fixed percentage this spends little on large frames, where losses average out, and
+/// enough on small ones, where a single burst is fatal. What still slips through is retransmitted.
+pub fn parity_for(data_shards: usize, loss: f32, keyframe: bool) -> usize {
+    if loss <= 0.0 || data_shards == 0 {
+        return 0;
+    }
+    const BURST: f32 = 2.2;
+    let loss = if keyframe { (loss * 2.0).max(0.01) } else { loss };
+    let blocks = data_shards.div_ceil(MAX_BLOCK_DATA_SHARDS);
+    let mean = data_shards as f32 / blocks as f32 * loss;
+    let per_block = (mean + 2.0 * (mean * BURST).sqrt() + 1.0).ceil() as usize;
+    blocks * per_block.clamp(2, MAX_BLOCK_TOTAL_SHARDS - MAX_BLOCK_DATA_SHARDS)
+}
+
 /// Describes one Reed-Solomon FEC stripe inside a frame.
 #[derive(Debug, Clone, Copy)]
 pub struct FecStripe {
@@ -156,31 +173,18 @@ impl FecCodecCache {
         Ok(self.cache.get(&key).unwrap())
     }
 
-    /// Splits a video frame into MTU-safe (`<= 1140B`) data shards + Reed-Solomon parity shards.
-    /// Automatically uses multi-block striping for huge keyframes (>180 KB) so UDP packets NEVER fragment!
-    pub fn encode_frame(&mut self, frame: &[u8], fec_ratio: f32) -> Result<(u16, u16, Vec<Vec<u8>>)> {
+    /// Splits a frame into equally sized data shards (never above the MTU-safe `MAX_SHARD_PAYLOAD`) plus
+    /// `parity_shards` Reed-Solomon shards. Equal sizes mean no padded last shard and proportionally small
+    /// parity, which matters at low bitrates where a frame is only a handful of packets.
+    pub fn encode_frame(&mut self, frame: &[u8], parity_shards: usize) -> Result<(u16, u16, Vec<Vec<u8>>)> {
         if frame.is_empty() {
             bail!("cannot FEC-encode empty frame");
         }
-
-        let shard_size = MAX_SHARD_PAYLOAD;
-        let data_shards = frame.len().div_ceil(shard_size);
+        let data_shards = frame.len().div_ceil(MAX_SHARD_PAYLOAD);
         if data_shards > 4096 {
             bail!("frame too large ({} bytes)", frame.len());
         }
-
-        let clamped_ratio = fec_ratio.clamp(0.0, 0.45);
-        let parity_shards = if clamped_ratio > 0.001 {
-            let num_blocks = data_shards.div_ceil(MAX_BLOCK_DATA_SHARDS);
-            let raw = ((data_shards as f32) * clamped_ratio).ceil() as usize;
-            // On Wi-Fi (fec_ratio > 0), protect EVERY stripe (including small 1-3 shard P-frames)
-            // with at least 2 parity shards per block so 2-packet Wi-Fi bursts heal silently with 0ms lag!
-            let min_p = 2 * num_blocks;
-            let max_p = num_blocks * (MAX_BLOCK_TOTAL_SHARDS - MAX_BLOCK_DATA_SHARDS);
-            raw.clamp(min_p, max_p)
-        } else {
-            0
-        };
+        let shard_size = frame.len().div_ceil(data_shards);
 
         let mut data_vecs: Vec<Vec<u8>> = Vec::with_capacity(data_shards + parity_shards);
         for i in 0..data_shards {
@@ -315,8 +319,8 @@ mod tests {
     fn fec_recovers_dropped_shards() {
         let mut fec = FecCodecCache::new();
         let original: Vec<u8> = (0..12_345).map(|i| (i % 251) as u8).collect();
-        let (k, p, shards) = fec.encode_frame(&original, 0.25).unwrap();
-        assert!(p >= 3);
+        let (k, p, shards) = fec.encode_frame(&original, 3).unwrap();
+        assert_eq!(p, 3);
         assert!(shards.iter().all(|s| s.len() <= MAX_SHARD_PAYLOAD));
 
         let mut slots: Vec<Option<Vec<u8>>> = shards.into_iter().map(Some).collect();
@@ -337,11 +341,11 @@ mod tests {
         let mut fec = FecCodecCache::new();
         // 600 KB huge 1080p/4K keyframe -> >520 shards, multi-block striped!
         let original: Vec<u8> = (0..600_000).map(|i| ((i * 31) % 251) as u8).collect();
-        let (k, p, shards) = fec.encode_frame(&original, 0.15).unwrap();
+        let (k, p, shards) = fec.encode_frame(&original, 60).unwrap();
         assert!(k > 500);
-        assert!(p >= 60);
+        assert_eq!(p, 60);
         // CRITICAL: Every single shard MUST stay <= 1140 bytes (zero Ethernet/IPv6/Tailscale fragmentation!)
-        assert!(shards.iter().all(|s| s.len() == MAX_SHARD_PAYLOAD));
+        assert!(shards.iter().all(|s| s.len() <= MAX_SHARD_PAYLOAD));
 
         let mut slots: Vec<Option<Vec<u8>>> = shards.into_iter().map(Some).collect();
         // Drop shards across multiple stripes
@@ -361,7 +365,7 @@ mod tests {
     fn fec_zero_overhead_on_clean_lan() {
         let mut fec = FecCodecCache::new();
         let original = vec![42u8; 5000];
-        let (k, p, shards) = fec.encode_frame(&original, 0.0).unwrap();
+        let (k, p, shards) = fec.encode_frame(&original, 0).unwrap();
         assert_eq!(p, 0);
         let mut slots: Vec<Option<Vec<u8>>> = shards.into_iter().map(Some).collect();
         let (decoded, was_recovered) = fec
@@ -369,5 +373,18 @@ mod tests {
             .unwrap();
         assert!(!was_recovered);
         assert_eq!(decoded, original);
+    }
+
+    #[test]
+    fn parity_scales_sublinearly_with_frame_size() {
+        assert_eq!(parity_for(40, 0.0, false), 0);
+        let share = |n: usize, loss: f32| parity_for(n, loss, false) as f32 / n as f32;
+        assert!(share(100, 0.035) < share(20, 0.035));
+        assert!(share(100, 0.002) < 0.04, "clean Wi-Fi should cost almost nothing");
+        assert!(parity_for(8, 0.002, false) >= 2, "a two-packet burst must not kill a small frame");
+        assert!(parity_for(60, 0.01, true) > parity_for(60, 0.01, false));
+        // Huge keyframes are striped; every stripe gets protection and stays within GF(256).
+        let p = parity_for(520, 0.05, true);
+        assert!(compute_stripes(520, p).iter().all(|s| s.parity_count >= 2 && s.data_count + s.parity_count <= 255));
     }
 }

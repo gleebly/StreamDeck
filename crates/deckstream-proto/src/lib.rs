@@ -8,3 +8,5 @@ pub const DEFAULT_PORT: u16 = 47998;
 /// Keeps total UDP datagram well under 1232 bytes (IPv6 + WireGuard/Tailscale safe, zero fragmentation).
 pub const MAX_SHARD_PAYLOAD: usize = 1140;
 pub const PROTOCOL_VERSION: u8 = 1;
+/// DeckStream header + video shard header in front of every payload.
+pub const VIDEO_SHARD_OVERHEAD: usize = packet::HEADER_LEN + packet::VideoShardHeader::LEN;
