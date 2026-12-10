@@ -33,6 +33,8 @@ cargo build --release
 # Or quick test pattern benchmark (no GUI dialog):
 ./target/release/deckstream-host --source test
 ```
+To have it start by itself whenever you log in, without a terminal, run `./scripts/host-autostart.sh` once (`--undo` removes it again). Only one host can run at a time; a second one says so and exits.
+
 On first run, a random pairing key (PSK) is generated at `~/.config/deckstream/psk`. The host prints it when started in a terminal, never to its log file.
 
 > **Firewall / Remote Direct UDP:** Allow UDP port `47998` on your host firewall (and forward UDP `47998` on your router or use IPv6 direct) for zero-relay remote streaming. If remote Wi-Fi blocks direct IPv4/IPv6, DeckStream automatically races your Tailscale IP too.
@@ -75,6 +77,7 @@ Both sides write a `quality:` line every five seconds: the host to `~/.local/sta
 | Deck `queue` is high, or host frames `held back` | Wi-Fi stalled |
 | Deck `rx` below about 130M (here: −82 dBm and weaker on 6 GHz) | Too far from the router. A third of all 5 s windows had a stall over 100 ms, against 1–5% on a better link |
 | Pairs of Wi-Fi stalls some 20 s apart, at a fixed interval | The router is checking other channels, one band after the other (every 20 minutes here). Only its own settings can stop that. The Deck waits for what the router held back, so each should cost about 0.2 s; `dropped` above 0 in the same line means frames really were lost |
+| Deck `sound` made up more than a few hundred ms | Wi-Fi stalls longer than the 60 ms the sound can wait |
 
 ## How the picture gets to the Deck
 1. **Capture:** KWin hands over DMABufs. `RateGate` picks the frames to encode: new pictures always win over PipeWire's repeats of the last one, and games below 90 fps get proportionally more bits per frame.
@@ -83,11 +86,16 @@ Both sides write a `quality:` line every five seconds: the host to `~/.local/sta
 4. **Decode and draw:** `vah265dec` surfaces are imported into OpenGL without copying (`gl_video.rs`), then scaled with Lanczos, correctly sited chroma and dithering. If that is unavailable the client falls back to uploading planes, then to SDL textures.
 5. **Pacing:** `Playout` holds frames a few milliseconds, only as long as the host's frame rhythm and the measured network jitter require.
 
+## How the sound gets to the Deck
+10 ms Opus packets, each carrying the previous one again. `AudioBuffer` plays them from the sound card's own thread, just far enough behind the fastest recent packet to cover the link's jitter (about 20 to 70 ms). It changes that delay by splicing a few milliseconds where the waveform repeats, and lets Opus bridge what arrives too late. In a simulation with real Opus and stalls like those measured at home, the average delay fell from 51 to 32 ms and the clicks from 7 a minute to none, with about as much sound missing (350 ms a minute).
+
 ## Measuring changes
 `scripts/bench.py` streams a raw `.y4m` game clip through `deckstream-netsim`, a reproducible Wi-Fi model, on loopback only:
 ```bash
 python3 scripts/bench.py --clip clip.y4m --profiles near,nextroom,far,lossy,step --runs 2
 ```
+The `scan` profile imitates a router that checks other channels, every 2.5 s instead of every 20 minutes. Over 40 s the longest freeze fell from 469 to 228 ms and the keyframe requests from 15 to none when the Deck stopped giving up on frames during a silence. Never benchmark while somebody is streaming: it competes for the same GPU.
+
 Witcher 3 clip, 65 Mbps cap, per 20 s run. "Before" is the original code at 1280×800, "now" is 1920×1080:
 
 | Profile | Bitrate before → now | Freezes over 50 ms before → now | Longest gap before → now |

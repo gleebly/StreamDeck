@@ -14,7 +14,7 @@ mod video;
 #[cfg(target_os = "linux")]
 mod vram_guard;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
 use deckstream_proto::{
     DEFAULT_PORT, MAX_SHARD_PAYLOAD,
@@ -169,7 +169,6 @@ fn load_or_create_psk(cli_psk: Option<String>) -> Result<String> {
 fn bind_dual_stack_udp(port: u16, local_only: bool) -> Result<UdpSocket> {
     let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_only_v6(false)?;
-    sock.set_reuse_address(true)?;
     // Keep SO_SNDBUF moderate (2 MB) so Wi-Fi stalls don't queue seconds of stale video in kernel buffers,
     // and use default WMM Best-Effort (AC_BE) so Wi-Fi 6/mesh APs allow full A-MPDU aggregation without
     // hitting tiny AC_VI queues or EDCA retry collisions through walls!
@@ -177,8 +176,15 @@ fn bind_dual_stack_udp(port: u16, local_only: bool) -> Result<UdpSocket> {
     let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
     let ip = if local_only { Ipv4Addr::LOCALHOST.to_ipv6_mapped() } else { Ipv6Addr::UNSPECIFIED };
     let addr = SocketAddrV6::new(ip, port, 0, 0);
-    sock.bind(&addr.into())
-        .with_context(|| format!("Failed to bind dual-stack UDP socket on port {port}"))?;
+    // Without SO_REUSEADDR: two hosts on one port would both start, and only one of them would get the Deck's packets.
+    match sock.bind(&addr.into()) {
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => bail!(
+            "DeckStream is already running (port {port} is taken), so the Deck can connect as it is.\n\
+             To start it anew, first close the other one: the terminal it runs in, or\n  \
+             systemctl --user stop deckstream-host"
+        ),
+        result => result.with_context(|| format!("Failed to bind dual-stack UDP socket on port {port}"))?,
+    }
     let std_sock: UdpSocket = sock.into();
     std_sock.set_read_timeout(Some(Duration::from_millis(8)))?;
     Ok(std_sock)
@@ -389,6 +395,7 @@ unsafe extern "system" {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let args = Args::parse();
     #[cfg(target_os = "windows")]
     unsafe {
         timeBeginPeriod(1);
@@ -400,10 +407,10 @@ async fn main() -> Result<()> {
         log::info!("The kernel will keep the encoder in video memory when a game fills the card");
     }
 
-    let args = Args::parse();
     let psk = load_or_create_psk(args.psk)?;
 
     log::info!("=== DeckStream Host ===");
+    let socket = Arc::new(bind_dual_stack_udp(args.port, args.local_only)?);
     log::info!("Listening UDP port : {} (dual-stack IPv4 + IPv6)", args.port);
     // For the person at the terminal only: the key has no business in a log file or the journal.
     if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
@@ -504,7 +511,6 @@ async fn main() -> Result<()> {
         }
     };
 
-    let socket = Arc::new(bind_dual_stack_udp(args.port, args.local_only)?);
     let host_endpoints = if args.local_only {
         network::HostEndpoints::none()
     } else {
