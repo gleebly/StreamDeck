@@ -28,6 +28,8 @@ pub struct TelemetryStats {
     pub bitrate_mbps: f32,
     pub rtt_ms: f32,
     pub decode_ms: f32,
+    /// Upload, scaling and present of one frame.
+    pub render_ms: f32,
     pub jitter_ms: f32,
     pub loss_pct: f32,
     pub fec_recovered_total: u64,

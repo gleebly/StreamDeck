@@ -1,4 +1,6 @@
 use crate::gl_video::Planes;
+#[cfg(target_os = "linux")]
+use crate::gl_video::{DmaPicture, DmaPlane};
 use crate::net::{FrameMeta, TelemetryStats};
 use anyhow::{Context, Result, bail};
 use deckstream_proto::packet::VideoCodec;
@@ -11,24 +13,70 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+/// What the renderer can take, best last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameOutput {
+    Nv12,
+    /// P010 for 10-bit streams, NV12 otherwise.
+    TenBit,
+    /// The decoder's GPU surface itself.
+    DmaBuf,
+}
+
 /// A decoded picture (NV12 or P010), still in the decoder's own buffer.
 pub struct DecodedFrame {
     sample: gst::Sample,
-    info: gst_video::VideoInfo,
+    /// `None` for DMABuf frames, which the CPU cannot read.
+    info: Option<gst_video::VideoInfo>,
     pub width: u32,
     pub height: u32,
     pub meta: Option<FrameMeta>,
 }
 
 impl DecodedFrame {
+    #[cfg(target_os = "linux")]
+    pub fn is_dmabuf(&self) -> bool {
+        self.info.is_none()
+    }
+
+    /// Describes the GPU surface. The file descriptors stay valid for as long as this frame does.
+    #[cfg(target_os = "linux")]
+    pub fn dma_picture(&self) -> Option<DmaPicture> {
+        use gstreamer_allocators::DmaBufMemory;
+        let buffer = self.sample.buffer()?;
+        let layout = buffer.meta::<gst_video::VideoMeta>()?;
+        // "P010:0x0200000020801b04"; linear formats come without a modifier.
+        let drm = self.sample.caps()?.structure(0)?.get::<String>("drm-format").ok()?;
+        let (fourcc, modifier) = drm.split_once(':').unwrap_or((&drm, "0x0"));
+        let modifier = u64::from_str_radix(modifier.trim_start_matches("0x"), 16).ok()?;
+        let ten_bit = match fourcc {
+            "P010" => true,
+            "NV12" => false,
+            _ => return None,
+        };
+        let plane = |i: usize| {
+            let at = *layout.offset().get(i)?;
+            let (memories, skip) = buffer.find_memory(at..at + 1)?;
+            let memory = buffer.peek_memory(memories.start);
+            Some(DmaPlane {
+                fd: memory.downcast_memory_ref::<DmaBufMemory>()?.fd(),
+                offset: memory.offset() + skip,
+                stride: *layout.stride().get(i)? as usize,
+            })
+        };
+        let planes = [plane(0)?, plane(1)?];
+        Some(DmaPicture { width: self.width, height: self.height, ten_bit, modifier, planes })
+    }
+
     /// Maps the picture for reading without copying it.
     pub fn with_planes<R>(&self, f: impl FnOnce(&Planes) -> R) -> Option<R> {
         let buffer = self.sample.buffer()?;
-        let vframe = gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, &self.info).ok()?;
+        let info = self.info.as_ref()?;
+        let vframe = gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, info).ok()?;
         Some(f(&Planes {
             width: self.width,
             height: self.height,
-            ten_bit: self.info.format() == gst_video::VideoFormat::P01010le,
+            ten_bit: info.format() == gst_video::VideoFormat::P01010le,
             y: vframe.plane_data(0).ok()?,
             y_stride: vframe.plane_stride()[0] as usize,
             uv: vframe.plane_data(1).ok()?,
@@ -65,6 +113,17 @@ impl FrameMailbox {
         }
         let (mut guard, _) = self.cv.wait_timeout(guard, timeout).unwrap();
         guard.take()
+    }
+}
+
+/// The GPU may still be writing the surface when the decoder hands it over. A DMABuf becomes readable when done.
+fn wait_until_decoded(_sample: &gst::Sample) {
+    #[cfg(target_os = "linux")]
+    if let Some(memory) = _sample.buffer().filter(|b| b.n_memory() > 0).map(|b| b.peek_memory(0))
+        && let Some(dma) = memory.downcast_memory_ref::<gstreamer_allocators::DmaBufMemory>()
+    {
+        let mut fd = libc::pollfd { fd: dma.fd(), events: libc::POLLIN, revents: 0 };
+        unsafe { libc::poll(&mut fd, 1, 50) };
     }
 }
 
@@ -256,10 +315,9 @@ pub fn pick_supported_codec(preferred: VideoCodec) -> VideoCodec {
 }
 
 impl VideoDecoder {
-    /// Hardware decoder delivering NV12, or P010 when `keep_10bit` is set and the stream is 10-bit.
     pub fn start(
         codec: VideoCodec,
-        keep_10bit: bool,
+        output: FrameOutput,
         mailbox: Arc<FrameMailbox>,
         stats: Arc<Mutex<TelemetryStats>>,
     ) -> Result<Self> {
@@ -283,12 +341,15 @@ impl VideoDecoder {
         };
 
         // The VA decoder hands out P010 itself, so a 10-bit picture needs no post-processing step at all.
-        let direct_10bit = match decode_chain.strip_suffix(" ! vapostproc qos=false") {
-            Some(chain) if keep_10bit && codec == VideoCodec::Hevc10 => Some(chain),
+        let direct = match decode_chain.strip_suffix(" ! vapostproc qos=false") {
+            Some(chain) if output != FrameOutput::Nv12 => Some(chain),
             _ => None,
         };
-        let decode_chain = direct_10bit.unwrap_or(decode_chain);
-        let post = if direct_10bit.is_some() {
+        let dmabuf = output == FrameOutput::DmaBuf && decode_chain.contains("vah26") | decode_chain.contains("vaav1");
+        let decode_chain = direct.unwrap_or(decode_chain);
+        let post = if dmabuf {
+            "video/x-raw(memory:DMABuf),format=DMA_DRM"
+        } else if direct.is_some() {
             "video/x-raw,format=P010_10LE"
         } else if native_nv12 {
             "video/x-raw,format=NV12"
@@ -328,6 +389,19 @@ impl VideoDecoder {
             .downcast::<gst_app::AppSink>()
             .map_err(|_| anyhow::anyhow!("sink is not AppSink"))?;
 
+        // Without this the decoder copies every picture whose coded size is padded (1080p is coded as 1088).
+        if let Some(pad) = sink.static_pad("sink") {
+            pad.add_probe(gst::PadProbeType::QUERY_DOWNSTREAM, |_, info| {
+                if let Some(query) = info.query_mut()
+                    && let gst::QueryViewMut::Allocation(q) = query.view_mut()
+                {
+                    q.add_allocation_meta::<gst_video::VideoMeta>(None);
+                    return gst::PadProbeReturn::Handled;
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
+
         let decode_epoch = Instant::now();
         let stats_cb = Arc::clone(&stats);
         let pending: Arc<Mutex<VecDeque<(u64, FrameMeta)>>> = Arc::default();
@@ -340,13 +414,19 @@ impl VideoDecoder {
                 .new_sample(move |appsink| {
                     let sample = appsink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                     let caps = sample.caps().ok_or(gst::FlowError::Error)?;
-                    let info = gst_video::VideoInfo::from_caps(caps)
-                        .map_err(|_| gst::FlowError::Error)?;
+                    let info = if dmabuf {
+                        wait_until_decoded(&sample);
+                        None
+                    } else {
+                        Some(gst_video::VideoInfo::from_caps(caps).map_err(|_| gst::FlowError::Error)?)
+                    };
+                    let (raw_w, raw_h) = caps
+                        .structure(0)
+                        .and_then(|s| Some((s.get::<i32>("width").ok()? as u32, s.get::<i32>("height").ok()? as u32)))
+                        .ok_or(gst::FlowError::Error)?;
 
                     // Trim AMD VCN 4.0 AV1 1080->1082 macroblock padding cleanly to exact even dimensions!
                     let (expected_width, expected_height) = *expected_cb.lock().unwrap();
-                    let raw_w = info.width();
-                    let raw_h = info.height();
                     let width = if expected_width > 0 && raw_w > expected_width && raw_w - expected_width <= 16 {
                         expected_width
                     } else {
@@ -496,5 +576,78 @@ impl VideoDecoder {
 impl Drop for VideoDecoder {
     fn drop(&mut self) {
         let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::gl_video::GlVideo;
+    use sdl2::pixels::PixelFormatEnum;
+    use sdl2::rect::Rect;
+
+    fn encode_test_card(width: u32, height: u32, count: u32) -> Vec<Vec<u8>> {
+        let pipeline = gst::parse::launch(&format!(
+            "videotestsrc num-buffers={count} pattern=smpte ! video/x-raw,format=BGRx,width={width},height={height},framerate=90/1 ! \
+             vapostproc ! video/x-raw(memory:VAMemory),format=P010_10LE ! vah265enc b-frames=0 ! \
+             h265parse config-interval=-1 ! video/x-h265,stream-format=byte-stream,alignment=au ! appsink name=sink sync=false"
+        ))
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let sink = pipeline.by_name("sink").unwrap().downcast::<gst_app::AppSink>().unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let mut out = Vec::new();
+        while let Ok(sample) = sink.pull_sample() {
+            out.push(sample.buffer().unwrap().map_readable().unwrap().to_vec());
+        }
+        pipeline.set_state(gst::State::Null).unwrap();
+        out
+    }
+
+    /// Decodes `stream` and returns the last picture as it appears on a Deck-sized window.
+    fn screen(stream: &[Vec<u8>], output: FrameOutput) -> Vec<u8> {
+        let sdl = sdl2::init().unwrap();
+        sdl2::hint::set("SDL_RENDER_DRIVER", "opengl");
+        let window = sdl.video().unwrap().window("test", 1280, 800).build().unwrap();
+        let canvas = window.into_canvas().build().unwrap();
+        let mut gl = GlVideo::new(&canvas).unwrap();
+        let mailbox = FrameMailbox::new();
+        let decoder = VideoDecoder::start(VideoCodec::Hevc10, output, Arc::clone(&mailbox), Arc::default()).unwrap();
+        let mut shown = None;
+        for (i, au) in stream.iter().enumerate() {
+            let meta = FrameMeta { frame_id: i as u32, is_keyframe: i == 0, after_gap: false, send_time_us: 0 };
+            decoder.push_encoded(au, meta);
+            let frame = mailbox.take_timeout(Duration::from_secs(2)).expect("no picture");
+            assert_eq!(frame.meta.map(|m| m.frame_id), Some(i as u32));
+            assert_eq!(frame.is_dmabuf(), output == FrameOutput::DmaBuf);
+            if frame.is_dmabuf() {
+                gl.import(&canvas, &frame.dma_picture().unwrap()).unwrap();
+            } else {
+                frame.with_planes(|p| gl.upload(&canvas, p)).unwrap().unwrap();
+            }
+            shown = Some(frame);
+        }
+        gl.draw(&canvas, Rect::new(0, 40, 1280, 720)).unwrap();
+        let pixels = canvas.read_pixels(None, PixelFormatEnum::RGB24).unwrap();
+        drop(shown);
+        drop(gl);
+        pixels
+    }
+
+    /// Needs a GPU: `SDL_VIDEODRIVER=offscreen cargo test -p deckstream-client -- --ignored --test-threads=1`
+    #[test]
+    #[ignore]
+    fn gpu_zero_copy_shows_exactly_the_same_picture() {
+        gst::init().unwrap();
+        for (w, h) in [(1920, 1080), (1280, 720)] {
+            let stream = encode_test_card(w, h, 5);
+            assert_eq!(stream.len(), 5);
+            let copied = screen(&stream, FrameOutput::TenBit);
+            let direct = screen(&stream, FrameOutput::DmaBuf);
+            assert!(copied.iter().any(|&b| b > 150), "{w}x{h}: picture is black");
+            let wrong = copied.iter().zip(&direct).filter(|(a, b)| a != b).count();
+            assert_eq!(wrong, 0, "{w}x{h}: {wrong} differing samples");
+        }
     }
 }

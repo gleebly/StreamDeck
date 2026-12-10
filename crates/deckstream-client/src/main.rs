@@ -181,7 +181,7 @@ fn open_session(
     peer: SocketAddr,
     psk: &str,
     profile: &StreamProfile,
-    keep_10bit: bool,
+    output: decoder::FrameOutput,
 ) -> Result<Session> {
     let stats = Arc::new(Mutex::new(net::TelemetryStats {
         connected: true,
@@ -191,7 +191,7 @@ fn open_session(
     }));
     let mailbox = decoder::FrameMailbox::new();
     let start_decoder =
-        |codec| decoder::VideoDecoder::start(codec, keep_10bit, Arc::clone(&mailbox), Arc::clone(&stats));
+        |codec| decoder::VideoDecoder::start(codec, output, Arc::clone(&mailbox), Arc::clone(&stats));
     let mut video_dec = start_decoder(profile.codec)?;
     let welcome = net::handshake(
         socket,
@@ -233,7 +233,7 @@ fn run_headless_benchmark(
         codec: negotiated_codec,
         max_bitrate_kbps: args.max_bitrate,
     };
-    let Session { welcome, stats, mailbox, video_dec } = open_session(&socket, peer, &args.psk, &profile, true)?;
+    let Session { welcome, stats, mailbox, video_dec } = open_session(&socket, peer, &args.psk, &profile, decoder::FrameOutput::TenBit)?;
     let (audio_tx, audio_rx) = mpsc::sync_channel::<audio::AudioPacket>(32);
     let (rumble_tx, _rumble_rx) = mpsc::sync_channel::<(u16, u16, u16)>(16);
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -583,7 +583,7 @@ fn main() -> Result<()> {
 
         // 3. Authenticated Streaming Session Handshake
         let Session { welcome, stats, mailbox, video_dec } =
-            match open_session(&socket, peer, &args.psk, &profile, sdl_app.gl_video.is_some()) {
+            match open_session(&socket, peer, &args.psk, &profile, sdl_app.frame_output) {
             Ok(session) => session,
             Err(e) => {
                 log::error!("Handshake failed: {e}");

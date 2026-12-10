@@ -18,3 +18,6 @@ log.workspace = true
 rand.workspace = true
 sdl2 = { version = "0.37", default-features = false }
 socket2 = { version = "0.5", features = ["all"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gstreamer-allocators.workspace = true

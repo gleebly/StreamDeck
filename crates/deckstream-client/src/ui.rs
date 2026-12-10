@@ -1,5 +1,5 @@
 use crate::audio::{AudioPacket, NativeOpusAudio};
-use crate::decoder::{DecodedFrame, FrameMailbox};
+use crate::decoder::{DecodedFrame, FrameMailbox, FrameOutput};
 use crate::gl_video::{GlVideo, Planes};
 use crate::hud::{draw_hud_pill, draw_text, text_width};
 use crate::net::{InputSender, TelemetryStats};
@@ -67,6 +67,8 @@ pub struct SdlApp {
     /// High-quality video path; `None` means SDL's own 8-bit textures.
     /// Declared before `canvas` so its GL objects are freed while the context still exists.
     pub gl_video: Option<GlVideo>,
+    /// What to ask the decoder for; lowered for good if the renderer turns out not to cope.
+    pub frame_output: FrameOutput,
     pub sdl: sdl2::Sdl,
     pub canvas: Canvas<Window>,
     pub event_pump: sdl2::EventPump,
@@ -100,30 +102,40 @@ impl SdlApp {
             );
         }
 
-        let mut win_builder = video.window("DeckStream", width, height);
-        win_builder.position_centered().resizable();
-        if fullscreen {
-            win_builder.fullscreen_desktop();
-        }
-        let window = win_builder
-            .build()
-            .map_err(|e| anyhow!("Window create failed: {e}"))?;
-
-        let canvas = window
-            .into_canvas()
-            .accelerated()
-            .build()
-            .map_err(|e| {
-                anyhow!(
-                    "Canvas create failed (SDL_VIDEODRIVER={:?}): {e}",
-                    std::env::var("SDL_VIDEODRIVER").ok()
-                )
-            })?;
-        log::info!("SDL2 renderer active: {} (BT.709 YUV)", canvas.info().name);
+        let open_canvas = || -> Result<Canvas<Window>> {
+            let mut win_builder = video.window("DeckStream", width, height);
+            win_builder.position_centered().resizable();
+            if fullscreen {
+                win_builder.fullscreen_desktop();
+            }
+            let window = win_builder.build().map_err(|e| anyhow!("Window create failed: {e}"))?;
+            window.into_canvas().accelerated().build().map_err(|e| {
+                anyhow!("Canvas create failed (SDL_VIDEODRIVER={:?}): {e}", std::env::var("SDL_VIDEODRIVER").ok())
+            })
+        };
+        // On X11 (Gaming Mode) SDL prefers GLX, which cannot show the decoder's surfaces without copying.
+        const FORCE_EGL: &str = "SDL_VIDEO_X11_FORCE_EGL";
+        sdl2::hint::set(FORCE_EGL, "1");
+        let canvas = match open_canvas() {
+            Ok(canvas) => canvas,
+            Err(e) => {
+                log::warn!("{e:#}; retrying without EGL");
+                sdl2::hint::set(FORCE_EGL, "0");
+                open_canvas()?
+            }
+        };
+        log::info!("SDL2 renderer active: {} on {}", canvas.info().name, video.current_video_driver());
 
         let gl_video = GlVideo::new(&canvas)
             .inspect_err(|e| log::warn!("Using basic 8-bit SDL video output: {e:#}"))
             .ok();
+
+        let frame_output = match &gl_video {
+            Some(gl) if gl.can_import() => FrameOutput::DmaBuf,
+            Some(_) => FrameOutput::TenBit,
+            None => FrameOutput::Nv12,
+        };
+        log::info!("Video frames reach the screen as {frame_output:?}");
 
         let mut controllers: HashMap<u32, GameController> = HashMap::new();
         let num_joys = controller_sys.num_joysticks().unwrap_or(0);
@@ -151,6 +163,7 @@ impl SdlApp {
             event_pump,
             controller_sys,
             controllers,
+            frame_output,
             gl_video,
         })
     }
@@ -428,23 +441,42 @@ impl<'a> VideoTexture<'a> {
 struct VideoOutput<'a> {
     creator: &'a TextureCreator<WindowContext>,
     fallback: Option<VideoTexture<'a>>,
+    /// Surfaces the GPU may still be reading; the decoder reuses them once they are dropped.
+    in_use: [Option<DecodedFrame>; 2],
 }
 
 impl<'a> VideoOutput<'a> {
-    fn upload(&mut self, app: &mut SdlApp, frame: &DecodedFrame) -> Result<()> {
+    /// Returns false if the decoder has to be reopened to produce frames this output can take.
+    fn show(&mut self, app: &mut SdlApp, frame: DecodedFrame) -> Result<bool> {
+        #[cfg(target_os = "linux")]
+        if frame.is_dmabuf() {
+            let imported = match (&mut app.gl_video, frame.dma_picture()) {
+                (Some(gl), Some(p)) => gl.import(&app.canvas, &p),
+                _ => Err(anyhow!("unexpected surface layout")),
+            };
+            if let Err(e) = imported {
+                log::error!("Zero-copy video failed ({e:#}); reconnecting without it");
+                app.frame_output = FrameOutput::TenBit;
+                return Ok(false);
+            }
+            self.in_use = [Some(frame), self.in_use[0].take()];
+            return Ok(true);
+        }
         if let Some(gl) = &mut app.gl_video {
             match frame.with_planes(|p| gl.upload(&app.canvas, p)) {
-                Some(Ok(())) | None => return Ok(()),
+                Some(Ok(())) | None => return Ok(true),
                 Some(Err(e)) => {
                     log::error!("OpenGL video failed ({e:#}); switching to SDL video output");
                     app.gl_video = None;
+                    app.frame_output = FrameOutput::Nv12;
                 }
             }
         }
         if self.fallback.is_none() {
             self.fallback = Some(VideoTexture::create(self.creator, frame.width, frame.height)?);
         }
-        self.fallback.as_mut().map_or(Ok(()), |t| t.upload(self.creator, frame))
+        self.fallback.as_mut().map_or(Ok(()), |t| t.upload(self.creator, &frame))?;
+        Ok(true)
     }
 
     fn draw(&mut self, app: &mut SdlApp) {
@@ -454,6 +486,7 @@ impl<'a> VideoOutput<'a> {
             if let Err(e) = gl.draw(&app.canvas, fit_aspect(w, h, win_w, win_h)) {
                 log::error!("OpenGL video failed ({e:#}); switching to SDL video output");
                 app.gl_video = None;
+                app.frame_output = FrameOutput::Nv12;
             }
         } else if let Some(t) = &self.fallback
             && let Err(e) = app.canvas.copy(&t.tex, None, Some(fit_aspect(t.width, t.height, win_w, win_h)))
@@ -668,7 +701,7 @@ pub fn run_ui_session(
     };
 
     let texture_creator = app.canvas.texture_creator();
-    let mut video_out = VideoOutput { creator: &texture_creator, fallback: None };
+    let mut video_out = VideoOutput { creator: &texture_creator, fallback: None, in_use: [None, None] };
 
     let mut mouse_btns: u8 = 0;
     let mut pending_mouse_dx: i32 = 0;
@@ -698,12 +731,20 @@ pub fn run_ui_session(
     let mut help_chord_armed = true;
     let mut preset_idx: usize = nearest_bitrate_preset_idx(initial_max_bitrate_kbps);
     let mut toast: Option<(String, Instant, Duration)> = None;
+    let mut last_timing_log = Instant::now();
 
     loop {
         {
             let st = stats.lock().unwrap();
             if !st.connected {
                 app.stop_all_rumble();
+                return Ok(UiExitReason::ReconnectNeeded);
+            }
+            if let (Some(e), FrameOutput::DmaBuf) = (&st.decoder_error, app.frame_output) {
+                log::error!("Decoder failed with zero-copy output ({e}); reconnecting without it");
+                app.frame_output = FrameOutput::TenBit;
+                app.stop_all_rumble();
+                input_sender.send_disconnect();
                 return Ok(UiExitReason::ReconnectNeeded);
             }
         }
@@ -1039,9 +1080,16 @@ pub fn run_ui_session(
 
         // Instant wake-up via Condvar when the latest decoded frame arrives (max 1ms wait for 1000Hz input!)
         let newest_frame = mailbox.take_timeout(Duration::from_millis(1));
+        let mut upload_time = None;
         if let Some(frame) = newest_frame {
             has_video = true;
-            video_out.upload(app, &frame)?;
+            let started = Instant::now();
+            if !video_out.show(app, frame)? {
+                app.stop_all_rumble();
+                input_sender.send_disconnect();
+                return Ok(UiExitReason::ReconnectNeeded);
+            }
+            upload_time = Some(started.elapsed());
             // In Adaptive Smooth mode, if two frames arrive back-to-back from a Wi-Fi micro-burst,
             // pace the second frame by at most 2.5ms to align with the display cadence (zero VSync lag!).
             if pacing_mode == PacingMode::AdaptiveSmooth {
@@ -1087,11 +1135,12 @@ pub fn run_ui_session(
                     if hud_mode == HudMode::Detailed {
                         let cap_mbps = BITRATE_PRESETS_KBPS[preset_idx] / 1000;
                         let mode_lbl = pacing_mode.hud_tag();
-                        let est_ms = st.rtt_ms * 0.5 + st.decode_ms;
+                        let est_ms = st.rtt_ms * 0.5 + st.decode_ms + st.render_ms;
                         let detail_line = format!(
-                            "EST ~{:.1}MS | DEC {:.1}MS | JIT {:.1}MS | FEC {} NACK {} | CAP {}M | {}",
+                            "EST ~{:.1}MS | DEC {:.1}MS | DRAW {:.1}MS | JIT {:.1}MS | FEC {} NACK {} | CAP {}M | {}",
                             est_ms,
                             st.decode_ms,
+                            st.render_ms,
                             st.jitter_ms,
                             st.fec_recovered_total,
                             st.nack_sent_total,
@@ -1132,6 +1181,15 @@ pub fn run_ui_session(
             }
 
             app.canvas.present();
+            if let Some(upload) = upload_time {
+                let ms = (upload + last_present.elapsed()).as_secs_f32() * 1000.0;
+                let mut st = stats.lock().unwrap();
+                st.render_ms = if st.render_ms == 0.0 { ms } else { 0.9 * st.render_ms + 0.1 * ms };
+                if last_timing_log.elapsed() >= Duration::from_secs(5) {
+                    last_timing_log = Instant::now();
+                    log::debug!("decode {:.2} ms, upload+draw {:.2} ms, {:.1} fps", st.decode_ms, st.render_ms, st.fps);
+                }
+            }
 
             // Post-present immediate controller flush: captures button presses that landed during GPU upload/present!
             app.event_pump.pump_events();

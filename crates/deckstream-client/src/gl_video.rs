@@ -3,6 +3,9 @@
 //! SDL's YUV textures are 8-bit and bilinear. That throws away the 10-bit stream's smooth gradients and turns
 //! a 1080p stream on the 800p panel soft or shimmery. This samples the decoder's planes directly: Lanczos
 //! scaling for luma, bicubic for (left-sited) chroma, and dithering only at the very end.
+//!
+//! Where EGL allows it the decoder's surface is sampled in place ([`GlVideo::import`]); otherwise the planes are
+//! uploaded from memory ([`GlVideo::upload`]).
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use glow::HasContext;
@@ -19,6 +22,25 @@ pub struct Planes<'a> {
     pub y_stride: usize,
     pub uv: &'a [u8],
     pub uv_stride: usize,
+}
+
+/// A decoded picture that is still a GPU surface.
+#[cfg(target_os = "linux")]
+pub struct DmaPicture {
+    pub width: u32,
+    pub height: u32,
+    pub ten_bit: bool,
+    /// DRM format modifier: how the surface is tiled.
+    pub modifier: u64,
+    /// Luma, then interleaved chroma.
+    pub planes: [DmaPlane; 2],
+}
+
+#[cfg(target_os = "linux")]
+pub struct DmaPlane {
+    pub fd: i32,
+    pub offset: usize,
+    pub stride: usize,
 }
 
 const LANCZOS_LOBES: f64 = 3.0;
@@ -101,6 +123,8 @@ struct Source {
     chroma: glow::Texture,
     size: (u32, u32),
     ten_bit: bool,
+    /// The textures are windows onto decoder surfaces, not storage of their own.
+    imported: bool,
 }
 
 struct Scaler {
@@ -115,6 +139,8 @@ struct Scaler {
 /// Must be dropped before the canvas whose context it uses.
 pub struct GlVideo {
     gl: glow::Context,
+    #[cfg(target_os = "linux")]
+    egl: Option<egl::Importer>,
     scale_x: glow::Program,
     compose: glow::Program,
     vao: glow::VertexArray,
@@ -169,6 +195,8 @@ impl GlVideo {
             let fbo = gl.create_framebuffer().map_err(|e| anyhow!(e))?;
             log::info!("OpenGL video renderer active: {}", gl.get_parameter_string(glow::RENDERER));
             Ok(Self {
+                #[cfg(target_os = "linux")]
+                egl: egl::Importer::load(&video),
                 gl,
                 scale_x,
                 compose,
@@ -198,7 +226,8 @@ impl GlVideo {
         let _guard = StateGuard::new(&self.gl, canvas);
         let gl = &self.gl;
         unsafe {
-            if self.source.as_ref().is_none_or(|s| s.size != (p.width, p.height) || s.ten_bit != p.ten_bit) {
+            let reusable = |s: &Source| !s.imported && s.size == (p.width, p.height) && s.ten_bit == p.ten_bit;
+            if !self.source.as_ref().is_some_and(reusable) {
                 if let Some(old) = self.source.take() {
                     gl.delete_texture(old.luma);
                     gl.delete_texture(old.chroma);
@@ -209,6 +238,7 @@ impl GlVideo {
                     chroma: texture(gl, two, p.width / 2, p.height / 2)?,
                     size: (p.width, p.height),
                     ten_bit: p.ten_bit,
+                    imported: false,
                 });
             }
             let src = self.source.as_ref().context("no source textures")?;
@@ -234,7 +264,55 @@ impl GlVideo {
         Ok(())
     }
 
-    /// Draws the last uploaded picture into `dst` (window pixels, y down).
+    /// Whether [`import`](Self::import) can work at all in this context.
+    pub fn can_import(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.egl.is_some();
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
+    /// Samples a decoder surface in place. The caller keeps the frame alive until the next one is imported.
+    #[cfg(target_os = "linux")]
+    pub fn import(&mut self, canvas: &WindowCanvas, p: &DmaPicture) -> Result<()> {
+        let _guard = StateGuard::new(&self.gl, canvas);
+        let gl = &self.gl;
+        let egl = self.egl.as_ref().context("No DMABuf import in this context")?;
+        unsafe {
+            if !self.source.as_ref().is_some_and(|s| s.imported) {
+                if let Some(old) = self.source.take() {
+                    gl.delete_texture(old.luma);
+                    gl.delete_texture(old.chroma);
+                }
+                // 1x1 storage only so that the sampling parameters get set; importing replaces it.
+                self.source = Some(Source {
+                    luma: texture(gl, glow::R8, 1, 1)?,
+                    chroma: texture(gl, glow::RG8, 1, 1)?,
+                    size: (0, 0),
+                    ten_bit: p.ten_bit,
+                    imported: true,
+                });
+            }
+            let src = self.source.as_mut().context("no source textures")?;
+            let formats = if p.ten_bit { [*b"R16 ", *b"GR32"] } else { [*b"R8  ", *b"GR88"] };
+            let sizes = [(p.width, p.height), (p.width / 2, p.height / 2)];
+            for (i, tex) in [src.luma, src.chroma].into_iter().enumerate() {
+                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                egl.attach(sizes[i], u32::from_le_bytes(formats[i]), &p.planes[i], p.modifier)?;
+            }
+            let err = gl.get_error();
+            if err != glow::NO_ERROR {
+                bail!("OpenGL import error {err:#x}");
+            }
+            src.size = (p.width, p.height);
+            src.ten_bit = p.ten_bit;
+        }
+        self.half_is_stale = true;
+        self.frame = self.frame.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Draws the latest picture into `dst` (window pixels, y down).
     pub fn draw(&mut self, canvas: &WindowCanvas, dst: Rect) -> Result<()> {
         let Some(src) = &self.source else { return Ok(()) };
         let (_, window_height) = canvas.output_size().map_err(|e| anyhow!(e))?;
@@ -335,6 +413,98 @@ impl Drop for GlVideo {
                     gl.delete_texture(t);
                 }
             }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod egl {
+    use super::DmaPlane;
+    use anyhow::{Result, bail};
+    use std::ffi::{CStr, c_char, c_int, c_void};
+
+    type Display = *mut c_void;
+    type Image = *mut c_void;
+
+    const EXTENSIONS: c_int = 0x3055;
+    const LINUX_DMA_BUF: u32 = 0x3270;
+    const TEXTURE_2D: u32 = 0x0DE1;
+    const MODIFIER_UNKNOWN: u64 = 0x00ff_ffff_ffff_ffff;
+
+    pub struct Importer {
+        display: Display,
+        create: unsafe extern "C" fn(Display, *mut c_void, u32, *mut c_void, *const i32) -> Image,
+        destroy: unsafe extern "C" fn(Display, Image) -> u32,
+        target_texture: unsafe extern "C" fn(u32, Image),
+    }
+
+    impl Importer {
+        /// `None` when SDL's context is not an EGL one (e.g. GLX) or the driver cannot import tiled surfaces.
+        pub fn load(video: &sdl2::VideoSubsystem) -> Option<Self> {
+            unsafe {
+                let lib = libc::dlopen(c"libEGL.so.1".as_ptr(), libc::RTLD_NOW);
+                if lib.is_null() {
+                    return None;
+                }
+                let sym = |name: &CStr| Some(libc::dlsym(lib, name.as_ptr())).filter(|p| !p.is_null());
+                type CurrentDisplay = unsafe extern "C" fn() -> Display;
+                type QueryString = unsafe extern "C" fn(Display, c_int) -> *const c_char;
+                type GetProc = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+                let current: CurrentDisplay = std::mem::transmute(sym(c"eglGetCurrentDisplay")?);
+                let query: QueryString = std::mem::transmute(sym(c"eglQueryString")?);
+                let get_proc: GetProc = std::mem::transmute(sym(c"eglGetProcAddress")?);
+
+                let display = current();
+                if display.is_null() {
+                    return None;
+                }
+                let names = query(display, EXTENSIONS);
+                if names.is_null() {
+                    return None;
+                }
+                let names = CStr::from_ptr(names).to_string_lossy();
+                if !names.split(' ').any(|e| e == "EGL_EXT_image_dma_buf_import_modifiers")
+                    || !video.gl_extension_supported("GL_OES_EGL_image")
+                {
+                    return None;
+                }
+                let proc = |name: &CStr| Some(get_proc(name.as_ptr())).filter(|p| !p.is_null());
+                Some(Self {
+                    display,
+                    create: std::mem::transmute::<*mut c_void, _>(proc(c"eglCreateImageKHR")?),
+                    destroy: std::mem::transmute::<*mut c_void, _>(proc(c"eglDestroyImageKHR")?),
+                    target_texture: std::mem::transmute::<*mut c_void, _>(proc(c"glEGLImageTargetTexture2DOES")?),
+                })
+            }
+        }
+
+        /// Makes the bound 2D texture a view of `plane`.
+        pub unsafe fn attach(&self, size: (u32, u32), fourcc: u32, plane: &DmaPlane, modifier: u64) -> Result<()> {
+            let mut attributes = vec![
+                (0x3057, size.0 as i32),       // EGL_WIDTH
+                (0x3056, size.1 as i32),       // EGL_HEIGHT
+                (0x3271, fourcc as i32),       // EGL_LINUX_DRM_FOURCC_EXT
+                (0x3272, plane.fd),            // EGL_DMA_BUF_PLANE0_FD_EXT
+                (0x3273, plane.offset as i32), // EGL_DMA_BUF_PLANE0_OFFSET_EXT
+                (0x3274, plane.stride as i32), // EGL_DMA_BUF_PLANE0_PITCH_EXT
+            ];
+            if modifier != MODIFIER_UNKNOWN {
+                attributes.push((0x3443, modifier as u32 as i32)); // EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT
+                attributes.push((0x3444, (modifier >> 32) as i32)); // EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT
+            }
+            let mut list: Vec<i32> = attributes.into_iter().flat_map(|(k, v)| [k, v]).collect();
+            list.push(0x3038); // EGL_NONE
+            unsafe {
+                let none = std::ptr::null_mut();
+                let image = (self.create)(self.display, none, LINUX_DMA_BUF, none, list.as_ptr());
+                if image.is_null() {
+                    bail!("eglCreateImage failed for {size:?}, stride {}, modifier {modifier:#x}", plane.stride);
+                }
+                (self.target_texture)(TEXTURE_2D, image);
+                // The texture keeps the surface referenced.
+                (self.destroy)(self.display, image);
+            }
+            Ok(())
         }
     }
 }
