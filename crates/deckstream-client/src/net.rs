@@ -52,6 +52,9 @@ pub struct IntervalStats {
     pub longest_gap_ms: f32,
     pub gaps_over_50ms: u32,
     pub worst_queue_ms: f32,
+    pub audio_delay_ms: f32,
+    /// Sound that was missing and had to be made up.
+    pub audio_concealed_ms: f32,
 }
 
 /// Follows the Wi-Fi link and writes a line about the stream every few seconds, so that a session that felt bad can
@@ -76,7 +79,7 @@ pub fn spawn_quality_log(stats: Arc<Mutex<TelemetryStats>>, stop_flag: Arc<Atomi
             drop(live);
             log::info!(
                 "quality: {:.0} fps {:.1} Mbps rtt {:.1} ms queue {:.0} ms | gap {:.0} ms, {} over 50 | loss {:.1}% fec {} \
-                 nack {} dropped {} | {} | {}",
+                 nack {} dropped {} | sound {:.0} ms behind, {:.0} ms made up | {} | {}",
                 (st.frames_received - before.frames_received) as f32 / EVERY_S as f32,
                 st.bitrate_mbps,
                 st.rtt_ms,
@@ -87,6 +90,8 @@ pub fn spawn_quality_log(stats: Arc<Mutex<TelemetryStats>>, stop_flag: Arc<Atomi
                 st.fec_recovered_total - before.fec_recovered_total,
                 st.nack_sent_total - before.nack_sent_total,
                 st.frames_dropped - before.frames_dropped,
+                st.interval.audio_delay_ms,
+                st.interval.audio_concealed_ms,
                 st.path_label,
                 st.wifi.map_or("no Wi-Fi".into(), |w| w.to_string()),
             );
@@ -764,7 +769,7 @@ pub fn run_recv_loop(
     session_id: u32,
     codec: VideoCodec,
     on_video_frame: impl Fn(&[u8], FrameMeta) + Send + 'static,
-    on_audio_frame: impl Fn(u32, &[u8], Option<&[u8]>) + Send + 'static,
+    on_audio_frame: impl Fn(u32, u32, &[u8], Option<&[u8]>) + Send + 'static,
     on_rumble: impl Fn(u16, u16, u16) + Send + 'static,
     stats: Arc<Mutex<TelemetryStats>>,
     stop_flag: Arc<AtomicBool>,
@@ -1209,14 +1214,14 @@ pub fn run_recv_loop(
                         }
 
                         PacketType::AudioFrame => {
-                            if let Ok((seq, _ts, opus)) = decode_audio_frame(body) {
-                                on_audio_frame(seq, opus, None);
+                            if let Ok((seq, sent_us, opus)) = decode_audio_frame(body) {
+                                on_audio_frame(seq, sent_us, opus, None);
                             }
                         }
 
                         PacketType::AudioFrameRedundant => {
-                            if let Ok((seq, _ts, cur, prev)) = decode_audio_frame_redundant(body) {
-                                on_audio_frame(seq, cur, prev);
+                            if let Ok((seq, sent_us, cur, prev)) = decode_audio_frame_redundant(body) {
+                                on_audio_frame(seq, sent_us, cur, prev);
                             }
                         }
 
@@ -1793,7 +1798,7 @@ mod tests {
                 Self::SESSION,
                 VideoCodec::Hevc,
                 move |_, meta| log.lock().unwrap().push((meta.frame_id, Instant::now())),
-                |_, _, _| {},
+                |_, _, _, _| {},
                 |_, _, _| {},
                 stats.clone(),
                 stop.clone(),

@@ -1,0 +1,521 @@
+//! Keeps the sound smooth and close to live.
+//!
+//! Every packet has a place on a timeline that advances with the clock, a certain delay behind the fastest recent
+//! packet. The delay follows the lateness of all but a few packets in a thousand, and is reached by shortening or
+//! lengthening the sound a few milliseconds at a time where the waveform repeats itself, which is not audible.
+//! What arrives later than that is bridged by the decoder's concealment and then left out, so that a stall
+//! neither clicks nor leaves the sound behind the picture.
+
+use std::collections::{BTreeMap, VecDeque};
+
+pub const CHANNELS: usize = 2;
+const SAMPLES_PER_MS: f64 = 48.0;
+/// Packets, i.e. 10 s.
+const HISTORY: usize = 1000;
+const COVERED: f64 = 0.998;
+/// The least covers the small stalls that even a good link has now and then, the most is where it would be heard.
+const JITTER_MS: std::ops::RangeInclusive<f64> = 10.0..=60.0;
+/// No delay worth having covers a stall longer than this, so it should not raise the delay either.
+const HOPELESS_MS: f64 = 90.0;
+/// Until something is known about the link.
+const INITIAL_JITTER_MS: f64 = 15.0;
+/// Scheduling of the sound card's thread.
+const MARGIN_MS: f64 = 2.0;
+/// A delay this close to the wanted one is left alone.
+const TOLERANCE_MS: f64 = 4.0;
+/// Beyond this, skip instead of splicing (the device had stopped, or the route changed).
+const SKIP_MS: f64 = 80.0;
+const SPLICE_EVERY_MS: f64 = 80.0;
+/// Range of one splice, and the crossfade that hides it, in samples per channel.
+const SPLICE: std::ops::Range<usize> = 96..480;
+const FADE: usize = 240;
+/// Without sound for this long the timeline means nothing any more.
+const FORGET_MS: f64 = 500.0;
+
+pub trait FrameDecoder {
+    /// Appends one frame of interleaved stereo. `None` continues the sound where a packet is missing.
+    fn decode(&mut self, packet: Option<&[u8]>, out: &mut Vec<i16>);
+}
+
+pub struct AudioPacket {
+    pub seq: u32,
+    /// Host clock when it was sent.
+    pub sent_us: u32,
+    pub cur: Vec<u8>,
+    /// The packet before, again.
+    pub prev: Option<Vec<u8>>,
+}
+
+/// Minimum over the last 8 to 12 s: follows clock drift and a change of route.
+struct RecentMin([(i64, f64); 3]);
+
+impl RecentMin {
+    const NEW: Self = Self([(i64::MIN, f64::MAX); 3]);
+
+    fn observe(&mut self, value: f64, now_ms: f64) -> f64 {
+        let cur = (now_ms / 4000.0) as i64;
+        let slot = &mut self.0[cur.rem_euclid(3) as usize];
+        *slot = if slot.0 == cur { (cur, slot.1.min(value)) } else { (cur, value) };
+        self.0.iter().filter(|(at, _)| *at > cur - 3).fold(f64::MAX, |min, &(_, v)| min.min(v))
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Report {
+    pub delay_ms: f64,
+    pub concealed_ms: f64,
+}
+
+pub struct AudioBuffer<D> {
+    decoder: D,
+    /// Received but not decoded.
+    waiting: BTreeMap<u32, Vec<u8>>,
+    /// Next packet to decode; None while there is nothing to play.
+    next: Option<u32>,
+    newest: u32,
+    /// Decoded but not played.
+    pcm: Vec<i16>,
+    frame_ms: f64,
+
+    /// Arrival time of packet 0 had it been as fast as the fastest recent one.
+    base_ms: f64,
+    fastest: RecentMin,
+    lateness: VecDeque<f64>,
+    /// Receiving what a hopeless stall held back.
+    catching_up: bool,
+    jitter_ms: f64,
+    /// The same against the host's clock, which tells a late packet from one that was recorded late.
+    sent: Option<(u32, f64)>,
+    fastest_transit: RecentMin,
+
+    delay_ms: f64,
+    last_splice_ms: f64,
+    /// Length of the current gap.
+    gap_ms: f64,
+    concealed_ms: f64,
+}
+
+impl<D: FrameDecoder> AudioBuffer<D> {
+    pub fn new(decoder: D) -> Self {
+        Self {
+            decoder,
+            waiting: BTreeMap::new(),
+            next: None,
+            newest: 0,
+            pcm: Vec::new(),
+            frame_ms: 10.0,
+            base_ms: 0.0,
+            fastest: RecentMin::NEW,
+            lateness: VecDeque::with_capacity(HISTORY),
+            catching_up: false,
+            jitter_ms: INITIAL_JITTER_MS,
+            sent: None,
+            fastest_transit: RecentMin::NEW,
+            delay_ms: 0.0,
+            last_splice_ms: 0.0,
+            gap_ms: 0.0,
+            concealed_ms: 0.0,
+        }
+    }
+
+    /// Delay now, and what had to be made up since the last call.
+    pub fn report(&mut self) -> Report {
+        Report { delay_ms: self.delay_ms, concealed_ms: std::mem::take(&mut self.concealed_ms) }
+    }
+
+    pub fn push(&mut self, pkt: AudioPacket, now_ms: f64) {
+        if pkt.cur.is_empty() || (pkt.seq <= self.newest && self.waiting.contains_key(&pkt.seq)) {
+            return;
+        }
+        let sent_ms = match self.sent {
+            Some((raw, ms)) => ms + f64::from(pkt.sent_us.wrapping_sub(raw) as i32) / 1000.0,
+            None => 0.0,
+        };
+        self.sent = Some((pkt.sent_us, sent_ms));
+        let transit = now_ms - sent_ms;
+        let fresh = transit - self.fastest_transit.observe(transit, now_ms) < 10.0;
+
+        // Recorded late rather than delivered late: the host's sound had a gap, so the timeline moved.
+        if fresh && pkt.seq > self.newest && self.next.is_some_and(|next| pkt.seq < next) {
+            self.next = Some(pkt.seq);
+            self.forget_timing();
+        }
+        let recovers_previous = pkt.prev.is_some() && self.newest != 0 && pkt.seq > self.newest + 1;
+        self.newest = self.newest.max(pkt.seq);
+
+        let offset = now_ms - f64::from(pkt.seq) * self.frame_ms;
+        self.base_ms = self.fastest.observe(offset, now_ms);
+        if recovers_previous {
+            self.note_lateness(offset + self.frame_ms - self.base_ms);
+        }
+        self.note_lateness(offset - self.base_ms);
+        if pkt.seq.is_multiple_of(10) && self.lateness.len() >= 50 {
+            let mut sorted: Vec<f64> = self.lateness.iter().copied().collect();
+            sorted.sort_unstable_by(f64::total_cmp);
+            self.jitter_ms = sorted[((sorted.len() - 1) as f64 * COVERED) as usize]
+                .clamp(*JITTER_MS.start(), *JITTER_MS.end());
+        }
+
+        let first_useful = self.next.unwrap_or(0);
+        if let Some(prev) = pkt.prev
+            && pkt.seq > first_useful
+        {
+            self.waiting.entry(pkt.seq - 1).or_insert(prev);
+        }
+        if pkt.seq >= first_useful {
+            self.waiting.insert(pkt.seq, pkt.cur);
+        }
+    }
+
+    fn note_lateness(&mut self, ms: f64) {
+        self.catching_up = ms > HOPELESS_MS || (self.catching_up && ms > *JITTER_MS.start());
+        if self.catching_up {
+            return;
+        }
+        if self.lateness.len() == HISTORY {
+            self.lateness.pop_front();
+        }
+        self.lateness.push_back(ms);
+    }
+
+    /// Writes the next `out.len()` samples (interleaved).
+    pub fn fill(&mut self, out: &mut [i16], now_ms: f64) {
+        let period_ms = (out.len() / CHANNELS) as f64 / SAMPLES_PER_MS;
+        let wanted = self.jitter_ms + period_ms + MARGIN_MS;
+        if self.next.is_none() && !self.start(wanted, now_ms) {
+            out.fill(0);
+            return;
+        }
+
+        let delay = self.delay(now_ms);
+        if (delay - self.delay_ms).abs() > SKIP_MS {
+            self.delay_ms = delay;
+        }
+        // The card asks in bursts, so a single reading says little.
+        self.delay_ms += (delay - self.delay_ms) * (period_ms / 300.0).min(1.0);
+        let excess = self.delay_ms - wanted;
+        if excess > SKIP_MS {
+            self.skip(excess);
+        } else if excess.abs() > TOLERANCE_MS && now_ms - self.last_splice_ms >= SPLICE_EVERY_MS && self.gap_ms == 0.0 {
+            self.splice(excess);
+            self.last_splice_ms = now_ms;
+        }
+
+        while self.pcm.len() < out.len() {
+            self.decode_next(excess);
+            if self.next.is_none() {
+                self.pcm.resize(out.len().max(self.pcm.len()), 0);
+            }
+        }
+        out.copy_from_slice(&self.pcm[..out.len()]);
+        self.pcm.drain(..out.len());
+    }
+
+    /// How far the sample about to be played is behind the fastest recent packet.
+    fn delay(&self, now_ms: f64) -> f64 {
+        let decoded_ms = (self.pcm.len() / CHANNELS) as f64 / SAMPLES_PER_MS;
+        now_ms - self.base_ms - (f64::from(self.next.unwrap_or(0)) * self.frame_ms - decoded_ms)
+    }
+
+    fn start(&mut self, wanted: f64, now_ms: f64) -> bool {
+        let Some((&first, _)) = self.waiting.first_key_value() else { return false };
+        let due = ((now_ms - self.base_ms - wanted) / self.frame_ms).floor();
+        if due < f64::from(first) {
+            return false;
+        }
+        self.next = Some((due as u32).min(self.newest));
+        self.discard_played();
+        self.delay_ms = self.delay(now_ms);
+        self.gap_ms = 0.0;
+        true
+    }
+
+    fn skip(&mut self, excess: f64) {
+        let Some(next) = self.next else { return };
+        let target = (next + (excess / self.frame_ms) as u32).min(self.newest);
+        self.delay_ms -= f64::from(target.saturating_sub(next)) * self.frame_ms;
+        self.next = Some(target.max(next));
+        self.discard_played();
+    }
+
+    fn discard_played(&mut self) {
+        if let Some(next) = self.next {
+            self.waiting = self.waiting.split_off(&next);
+        }
+    }
+
+    fn forget_timing(&mut self) {
+        self.fastest = RecentMin::NEW;
+        self.lateness.clear();
+    }
+
+    fn decode_next(&mut self, excess: f64) {
+        let Some(next) = self.next else { return };
+        let before = self.pcm.len();
+        if let Some(packet) = self.waiting.remove(&next) {
+            self.decoder.decode(Some(&packet), &mut self.pcm);
+            self.gap_ms = 0.0;
+            self.next = Some(next + 1);
+            let samples = (self.pcm.len() - before) / CHANNELS;
+            if samples > 0 {
+                self.frame_ms = samples as f64 / SAMPLES_PER_MS;
+            }
+        } else {
+            self.decoder.decode(None, &mut self.pcm);
+            self.gap_ms += self.frame_ms;
+            self.concealed_ms += self.frame_ms;
+            // With too little delay, let the sound resume where it broke off instead of leaving a piece out.
+            if !self.waiting.is_empty() || excess > -self.frame_ms / 2.0 {
+                self.next = Some(next + 1);
+            } else {
+                self.delay_ms += self.frame_ms;
+            }
+            if self.gap_ms >= FORGET_MS && self.waiting.is_empty() {
+                self.next = None;
+                self.forget_timing();
+            }
+        }
+        if self.pcm.len() == before {
+            // A packet the decoder rejects still takes up its time.
+            let samples = (self.frame_ms * SAMPLES_PER_MS) as usize * CHANNELS;
+            self.pcm.resize(before + samples, 0);
+        }
+    }
+
+    /// Takes out (or repeats) a few milliseconds where the sound is most like itself that much later.
+    fn splice(&mut self, excess: f64) {
+        let need = (SPLICE.end + FADE) * CHANNELS;
+        while self.pcm.len() < need {
+            if self.next.is_none_or(|next| !self.waiting.contains_key(&next)) {
+                return;
+            }
+            self.decode_next(excess);
+        }
+        let longest = ((excess.abs() * SAMPLES_PER_MS) as usize).clamp(SPLICE.start + 1, SPLICE.end);
+        let lag = self.most_similar(longest);
+        let (early, late) = (0, lag * CHANNELS);
+        // The crossfade leads from one copy to the other; what lies between is dropped or heard again.
+        let (from, to) = if excess > 0.0 { (early, late) } else { (late, early) };
+        let faded: Vec<i16> = (0..FADE * CHANNELS)
+            .map(|i| {
+                let t = (i / CHANNELS) as f32 / FADE as f32;
+                (f32::from(self.pcm[from + i]) * (1.0 - t) + f32::from(self.pcm[to + i]) * t) as i16
+            })
+            .collect();
+        let fade_len = faded.len();
+        if excess > 0.0 {
+            self.pcm.splice(..late + fade_len, faded);
+            self.delay_ms -= lag as f64 / SAMPLES_PER_MS;
+        } else {
+            let rest = self.pcm.split_off(fade_len);
+            let mut longer: Vec<i16> = Vec::with_capacity(late + fade_len + rest.len());
+            longer.extend_from_slice(&self.pcm);
+            longer.extend_from_slice(&rest[..late.saturating_sub(fade_len)]);
+            longer.truncate(late);
+            longer.extend(faded);
+            longer.extend(rest);
+            self.pcm = longer;
+            self.delay_ms += lag as f64 / SAMPLES_PER_MS;
+        }
+    }
+
+    /// The longest piece that can be left out almost as well as the best one: fewer splices that way.
+    fn most_similar(&self, longest: usize) -> usize {
+        let mono = |i: usize| f32::from(self.pcm[i * CHANNELS]) + f32::from(self.pcm[i * CHANNELS + 1]);
+        let similarity = |lag: usize| {
+            let (mut cross, mut early, mut late) = (0.0f32, 1.0f32, 1.0f32);
+            for i in (0..FADE).step_by(2) {
+                let (a, b) = (mono(i), mono(i + lag));
+                cross += a * b;
+                early += a * a;
+                late += b * b;
+            }
+            cross / (early * late).sqrt()
+        };
+        let lags: Vec<(usize, f32)> = (SPLICE.start..longest).step_by(2).map(|lag| (lag, similarity(lag))).collect();
+        let best = lags.iter().fold(f32::MIN, |best, l| best.max(l.1));
+        lags.iter().rev().find(|l| l.1 >= best - 0.03).map_or(SPLICE.start, |l| l.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FRAME: usize = 480;
+    const PERIOD: usize = 240;
+
+    /// "Decodes" a packet into its stretch of a 200 Hz tone. Concealment is silence, to make it visible.
+    struct Tone;
+
+    impl FrameDecoder for Tone {
+        fn decode(&mut self, packet: Option<&[u8]>, out: &mut Vec<i16>) {
+            let seq = packet.map(|p| u32::from_le_bytes(p.try_into().unwrap()) as usize);
+            for i in 0..FRAME {
+                let v = seq.map_or(0.0, |s| {
+                    let t = ((s * FRAME + i) % 240) as f64 / 240.0;
+                    8000.0 * (t * std::f64::consts::TAU).sin()
+                });
+                out.extend([v as i16; CHANNELS]);
+            }
+        }
+    }
+
+    struct Run {
+        buf: AudioBuffer<Tone>,
+        out: Vec<i16>,
+        reports: Vec<(f64, Report)>,
+    }
+
+    /// Plays packets that arrive at the given times (ms, None = lost).
+    fn play(packets: &[(u32, u32, Option<f64>)], until_ms: f64) -> Run {
+        let mut run = Run { buf: AudioBuffer::new(Tone), out: Vec::new(), reports: Vec::new() };
+        let mut pending: Vec<_> = packets.iter().filter_map(|&(seq, sent, at)| at.map(|at| (at, seq, sent))).collect();
+        pending.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut pending = pending.into_iter().peekable();
+        let mut now = 0.0;
+        while now < until_ms {
+            while let Some((at, seq, sent_us)) = pending.next_if(|p| p.0 <= now) {
+                let prev = (seq > 1).then(|| (seq - 1).to_le_bytes().to_vec());
+                run.buf.push(AudioPacket { seq, sent_us, cur: seq.to_le_bytes().to_vec(), prev }, at);
+            }
+            let mut out = [0i16; PERIOD * CHANNELS];
+            run.buf.fill(&mut out, now);
+            run.out.extend(out);
+            run.reports.push((now, run.buf.report()));
+            now += PERIOD as f64 / SAMPLES_PER_MS;
+        }
+        run
+    }
+
+    /// Packets 1.. every 10 ms, each `late(i)` ms late; in order, as over Wi-Fi.
+    fn arrivals(n: u32, late: impl Fn(u32) -> Option<f64>) -> Vec<(u32, u32, Option<f64>)> {
+        let mut last = 0.0f64;
+        (1..=n)
+            .map(|seq| {
+                let sent = f64::from(seq) * 10.0;
+                let at = late(seq).map(|l| {
+                    last = last.max(sent + 3.0 + l);
+                    last
+                });
+                (seq, (sent * 1000.0) as u32, at)
+            })
+            .collect()
+    }
+
+    impl Run {
+        fn concealed(&self, from: f64, to: f64) -> f64 {
+            self.reports.iter().filter(|r| (from..to).contains(&r.0)).map(|r| r.1.concealed_ms).sum()
+        }
+
+        fn delay(&self, at: f64) -> f64 {
+            self.reports.iter().rev().find(|r| r.0 <= at).unwrap().1.delay_ms
+        }
+
+        /// Largest step between neighbouring samples; the tone itself makes at most ~210.
+        fn roughest_step(&self, from_ms: f64, to_ms: f64) -> i32 {
+            let at = |ms: f64| (ms * SAMPLES_PER_MS) as usize * CHANNELS;
+            self.out[at(from_ms)..at(to_ms)]
+                .chunks_exact(CHANNELS)
+                .map(|s| i32::from(s[0]))
+                .collect::<Vec<_>>()
+                .windows(2)
+                .map(|w| (w[1] - w[0]).abs())
+                .max()
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn a_clean_link_costs_little_delay_and_nothing_else() {
+        let run = play(&arrivals(1500, |_| Some(0.0)), 15_000.0);
+        assert_eq!(run.concealed(100.0, 14_900.0), 0.0);
+        assert!(run.delay(14_900.0) < 22.0, "{}", run.delay(14_900.0));
+        assert!(run.roughest_step(100.0, 14_900.0) < 260);
+    }
+
+    #[test]
+    fn jitter_is_learned_and_then_covered() {
+        // One packet in 25 is 30 ms late.
+        let run = play(&arrivals(3000, |i| Some(if i % 25 == 0 { 30.0 } else { f64::from(i % 3) })), 30_000.0);
+        assert_eq!(run.concealed(3_000.0, 29_900.0), 0.0);
+        let delay = run.delay(29_900.0);
+        assert!((30.0..48.0).contains(&delay), "{delay}");
+        assert!(run.roughest_step(3_000.0, 29_900.0) < 260);
+    }
+
+    #[test]
+    fn delay_comes_down_again_without_a_click() {
+        let run = play(&arrivals(3000, |i| Some(if i < 600 && i % 20 == 0 { 45.0 } else { 0.0 })), 30_000.0);
+        assert!(run.delay(5_000.0) > 45.0);
+        assert!(run.delay(29_900.0) < 22.0, "{}", run.delay(29_900.0));
+        assert!(run.roughest_step(3_000.0, 29_900.0) < 260, "{}", run.roughest_step(3_000.0, 29_900.0));
+    }
+
+    #[test]
+    fn one_lost_packet_is_taken_from_the_next() {
+        let run = play(&arrivals(1500, |i| (i % 40 != 0).then_some(0.0)), 15_000.0);
+        assert_eq!(run.concealed(3_000.0, 14_900.0), 0.0);
+        assert!(run.roughest_step(3_000.0, 14_900.0) < 260);
+    }
+
+    #[test]
+    fn a_long_stall_leaves_no_delay_behind() {
+        // Nothing for 210 ms from t = 10 s, then everything at once.
+        let stall = |i: u32| {
+            let sent = f64::from(i) * 10.0;
+            Some(if (10_000.0..10_210.0).contains(&sent) { 10_210.0 - sent } else { 0.0 })
+        };
+        let run = play(&arrivals(2000, stall), 20_000.0);
+        let concealed = run.concealed(9_900.0, 19_900.0);
+        assert!((170.0..=210.0).contains(&concealed), "{concealed}");
+        assert!(run.concealed(10_230.0, 19_900.0) == 0.0);
+        let worst = run.reports.iter().filter(|r| r.0 > 10_230.0).map(|r| r.1.delay_ms).fold(0.0, f64::max);
+        assert!(worst < 25.0, "{worst}");
+    }
+
+    #[test]
+    fn a_gap_in_the_recording_does_not_silence_what_follows() {
+        // The host records nothing for 120 ms, but numbers its packets without a gap.
+        let mut packets = arrivals(2000, |_| Some(0.0));
+        for (seq, sent, at) in &mut packets {
+            if *seq >= 1000 {
+                *sent += 120_000;
+                *at = at.map(|t| t + 120.0);
+            }
+        }
+        let run = play(&packets, 20_000.0);
+        let concealed = run.concealed(9_900.0, 19_900.0);
+        assert!(concealed <= 130.0, "{concealed}");
+        assert!(run.delay(19_900.0) < 20.0);
+    }
+
+    #[test]
+    fn starts_again_after_a_long_pause() {
+        let mut packets = arrivals(2000, |_| Some(0.0));
+        for (seq, sent, at) in &mut packets {
+            if *seq >= 1000 {
+                *sent += 3_000_000;
+                *at = at.map(|t| t + 3_000.0);
+            }
+        }
+        let run = play(&packets, 22_000.0);
+        assert_eq!(run.concealed(13_100.0, 21_900.0), 0.0);
+        assert!(run.roughest_step(13_200.0, 21_900.0) < 260);
+        assert!(run.out[(21_000.0 * 48.0) as usize * 2..].iter().any(|&s| s != 0));
+    }
+
+    #[test]
+    fn different_clocks_do_not_add_up() {
+        // The host's sound card runs 0.03% fast: 18 ms per minute.
+        let packets: Vec<_> = (1..=12_000u32)
+            .map(|seq| {
+                let sent = f64::from(seq) * 9.997;
+                (seq, (sent * 1000.0) as u32, Some(sent + 3.0))
+            })
+            .collect();
+        let run = play(&packets, 119_000.0);
+        assert_eq!(run.concealed(100.0, 118_900.0), 0.0);
+        assert!((10.0..24.0).contains(&run.delay(118_900.0)), "{}", run.delay(118_900.0));
+    }
+}

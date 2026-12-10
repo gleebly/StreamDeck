@@ -1,7 +1,12 @@
+use crate::audio_buffer::{AudioBuffer, AudioPacket, CHANNELS, FrameDecoder};
+use crate::net::TelemetryStats;
 use anyhow::{Result, bail};
 use sdl2::AudioSubsystem;
-use sdl2::audio::{AudioQueue, AudioSpecDesired};
+use sdl2::audio::{AudioCallback, AudioDevice, AudioSpecDesired};
 use std::ffi::{c_int, c_void};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "windows")]
 #[link(name = "kernel32")]
@@ -75,226 +80,134 @@ type OpusDecodeFn = unsafe extern "C" fn(
 ) -> c_int;
 type OpusDecoderDestroyFn = unsafe extern "C" fn(st: *mut c_void);
 
-pub struct AudioPacket {
-    pub seq: u32,
-    pub cur: Vec<u8>,
-    pub prev: Option<Vec<u8>>,
-}
+const SAMPLE_RATE: i32 = 48_000;
+/// The longest frame Opus has (120 ms).
+const MAX_FRAME_SAMPLES: usize = 5760;
 
-/// Ultra-low-latency 48kHz stereo Opus decoder using runtime `dlopen("libopus.so.0")`
-/// (uses SteamOS's native Zen 2 libopus with zero CachyOS znver4 AVX-512 risk!)
-/// paired directly with SDL2's native PipeWire/PulseAudio `AudioQueue`.
-///
-/// Features:
-/// - Lossless RFC-2198 previous-frame recovery (any single dropped Wi-Fi audio packet heals 100% cleanly!)
-/// - 10ms adaptive jitter cushion on underrun (eliminates micro-crackles on Wi-Fi!)
-/// - Smooth single-packet drift trimming (keeps audio locked at 10-25ms with zero buffer-clear clicks!)
-pub struct NativeOpusAudio {
-    _lib: *mut c_void,
-    decoder: *mut c_void,
+/// libopus, loaded at run time so that the Deck uses its own build.
+struct OpusDecoder {
+    lib: *mut c_void,
+    state: *mut c_void,
     decode_fn: OpusDecodeFn,
     destroy_fn: OpusDecoderDestroyFn,
-    queue: AudioQueue<i16>,
-    pcm_buf: Vec<i16>,
-    last_seq: Option<u32>,
-    last_frame_samples: c_int,
-    target_cushion_ms: u32,
-    clean_pkts: u32,
-    priming: bool,
+    pcm: Vec<i16>,
+    frame_samples: c_int,
 }
 
-const SAMPLE_RATE: i32 = 48_000;
-const CHANNELS: i32 = 2;
-const MAX_FRAME_SAMPLES: usize = 2880;
-const BYTES_PER_MS: u32 = (SAMPLE_RATE as u32 * CHANNELS as u32 * 2) / 1000; // 192 bytes/ms
+// The decoder has no ties to the thread that created it, and only the audio thread uses it.
+unsafe impl Send for OpusDecoder {}
 
-impl NativeOpusAudio {
-    pub fn open(audio_sys: &AudioSubsystem) -> Result<Self> {
-        let handle = unsafe { open_opus_library()? };
-
-        let create_sym = unsafe { load_opus_symbol(handle, c"opus_decoder_create") };
-        let decode_sym = unsafe { load_opus_symbol(handle, c"opus_decode") };
-        let destroy_sym = unsafe { load_opus_symbol(handle, c"opus_decoder_destroy") };
-        if create_sym.is_null() || decode_sym.is_null() || destroy_sym.is_null() {
-            unsafe { close_opus_library(handle) };
+impl OpusDecoder {
+    fn new() -> Result<Self> {
+        let lib = unsafe { open_opus_library()? };
+        let [create, decode, destroy] = [c"opus_decoder_create", c"opus_decode", c"opus_decoder_destroy"]
+            .map(|name| unsafe { load_opus_symbol(lib, name) });
+        if create.is_null() || decode.is_null() || destroy.is_null() {
+            unsafe { close_opus_library(lib) };
             bail!("libopus missing required opus_decoder_* symbols");
         }
-
-        let create_fn: OpusDecoderCreateFn = unsafe { std::mem::transmute(create_sym) };
-        let decode_fn: OpusDecodeFn = unsafe { std::mem::transmute(decode_sym) };
-        let destroy_fn: OpusDecoderDestroyFn = unsafe { std::mem::transmute(destroy_sym) };
-
+        let create_fn: OpusDecoderCreateFn = unsafe { std::mem::transmute(create) };
         let mut err: c_int = 0;
-        let decoder = unsafe { create_fn(SAMPLE_RATE, CHANNELS, &mut err) };
-        if decoder.is_null() || err != 0 {
-            unsafe { close_opus_library(handle) };
+        let state = unsafe { create_fn(SAMPLE_RATE, CHANNELS as c_int, &mut err) };
+        if state.is_null() || err != 0 {
+            unsafe { close_opus_library(lib) };
             bail!("opus_decoder_create failed (err={err})");
         }
+        Ok(Self {
+            lib,
+            state,
+            decode_fn: unsafe { std::mem::transmute::<*mut c_void, OpusDecodeFn>(decode) },
+            destroy_fn: unsafe { std::mem::transmute::<*mut c_void, OpusDecoderDestroyFn>(destroy) },
+            pcm: vec![0; MAX_FRAME_SAMPLES * CHANNELS],
+            frame_samples: 480,
+        })
+    }
+}
 
+impl FrameDecoder for OpusDecoder {
+    fn decode(&mut self, packet: Option<&[u8]>, out: &mut Vec<i16>) {
+        let (data, len, room) = match packet {
+            Some(p) => (p.as_ptr(), p.len() as i32, MAX_FRAME_SAMPLES as c_int),
+            None => (std::ptr::null(), 0, self.frame_samples),
+        };
+        let n = unsafe { (self.decode_fn)(self.state, data, len, self.pcm.as_mut_ptr(), room, 0) };
+        if n > 0 {
+            if packet.is_some() {
+                self.frame_samples = n;
+            }
+            out.extend_from_slice(&self.pcm[..n as usize * CHANNELS]);
+        }
+    }
+}
+
+impl Drop for OpusDecoder {
+    fn drop(&mut self) {
+        unsafe {
+            (self.destroy_fn)(self.state);
+            close_opus_library(self.lib);
+        }
+    }
+}
+
+/// Runs on the sound card's thread, so that neither drawing nor the network can hold it up.
+struct Player {
+    buffer: AudioBuffer<OpusDecoder>,
+    packets: Receiver<(Instant, AudioPacket)>,
+    epoch: Instant,
+    stats: Arc<Mutex<TelemetryStats>>,
+    reported_at: Instant,
+}
+
+impl AudioCallback for Player {
+    type Channel = i16;
+
+    fn callback(&mut self, out: &mut [i16]) {
+        let ms = |t: Instant, epoch: Instant| t.saturating_duration_since(epoch).as_secs_f64() * 1000.0;
+        while let Ok((at, packet)) = self.packets.try_recv() {
+            self.buffer.push(packet, ms(at, self.epoch));
+        }
+        let now = Instant::now();
+        self.buffer.fill(out, ms(now, self.epoch));
+        if now.saturating_duration_since(self.reported_at) >= Duration::from_secs(1)
+            && let Ok(mut stats) = self.stats.try_lock()
+        {
+            let report = self.buffer.report();
+            stats.interval.audio_delay_ms = report.delay_ms as f32;
+            stats.interval.audio_concealed_ms += report.concealed_ms as f32;
+            self.reported_at = now;
+        }
+    }
+}
+
+/// Plays until dropped.
+pub struct AudioOutput {
+    _device: AudioDevice<Player>,
+}
+
+impl AudioOutput {
+    pub fn open(
+        audio: &AudioSubsystem,
+        packets: Receiver<(Instant, AudioPacket)>,
+        stats: Arc<Mutex<TelemetryStats>>,
+    ) -> Result<Self> {
+        let decoder = OpusDecoder::new()?;
         let spec = AudioSpecDesired {
             freq: Some(SAMPLE_RATE),
             channels: Some(CHANNELS as u8),
-            samples: Some(240), // 5ms hardware callback buffer
+            samples: Some(240), // 5 ms
         };
-        let queue = audio_sys
-            .open_queue::<i16, _>(None, &spec)
-            .map_err(|e| anyhow::anyhow!("SDL2 open_queue failed: {e}"))?;
-
-        log::info!("Native SDL2 + libopus 48kHz stereo low-latency audio active (RFC-2198 loss-proof)");
-        Ok(Self {
-            _lib: handle,
-            decoder,
-            decode_fn,
-            destroy_fn,
-            queue,
-            pcm_buf: vec![0i16; MAX_FRAME_SAMPLES * CHANNELS as usize],
-            last_seq: None,
-            last_frame_samples: 480, // auto-updates from first decoded frame (240 for 5ms, 480 for 10ms)
-            target_cushion_ms: 15,
-            clean_pkts: 0,
-            priming: true,
-        })
-    }
-
-    fn decode_and_queue(&mut self, opus_data: &[u8], enqueue: bool) {
-        let n = unsafe {
-            (self.decode_fn)(
-                self.decoder,
-                opus_data.as_ptr(),
-                opus_data.len() as i32,
-                self.pcm_buf.as_mut_ptr(),
-                MAX_FRAME_SAMPLES as c_int,
-                0,
-            )
-        };
-        if n > 0 {
-            self.last_frame_samples = n;
-            if enqueue {
-                let _ = self
-                    .queue
-                    .queue_audio(&self.pcm_buf[..(n as usize * CHANNELS as usize)]);
-            }
-        }
-    }
-
-    /// Decodes Opus in-band LBRR FEC embedded inside `next_packet` (heals 2-packet consecutive bursts!).
-    fn decode_inband_fec(&mut self, next_packet: &[u8]) {
-        let n = unsafe {
-            (self.decode_fn)(
-                self.decoder,
-                next_packet.as_ptr(),
-                next_packet.len() as i32,
-                self.pcm_buf.as_mut_ptr(),
-                self.last_frame_samples,
-                1, // decode_fec = 1
-            )
-        };
-        if n > 0 {
-            let _ = self
-                .queue
-                .queue_audio(&self.pcm_buf[..(n as usize * CHANNELS as usize)]);
-        }
-    }
-
-    fn decode_plc(&mut self) {
-        let n = unsafe {
-            (self.decode_fn)(
-                self.decoder,
-                std::ptr::null(),
-                0,
-                self.pcm_buf.as_mut_ptr(),
-                self.last_frame_samples,
-                0,
-            )
-        };
-        if n > 0 {
-            let _ = self
-                .queue
-                .queue_audio(&self.pcm_buf[..(n as usize * CHANNELS as usize)]);
-        }
-    }
-
-    pub fn push_opus_packet(&mut self, pkt: &AudioPacket) {
-        if pkt.cur.is_empty() {
-            return;
-        }
-
-        // If queue ran completely dry, pause briefly and adapt cushion upward so choppy Wi-Fi
-        // doesn't repeatedly crackle on every 20-35ms jitter spike!
-        if !self.priming && self.queue.size() == 0 {
-            self.queue.pause();
-            self.priming = true;
-            self.target_cushion_ms = (self.target_cushion_ms + 10).min(40);
-            self.clean_pkts = 0;
-        } else if !self.priming {
-            self.clean_pkts = self.clean_pkts.saturating_add(1);
-            if self.clean_pkts >= 250 && self.target_cushion_ms > 15 {
-                self.target_cushion_ms -= 1;
-                self.clean_pkts = 0;
-            }
-        }
-
-        if let Some(prev_seq) = self.last_seq {
-            let diff = pkt.seq.wrapping_sub(prev_seq) as i32;
-            if diff <= 0 {
-                return; // stale/duplicate
-            }
-            if diff == 2 {
-                // Single packet lost -> 100% lossless RFC-2198 recovery from piggybacked previous frame!
-                if let Some(ref prev_bytes) = pkt.prev {
-                    self.decode_and_queue(prev_bytes, true);
-                } else {
-                    // Fallback to Opus in-band FEC inside `cur`
-                    self.decode_inband_fec(&pkt.cur);
-                }
-            } else if diff == 3 {
-                // 2-packet consecutive Wi-Fi burst drop -> recover seq-2 via Opus in-band FEC in `prev`,
-                // then recover seq-1 losslessly from RFC-2198 `prev`! Zero audible clicks/pops!
-                if let Some(ref prev_bytes) = pkt.prev {
-                    self.decode_inband_fec(prev_bytes);
-                    self.decode_and_queue(prev_bytes, true);
-                } else {
-                    self.decode_plc();
-                    self.decode_inband_fec(&pkt.cur);
-                }
-            } else if diff > 3 && diff <= 6 {
-                // Larger transient hiccup -> synthesize 1 PLC frame + lossless predecessor
-                self.decode_plc();
-                if let Some(ref prev_bytes) = pkt.prev {
-                    self.decode_and_queue(prev_bytes, true);
-                }
-            }
-        }
-        self.last_seq = Some(pkt.seq);
-
-        // Smooth drift guard: still decode into Opus state when trimming a frame so the next frame has zero pop!
-        let queued_bytes = self.queue.size();
-        let trim_ms = (self.target_cushion_ms + 32).max(50);
-        if queued_bytes > BYTES_PER_MS * 130 {
-            self.queue.clear();
-            self.priming = true;
-            self.queue.pause();
-            self.decode_and_queue(&pkt.cur, true);
-        } else if queued_bytes > BYTES_PER_MS * trim_ms {
-            self.decode_and_queue(&pkt.cur, false);
-            return;
-        } else {
-            self.decode_and_queue(&pkt.cur, true);
-        }
-
-        // Start playback once adaptive cushion is primed -> zero micro-crackles!
-        if self.priming && self.queue.size() >= BYTES_PER_MS * self.target_cushion_ms {
-            self.queue.resume();
-            self.priming = false;
-        }
-    }
-}
-
-impl Drop for NativeOpusAudio {
-    fn drop(&mut self) {
-        unsafe {
-            (self.destroy_fn)(self.decoder);
-            close_opus_library(self._lib);
-        }
+        let now = Instant::now();
+        let device = audio
+            .open_playback(None, &spec, |_| Player {
+                buffer: AudioBuffer::new(decoder),
+                packets,
+                epoch: now,
+                stats,
+                reported_at: now,
+            })
+            .map_err(|e| anyhow::anyhow!("SDL2 open_playback failed: {e}"))?;
+        device.resume();
+        log::info!("Audio: {} samples per callback", device.spec().samples);
+        Ok(Self { _device: device })
     }
 }

@@ -1,4 +1,5 @@
 mod audio;
+mod audio_buffer;
 mod decoder;
 mod gl_video;
 mod hud;
@@ -237,7 +238,7 @@ fn run_headless_benchmark(
         max_bitrate_kbps: args.max_bitrate,
     };
     let Session { welcome, stats, mailbox, video_dec } = open_session(&socket, peer, &args.psk, &profile, decoder::FrameOutput::TenBit)?;
-    let (audio_tx, audio_rx) = mpsc::sync_channel::<audio::AudioPacket>(32);
+    let (audio_tx, audio_rx) = mpsc::sync_channel::<(Instant, audio_buffer::AudioPacket)>(64);
     let (rumble_tx, _rumble_rx) = mpsc::sync_channel::<(u16, u16, u16)>(16);
     let stop_flag = Arc::new(AtomicBool::new(false));
     let peer_shared = net::shared_peer(peer);
@@ -256,12 +257,9 @@ fn run_headless_benchmark(
             }
             vdec_cb.push_encoded(bytes, meta)
         },
-        move |seq, cur, prev| {
-            let _ = audio_tx.try_send(audio::AudioPacket {
-                seq,
-                cur: cur.to_vec(),
-                prev: prev.map(|p| p.to_vec()),
-            });
+        move |seq, sent_us, cur, prev| {
+            let packet = audio_buffer::AudioPacket { seq, sent_us, cur: cur.to_vec(), prev: prev.map(<[u8]>::to_vec) };
+            let _ = audio_tx.try_send((Instant::now(), packet));
         },
         move |low, high, dur| {
             let _ = rumble_tx.try_send((low, high, dur));
@@ -620,7 +618,7 @@ fn main() -> Result<()> {
         );
 
         // 4. Zero-copy hardware VA-API video decoder + Native SDL2/Opus RFC-2198 audio + Rumble haptics
-        let (audio_tx, audio_rx) = mpsc::sync_channel::<audio::AudioPacket>(32);
+        let (audio_tx, audio_rx) = mpsc::sync_channel::<(Instant, audio_buffer::AudioPacket)>(64);
         let (rumble_tx, rumble_rx) = mpsc::sync_channel::<(u16, u16, u16)>(16);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let peer_shared = net::shared_peer(peer);
@@ -633,12 +631,9 @@ fn main() -> Result<()> {
             welcome.session_id,
             welcome.codec,
             move |bytes, meta| vdec_cb.push_encoded(bytes, meta),
-            move |seq, cur, prev| {
-                let _ = audio_tx.try_send(audio::AudioPacket {
-                    seq,
-                    cur: cur.to_vec(),
-                    prev: prev.map(|p| p.to_vec()),
-                });
+            move |seq, sent_us, cur, prev| {
+                let packet = audio_buffer::AudioPacket { seq, sent_us, cur: cur.to_vec(), prev: prev.map(<[u8]>::to_vec) };
+                let _ = audio_tx.try_send((Instant::now(), packet));
             },
             move |low, high, dur| {
                 let _ = rumble_tx.try_send((low, high, dur));

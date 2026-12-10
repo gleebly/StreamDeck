@@ -1,4 +1,5 @@
-use crate::audio::{AudioPacket, NativeOpusAudio};
+use crate::audio::AudioOutput;
+use crate::audio_buffer::AudioPacket;
 use crate::decoder::{DecodedFrame, FrameMailbox, FrameOutput};
 use crate::gl_video::{GlVideo, Planes};
 use crate::hud::{draw_hud_pill, draw_text, text_width};
@@ -695,7 +696,7 @@ pub fn run_ui_session(
     enable_audio: bool,
     has_launcher: bool,
     mailbox: Arc<FrameMailbox>,
-    audio_rx: Receiver<AudioPacket>,
+    audio_rx: Receiver<(Instant, AudioPacket)>,
     rumble_rx: Receiver<(u16, u16, u16)>,
     mut input_sender: InputSender,
     stats: Arc<Mutex<TelemetryStats>>,
@@ -710,19 +711,9 @@ pub fn run_ui_session(
         let _ = SDL_RenderSetVSync(app.canvas.raw(), i32::from(pacing_mode == PacingMode::Vsync));
     }
 
-    // Native SDL2 + libopus 48kHz stereo low-latency audio (zero GStreamer audio plugin conflicts!)
-    let mut native_audio = if enable_audio {
-        match app
-            .sdl
-            .audio()
-            .and_then(|a| NativeOpusAudio::open(&a).map_err(|e| e.to_string()))
-        {
-            Ok(a) => Some(a),
-            Err(e) => {
-                log::warn!("Native SDL2/Opus audio unavailable ({e}); continuing video-only");
-                None
-            }
-        }
+    let _audio = if enable_audio {
+        let opened = app.sdl.audio().map_err(anyhow::Error::msg).and_then(|a| AudioOutput::open(&a, audio_rx, stats.clone()));
+        opened.inspect_err(|e| log::warn!("No sound ({e}); continuing with video only")).ok()
     } else {
         None
     };
@@ -788,15 +779,6 @@ pub fn run_ui_session(
                 input_sender.send_disconnect();
                 return Ok(UiExitReason::ReconnectNeeded);
             }
-        }
-
-        // Drain incoming Opus audio packets every loop (<1ms jitter!)
-        if let Some(ref mut audio) = native_audio {
-            while let Ok(pkt) = audio_rx.try_recv() {
-                audio.push_opus_packet(&pkt);
-            }
-        } else {
-            while audio_rx.try_recv().is_ok() {}
         }
 
         // Forward real-time hardware Force Feedback (FF_RUMBLE) to Steam Deck HD haptics!
