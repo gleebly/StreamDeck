@@ -85,8 +85,9 @@ pub fn received_bytes() -> Option<u64> {
 ///
 /// Wi-Fi sends AF41 in its video class (WMM AC_VI): Linux maps it there on the PC's and the Deck's radio, and the
 /// router does on its way to the other machine. A download on the same radio, such as a Steam update while playing,
-/// stays in the best-effort class, so its long bursts no longer hold the stream up. Without this, a Steam update on
-/// the PC made the Deck stutter 6 to 40 times a minute instead of less than once.
+/// stays in the best-effort class, so its long bursts no longer hold the stream up. Unmarked, Steam updates on the
+/// PC made the Deck stutter 6 to 40 times a minute instead of less than once. Measured on that PC's Wi-Fi during a
+/// 450 Mbps download: router round trips of 13-18 ms (worst 155-211 ms) unmarked, 6 ms (worst 18-22 ms) marked.
 pub fn priority_tos() -> Option<u32> {
     const AF41: u32 = 34 << 2;
     match std::env::var("DECKSTREAM_WIFI_PRIORITY").as_deref() {

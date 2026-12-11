@@ -88,7 +88,8 @@ When the picture stands still for 1.5 s, the Deck says why at the bottom of the 
 2. **Convert:** `vapostproc` to P010, tagged `2:3:7:1` (BT.709 matrix, **sRGB transfer**). Plain `bt709` re-encodes the gamma curve and washes out shadows. Do not use its `add-borders`: it distorts the aspect ratio.
 3. **Encode:** `vah265enc` Main10 CBR. `va_live` interposes libva to change the bitrate live, select Mesa's balanced preset with VBAQ, and turn off CBR filler data (simple pictures were 99% padding).
 4. **Decode and draw:** `vah265dec` surfaces are imported into OpenGL without copying (`gl_video.rs`), then scaled with Lanczos, correctly sited chroma and dithering. If that is unavailable the client falls back to uploading planes, then to SDL textures.
-5. **Pacing:** `Playout` holds frames a few milliseconds, only as long as the host's frame rhythm and the measured network jitter require.
+5. **Send:** every packet, both ways, is marked DSCP AF41, which Wi-Fi sends in its video class, ahead of downloads in the best-effort class. During a 450 Mbps download on the PC, its round trip to the router took 13–18 ms (worst 155–211 ms) unmarked and 6 ms (worst 18–22 ms) marked. `DECKSTREAM_WIFI_PRIORITY=0` turns the marking off.
+6. **Pacing:** `Playout` holds frames a few milliseconds, only as long as the host's frame rhythm and the measured network jitter require.
 
 ## How the sound gets to the Deck
 10 ms Opus packets, each carrying the previous one again. `AudioBuffer` plays them from the sound card's own thread, just far enough behind the fastest recent packet to cover the link's jitter (about 20 to 70 ms). It changes that delay by splicing a few milliseconds where the waveform repeats, and lets Opus bridge what arrives too late. In a simulation with real Opus and stalls like those measured at home, the average delay fell from 51 to 32 ms and the clicks from 7 a minute to none, with about as much sound missing (350 ms a minute).
