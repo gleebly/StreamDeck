@@ -169,11 +169,10 @@ fn load_or_create_psk(cli_psk: Option<String>) -> Result<String> {
 fn bind_dual_stack_udp(port: u16, local_only: bool) -> Result<UdpSocket> {
     let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_only_v6(false)?;
-    // Keep SO_SNDBUF moderate (2 MB) so Wi-Fi stalls don't queue seconds of stale video in kernel buffers,
-    // and use default WMM Best-Effort (AC_BE) so Wi-Fi 6/mesh APs allow full A-MPDU aggregation without
-    // hitting tiny AC_VI queues or EDCA retry collisions through walls!
+    // Keep SO_SNDBUF moderate (2 MB) so Wi-Fi stalls don't queue seconds of stale video in kernel buffers.
     let _ = sock.set_send_buffer_size(2 * 1024 * 1024);
     let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
+    mark_for_wifi_priority(&sock);
     let ip = if local_only { Ipv4Addr::LOCALHOST.to_ipv6_mapped() } else { Ipv6Addr::UNSPECIFIED };
     let addr = SocketAddrV6::new(ip, port, 0, 0);
     // Without SO_REUSEADDR: two hosts on one port would both start, and only one of them would get the Deck's packets.
@@ -188,6 +187,15 @@ fn bind_dual_stack_udp(port: u16, local_only: bool) -> Result<UdpSocket> {
     let std_sock: UdpSocket = sock.into();
     std_sock.set_read_timeout(Some(Duration::from_millis(8)))?;
     Ok(std_sock)
+}
+
+/// Ahead of downloads on the Wi-Fi: see `wifi::priority_tos`. IPv4 (the Deck reaches us as `::ffff:a.b.c.d`) and
+/// IPv6 have separate settings. Best effort: Windows ignores both unless a policy allows it.
+fn mark_for_wifi_priority(sock: &Socket) {
+    let Some(tos) = deckstream_proto::wifi::priority_tos() else { return };
+    let _ = sock.set_tos(tos);
+    #[cfg(unix)]
+    let _ = sock.set_tclass_v6(tos);
 }
 
 /// Largest size inside the client's request with the monitor's own shape, never above its resolution. Bars are
@@ -309,12 +317,50 @@ struct ActiveSession {
     stop_flag: Arc<AtomicBool>,
     started_at: Instant,
     last_activity: Instant,
+    path: ClientPath,
     last_heal_attempt: Instant,
     last_input_seq: u32,
     last_input_at: Instant,
     /// The client keeps repeating what is held, so its silence means something.
     repeats_input: bool,
     report: QualityReport,
+}
+
+/// Which of the client's addresses the stream goes to. After 0.8 s without packets the client pings the host on
+/// its other paths too (Tailscale, IPv6) and keeps its own path until one of those answers. Following each of
+/// those pings sent the stream back and forth between paths dozens of times a minute while the Wi-Fi was bad.
+struct ClientPath {
+    /// Last packet of the session from the address the stream goes to.
+    heard_at: Instant,
+    /// Client clock of the newest ping, from any address.
+    newest_ping_us: u64,
+}
+
+impl ClientPath {
+    /// Far longer than between two pings (60 ms), shorter than the client's patience before it reconnects.
+    const QUIET: Duration = Duration::from_millis(500);
+
+    fn new(now: Instant) -> Self {
+        Self { heard_at: now, newest_ping_us: 0 }
+    }
+
+    /// Any packet of the session from the address the stream goes to.
+    fn heard(&mut self, now: Instant) {
+        self.heard_at = now;
+    }
+
+    /// A ping of the session, sent at `sent_us` on the client's clock, from another address when `elsewhere`.
+    /// True when the stream should go there: the old address has gone quiet, and this is the newest ping rather
+    /// than one held up on the way.
+    fn ping(&mut self, now: Instant, sent_us: u64, elsewhere: bool) -> bool {
+        let newest = sent_us >= self.newest_ping_us;
+        self.newest_ping_us = self.newest_ping_us.max(sent_us);
+        if elsewhere && newest && now.duration_since(self.heard_at) >= Self::QUIET {
+            self.heard_at = now;
+            return true;
+        }
+        false
+    }
 }
 
 /// What the client reported since the last line in the log.
@@ -325,6 +371,7 @@ struct QualityReport {
     worst_loss_permille: u16,
     lowest_target_kbps: u32,
     silent_windows: u32,
+    received_bytes: Option<u64>,
 }
 
 impl QualityReport {
@@ -338,6 +385,7 @@ impl QualityReport {
             worst_loss_permille: 0,
             lowest_target_kbps: u32::MAX,
             silent_windows: 0,
+            received_bytes: deckstream_proto::wifi::received_bytes(),
         }
     }
 
@@ -353,6 +401,10 @@ impl QualityReport {
         let r = std::mem::replace(self, Self::new(frame_id));
         let fps = frame_id.wrapping_sub(r.frames_at_start) as f32 / elapsed.as_secs_f32();
         let rtt_ms = fb.rtt_us as f32 / 1000.0;
+        let received_mbps = r
+            .received_bytes
+            .zip(self.received_bytes)
+            .map(|(then, now)| now.saturating_sub(then) as f32 * 8.0 / elapsed.as_secs_f32() / 1e6);
         let (game_fps, worst) = {
             let e = encoder.lock().unwrap();
             (e.game_fps(), e.take_worst_delays())
@@ -365,7 +417,7 @@ impl QualityReport {
             }
             log::info!(
                 "quality: game {game_fps} fps, stream {fps:.0} fps, target {:.0}M (low {:.0}M), rtt {rtt_ms:.1} ms, queue {} ms, loss {:.1}%, \
-                 {} silent | longest wait: game {} ms, capture {} ms, GPU {} ms, {} held back | host {}",
+                 {} silent | longest wait: game {} ms, capture {} ms, GPU {} ms, {} held back | host {}{}",
                 target_kbps as f32 / 1000.0,
                 r.lowest_target_kbps as f32 / 1000.0,
                 r.worst_queue_us / 1000,
@@ -376,6 +428,8 @@ impl QualityReport {
                 worst.gpu.as_millis(),
                 worst.held_back,
                 WifiLink::current().map_or("no Wi-Fi".into(), |w| w.to_string()),
+                // Downloads share the radio with the stream.
+                received_mbps.map_or(String::new(), |m| format!(", receiving {m:.0} Mbps")),
             );
         });
     }
@@ -656,6 +710,12 @@ async fn main() -> Result<()> {
             Ok(h) => h,
             Err(_) => continue,
         };
+        if let Some(ref mut s) = session
+            && s.session_id == pkt_sid
+            && *s.client_addr.lock().unwrap() == peer
+        {
+            s.path.heard(Instant::now());
+        }
 
         match ptype {
             PacketType::Ping => {
@@ -672,10 +732,11 @@ async fn main() -> Result<()> {
                         && s.session_id == pkt_sid
                     {
                         s.last_activity = Instant::now();
-                        // Support seamless NAT/IP roaming!
+                        // A new address (another path, or the Deck's Wi-Fi got another one) takes the stream once
+                        // the old one has gone quiet.
                         let mut cur = s.client_addr.lock().unwrap();
-                        if *cur != peer {
-                            log::info!("Client roamed IP: {} -> {}", *cur, peer);
+                        if s.path.ping(Instant::now(), ts, *cur != peer) {
+                            log::info!("Client moved: {} -> {}", *cur, peer);
                             *cur = peer;
                         }
                     }
@@ -701,6 +762,7 @@ async fn main() -> Result<()> {
                 {
                     *cur.client_addr.lock().unwrap() = peer;
                     cur.last_activity = Instant::now();
+                    cur.path.heard(Instant::now());
                     let _ = socket.send_to(&cur.welcome_packet, peer);
                     continue;
                 }
@@ -962,6 +1024,7 @@ async fn main() -> Result<()> {
                     stop_flag,
                     started_at: Instant::now(),
                     last_activity: Instant::now(),
+                    path: ClientPath::new(Instant::now()),
                     last_heal_attempt: Instant::now(),
                     last_input_seq: 0,
                     last_input_at: Instant::now(),
@@ -1176,7 +1239,92 @@ async fn main() -> Result<()> {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::fit_stream_size;
+    use super::{bind_dual_stack_udp, fit_stream_size};
+    use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+    use std::os::fd::AsRawFd;
+    use std::time::Duration;
+
+    /// A socket on `addr` that is told the traffic class of what arrives.
+    fn receiver(addr: &str) -> UdpSocket {
+        let rx = UdpSocket::bind(addr).unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let on: libc::c_int = 1;
+        let (level, name) = if addr.starts_with('[') {
+            (libc::IPPROTO_IPV6, libc::IPV6_RECVTCLASS)
+        } else {
+            (libc::IPPROTO_IP, libc::IP_RECVTOS)
+        };
+        let set = unsafe {
+            libc::setsockopt(rx.as_raw_fd(), level, name, (&on as *const libc::c_int).cast(), size_of_val(&on) as _)
+        };
+        assert_eq!(set, 0);
+        rx
+    }
+
+    /// Traffic class of the next datagram, as the receiving kernel saw it in the IP header.
+    fn received_class(rx: &UdpSocket) -> u8 {
+        let mut data = [0u8; 64];
+        let mut control = [0u64; 16];
+        let mut iov = libc::iovec { iov_base: data.as_mut_ptr().cast(), iov_len: data.len() };
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = size_of_val(&control) as _;
+        assert!(unsafe { libc::recvmsg(rx.as_raw_fd(), &mut msg, 0) } > 0, "nothing arrived");
+        let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+        while !cmsg.is_null() {
+            let (level, kind, value) = unsafe { ((*cmsg).cmsg_level, (*cmsg).cmsg_type, libc::CMSG_DATA(cmsg)) };
+            match (level, kind) {
+                (libc::IPPROTO_IP, libc::IP_TOS) => return unsafe { *value },
+                (libc::IPPROTO_IPV6, libc::IPV6_TCLASS) => return unsafe { value.cast::<i32>().read_unaligned() } as u8,
+                _ => cmsg = unsafe { libc::CMSG_NXTHDR(&msg, cmsg) },
+            }
+        }
+        panic!("the datagram came without its traffic class");
+    }
+
+    #[test]
+    fn the_stream_stays_while_the_client_probes_other_paths() {
+        let t0 = std::time::Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut path = super::ClientPath::new(t0);
+        // Pings on the LAN every 60 ms; after a bad moment the client also pings over Tailscale and IPv6.
+        for n in 1..20u64 {
+            path.heard(ms(n * 60));
+            assert!(!path.ping(ms(n * 60), n * 60_000, false));
+            assert!(!path.ping(ms(n * 60 + 5), n * 60_000 + 1, true), "followed a probe at {} ms", n * 60);
+        }
+    }
+
+    #[test]
+    fn the_stream_follows_a_client_that_moved_and_not_its_late_packets() {
+        let t0 = std::time::Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut path = super::ClientPath::new(t0);
+        path.heard(ms(100));
+        assert!(!path.ping(ms(100), 100_000, false));
+        // Nothing more on the old address; the client's pings arrive from the new one.
+        assert!(!path.ping(ms(400), 400_000, true), "too early: the old path may only have stalled");
+        assert!(path.ping(ms(700), 700_000, true));
+        path.heard(ms(760));
+        assert!(!path.ping(ms(760), 760_000, false));
+        // A ping that sat in the old path's queue for a second.
+        assert!(!path.ping(ms(1_400), 300_000, true));
+    }
+
+    #[test]
+    fn packets_leave_marked_for_wifi_priority() {
+        let host = bind_dual_stack_udp(0, false).unwrap();
+        let (v4, v6) = (receiver("127.0.0.1:0"), receiver("[::1]:0"));
+        let v4_port = v4.local_addr().unwrap().port();
+        // How a Deck on the LAN looks to the host's socket: an IPv4 address in IPv6 form.
+        host.send_to(b"frame", SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), v4_port))).unwrap();
+        host.send_to(b"frame", v6.local_addr().unwrap()).unwrap();
+        let af41 = 34 << 2;
+        assert_eq!(received_class(&v4), af41, "IPv4");
+        assert_eq!(received_class(&v6), af41, "IPv6");
+    }
 
     #[test]
     fn stream_keeps_the_monitor_shape() {

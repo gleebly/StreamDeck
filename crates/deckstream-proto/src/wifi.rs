@@ -67,6 +67,34 @@ impl fmt::Display for WifiLink {
     }
 }
 
+/// Bytes received so far on the interface of the default route, Wi-Fi or cable. On the host this is mostly other
+/// downloads (a Steam update, say): what the Deck sends it is well under a megabit per second.
+#[cfg(target_os = "linux")]
+pub fn received_bytes() -> Option<u64> {
+    let iface = default_route_iface(&std::fs::read_to_string("/proc/net/route").ok()?)?;
+    std::fs::read_to_string(format!("/sys/class/net/{iface}/statistics/rx_bytes")).ok()?.trim().parse().ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn received_bytes() -> Option<u64> {
+    None
+}
+
+/// The IP traffic class DeckStream marks its packets with (DSCP AF41, "multimedia conferencing"), or `None` when
+/// `DECKSTREAM_WIFI_PRIORITY=0` asks for unmarked packets.
+///
+/// Wi-Fi sends AF41 in its video class (WMM AC_VI): Linux maps it there on the PC's and the Deck's radio, and the
+/// router does on its way to the other machine. A download on the same radio, such as a Steam update while playing,
+/// stays in the best-effort class, so its long bursts no longer hold the stream up. Without this, a Steam update on
+/// the PC made the Deck stutter 6 to 40 times a minute instead of less than once.
+pub fn priority_tos() -> Option<u32> {
+    const AF41: u32 = 34 << 2;
+    match std::env::var("DECKSTREAM_WIFI_PRIORITY").as_deref() {
+        Ok("0" | "off" | "no" | "false") => None,
+        _ => Some(AF41),
+    }
+}
+
 /// Interface of the default route with the lowest metric, from `/proc/net/route`.
 #[cfg(target_os = "linux")]
 fn default_route_iface(table: &str) -> Option<String> {

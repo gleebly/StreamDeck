@@ -388,8 +388,13 @@ pub fn create_dual_stack_client_socket() -> Result<UdpSocket> {
     sock.set_only_v6(false)?;
     let _ = sock.set_recv_buffer_size(8 * 1024 * 1024);
     let _ = sock.set_send_buffer_size(1 * 1024 * 1024);
-    // Keep default WMM Best-Effort (AC_BE) so client uplink packets don't trigger AC_VO
-    // unaggregated medium-preemption collisions against our own video downlink on half-duplex Wi-Fi!
+    // Requests for lost packets and the controller ahead of downloads on the Wi-Fi (see `wifi::priority_tos`).
+    // The video class, not the voice class: that one would cut into the host's video more often than needed.
+    if let Some(tos) = deckstream_proto::wifi::priority_tos() {
+        let _ = sock.set_tos(tos);
+        #[cfg(unix)]
+        let _ = sock.set_tclass_v6(tos);
+    }
     let bind_addr = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0);
     sock.bind(&bind_addr.into())?;
     let std_sock: UdpSocket = sock.into();
@@ -1696,6 +1701,15 @@ pub fn spawn_cover_fetcher(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn requests_go_out_marked_for_wifi_priority() {
+        let sock = create_dual_stack_client_socket().unwrap();
+        let sock = socket2::SockRef::from(&sock);
+        assert_eq!(sock.tos().unwrap(), 34 << 2, "IPv4");
+        assert_eq!(sock.tclass_v6().unwrap(), 34 << 2, "IPv6");
+    }
 
     #[test]
     fn loss_tracker_handles_reordering_without_false_loss() {
