@@ -254,6 +254,27 @@ impl SdlApp {
     }
 }
 
+/// Far longer than the router's scans of other channels (0.2 s), which need no explaining.
+const STALL_NOTICE_AFTER: Duration = Duration::from_millis(1500);
+
+/// What to tell the player when the picture has stood still for `still_for`, so that a long freeze is not a
+/// mystery to press buttons at. A frozen game still sends its picture; so do a loading screen and a menu.
+fn stall_notice(still_for: Duration, st: &TelemetryStats) -> Option<String> {
+    if still_for < STALL_NOTICE_AFTER {
+        return None;
+    }
+    let why = if st.silent_ms >= 1000 {
+        "NOTHING ARRIVES FROM THE PC".to_string()
+    } else if st.rtt_ms >= 300.0 {
+        format!("THE WI-FI DELAYS IT BY {:.1} S", st.rtt_ms / 1000.0)
+    } else if st.loss_pct >= 10.0 {
+        format!("THE WI-FI LOSES {:.0}% OF IT", st.loss_pct)
+    } else {
+        "THE PC SENDS NO NEW PICTURE".to_string()
+    };
+    Some(format!("NO NEW PICTURE FOR {} S - {why}", still_for.as_secs()))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HudChord {
     Idle,
@@ -730,6 +751,7 @@ pub fn run_ui_session(
     let mut last_gp_sent = Instant::now();
     let mut last_present = Instant::now() - Duration::from_secs(1);
     let mut has_video = false;
+    let mut last_new_frame_at = Instant::now();
     let mut force_redraw = true;
 
     // Live Steam Deck chord state, 3-mode HUD, 3-mode Frame Pacing & toast notifications
@@ -1151,6 +1173,7 @@ pub fn run_ui_session(
         }
         if let Some((_, frame)) = newest_due {
             has_video = true;
+            last_new_frame_at = Instant::now();
             let started = Instant::now();
             if !video_out.show(app, frame)? {
                 app.stop_all_rumble();
@@ -1163,7 +1186,8 @@ pub fn run_ui_session(
 
         // Always redraw when a fresh frame arrived, when a shortcut/HUD changed, or at 30Hz while idle/waiting
         let periodic_redraw = last_present.elapsed() >= Duration::from_millis(33);
-        if force_redraw || (!has_video && periodic_redraw) || (has_video && toast.is_some() && periodic_redraw) {
+        let stalled = last_new_frame_at.elapsed() >= STALL_NOTICE_AFTER;
+        if force_redraw || (periodic_redraw && (!has_video || toast.is_some() || stalled)) {
             force_redraw = false;
             last_present = Instant::now();
 
@@ -1213,6 +1237,10 @@ pub fn run_ui_session(
                             draw_hud_pill(&mut app.canvas, 12, 60, 1, &line, color);
                         }
                     }
+                }
+                if let Some(notice) = stall_notice(last_new_frame_at.elapsed(), &stats.lock().unwrap()) {
+                    let (_, h) = app.canvas.output_size().unwrap_or((1280, 800));
+                    draw_hud_pill(&mut app.canvas, 12, h as i32 - 44, 2, &notice, Color::RGB(255, 195, 75));
                 }
             } else {
                 app.canvas.set_draw_color(Color::RGB(10, 14, 20));
@@ -1280,5 +1308,22 @@ fn fit_aspect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Rect {
         let w = (dst_h as f32 * src_ratio).round() as u32;
         let x = (dst_w.saturating_sub(w)) / 2;
         Rect::new(x as i32, 0, w, dst_h)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_freeze_says_where_the_picture_is_stuck() {
+        let secs = Duration::from_secs;
+        let st = |silent_ms, loss_pct, rtt_ms| TelemetryStats { silent_ms, loss_pct, rtt_ms, ..Default::default() };
+        assert_eq!(stall_notice(Duration::from_millis(300), &st(250, 0.0, 5.0)), None, "a router scan");
+        assert_eq!(stall_notice(secs(3), &st(2600, 0.0, 5.0)).unwrap(), "NO NEW PICTURE FOR 3 S - NOTHING ARRIVES FROM THE PC");
+        // This morning's 80 s: a trickle that arrived seconds late, most of it lost.
+        assert_eq!(stall_notice(secs(12), &st(40, 4.6, 5574.7)).unwrap(), "NO NEW PICTURE FOR 12 S - THE WI-FI DELAYS IT BY 5.6 S");
+        assert_eq!(stall_notice(secs(2), &st(40, 82.3, 120.0)).unwrap(), "NO NEW PICTURE FOR 2 S - THE WI-FI LOSES 82% OF IT");
+        assert_eq!(stall_notice(secs(2), &st(10, 0.0, 6.0)).unwrap(), "NO NEW PICTURE FOR 2 S - THE PC SENDS NO NEW PICTURE");
     }
 }

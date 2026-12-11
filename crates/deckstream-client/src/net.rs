@@ -43,6 +43,8 @@ pub struct TelemetryStats {
     pub frames_dropped: u64,
     pub decoder_error: Option<String>,
     pub wifi: Option<WifiLink>,
+    /// How long nothing at all has arrived from the host.
+    pub silent_ms: u32,
     /// Since the last line of the quality log.
     pub interval: IntervalStats,
 }
@@ -990,6 +992,7 @@ pub fn run_recv_loop(
                             st.rtt_ms = (rtt_us as f32) / 1000.0;
                             st.jitter_ms = ewma_jitter_us / 1000.0;
                             st.loss_pct = ewma_hud_loss_pct;
+                            st.silent_ms = all_silent.as_millis().min(u32::MAX as u128) as u32;
                             let queue_ms = std::mem::take(&mut window_queue_max_us) as f32 / 1000.0;
                             st.interval.worst_queue_ms = st.interval.worst_queue_ms.max(queue_ms);
                         }
