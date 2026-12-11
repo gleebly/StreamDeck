@@ -62,7 +62,8 @@ The three that leave the game need to be held for most of a second, so that they
 3. **Wi-Fi scans:** If your router uses one name for several bands, NetworkManager scans for a better one every five minutes, and the stream stutters for about five seconds (stalls of up to 200 ms, measured here on both machines). `./scripts/wifi-no-scan.sh` stops that by pinning a second connection profile to the radio in use; run it on the PC if that is on Wi-Fi, and with `sudo` on the Deck. `--undo` reverts it. With both on Wi-Fi, keep them on different bands: 6 GHz for the Deck beat the stronger 5 GHz signal that the PC was using.
 4. **Virtual 1280×800@90Hz Gaming Session:** Run `./scripts/host-launch-deck-session.sh` to run Steam Big Picture inside a locked `1280×800 @ 90Hz` Gamescope session.
 5. **Cap games at 90 fps** (or 60) when the monitor runs at 120 Hz. Uncapped, one in four frames has to be skipped, which is visible in smooth camera pans.
-6. **Video memory:** A game that wants more than the card has freezes while the driver moves textures to system memory, and the stream faithfully shows it. Lower texture settings, or close browsers and launchers on the PC. The encoder itself is kept in video memory where the kernel's `dmem` controller is available to user services (`vram_guard.rs`; CachyOS sets that up).
+6. **Steam updates on the PC:** in Steam's *Settings -> Downloads*, turn off *Allow downloads during gameplay*. Here a 2 GB update during play raised the stutters from under one a minute to six, and an 11 GB one to about forty, until it finished.
+7. **Video memory:** A game that wants more than the card has freezes while the driver moves textures to system memory, and the stream faithfully shows it. Lower texture settings, or close browsers and launchers on the PC. The encoder itself is kept in video memory where the kernel's `dmem` controller is available to user services (`vram_guard.rs`; CachyOS sets that up).
 
 ## If the PC's own mouse stops responding
 The host drives a virtual mouse and keyboard. The Deck repeats what is held ten times a second, and the host lets go of everything after 0.7 s without input, so neither can stay pressed after a lost message (versions before 10 December 2026 could leave a button down until the stream was closed). To rule DeckStream out, quit the stream on the Deck or stop the host.
@@ -78,6 +79,9 @@ Both sides write a `quality:` line every five seconds: the host to `~/.local/sta
 | Deck `rx` below about 130M (here: −82 dBm and weaker on 6 GHz) | Too far from the router. A third of all 5 s windows had a stall over 100 ms, against 1–5% on a better link |
 | Pairs of Wi-Fi stalls some 20 s apart, at a fixed interval | The router is checking other channels, one band after the other (every 20 minutes here). Only its own settings can stop that. The Deck waits for what the router held back, so each should cost about 0.2 s; `dropped` above 0 in the same line means frames really were lost |
 | Deck `sound` made up more than a few hundred ms | Wi-Fi stalls longer than the 60 ms the sound can wait |
+| Host `receiving` tens of Mbps or more | Something on the PC is downloading (a Steam update, say) over the same Wi-Fi |
+
+When the picture stands still for 1.5 s, the Deck says why at the bottom of the screen: nothing arrives from the PC, the Wi-Fi delays or loses it, or the PC sends no new picture. After 4.5 s without any packet it reconnects by itself. Once in six days here, the Deck's Wi-Fi stopped hearing the router for 80 s although the signal was strong; then SteamOS reconnected, and streaming worked again.
 
 ## How the picture gets to the Deck
 1. **Capture:** KWin hands over DMABufs. `RateGate` picks the frames to encode: new pictures always win over PipeWire's repeats of the last one, and games below 90 fps get proportionally more bits per frame.
