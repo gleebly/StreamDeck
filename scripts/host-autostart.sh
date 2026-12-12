@@ -2,21 +2,38 @@
 # Starts the DeckStream host whenever you log in, without a terminal.
 #   ./scripts/host-autostart.sh [host options]   set up and start now
 #   ./scripts/host-autostart.sh --undo           stop and remove
+# The service runs an installed copy of the host (see host-install.sh). The first run installs the current build;
+# after that, deploy-to-steamdeck.sh installs a new one together with the Deck's client.
 set -euo pipefail
 
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$root/scripts/host-install.sh"
 unit="${DECKSTREAM_UNIT:-deckstream-host}.service"
 file="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$unit"
-host="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/target/release/deckstream-host"
+built="$root/target/release/deckstream-host"
+host="$DECKSTREAM_INSTALLED_HOST"
 
 if [[ "${1:-}" == "--undo" ]]; then
   systemctl --user disable --now "$unit" 2>/dev/null || true
   rm -f "$file"
   systemctl --user daemon-reload
-  echo "Removed. Start the host by hand with: $host"
+  [[ -n "${DECKSTREAM_UNIT:-}" ]] || rm -f "$host"
+  echo "Removed. Start the host by hand with: $built"
   exit
 fi
 
-[[ -x "$host" ]] || { echo "Not built yet: run cargo build --release first."; exit 1; }
+if [[ ! -x "$host" ]]; then
+  [[ -x "$built" ]] || { echo "Not built yet: run cargo build --release first."; exit 1; }
+  install_host "$built"
+  echo "Installed the current build as $host."
+elif ! cmp -s "$built" "$host"; then
+  echo "Keeping the host installed on $(date -r "$host" '+%F %R'): the Deck's client must come from the same build."
+  echo "./scripts/deploy-to-steamdeck.sh installs a new build on both."
+fi
+if someone_is_streaming; then
+  echo "Someone is streaming right now; run this again when they are done."
+  exit 1
+fi
 systemctl --user stop "$unit" 2>/dev/null || true
 if [[ -z "${DECKSTREAM_UNIT:-}" ]] && pgrep -x deckstream-host >/dev/null; then
   echo "The host is already running, probably in a terminal. Close it there, then run this again."

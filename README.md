@@ -33,7 +33,7 @@ cargo build --release
 # Or quick test pattern benchmark (no GUI dialog):
 ./target/release/deckstream-host --source test
 ```
-To have it start by itself whenever you log in, without a terminal, run `./scripts/host-autostart.sh` once (`--undo` removes it again). Only one host can run at a time; a second one says so and exits.
+To have it start by itself whenever you log in, without a terminal, run `./scripts/host-autostart.sh` once (`--undo` removes it again). Only one host can run at a time; a second one says so and exits. The service runs an installed copy, `~/.local/lib/deckstream/deckstream-host`, so that building DeckStream does not change the host that the next login or reboot starts: the Deck's client has to come from the same build, and the deploy script below replaces both together.
 
 On first run, a random pairing key (PSK) is generated at `~/.config/deckstream/psk`. The host prints it when started in a terminal, never to its log file.
 
@@ -43,7 +43,7 @@ On first run, a random pairing key (PSK) is generated at `~/.config/deckstream/p
 ```bash
 ./scripts/deploy-to-steamdeck.sh deck@steamdeck
 ```
-This rebuilds the client and streams at 1920×1080 by default; `--native` requests panel size instead (cheaper to decode, visibly softer). Host and client should come from the same build, so restart the host when you redeploy. When they speak different protocol versions, the host log says which (`runs a different DeckStream build`), and a Deck whose client is newer than v2 shows it on screen instead of "unreachable".
+This rebuilds client and host, copies the client to the Deck, installs the host on the PC and restarts it, unless someone is streaming (then it says so). It streams at 1920×1080 by default; `--native` requests panel size instead (cheaper to decode, visibly softer). The Deck asks for the `deck` user's password (the one sudo uses in Desktop Mode, not the lock-screen PIN) unless your ssh key is on it: `ssh-copy-id deck@steamdeck` once puts it there. When they speak different protocol versions, the host log says which (`runs a different DeckStream build`), and a Deck whose client is newer than v2 shows it on screen instead of "unreachable".
 
 Then on the Steam Deck, add `~/Applications/deckstream/launch-deckstream.sh` as a **Non-Steam Game** and launch it right from Gaming Mode!
 

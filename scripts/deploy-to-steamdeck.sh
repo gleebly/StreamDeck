@@ -37,9 +37,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 BIN="$ROOT_DIR/target/release/deckstream-client"
 PSK_FILE="$HOME/.config/deckstream/psk"
+source "$SCRIPT_DIR/host-install.sh"
 
-echo "Building the client (instant if nothing changed)..."
-(cd "$ROOT_DIR" && cargo build --release -p deckstream-client)
+echo "Building the client and the host (instant if nothing changed)..."
+(cd "$ROOT_DIR" && cargo build --release -p deckstream-client -p deckstream-host)
 
 if [[ ! -f "$PSK_FILE" ]]; then
   echo "Generating pairing key at $PSK_FILE..."
@@ -147,6 +148,22 @@ echo "  Endpoints to race:$HOST_FLAGS"
 
 ssh "${SSH_OPTS[@]}" "$DECK_SSH" "mkdir -p ~/Applications/deckstream && rm -rf ~/Applications/deckstream/lib ~/Applications/deckstream/gst-plugins ~/Applications/deckstream/gst-registry.bin"
 tar -C "$STAGE" -cf - . | ssh "${SSH_OPTS[@]}" "$DECK_SSH" "tar -C ~/Applications/deckstream -xf -"
+
+# The PC's host from the same build. Only now, with the Deck's client in place: a host that is newer than the Deck
+# can lock it out.
+install_host "$ROOT_DIR/target/release/deckstream-host"
+echo ""
+if ! systemctl --user is-active --quiet deckstream-host 2>/dev/null; then
+  echo "Installed the matching host as $DECKSTREAM_INSTALLED_HOST. If a host runs in a terminal, restart it."
+elif ! systemctl --user cat deckstream-host 2>/dev/null | grep -q "^ExecStart=\"$DECKSTREAM_INSTALLED_HOST\""; then
+  echo "The PC's login service still runs target/release: run ./scripts/host-autostart.sh once."
+elif someone_is_streaming; then
+  echo "Someone is streaming, so the PC keeps its host for now. When they are done:"
+  echo "  systemctl --user restart deckstream-host"
+else
+  systemctl --user restart deckstream-host
+  echo "Restarted the PC's host on the same build."
+fi
 
 echo ""
 echo "Verifying isolated hardware VA-API decoders, symbols, native libopus & Wi-Fi power save on Steam Deck..."
