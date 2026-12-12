@@ -191,7 +191,10 @@ pub struct GamepadState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputEvent {
     Gamepad(GamepadState),
-    MouseRel { dx: i16, dy: i16, wheel_y: i8, buttons: u8 },
+    /// Mouse motion, wheel and buttons. `at` is where the Deck's pointer is in the picture, from 0 at the left and
+    /// top to 65535 at the right and bottom: a touch has to land where the finger is, which no relative motion can
+    /// promise. Builds before December 2026 neither send nor read it.
+    Mouse { dx: i16, dy: i16, wheel_y: i8, buttons: u8, at: Option<(u16, u16)> },
     Key { linux_keycode: u16, pressed: bool },
     Held(HeldInput),
 }
@@ -234,12 +237,17 @@ impl InputEvent {
                 out.push(g.lt);
                 out.push(g.rt);
             }
-            Self::MouseRel { dx, dy, wheel_y, buttons } => {
+            Self::Mouse { dx, dy, wheel_y, buttons, at } => {
                 out.push(2);
                 out.extend_from_slice(&dx.to_le_bytes());
                 out.extend_from_slice(&dy.to_le_bytes());
                 out.push(wheel_y as u8);
                 out.push(buttons);
+                // At the end, where older hosts do not look.
+                if let Some((x, y)) = at {
+                    out.extend_from_slice(&x.to_le_bytes());
+                    out.extend_from_slice(&y.to_le_bytes());
+                }
             }
             Self::Key { linux_keycode, pressed } => {
                 out.push(3);
@@ -271,11 +279,15 @@ impl InputEvent {
             }
             2 => {
                 ensure_len(buf, 7)?;
-                Ok(Self::MouseRel {
+                Ok(Self::Mouse {
                     dx: i16::from_le_bytes(buf[1..3].try_into()?),
                     dy: i16::from_le_bytes(buf[3..5].try_into()?),
                     wheel_y: buf[5] as i8,
                     buttons: buf[6],
+                    at: match buf.get(7..11) {
+                        Some(&[x0, x1, y0, y1]) => Some((u16::from_le_bytes([x0, x1]), u16::from_le_bytes([y0, y1]))),
+                        _ => None,
+                    },
                 })
             }
             3 => {
@@ -989,6 +1001,18 @@ mod tests {
         (1..60).for_each(|code| held.set_key(code, true));
         assert_eq!(held.keys().count(), HeldInput::MAX_KEYS);
         assert_eq!(InputEvent::decode(&[4, 0]).unwrap(), InputEvent::Held(HeldInput::default()));
+    }
+
+    #[test]
+    fn the_pointer_position_travels_behind_what_older_builds_read() {
+        let mouse = |at| InputEvent::Mouse { dx: -3, dy: 7, wheel_y: -1, buttons: 1, at };
+        for at in [None, Some((0, 65535)), Some((32768, 12))] {
+            let mut buf = Vec::new();
+            mouse(at).encode(&mut buf);
+            assert_eq!(InputEvent::decode(&buf).unwrap(), mouse(at));
+            // What a build before the position reads: the first seven bytes, the same as ever.
+            assert_eq!(InputEvent::decode(&buf[..7]).unwrap(), mouse(None));
+        }
     }
 
     #[test]

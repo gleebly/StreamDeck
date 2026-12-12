@@ -5,6 +5,7 @@ use crate::gl_video::{GlVideo, Planes};
 use crate::hud::{draw_hud_pill, draw_text, text_width};
 use crate::net::{InputSender, TelemetryStats};
 use crate::pacing::Playout;
+use crate::pointer::Pointer;
 use crate::settings::Settings;
 use anyhow::{Result, anyhow};
 use deckstream_proto::packet::{GamepadState, HeldInput, InputEvent, buttons};
@@ -561,6 +562,17 @@ impl<'a> VideoOutput<'a> {
         Ok(true)
     }
 
+    /// Where the picture is drawn in the window, in window coordinates (those of mouse events): x, y, width, height.
+    fn picture_rect(&self, app: &SdlApp) -> Option<(i32, i32, u32, u32)> {
+        let (w, h) = match &app.gl_video {
+            Some(gl) => gl.size()?,
+            None => self.fallback.as_ref().map(|t| (t.width, t.height))?,
+        };
+        let (win_w, win_h) = app.canvas.window().size();
+        let r = fit_aspect(w, h, win_w, win_h);
+        Some((r.x(), r.y(), r.width(), r.height()))
+    }
+
     /// Returns true if zero-copy OpenGL output failed and a reconnect is needed to reopen the decoder.
     fn draw(&mut self, app: &mut SdlApp) -> bool {
         let Ok((win_w, win_h)) = app.canvas.output_size() else {
@@ -808,9 +820,12 @@ pub fn run_ui_session(
 
     let mut held = HeldInput::default();
     let mut held_sent = Instant::now();
-    let mut pending_mouse_dx: i32 = 0;
-    let mut pending_mouse_dy: i32 = 0;
+    let mut pointer = Pointer::default();
+    let mut told_where_the_pointer_goes = false;
     let mut last_mouse_sent = Instant::now();
+    // The PC draws its pointer into the picture. A second one on the Deck, somewhere else, only confuses.
+    let cursor_was_showing = app.sdl.mouse().is_cursor_showing();
+    app.sdl.mouse().show_cursor(false);
     let mut last_gp = GamepadState::default();
     let mut last_gp_sent = Instant::now();
     let mut had_controller = !app.controllers.is_empty();
@@ -965,62 +980,36 @@ pub fn run_ui_session(
                 } => {
                     force_redraw = true;
                 }
-                Event::MouseMotion { xrel, yrel, .. } => {
-                    pending_mouse_dx = pending_mouse_dx.saturating_add(xrel);
-                    pending_mouse_dy = pending_mouse_dy.saturating_add(yrel);
+                // Steam turns a touch into the pointer jumping to the finger, then a click: the position carries it.
+                Event::MouseMotion { x, y, xrel, yrel, .. } => {
+                    pointer.moved(xrel, yrel);
+                    pointer.place(x, y, video_out.picture_rect(app));
                 }
-                Event::MouseButtonDown { mouse_btn, .. } => {
+                Event::MouseButtonDown { mouse_btn, x, y, .. } => {
                     match mouse_btn {
                         MouseButton::Left => held.mouse_buttons |= 1,
                         MouseButton::Right => held.mouse_buttons |= 2,
                         MouseButton::Middle => held.mouse_buttons |= 4,
                         _ => {}
                     }
-                    input_sender.send_input(
-                        InputEvent::MouseRel {
-                            dx: pending_mouse_dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                            dy: pending_mouse_dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                            wheel_y: 0,
-                            buttons: held.mouse_buttons,
-                        },
-                        true,
-                    );
-                    pending_mouse_dx = 0;
-                    pending_mouse_dy = 0;
+                    pointer.place(x, y, video_out.picture_rect(app));
+                    input_sender.send_input(pointer.message(0, held.mouse_buttons), true);
                     last_mouse_sent = Instant::now();
                 }
-                Event::MouseButtonUp { mouse_btn, .. } => {
+                Event::MouseButtonUp { mouse_btn, x, y, .. } => {
                     match mouse_btn {
                         MouseButton::Left => held.mouse_buttons &= !1,
                         MouseButton::Right => held.mouse_buttons &= !2,
                         MouseButton::Middle => held.mouse_buttons &= !4,
                         _ => {}
                     }
-                    input_sender.send_input(
-                        InputEvent::MouseRel {
-                            dx: pending_mouse_dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                            dy: pending_mouse_dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                            wheel_y: 0,
-                            buttons: held.mouse_buttons,
-                        },
-                        true,
-                    );
-                    pending_mouse_dx = 0;
-                    pending_mouse_dy = 0;
+                    pointer.place(x, y, video_out.picture_rect(app));
+                    input_sender.send_input(pointer.message(0, held.mouse_buttons), true);
                     last_mouse_sent = Instant::now();
                 }
-                Event::MouseWheel { y, .. } => {
-                    input_sender.send_input(
-                        InputEvent::MouseRel {
-                            dx: pending_mouse_dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                            dy: pending_mouse_dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                            wheel_y: y.clamp(-127, 127) as i8,
-                            buttons: held.mouse_buttons,
-                        },
-                        false,
-                    );
-                    pending_mouse_dx = 0;
-                    pending_mouse_dy = 0;
+                Event::MouseWheel { y, mouse_x, mouse_y, .. } => {
+                    pointer.place(mouse_x, mouse_y, video_out.picture_rect(app));
+                    input_sender.send_input(pointer.message(y.clamp(-127, 127) as i8, held.mouse_buttons), false);
                     last_mouse_sent = Instant::now();
                 }
                 _ => {}
@@ -1035,19 +1024,19 @@ pub fn run_ui_session(
         } else {
             Duration::from_millis(2)
         };
-        if (pending_mouse_dx != 0 || pending_mouse_dy != 0) && last_mouse_sent.elapsed() >= mouse_min_gap {
-            input_sender.send_input(
-                InputEvent::MouseRel {
-                    dx: pending_mouse_dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                    dy: pending_mouse_dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                    wheel_y: 0,
-                    buttons: held.mouse_buttons,
-                },
-                false,
-            );
-            pending_mouse_dx = 0;
-            pending_mouse_dy = 0;
+        if pointer.has_news() && last_mouse_sent.elapsed() >= mouse_min_gap {
+            input_sender.send_input(pointer.message(0, held.mouse_buttons), false);
             last_mouse_sent = Instant::now();
+        }
+        if !told_where_the_pointer_goes && let Some(at) = pointer.at() {
+            told_where_the_pointer_goes = true;
+            let window = app.canvas.window().size();
+            log::info!(
+                "The pointer goes to the PC by position: first at {at:?} of 65535, picture {:?} in the {}x{} window",
+                video_out.picture_rect(app),
+                window.0,
+                window.1
+            );
         }
 
         if held_sent.elapsed() >= Duration::from_millis(100) {
@@ -1406,6 +1395,7 @@ pub fn run_ui_session(
     }
     drop(video_out);
     app.stop_all_rumble();
+    app.sdl.mouse().show_cursor(cursor_was_showing);
     result
 }
 

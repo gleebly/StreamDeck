@@ -1048,6 +1048,31 @@ async fn main() -> Result<()> {
                     init_br
                 );
 
+                // Asked anew each time: monitors may have been moved around since the last session.
+                #[cfg(target_os = "linux")]
+                if let Some(ref mut inp) = virtual_input {
+                    let monitor = kwin_guard.as_ref().map(|k| k.output_name.as_str());
+                    let area = match monitor.and_then(|name| kwin_capture::desktop_layout(name).map(|l| (name, l))) {
+                        Some((name, (monitor, desktop))) => {
+                            log::info!(
+                                "Touches on the Deck land on {name} at {},{} {}x{} of the {}x{} desktop",
+                                monitor[0],
+                                monitor[1],
+                                monitor[2],
+                                monitor[3],
+                                desktop[2],
+                                desktop[3]
+                            );
+                            input::PointerArea { monitor, desktop }
+                        }
+                        None => {
+                            log::info!("Where the picture lies on the desktop is unknown: touches assume it is all of it");
+                            input::PointerArea::default()
+                        }
+                    };
+                    inp.set_pointer_area(area);
+                }
+
                 let retransmit_cache = Arc::new(Mutex::new(ShardRetransmitCache::new(4096)));
                 let stop_flag = Arc::new(AtomicBool::new(false));
                 let client_addr_shared = Arc::new(Mutex::new(peer));

@@ -6,6 +6,7 @@ mod hud;
 mod launcher;
 mod net;
 mod pacing;
+mod pointer;
 mod recovery;
 mod settings;
 mod ui;

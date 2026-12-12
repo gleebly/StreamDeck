@@ -683,3 +683,249 @@ pub fn open_kwin_primary_screencast(preferred_monitor: Option<&str>) -> Result<K
         }
     }
 }
+
+// Where each monitor lies on the desktop, from `zxdg_output_manager_v1`: wl_output reports a position, but its size
+// only in pixels, which is not the size on the desktop under fractional scaling.
+static XDG_OUTPUT_REQUESTS: [WlMessage; 1] = [WlMessage {
+    name: c"destroy".as_ptr(),
+    signature: c"".as_ptr(),
+    types: ptr::null(),
+}];
+static XDG_OUTPUT_EVENTS: [WlMessage; 5] = [
+    WlMessage {
+        name: c"logical_position".as_ptr(),
+        signature: c"ii".as_ptr(),
+        types: ptr::null(),
+    },
+    WlMessage {
+        name: c"logical_size".as_ptr(),
+        signature: c"ii".as_ptr(),
+        types: ptr::null(),
+    },
+    WlMessage {
+        name: c"done".as_ptr(),
+        signature: c"".as_ptr(),
+        types: ptr::null(),
+    },
+    WlMessage {
+        name: c"name".as_ptr(),
+        signature: c"2s".as_ptr(),
+        types: ptr::null(),
+    },
+    WlMessage {
+        name: c"description".as_ptr(),
+        signature: c"2s".as_ptr(),
+        types: ptr::null(),
+    },
+];
+static ZXDG_OUTPUT_INTERFACE: WlInterface = WlInterface {
+    name: c"zxdg_output_v1".as_ptr(),
+    version: 3,
+    method_count: 1,
+    methods: XDG_OUTPUT_REQUESTS.as_ptr(),
+    event_count: 5,
+    events: XDG_OUTPUT_EVENTS.as_ptr(),
+};
+
+#[derive(Default)]
+struct XdgRect {
+    pos: Option<(i32, i32)>,
+    size: Option<(i32, i32)>,
+}
+
+unsafe extern "C" fn xdg_position(data: *mut c_void, _o: *mut WlProxy, x: i32, y: i32) {
+    if !data.is_null() {
+        unsafe { &mut *(data as *mut XdgRect) }.pos = Some((x, y));
+    }
+}
+unsafe extern "C" fn xdg_size(data: *mut c_void, _o: *mut WlProxy, w: i32, h: i32) {
+    if !data.is_null() {
+        unsafe { &mut *(data as *mut XdgRect) }.size = Some((w, h));
+    }
+}
+unsafe extern "C" fn xdg_done(_d: *mut c_void, _o: *mut WlProxy) {}
+unsafe extern "C" fn xdg_text(_d: *mut c_void, _o: *mut WlProxy, _s: *const c_char) {}
+
+static XDG_LISTENER: SyncFnTable<5> = SyncFnTable([
+    xdg_position as *const c_void,
+    xdg_size as *const c_void,
+    xdg_done as *const c_void,
+    xdg_text as *const c_void,
+    xdg_text as *const c_void,
+]);
+
+struct LayoutState {
+    outputs: Vec<*mut OutputEntry>,
+    xdg_mgr: *mut WlProxy,
+    xdg_mgr_iface: *const WlInterface,
+}
+
+unsafe extern "C" fn layout_global(data: *mut c_void, reg: *mut WlProxy, name: u32, iface: *const c_char, ver: u32) {
+    if data.is_null() || iface.is_null() {
+        return;
+    }
+    let st = unsafe { &mut *(data as *mut LayoutState) };
+    match unsafe { CStr::from_ptr(iface) }.to_bytes() {
+        b"wl_output" => {
+            let bind_ver = ver.min(4);
+            let proxy = unsafe {
+                wl_proxy_marshal_constructor_versioned(
+                    reg,
+                    0,
+                    &wl_output_interface,
+                    bind_ver,
+                    name,
+                    wl_output_interface.name,
+                    bind_ver,
+                    ptr::null::<c_void>(),
+                )
+            };
+            if !proxy.is_null() {
+                let raw =
+                    Box::into_raw(Box::new(OutputEntry { proxy, name: String::new(), mode: None, sideways: false }));
+                unsafe { wl_proxy_add_listener(proxy, OUT_LISTENER.0.as_ptr(), raw as *mut c_void) };
+                st.outputs.push(raw);
+            }
+        }
+        b"zxdg_output_manager_v1" if st.xdg_mgr.is_null() => {
+            let bind_ver = ver.min(3);
+            st.xdg_mgr = unsafe {
+                wl_proxy_marshal_constructor_versioned(
+                    reg,
+                    0,
+                    st.xdg_mgr_iface,
+                    bind_ver,
+                    name,
+                    (*st.xdg_mgr_iface).name,
+                    bind_ver,
+                    ptr::null::<c_void>(),
+                )
+            };
+        }
+        _ => {}
+    }
+}
+
+static LAYOUT_REG_LISTENER: SyncFnTable<2> =
+    SyncFnTable([layout_global as *const c_void, reg_remove as *const c_void]);
+
+/// The box around all monitors, each given as x, y, width, height.
+fn bounding_box(rects: &[[i32; 4]]) -> Option<[i32; 4]> {
+    let left = rects.iter().map(|r| r[0]).min()?;
+    let top = rects.iter().map(|r| r[1]).min()?;
+    let right = rects.iter().map(|r| r[0] + r[2]).max()?;
+    let bottom = rects.iter().map(|r| r[1] + r[3]).max()?;
+    Some([left, top, right - left, bottom - top])
+}
+
+/// Where the monitor called `output_name` lies on the desktop, and the box around all monitors: x, y, width and
+/// height in the compositor's logical pixels. `None` without a compositor that says so.
+pub fn desktop_layout(output_name: &str) -> Option<([i32; 4], [i32; 4])> {
+    let dpy = unsafe { wl_display_connect(ptr::null()) };
+    if dpy.is_null() {
+        return None;
+    }
+    let mgr_types = Box::new(SyncTypes([
+        &ZXDG_OUTPUT_INTERFACE as *const WlInterface,
+        unsafe { &wl_output_interface as *const WlInterface },
+        ptr::null(),
+    ]));
+    let mgr_msgs = Box::new([
+        WlMessage { name: c"destroy".as_ptr(), signature: c"".as_ptr(), types: ptr::null() },
+        WlMessage { name: c"get_xdg_output".as_ptr(), signature: c"no".as_ptr(), types: mgr_types.0.as_ptr() },
+    ]);
+    let mgr_iface = Box::new(WlInterface {
+        name: c"zxdg_output_manager_v1".as_ptr(),
+        version: 3,
+        method_count: 2,
+        methods: mgr_msgs.as_ptr(),
+        event_count: 0,
+        events: ptr::null(),
+    });
+    let mut state = Box::new(LayoutState {
+        outputs: Vec::new(),
+        xdg_mgr: ptr::null_mut(),
+        xdg_mgr_iface: mgr_iface.as_ref(),
+    });
+    let mut rects: Vec<Box<XdgRect>> = Vec::new();
+    let mut xdg_outputs = Vec::new();
+    let mut found = None;
+    unsafe {
+        let reg = wl_proxy_marshal_constructor(dpy as *mut WlProxy, 1, &wl_registry_interface, ptr::null::<c_void>());
+        if !reg.is_null() {
+            wl_proxy_add_listener(reg, LAYOUT_REG_LISTENER.0.as_ptr(), state.as_mut() as *mut LayoutState as *mut c_void);
+            // The first round trip binds the globals, the second brings the monitors' names.
+            if wl_display_roundtrip(dpy) >= 0 && wl_display_roundtrip(dpy) >= 0 && !state.xdg_mgr.is_null() {
+                for &out in &state.outputs {
+                    let mut rect = Box::<XdgRect>::default();
+                    let xdg = wl_proxy_marshal_constructor(
+                        state.xdg_mgr,
+                        1,
+                        &ZXDG_OUTPUT_INTERFACE,
+                        ptr::null::<c_void>(),
+                        (*out).proxy,
+                    );
+                    if !xdg.is_null() {
+                        wl_proxy_add_listener(xdg, XDG_LISTENER.0.as_ptr(), rect.as_mut() as *mut XdgRect as *mut c_void);
+                        xdg_outputs.push(xdg);
+                    }
+                    rects.push(rect);
+                }
+                if wl_display_roundtrip(dpy) >= 0 {
+                    let placed: Vec<(&str, [i32; 4])> = state
+                        .outputs
+                        .iter()
+                        .zip(&rects)
+                        .filter_map(|(&out, r)| {
+                            let ((x, y), (w, h)) = (r.pos?, r.size?);
+                            Some(((*out).name.as_str(), [x, y, w, h]))
+                        })
+                        .collect();
+                    let all: Vec<[i32; 4]> = placed.iter().map(|&(_, r)| r).collect();
+                    found = placed
+                        .iter()
+                        .find(|&&(name, _)| name == output_name)
+                        .and_then(|&(_, monitor)| Some((monitor, bounding_box(&all)?)));
+                }
+            }
+            for xdg in xdg_outputs {
+                wl_proxy_marshal(xdg, 0); // destroy
+                wl_proxy_destroy(xdg);
+            }
+            if !state.xdg_mgr.is_null() {
+                wl_proxy_marshal(state.xdg_mgr, 0); // destroy
+                wl_proxy_destroy(state.xdg_mgr);
+            }
+            for raw in state.outputs.drain(..) {
+                wl_proxy_destroy(Box::from_raw(raw).proxy);
+            }
+            wl_proxy_destroy(reg);
+        }
+        wl_display_flush(dpy);
+        wl_display_disconnect(dpy);
+    }
+    drop((rects, state, mgr_iface, mgr_msgs, mgr_types));
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_desktop_is_the_box_around_all_monitors() {
+        let three = [[0, 0, 1920, 1080], [1920, 0, 1920, 1080], [3840, 0, 1920, 1080]];
+        assert_eq!(bounding_box(&three), Some([0, 0, 5760, 1080]));
+        let stacked = [[-1707, -960, 1707, 960], [0, 0, 2560, 1440]];
+        assert_eq!(bounding_box(&stacked), Some([-1707, -960, 4267, 2400]));
+        assert_eq!(bounding_box(&[]), None);
+    }
+
+    /// Asks the running compositor; prints what it says.
+    #[test]
+    #[ignore]
+    fn this_desktop() {
+        let name = std::env::var("DECKSTREAM_MONITOR").unwrap_or_else(|_| "DP-2".into());
+        println!("{name}: {:?}", desktop_layout(&name));
+    }
+}

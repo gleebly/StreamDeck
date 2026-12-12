@@ -48,6 +48,7 @@ This rebuilds the client and streams at 1920×1080 by default; `--native` reques
 Then on the Steam Deck, add `~/Applications/deckstream/launch-deckstream.sh` as a **Non-Steam Game** and launch it right from Gaming Mode!
 
 ### Controls & Shortcuts
+* **Touchscreen and trackpads:** the PC's pointer goes exactly where the Deck's is in the picture, on the streamed monitor only. A touch puts it under your finger, and with Steam's default touchscreen setting a tap is a left click and dragging drags. The Deck hides its own pointer; the one you see is the PC's. Games that hold on to the mouse still get its motion. Positions need host and Deck from December 13, 2026 on; a Windows host still moves the pointer by motion only.
 * **Toggle Live Telemetry HUD:** `LB + RB + View (Back)` on Steam Deck, or `F3` on keyboard. `GAME nFPS` is what the game itself produces; the stream cannot look smoother than that.
 * **Frame pacing:** `LB + RB + B` cycles Adaptive Smooth (default), VSync and Ultra Low-Lag.
 * **Live bitrate cap:** `LB + RB + D-Pad Up / Down`.

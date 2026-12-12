@@ -1,6 +1,48 @@
 use deckstream_proto::packet::HeldInput;
 use std::collections::HashSet;
 
+/// Where the streamed monitor lies on the PC's desktop, in the compositor's logical pixels: x, y, width, height.
+///
+/// A virtual pointer with absolute axes spans the whole desktop, every monitor together (KWin maps it that way), so a
+/// point in the Deck's picture has to be moved into the streamed monitor's part of it.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PointerArea {
+    pub monitor: [i32; 4],
+    /// The box around all monitors.
+    pub desktop: [i32; 4],
+}
+
+#[cfg(target_os = "linux")]
+impl Default for PointerArea {
+    /// The picture is the whole desktop: right for a single monitor, and all we can assume without a compositor to ask.
+    fn default() -> Self {
+        const FULL: [i32; 4] = [0, 0, 1 << 16, 1 << 16];
+        Self { monitor: FULL, desktop: FULL }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl PointerArea {
+    /// Highest value of the virtual pointer's absolute axes; the lowest is 0. Fine enough that one step is a small
+    /// fraction of a pixel on any desktop.
+    pub const AXIS_MAX: i32 = (1 << 20) - 1;
+
+    /// Absolute axis values for a point in the picture (0 to 65535 across and down): a quarter into the monitor pixel
+    /// under it. KWin rounds the position where the pointer is drawn and programs cut the fraction off when they ask
+    /// what is under it; both agree from there.
+    pub fn axes(&self, (x, y): (u16, u16)) -> (i32, i32) {
+        let axis = |at: u16, i: usize| {
+            let (mon_pos, mon_len) = (self.monitor[i], f64::from(self.monitor[i + 2].max(1)));
+            let (desk_pos, desk_len) = (self.desktop[i], f64::from(self.desktop[i + 2].max(1)));
+            let pixel = (f64::from(at) * mon_len / 65536.0).floor().min(mon_len - 1.0);
+            let on_desktop = f64::from(mon_pos - desk_pos) + pixel + 0.25;
+            ((on_desktop * f64::from(Self::AXIS_MAX + 1) / desk_len) as i32).clamp(0, Self::AXIS_MAX)
+        };
+        (axis(x, 0), axis(y, 1))
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux_impl {
     use anyhow::{Context, Result};
@@ -193,6 +235,9 @@ mod linux_impl {
         kb_mouse: File,
         last_gamepad: GamepadState,
         last_mouse_btns: u8,
+        area: super::PointerArea,
+        /// Last values written to the absolute axes. The kernel starts them at 0.
+        abs_at: [i32; 2],
         pressed_keys: HashSet<u16>,
         ff_effects: HashMap<i16, StoredRumble>,
         active_ff_id: Option<i16>,
@@ -210,15 +255,23 @@ mod linux_impl {
                 kb_mouse,
                 last_gamepad: GamepadState::default(),
                 last_mouse_btns: 0,
+                area: super::PointerArea::default(),
+                abs_at: [0, 0],
                 pressed_keys: HashSet::new(),
                 ff_effects: HashMap::new(),
                 active_ff_id: None,
             })
         }
 
-        /// Writes to a file instead of the kernel; the function returns the button and key events since the last call.
+        /// Where pointer positions from the Deck land from now on.
+        pub fn set_pointer_area(&mut self, area: super::PointerArea) {
+            self.area = area;
+        }
+
+        /// Writes to a file instead of the kernel; the function returns the events since the last call as (type, code,
+        /// value), each report ending in (0, 0, 0).
         #[cfg(test)]
-        pub fn recording() -> (Self, impl FnMut() -> Vec<(u16, i32)>) {
+        pub fn recording() -> (Self, impl FnMut() -> Vec<(u16, u16, i32)>) {
             let path = std::env::temp_dir().join(format!("deckstream-input-{}", std::process::id()));
             let open = || OpenOptions::new().create(true).append(true).open(&path).unwrap();
             let input = Self {
@@ -226,6 +279,8 @@ mod linux_impl {
                 kb_mouse: open(),
                 last_gamepad: GamepadState::default(),
                 last_mouse_btns: 0,
+                area: super::PointerArea::default(),
+                abs_at: [0, 0],
                 pressed_keys: HashSet::new(),
                 ff_effects: HashMap::new(),
                 active_ff_id: None,
@@ -240,8 +295,7 @@ mod linux_impl {
                     .as_chunks::<{ std::mem::size_of::<InputEventRaw>() }>()
                     .0
                     .iter()
-                    .filter(|e| field(e.as_slice(), 16) == EV_KEY)
-                    .map(|e| (field(e.as_slice(), 18), i32::from(field(e.as_slice(), 20))))
+                    .map(|e| (field(e, 16), field(e, 18), i32::from_ne_bytes([e[20], e[21], e[22], e[23]])))
                     .collect()
             };
             (input, events)
@@ -335,12 +389,13 @@ mod linux_impl {
         pub fn apply(&mut self, event: InputEvent) -> Result<()> {
             match event {
                 InputEvent::Gamepad(g) => self.apply_gamepad(g),
-                InputEvent::MouseRel {
+                InputEvent::Mouse {
                     dx,
                     dy,
                     wheel_y,
                     buttons: btns,
-                } => self.apply_mouse(dx, dy, wheel_y, btns),
+                    at,
+                } => self.apply_mouse(dx, dy, wheel_y, btns, at),
                 InputEvent::Key {
                     linux_keycode,
                     pressed,
@@ -367,7 +422,7 @@ mod linux_impl {
                     if held.mouse_buttons != self.last_mouse_btns || !keys.is_empty() {
                         log::info!("Corrected mouse buttons or keys after a lost message");
                     }
-                    self.apply_mouse(0, 0, 0, held.mouse_buttons)?;
+                    self.apply_mouse(0, 0, 0, held.mouse_buttons, None)?;
                     for (linux_keycode, pressed) in keys {
                         self.apply(InputEvent::Key { linux_keycode, pressed })?;
                     }
@@ -444,26 +499,45 @@ mod linux_impl {
             Ok(())
         }
 
-        fn apply_mouse(&mut self, dx: i16, dy: i16, wheel_y: i8, btns: u8) -> Result<()> {
-            let mut evs = Vec::with_capacity(8);
+        /// Relative motion moves whatever has the mouse, a game that holds on to it included; the position puts the
+        /// pointer where the Deck's is, and wins on the desktop because it comes last in the report. A game that locks
+        /// the pointer ignores the position and gets the motion alone.
+        fn apply_mouse(&mut self, dx: i16, dy: i16, wheel_y: i8, btns: u8, at: Option<(u16, u16)>) -> Result<()> {
+            let mut motion = Vec::with_capacity(5);
             if dx != 0 {
-                evs.push((EV_REL, REL_X, dx as i32));
+                motion.push((EV_REL, REL_X, dx as i32));
             }
             if dy != 0 {
-                evs.push((EV_REL, REL_Y, dy as i32));
+                motion.push((EV_REL, REL_Y, dy as i32));
             }
             if wheel_y != 0 {
-                evs.push((EV_REL, REL_WHEEL, wheel_y as i32));
+                motion.push((EV_REL, REL_WHEEL, wheel_y as i32));
             }
+            if let Some(at) = at {
+                let (x, y) = self.area.axes(at);
+                for (i, code, value) in [(0, ABS_X, x), (1, ABS_Y, y)] {
+                    // The kernel drops a value equal to the last one, although motion or the PC's own mouse may have
+                    // moved the pointer away since. One step off is a tenth of a pixel.
+                    let value = if value == self.abs_at[i] { value ^ 1 } else { value };
+                    motion.push((EV_ABS, code, value));
+                    self.abs_at[i] = value;
+                }
+            }
+            if !motion.is_empty() {
+                write_events(&mut self.kb_mouse, &motion)?;
+            }
+            // Clicks in a report of their own: within one report the desktop may see the click before the move, and
+            // a tap would land where the pointer was.
+            let mut clicks = Vec::with_capacity(3);
             for (bit, code) in [(1u8, BTN_LEFT), (2u8, BTN_RIGHT), (4u8, BTN_MIDDLE)] {
                 let now_on = (btns & bit) != 0;
                 let prev_on = (self.last_mouse_btns & bit) != 0;
                 if now_on != prev_on {
-                    evs.push((EV_KEY, code, i32::from(now_on)));
+                    clicks.push((EV_KEY, code, i32::from(now_on)));
                 }
             }
-            if !evs.is_empty() {
-                write_events(&mut self.kb_mouse, &evs)?;
+            if !clicks.is_empty() {
+                write_events(&mut self.kb_mouse, &clicks)?;
             }
             self.last_mouse_btns = btns;
             Ok(())
@@ -471,7 +545,7 @@ mod linux_impl {
 
         pub fn reset_all(&mut self) {
             let _ = self.apply_gamepad(GamepadState::default());
-            let _ = self.apply_mouse(0, 0, 0, 0);
+            let _ = self.apply_mouse(0, 0, 0, 0, None);
             if !self.pressed_keys.is_empty() {
                 let release: Vec<(u16, u16, i32)> = self
                     .pressed_keys
@@ -576,6 +650,25 @@ mod linux_impl {
         ioctl_int(fd, UI_SET_RELBIT, REL_X as i32)?;
         ioctl_int(fd, UI_SET_RELBIT, REL_Y as i32)?;
         ioctl_int(fd, UI_SET_RELBIT, REL_WHEEL as i32)?;
+        // Absolute axes as well, for touches. The compositor spreads them over the whole desktop.
+        ioctl_int(fd, UI_SET_EVBIT, EV_ABS as i32)?;
+        for code in [ABS_X, ABS_Y] {
+            ioctl_int(fd, UI_SET_ABSBIT, code as i32)?;
+            let abs = UinputAbsSetup {
+                code,
+                absinfo: InputAbsinfo {
+                    value: 0,
+                    minimum: 0,
+                    maximum: super::PointerArea::AXIS_MAX,
+                    fuzz: 0,
+                    flat: 0,
+                    resolution: 0,
+                },
+            };
+            if unsafe { libc::ioctl(fd, UI_ABS_SETUP, &abs) } < 0 {
+                return Err(std::io::Error::last_os_error()).context("UI_ABS_SETUP mouse failed");
+            }
+        }
 
         for btn in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE] {
             ioctl_int(fd, UI_SET_KEYBIT, btn as i32)?;
@@ -963,11 +1056,13 @@ mod windows_impl {
                         v.update(g);
                     }
                 }
-                InputEvent::MouseRel {
+                // Positions from the Deck are not placed on Windows yet: relative motion only.
+                InputEvent::Mouse {
                     dx,
                     dy,
                     wheel_y,
                     buttons: btns,
+                    ..
                 } => self.apply_mouse(dx, dy, wheel_y, btns),
                 InputEvent::Key {
                     linux_keycode,
@@ -1107,13 +1202,21 @@ mod tests {
     use deckstream_proto::packet::InputEvent;
 
     fn click(buttons: u8) -> InputEvent {
-        InputEvent::MouseRel { dx: 0, dy: 0, wheel_y: 0, buttons }
+        InputEvent::Mouse { dx: 0, dy: 0, wheel_y: 0, buttons, at: None }
     }
+
+    const EV_KEY: u16 = 1;
+    const EV_REL: u16 = 2;
+    const EV_ABS: u16 = 3;
+    const SYN: (u16, u16, i32) = (0, 0, 0);
 
     #[test]
     fn a_lost_release_does_not_leave_the_button_down() {
         const LEFT: u16 = 0x110;
-        let (mut input, mut events) = VirtualInput::recording();
+        let (mut input, mut all_events) = VirtualInput::recording();
+        let mut events = move || -> Vec<(u16, i32)> {
+            all_events().into_iter().filter(|e| e.0 == EV_KEY).map(|(_, code, value)| (code, value)).collect()
+        };
         let mut held = HeldInput::default();
         input.apply(click(1)).unwrap();
         input.apply(InputEvent::Key { linux_keycode: 30, pressed: true }).unwrap();
@@ -1135,5 +1238,105 @@ mod tests {
         assert_eq!(events(), [(LEFT, 1), (30, 1)]);
         input.reset_all();
         assert_eq!(events(), [(LEFT, 0), (30, 0)]);
+    }
+
+    /// Where KWin puts a value of the absolute axes: spread over the whole desktop, measured on this PC.
+    fn on_desktop(value: i32, desktop_len: i32) -> i32 {
+        (f64::from(value) * f64::from(desktop_len) / f64::from(PointerArea::AXIS_MAX + 1)).round() as i32
+    }
+
+    #[test]
+    fn a_point_in_the_picture_lands_on_the_streamed_monitor() {
+        // This PC: three monitors side by side, the streamed one in the middle.
+        let area = PointerArea { monitor: [1920, 0, 1920, 1080], desktop: [0, 0, 5760, 1080] };
+        let land = |at| {
+            let (x, y) = area.axes(at);
+            (on_desktop(x, 5760), on_desktop(y, 1080))
+        };
+        assert_eq!(land((0, 0)), (1920, 0));
+        assert_eq!(land((32768, 32768)), (2880, 540));
+        assert_eq!(land((65535, 65535)), (3839, 1079));
+        // One monitor: the picture is the desktop.
+        let (x, y) = PointerArea::default().axes((0, 65535));
+        assert_eq!((on_desktop(x, 1 << 16), on_desktop(y, 1 << 16)), (0, 65535));
+        // Monitors left of or above the desktop's origin, and a fractional scale (2560x1440 at 150%).
+        let area = PointerArea { monitor: [-1707, -200, 1707, 960], desktop: [-1707, -200, 3627, 1280] };
+        let (x, y) = area.axes((65535, 65535));
+        assert_eq!((on_desktop(x, 3627), on_desktop(y, 1280)), (1706, 959));
+    }
+
+    #[test]
+    fn a_touch_moves_the_pointer_before_it_clicks() {
+        let (mut input, mut events) = VirtualInput::recording();
+        input.set_pointer_area(PointerArea { monitor: [1920, 0, 1920, 1080], desktop: [0, 0, 5760, 1080] });
+        let touch = |buttons, at| InputEvent::Mouse { dx: 40, dy: -2, wheel_y: 0, buttons, at: Some(at) };
+        input.apply(touch(1, (32768, 32768))).unwrap();
+        let evs = events();
+        let (x, y) = (evs[2].2, evs[3].2);
+        assert_eq!((on_desktop(x, 5760), on_desktop(y, 1080)), (2880, 540));
+        // Motion first and the position last in one report, then the click in the next.
+        assert_eq!(evs, [(EV_REL, 0, 40), (EV_REL, 1, -2), (EV_ABS, 0, x), (EV_ABS, 1, y), SYN, (EV_KEY, 0x110, 1), SYN]);
+        // A second tap on the same spot still sends the position, which the kernel would drop if unchanged.
+        input.apply(InputEvent::Mouse { dx: 0, dy: 0, wheel_y: 0, buttons: 0, at: Some((32768, 32768)) }).unwrap();
+        assert_eq!(events(), [(EV_ABS, 0, x ^ 1), (EV_ABS, 1, y ^ 1), SYN, (EV_KEY, 0x110, 0), SYN]);
+        // Without a position (an older Deck, or the buttons repeated), nothing but relative motion.
+        input.apply(InputEvent::Mouse { dx: 5, dy: 0, wheel_y: 1, buttons: 0, at: None }).unwrap();
+        assert_eq!(events(), [(EV_REL, 0, 5), (EV_REL, 8, 1), SYN]);
+    }
+
+    /// Where KWin has the pointer, asked through a one-off KWin script whose output goes to the journal.
+    fn kwin_cursor() -> Option<(i32, i32)> {
+        use std::process::Command;
+        let tag = format!("dscursor{}", std::process::id());
+        let script = std::env::temp_dir().join(format!("{tag}.js"));
+        std::fs::write(&script, format!("print('{tag} ' + workspace.cursorPos.x + ' ' + workspace.cursorPos.y);")).ok()?;
+        let since = String::from_utf8(Command::new("date").arg("+%F %T").output().ok()?.stdout).ok()?;
+        let qdbus = |args: &[&str]| Command::new("qdbus6").args(["org.kde.KWin"]).args(args).output().ok();
+        let id = String::from_utf8(qdbus(&["/Scripting", "org.kde.kwin.Scripting.loadScript", script.to_str()?, &tag])?.stdout).ok()?;
+        qdbus(&[&format!("/Scripting/Script{}", id.trim()), "org.kde.kwin.Script.run"])?;
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        qdbus(&["/Scripting", "org.kde.kwin.Scripting.unloadScript", &tag])?;
+        let _ = std::fs::remove_file(&script);
+        let journal = Command::new("journalctl").args(["--user", "-o", "cat", "--since", since.trim()]).output().ok()?;
+        let line = String::from_utf8_lossy(&journal.stdout).lines().rev().find_map(|l| l.split_once(&tag).map(|(_, rest)| rest.to_owned()))?;
+        let mut xy = line.split_whitespace().map(|v| v.parse::<f64>().ok().map(|v| v as i32));
+        Some((xy.next()??, xy.next()??))
+    }
+
+    /// Moves this PC's pointer (no clicks) and checks where KWin put it. Needs KWin, /dev/uinput, and nobody using the
+    /// PC: run with `cargo test -p deckstream-host -- --ignored --test-threads=1 positions_land_on_this_desktop`.
+    #[test]
+    #[ignore]
+    fn positions_land_on_this_desktop() {
+        let name = std::env::var("DECKSTREAM_MONITOR").unwrap_or_else(|_| "DP-2".into());
+        let (monitor, desktop) = crate::kwin_capture::desktop_layout(&name).expect("monitor layout from KWin");
+        let before = kwin_cursor().expect("cursor position from KWin");
+        let mut input = VirtualInput::new().unwrap();
+        input.set_pointer_area(PointerArea { monitor, desktop });
+        std::thread::sleep(std::time::Duration::from_millis(1500)); // until the compositor has the new devices
+        fn place(input: &mut VirtualInput, dx: i16, at: (u16, u16)) -> (i32, i32) {
+            input.apply(InputEvent::Mouse { dx, dy: 0, wheel_y: 0, buttons: 0, at: Some(at) }).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            kwin_cursor().unwrap()
+        }
+        let centre = (monitor[0] + monitor[2] / 2, monitor[1] + monitor[3] / 2);
+        let results = [
+            (place(&mut input, 0, (32768, 32768)), centre),
+            (place(&mut input, 300, (16384, 16384)), (monitor[0] + monitor[2] / 4, monitor[1] + monitor[3] / 4)),
+            (place(&mut input, 0, (65535, 65535)), (monitor[0] + monitor[2] - 1, monitor[1] + monitor[3] - 1)),
+            // The same spot again, after the pointer moved: still lands there.
+            (place(&mut input, -500, (65535, 65535)), (monitor[0] + monitor[2] - 1, monitor[1] + monitor[3] - 1)),
+        ];
+        // Put the pointer back where it was.
+        let back = (
+            ((before.0 - desktop[0]) as f64 + 0.5) * 65536.0 / desktop[2] as f64,
+            ((before.1 - desktop[1]) as f64 + 0.5) * 65536.0 / desktop[3] as f64,
+        );
+        input.set_pointer_area(PointerArea::default());
+        place(&mut input, 0, (back.0 as u16, back.1 as u16));
+        println!("{name} {monitor:?} of {desktop:?}: {results:?}, pointer back at {:?} (was {before:?})", kwin_cursor());
+        for (got, want) in results {
+            assert_eq!(got, want);
+        }
     }
 }
