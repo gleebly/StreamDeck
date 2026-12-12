@@ -7,7 +7,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HOST_BIN="$ROOT_DIR/target/release/deckstream-host"
-UNIT_DIR="$HOME/.config/systemd/user"
+UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 UNIT_FILE="$UNIT_DIR/deckstream-host.service"
 
 if [[ ! -x "$HOST_BIN" ]]; then
@@ -23,7 +23,7 @@ After=graphical-session.target pipewire.service network-online.target
 
 [Service]
 Type=simple
-ExecStart=$HOST_BIN --source auto --codec hevc --max-bitrate 100000
+ExecStart="$HOST_BIN" --source auto --max-bitrate 100000
 Restart=on-failure
 RestartSec=3
 Environment=RUST_LOG=info
@@ -48,7 +48,7 @@ else
 fi
 
 # 2. Global IPv6 check
-V6="$(ip -6 addr show scope global 2>/dev/null | awk '/inet6/ && !/fd[0-9a-f][0-9a-f]:/ {sub(/\/.*/, "", $2); print $2; exit}' || true)"
+V6="$(ip -6 addr show scope global -deprecated -tentative 2>/dev/null | awk '/inet6/ && $2 !~ /^f[cd][0-9a-f][0-9a-f]:/ {sub(/\/.*/, "", $2); print $2; exit}' || true)"
 if [[ -n "$V6" ]]; then
   echo "[OK] Global IPv6 detected: $V6 (direct P2P UDP, zero CGNAT!)"
 else

@@ -23,6 +23,19 @@ if [[ -z "${DECKSTREAM_UNIT:-}" ]] && pgrep -x deckstream-host >/dev/null; then
   exit 1
 fi
 
+systemd_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//%/%%}"
+  printf '"%s"' "$s"
+}
+
+exec_start="$(systemd_escape "$host")"
+for arg in "$@"; do
+  exec_start+=" $(systemd_escape "$arg")"
+done
+
 mkdir -p "$(dirname "$file")"
 cat > "$file" <<UNIT
 [Unit]
@@ -31,7 +44,7 @@ PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
-ExecStart="$host"$(printf ' "%s"' "$@" | sed 's/^ ""$//')
+ExecStart=$exec_start
 Restart=on-failure
 RestartSec=2
 

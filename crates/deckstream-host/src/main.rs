@@ -142,8 +142,17 @@ fn load_or_create_psk(cli_psk: Option<String>) -> Result<String> {
     };
     #[cfg(not(target_os = "windows"))]
     let path = {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-        PathBuf::from(home).join(".config/deckstream/psk")
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let home = std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                home.join(".config")
+            });
+        base.join("deckstream").join("psk")
     };
     if let Ok(existing) = std::fs::read_to_string(&path) {
         let trimmed = existing.trim().to_string();
@@ -156,34 +165,69 @@ fn load_or_create_psk(cli_psk: Option<String>) -> Result<String> {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    std::fs::write(&path, format!("{generated}\n"))?;
-    #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut f = opts.open(&path)?;
+        f.write_all(format!("{generated}\n").as_bytes())?;
     }
     log::info!("Generated new pairing key at {:?}", path);
     Ok(generated)
 }
 
 fn bind_dual_stack_udp(port: u16, local_only: bool) -> Result<UdpSocket> {
-    let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
-    sock.set_only_v6(false)?;
-    // Keep SO_SNDBUF moderate (2 MB) so Wi-Fi stalls don't queue seconds of stale video in kernel buffers.
-    let _ = sock.set_send_buffer_size(2 * 1024 * 1024);
-    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
-    mark_for_wifi_priority(&sock);
-    let ip = if local_only { Ipv4Addr::LOCALHOST.to_ipv6_mapped() } else { Ipv6Addr::UNSPECIFIED };
-    let addr = SocketAddrV6::new(ip, port, 0, 0);
-    // Without SO_REUSEADDR: two hosts on one port would both start, and only one of them would get the Deck's packets.
-    match sock.bind(&addr.into()) {
-        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => bail!(
-            "DeckStream is already running (port {port} is taken), so the Deck can connect as it is.\n\
-             To start it anew, first close the other one: the terminal it runs in, or\n  \
-             systemctl --user stop deckstream-host"
-        ),
-        result => result.with_context(|| format!("Failed to bind dual-stack UDP socket on port {port}"))?,
-    }
+    let sock = match Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)) {
+        Ok(s) => {
+            s.set_only_v6(false)?;
+            let ip = if local_only {
+                Ipv4Addr::LOCALHOST.to_ipv6_mapped()
+            } else {
+                Ipv6Addr::UNSPECIFIED
+            };
+            let addr = SocketAddrV6::new(ip, port, 0, 0);
+            // Keep SO_SNDBUF moderate (2 MB) so Wi-Fi stalls don't queue seconds of stale video in kernel buffers.
+            let _ = s.set_send_buffer_size(2 * 1024 * 1024);
+            let _ = s.set_recv_buffer_size(4 * 1024 * 1024);
+            mark_for_wifi_priority(&s);
+            // Without SO_REUSEADDR: two hosts on one port would both start, and only one of them would get the Deck's packets.
+            match s.bind(&addr.into()) {
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => bail!(
+                    "DeckStream is already running (port {port} is taken), so the Deck can connect as it is.\n\
+                     To start it anew, first close the other one: the terminal it runs in, or\n  \
+                     systemctl --user stop deckstream-host"
+                ),
+                result => result.with_context(|| {
+                    format!("Failed to bind dual-stack UDP socket on port {port}")
+                })?,
+            }
+            s
+        }
+        Err(_) => {
+            let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+            let _ = s.set_send_buffer_size(2 * 1024 * 1024);
+            let _ = s.set_recv_buffer_size(4 * 1024 * 1024);
+            mark_for_wifi_priority(&s);
+            let ip = if local_only {
+                Ipv4Addr::LOCALHOST
+            } else {
+                Ipv4Addr::UNSPECIFIED
+            };
+            let addr = std::net::SocketAddrV4::new(ip, port);
+            match s.bind(&addr.into()) {
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => bail!(
+                    "DeckStream is already running (port {port} is taken), so the Deck can connect as it is.\n\
+                     To start it anew, first close the other one: the terminal it runs in, or\n  \
+                     systemctl --user stop deckstream-host"
+                ),
+                result => result
+                    .with_context(|| format!("Failed to bind IPv4 UDP socket on port {port}"))?,
+            }
+            s
+        }
+    };
     let std_sock: UdpSocket = sock.into();
     std_sock.set_read_timeout(Some(Duration::from_millis(8)))?;
     Ok(std_sock)
@@ -245,9 +289,9 @@ impl ShardRetransmitCache {
 /// Sends a Wi-Fi 6 A-MPDU micro-batch of UDP datagrams in ONE single Linux `sendmmsg` syscall
 /// with ZERO heap allocations (fixed stack arrays)!
 #[cfg(target_os = "linux")]
-fn send_udp_batch(sock: &UdpSocket, dst: SocketAddr, packets: &[&[u8]]) {
+fn send_udp_batch(sock: &UdpSocket, dst: SocketAddr, packets: &[&[u8]]) -> usize {
     if packets.is_empty() {
-        return;
+        return 0;
     }
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let addr_len: libc::socklen_t = match dst {
@@ -264,7 +308,7 @@ fn send_udp_batch(sock: &UdpSocket, dst: SocketAddr, packets: &[&[u8]]) {
             let sin6 = unsafe { &mut *(&mut storage as *mut _ as *mut libc::sockaddr_in6) };
             sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
             sin6.sin6_port = v6.port().to_be();
-            sin6.sin6_flowinfo = v6.flowinfo();
+            sin6.sin6_flowinfo = v6.flowinfo().to_be();
             sin6.sin6_addr = libc::in6_addr {
                 s6_addr: v6.ip().octets(),
             };
@@ -274,6 +318,7 @@ fn send_udp_batch(sock: &UdpSocket, dst: SocketAddr, packets: &[&[u8]]) {
     };
 
     const MAX_STACK_BATCH: usize = 16;
+    let mut sent_bytes = 0usize;
     for chunk in packets.chunks(MAX_STACK_BATCH) {
         let mut iovs: [libc::iovec; MAX_STACK_BATCH] = unsafe { std::mem::zeroed() };
         let mut msgs: [libc::mmsghdr; MAX_STACK_BATCH] = unsafe { std::mem::zeroed() };
@@ -285,17 +330,42 @@ fn send_udp_batch(sock: &UdpSocket, dst: SocketAddr, packets: &[&[u8]]) {
             msgs[i].msg_hdr.msg_iov = &mut iovs[i] as *mut libc::iovec;
             msgs[i].msg_hdr.msg_iovlen = 1;
         }
-        unsafe {
-            libc::sendmmsg(sock.as_raw_fd(), msgs.as_mut_ptr(), chunk.len() as libc::c_uint, 0);
+        let mut offset = 0usize;
+        while offset < chunk.len() {
+            let rc = unsafe {
+                libc::sendmmsg(
+                    sock.as_raw_fd(),
+                    msgs[offset..].as_mut_ptr(),
+                    (chunk.len() - offset) as libc::c_uint,
+                    0,
+                )
+            };
+            if rc > 0 {
+                let n = rc as usize;
+                for p in &chunk[offset..offset + n] {
+                    sent_bytes += p.len();
+                }
+                offset += n;
+            } else if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+            {
+                continue;
+            } else {
+                break;
+            }
         }
     }
+    sent_bytes
 }
 
 #[cfg(not(target_os = "linux"))]
-fn send_udp_batch(sock: &UdpSocket, dst: SocketAddr, packets: &[&[u8]]) {
+fn send_udp_batch(sock: &UdpSocket, dst: SocketAddr, packets: &[&[u8]]) -> usize {
+    let mut sent_bytes = 0usize;
     for p in packets {
-        let _ = sock.send_to(p, dst);
+        if sock.send_to(p, dst).is_ok() {
+            sent_bytes += p.len();
+        }
     }
+    sent_bytes
 }
 
 struct ActiveSession {
@@ -313,8 +383,12 @@ struct ActiveSession {
     fps: u16,
     codec: VideoCodec,
     retransmit_cache: Arc<Mutex<ShardRetransmitCache>>,
-    _audio: Option<audio::AudioEncoder>,
+    audio: Option<audio::AudioEncoder>,
+    audio_tx: Option<mpsc::SyncSender<Vec<u8>>>,
+    last_audio_heal: Instant,
     stop_flag: Arc<AtomicBool>,
+    video_thread: Option<std::thread::JoinHandle<()>>,
+    audio_thread: Option<std::thread::JoinHandle<()>>,
     started_at: Instant,
     last_activity: Instant,
     path: ClientPath,
@@ -355,7 +429,7 @@ impl ClientPath {
     fn ping(&mut self, now: Instant, sent_us: u64, elsewhere: bool) -> bool {
         let newest = sent_us >= self.newest_ping_us;
         self.newest_ping_us = self.newest_ping_us.max(sent_us);
-        if elsewhere && newest && now.duration_since(self.heard_at) >= Self::QUIET {
+        if elsewhere && newest && now.saturating_duration_since(self.heard_at) >= Self::QUIET {
             self.heard_at = now;
             return true;
         }
@@ -410,7 +484,18 @@ impl QualityReport {
             (e.game_fps(), e.take_worst_delays())
         };
         // Asking the system about Wi-Fi takes milliseconds, which this loop does not have.
+        static REPORT_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+        if REPORT_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+            return;
+        }
         std::thread::spawn(move || {
+            struct Guard;
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    REPORT_IN_FLIGHT.store(false, Ordering::Release);
+                }
+            }
+            let _guard = Guard;
             #[cfg(target_os = "linux")]
             if vram_guard::protect() {
                 log::info!("Asked the kernel to keep the encoder in video memory again");
@@ -438,6 +523,57 @@ impl QualityReport {
 impl ActiveSession {
     fn stop(&self) {
         self.stop_flag.store(true, Ordering::Relaxed);
+        self.encoder.lock().unwrap().stop();
+    }
+}
+
+impl Drop for ActiveSession {
+    fn drop(&mut self) {
+        self.stop();
+        self.audio = None;
+        self.audio_tx = None;
+        if let Some(h) = self.video_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.audio_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[cfg(unix)]
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+    SHUTDOWN.store(true, Ordering::Relaxed);
+}
+
+#[cfg(unix)]
+fn install_signal_handlers() {
+    unsafe {
+        libc::signal(
+            libc::SIGINT,
+            handle_shutdown_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGTERM,
+            handle_shutdown_signal as *const () as libc::sighandler_t,
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn install_signal_handlers() {}
+
+fn shutdown_requested() -> bool {
+    #[cfg(unix)]
+    {
+        SHUTDOWN.load(Ordering::Relaxed)
+    }
+    #[cfg(not(unix))]
+    {
+        false
     }
 }
 
@@ -450,10 +586,22 @@ unsafe extern "system" {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    if args.min_bitrate > args.max_bitrate {
+        bail!(
+            "--min-bitrate ({}) must not exceed --max-bitrate ({})",
+            args.min_bitrate,
+            args.max_bitrate
+        );
+    }
     #[cfg(target_os = "windows")]
     unsafe {
         timeBeginPeriod(1);
     }
+    install_signal_handlers();
+
+    // Bind the single-instance UDP port BEFORE opening/rotating host.log so a second accidental launch
+    // fails cleanly without rotating the active daemon's log file!
+    let socket = Arc::new(bind_dual_stack_udp(args.port, args.local_only)?);
     log_file::init();
     gstreamer::init().context("Failed to initialize GStreamer")?;
     #[cfg(target_os = "linux")]
@@ -464,8 +612,10 @@ async fn main() -> Result<()> {
     let psk = load_or_create_psk(args.psk)?;
 
     log::info!("=== DeckStream Host ===");
-    let socket = Arc::new(bind_dual_stack_udp(args.port, args.local_only)?);
-    log::info!("Listening UDP port : {} (dual-stack IPv4 + IPv6)", args.port);
+    log::info!(
+        "Listening UDP port : {} (dual-stack IPv4 + IPv6)",
+        args.port
+    );
     // For the person at the terminal only: the key has no business in a log file or the journal.
     if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
         eprintln!("Pairing Key (PSK)  : {psk}");
@@ -580,24 +730,30 @@ async fn main() -> Result<()> {
     let epoch = Instant::now();
     let mut recv_buf = vec![0u8; 65536];
     let mut session: Option<ActiveSession> = None;
+    let mut told_mismatch: Option<Instant> = None;
     #[cfg(target_os = "linux")]
-    let mut last_kwin_reopen = Instant::now() - Duration::from_secs(10);
+    let mut last_kwin_reopen: Option<Instant> = None;
 
     log::info!("Ready for Steam Deck / Windows DeckStream connections (LAN + Remote IPv6/Tailscale/UPnP)...");
 
-    loop {
+    while !shutdown_requested() {
         // Auto-reopen KWin PipeWire screencast if the monitor went to sleep/DPMS or replugged!
         #[cfg(target_os = "linux")]
+        let mut kwin_reopened = false;
+        #[cfg(target_os = "linux")]
         if kwin_guard.as_ref().is_some_and(|k| k.is_closed())
-            && last_kwin_reopen.elapsed() >= Duration::from_secs(2)
+            && last_kwin_reopen.is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
         {
-            last_kwin_reopen = Instant::now();
-            log::warn!("KWin screencast stream closed (display sleep/mode change) — reopening fresh PipeWire node...");
+            last_kwin_reopen = Some(Instant::now());
+            log::warn!(
+                "KWin screencast stream closed (display sleep/mode change) — reopening fresh PipeWire node..."
+            );
             match kwin_capture::open_kwin_primary_screencast(args.monitor.as_deref()) {
                 Ok(new_kwin) => {
                     let new_node = new_kwin.node_id;
                     kwin_guard = Some(new_kwin);
                     video_source = video::VideoSource::PipeWireNode(new_node);
+                    kwin_reopened = true;
                     log::info!("Reopened KWin screencast cleanly on PipeWire node_id={new_node}");
                 }
                 Err(e) => {
@@ -605,6 +761,11 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        #[cfg(target_os = "linux")]
+        let kwin_is_closed = kwin_guard.as_ref().is_some_and(|k| k.is_closed());
+        #[cfg(not(target_os = "linux"))]
+        let (kwin_reopened, kwin_is_closed) = (false, false);
+
         // Forward any hardware game Force Feedback (FF_RUMBLE) events straight to Steam Deck HD haptics!
         if let Some(ref mut inp) = virtual_input {
             let rumbles = inp.poll_rumble();
@@ -622,9 +783,10 @@ async fn main() -> Result<()> {
         // Self-healing video pipeline watchdog: if KWin renegotiates a DRM modifier or PipeWire stalls
         // for >1.5s, restart ONLY the VideoEncoder seamlessly in <50ms (zero disconnect, zero audio drop!)
         if let Some(ref mut s) = session
-            && s.last_heal_attempt.elapsed() >= Duration::from_secs(2)
+            && !kwin_is_closed
+            && (kwin_reopened || s.last_heal_attempt.elapsed() >= Duration::from_secs(2))
         {
-            let needs_heal = s.encoder.lock().unwrap().needs_restart();
+            let needs_heal = kwin_reopened || s.encoder.lock().unwrap().needs_restart();
             if needs_heal {
                 s.last_heal_attempt = Instant::now();
                 let cur_br = s.abr.lock().unwrap().decision(Instant::now()).target_bitrate_kbps;
@@ -658,6 +820,28 @@ async fn main() -> Result<()> {
                     Err(e) => {
                         log::error!("Encoder self-heal failed (will retry in 2s): {e:?}");
                     }
+                }
+            }
+        }
+
+        // Self-healing audio pipeline watchdog (handles output device switch, DPMS, or PipeWire restart).
+        if let Some(ref mut s) = session
+            && s.audio.as_ref().is_none_or(|a| a.needs_restart())
+            && s.last_audio_heal.elapsed() >= Duration::from_secs(2)
+            && let Some(ref audio_tx) = s.audio_tx
+        {
+            s.last_audio_heal = Instant::now();
+            s.audio = None;
+            match audio::AudioEncoder::start(
+                matches!(args.source, SourceMode::Test),
+                audio_tx.clone(),
+            ) {
+                Ok(new_aud) => {
+                    s.audio = Some(new_aud);
+                    log::info!("Audio capture pipeline self-healed cleanly!");
+                }
+                Err(e) => {
+                    log::warn!("Audio self-heal failed (will retry in 2s): {e}");
                 }
             }
         }
@@ -708,7 +892,23 @@ async fn main() -> Result<()> {
         let pkt = &recv_buf[..n];
         let (ptype, pkt_sid, body) = match parse_header(pkt) {
             Ok(h) => h,
-            Err(_) => continue,
+            Err(_) => {
+                if let Some(theirs) = foreign_protocol_version(pkt) {
+                    if told_mismatch.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+                        told_mismatch = Some(Instant::now());
+                        log::warn!(
+                            "{peer} runs a different DeckStream build (protocol v{theirs}, this host v{}): \
+                             redeploy the client (scripts/deploy-to-steamdeck.sh) and restart the host so both match",
+                            deckstream_proto::PROTOCOL_VERSION
+                        );
+                    }
+                    // A probe gets an empty reply in our version, so a client newer than v2 can say what is wrong.
+                    if pkt[4..8] == [0; 4] {
+                        let _ = socket.send_to(&encode_pong_with_endpoints(0, 0, &[]), peer);
+                    }
+                }
+                continue;
+            }
         };
         if let Some(ref mut s) = session
             && s.session_id == pkt_sid
@@ -720,22 +920,24 @@ async fn main() -> Result<()> {
         match ptype {
             PacketType::Ping => {
                 if let Ok(ts) = decode_ping_pong(body) {
-                    // Advertise live direct endpoints during pre-session probe (pkt_sid == 0)
-                    let pong = if pkt_sid == 0 {
-                        encode_pong_with_endpoints(0, ts, &host_endpoints.snapshot())
-                    } else {
-                        let game_fps = session.as_ref().map_or(0, |s| s.encoder.lock().unwrap().game_fps());
-                        encode_pong(pkt_sid, ts, game_fps)
-                    };
-                    let _ = socket.send_to(&pong, peer);
-                    if let Some(ref mut s) = session
+                    // Advertise live direct endpoints during pre-session probe (pkt_sid == 0).
+                    // Never reply to unknown/expired non-zero session IDs so a client after host restart
+                    // or session timeout sees silence immediately and reconnects cleanly.
+                    if pkt_sid == 0 {
+                        let pong = encode_pong_with_endpoints(0, ts, &host_endpoints.snapshot());
+                        let _ = socket.send_to(&pong, peer);
+                    } else if let Some(ref mut s) = session
                         && s.session_id == pkt_sid
                     {
-                        s.last_activity = Instant::now();
+                        let game_fps = s.encoder.lock().unwrap().game_fps();
+                        let pong = encode_pong(pkt_sid, ts, game_fps);
+                        let _ = socket.send_to(&pong, peer);
+                        let now = Instant::now();
+                        s.last_activity = now;
                         // A new address (another path, or the Deck's Wi-Fi got another one) takes the stream once
                         // the old one has gone quiet.
                         let mut cur = s.client_addr.lock().unwrap();
-                        if s.path.ping(Instant::now(), ts, *cur != peer) {
+                        if s.path.ping(now, ts, *cur != peer) {
                             log::info!("Client moved: {} -> {}", *cur, peer);
                             *cur = peer;
                         }
@@ -751,7 +953,7 @@ async fn main() -> Result<()> {
                         continue;
                     }
                 };
-                if !verify_handshake_tag(&psk, &hello.nonce, b"HELLO", &hello.auth_tag) {
+                if !verify_handshake_tag(&psk, "HELLO", &hello.nonce, b"", &hello.auth_tag) {
                     log::warn!("Rejected unauthorized Hello from {peer} (bad PSK)");
                     continue;
                 }
@@ -767,13 +969,12 @@ async fn main() -> Result<()> {
                     continue;
                 }
 
-                // Stop any existing session cleanly before starting new one
+                // Stop and fully join any existing session BEFORE starting the new encoder!
                 if let Some(prev) = session.take() {
-                    prev.stop();
+                    drop(prev);
                     if let Some(ref mut inp) = virtual_input {
                         inp.reset_all();
                     }
-                    std::thread::sleep(Duration::from_millis(50));
                 }
 
                 let width = hello.width.clamp(640, 2560);
@@ -793,7 +994,10 @@ async fn main() -> Result<()> {
                     .clamp(args.min_bitrate as u64, init_cap) as u32;
                 let session_id: u32 = rand::random::<u32>().max(1);
                 let server_nonce: [u8; 16] = rand::random();
-                let auth_tag = handshake_tag(&psk, &server_nonce, &session_id.to_le_bytes());
+                let mut welcome_extra = [0u8; 20];
+                welcome_extra[..4].copy_from_slice(&session_id.to_le_bytes());
+                welcome_extra[4..20].copy_from_slice(&hello.nonce);
+                let auth_tag = handshake_tag(&psk, "WELCOME", &server_nonce, &welcome_extra);
 
                 let (frame_tx, frame_rx) = video::frame_channel();
                 let frame_id_counter = Arc::new(std::sync::atomic::AtomicU32::new(1));
@@ -849,7 +1053,7 @@ async fn main() -> Result<()> {
                 let client_addr_shared = Arc::new(Mutex::new(peer));
 
                 // Spawn A-MPDU-batched, zero-spin `sendmmsg` video sender thread + immediate per-batch NACK cache
-                {
+                let video_thread = {
                     let sock = Arc::clone(&socket);
                     let abr_c = Arc::clone(&abr);
                     let cache_c = Arc::clone(&retransmit_cache);
@@ -905,9 +1109,15 @@ async fn main() -> Result<()> {
                                 let mut sent_bytes = 0usize;
 
                                 for (batch_i, chunk) in shards.chunks(plan.batch_size).enumerate() {
+                                    if stop_c.load(Ordering::Relaxed) {
+                                        break;
+                                    }
                                     if batch_i > 0 && !plan.batch_spacing.is_zero() {
                                         next_send += plan.batch_spacing;
                                         FramePacer::sleep_until(next_send);
+                                        if stop_c.load(Ordering::Relaxed) {
+                                            break;
+                                        }
                                     }
                                     let send_time_us = epoch.elapsed().as_micros() as u32;
                                     let start_idx = batch_i * plan.batch_size;
@@ -928,58 +1138,70 @@ async fn main() -> Result<()> {
                                         batch_pkts.push((idx, encode_video_shard(session_id, &hdr, shard)));
                                         packet_seq = packet_seq.wrapping_add(1);
                                     }
-                                    let slices: Vec<&[u8]> = batch_pkts
-                                        .iter()
-                                        .map(|(_, b)| b.as_slice())
-                                        .collect();
-                                    send_udp_batch(&sock, dst, &slices);
-                                    sent_bytes += slices.iter().map(|p| p.len()).sum::<usize>();
+                                    let slices: Vec<&[u8]> =
+                                        batch_pkts.iter().map(|(_, b)| b.as_slice()).collect();
+                                    sent_bytes += send_udp_batch(&sock, dst, &slices);
                                     // Insert IMMEDIATELY after sending each batch so early NACKs NEVER miss the cache!
                                     cache_c.lock().unwrap().insert_batch(frame_id, batch_pkts);
                                 }
-                                abr_c.lock().unwrap().on_frame_sent(
-                                    packet_seq.wrapping_sub(1),
-                                    sent_bytes,
-                                    Instant::now(),
-                                );
+                                if sent_bytes > 0 {
+                                    abr_c.lock().unwrap().on_frame_sent(
+                                        packet_seq.wrapping_sub(1),
+                                        sent_bytes,
+                                        Instant::now(),
+                                    );
+                                }
                             }
                             log::debug!("Video sender thread exited for session {session_id}");
-                        })?;
-                }
+                        })?
+                };
 
-                // Spawn low-latency 5ms 160kbps Opus audio sender thread with RFC-2198 previous-frame piggyback
+                // Spawn low-latency 10ms 160kbps Opus audio sender thread with RFC-2198 previous-frame piggyback
+                let mut audio_tx_opt = None;
+                let mut audio_thread = None;
                 let audio_enc = if !args.no_audio {
                     let (audio_tx, audio_rx) = mpsc::sync_channel::<Vec<u8>>(16);
-                    match audio::AudioEncoder::start(matches!(args.source, SourceMode::Test), audio_tx) {
+                    match audio::AudioEncoder::start(
+                        matches!(args.source, SourceMode::Test),
+                        audio_tx.clone(),
+                    ) {
                         Ok(aenc) => {
+                            audio_tx_opt = Some(audio_tx);
                             let sock = Arc::clone(&socket);
                             let stop_c = Arc::clone(&stop_flag);
                             let peer_c = Arc::clone(&client_addr_shared);
-                            std::thread::Builder::new()
-                                .name("ds-audio-tx".into())
-                                .spawn(move || {
-                                    let mut seq = 1u32;
-                                    let mut prev_opus: Option<Vec<u8>> = None;
-                                    while !stop_c.load(Ordering::Relaxed) {
-                                        let opus = match audio_rx.recv_timeout(Duration::from_millis(50)) {
-                                            Ok(d) => d,
-                                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                                        };
-                                        let ts = epoch.elapsed().as_micros() as u32;
-                                        let pkt = encode_audio_frame_redundant(
-                                            session_id,
-                                            seq,
-                                            ts,
-                                            &opus,
-                                            prev_opus.as_deref(),
-                                        );
-                                        let dst = *peer_c.lock().unwrap();
-                                        let _ = sock.send_to(&pkt, dst);
-                                        prev_opus = Some(opus);
-                                        seq = seq.wrapping_add(1);
-                                    }
-                                })?;
+                            audio_thread = Some(
+                                std::thread::Builder::new()
+                                    .name("ds-audio-tx".into())
+                                    .spawn(move || {
+                                        let mut seq = 1u32;
+                                        let mut prev_opus: Option<Vec<u8>> = None;
+                                        while !stop_c.load(Ordering::Relaxed) {
+                                            let opus = match audio_rx
+                                                .recv_timeout(Duration::from_millis(50))
+                                            {
+                                                Ok(d) => d,
+                                                Err(mpsc::RecvTimeoutError::Timeout) => {
+                                                    prev_opus = None;
+                                                    continue;
+                                                }
+                                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                                            };
+                                            let ts = epoch.elapsed().as_micros() as u32;
+                                            let pkt = encode_audio_frame_redundant(
+                                                session_id,
+                                                seq,
+                                                ts,
+                                                &opus,
+                                                prev_opus.as_deref(),
+                                            );
+                                            let dst = *peer_c.lock().unwrap();
+                                            let _ = sock.send_to(&pkt, dst);
+                                            prev_opus = Some(opus);
+                                            seq = seq.wrapping_add(1);
+                                        }
+                                    })?,
+                            );
                             Some(aenc)
                         }
                         Err(e) => {
@@ -1010,7 +1232,12 @@ async fn main() -> Result<()> {
                     client_nonce: hello.nonce,
                     welcome_packet,
                     client_addr: client_addr_shared,
-                    cipher: InputCipher::new(&psk, session_id),
+                    cipher: InputCipher::new_with_nonces(
+                        &psk,
+                        session_id,
+                        Some(&hello.nonce),
+                        Some(&server_nonce),
+                    ),
                     abr,
                     encoder,
                     frame_tx,
@@ -1020,8 +1247,12 @@ async fn main() -> Result<()> {
                     fps,
                     codec,
                     retransmit_cache,
-                    _audio: audio_enc,
+                    audio: audio_enc,
+                    audio_tx: audio_tx_opt,
+                    last_audio_heal: Instant::now(),
                     stop_flag,
+                    video_thread: Some(video_thread),
+                    audio_thread,
                     started_at: Instant::now(),
                     last_activity: Instant::now(),
                     path: ClientPath::new(Instant::now()),
@@ -1087,8 +1318,10 @@ async fn main() -> Result<()> {
                     }
                     let resent = to_send.len();
                     if resent > 0 {
-                        send_udp_batch(&socket, dst, &to_send);
-                        s.abr.lock().unwrap().on_retransmit(to_send.iter().map(|p| p.len()).sum());
+                        let bytes = send_udp_batch(&socket, dst, &to_send);
+                        if bytes > 0 {
+                            s.abr.lock().unwrap().on_retransmit(bytes);
+                        }
                     }
                     log::debug!("NACK frame={frame_id}: retransmitted {resent} shards");
                 }
@@ -1100,7 +1333,7 @@ async fn main() -> Result<()> {
                     && let Ok(new_cap) = decode_set_bitrate_cap(body)
                 {
                     s.last_activity = Instant::now();
-                    let clamped = new_cap.clamp(args.min_bitrate, 120_000);
+                    let clamped = new_cap.clamp(args.min_bitrate, args.max_bitrate);
                     let decision = {
                         let mut abr = s.abr.lock().unwrap();
                         abr.set_max_bitrate_kbps(clamped);
@@ -1116,7 +1349,7 @@ async fn main() -> Result<()> {
 
             PacketType::AppListReq => {
                 if let Ok((nonce, auth_tag)) = decode_app_list_req(body) {
-                    if !verify_handshake_tag(&psk, &nonce, b"APPLIST", &auth_tag) {
+                    if !verify_handshake_tag(&psk, "APPLIST", &nonce, b"", &auth_tag) {
                         log::warn!("Rejected unauthorized AppListReq from {peer} (bad PSK)");
                         continue;
                     }
@@ -1138,7 +1371,13 @@ async fn main() -> Result<()> {
 
             PacketType::CoverArtReq => {
                 if let Ok((app_id, want_chunk, nonce, auth_tag)) = decode_cover_art_req(body) {
-                    if !verify_handshake_tag(&psk, &nonce, &app_id.to_le_bytes(), &auth_tag) {
+                    if !verify_handshake_tag(
+                        &psk,
+                        "COVERART",
+                        &nonce,
+                        &app_id.to_le_bytes(),
+                        &auth_tag,
+                    ) {
                         log::warn!("Rejected unauthorized CoverArtReq from {peer} (bad PSK)");
                         continue;
                     }
@@ -1181,7 +1420,13 @@ async fn main() -> Result<()> {
 
             PacketType::LaunchApp => {
                 if let Ok((app_id, nonce, auth_tag)) = decode_launch_app(body) {
-                    if !verify_handshake_tag(&psk, &nonce, &app_id.to_le_bytes(), &auth_tag) {
+                    if !verify_handshake_tag(
+                        &psk,
+                        "LAUNCH",
+                        &nonce,
+                        &app_id.to_le_bytes(),
+                        &auth_tag,
+                    ) {
                         log::warn!("Rejected unauthorized LaunchApp from {peer} (bad PSK)");
                         continue;
                     }
@@ -1192,7 +1437,7 @@ async fn main() -> Result<()> {
                             (false, format!("Launch failed: {e}"))
                         }
                     };
-                    let ack_tag = handshake_tag(&psk, &nonce, b"LAUNCH_ACK");
+                    let ack_tag = handshake_tag(&psk, "LAUNCH_ACK", &nonce, &app_id.to_le_bytes());
                     let ack = encode_launch_app_ack(app_id, ok, &nonce, &ack_tag, &msg);
                     let _ = socket.send_to(&ack, peer);
                 }
@@ -1203,14 +1448,15 @@ async fn main() -> Result<()> {
                     && s.session_id == pkt_sid
                     && let Ok((seq, ct)) = decode_input_encrypted(body)
                 {
-                    s.last_activity = Instant::now();
                     // Strictly monotonic input seq check: ignore old/reordered Wi-Fi duplicates!
                     if (seq.wrapping_sub(s.last_input_seq) as i32) > 0
                         && let Ok(plain) = s.cipher.open(seq, s.session_id, ct)
                         && let Ok(ev) = InputEvent::decode(&plain)
                     {
+                        let now = Instant::now();
+                        s.last_activity = now;
                         s.last_input_seq = seq;
-                        s.last_input_at = Instant::now();
+                        s.last_input_at = now;
                         s.repeats_input |= matches!(ev, InputEvent::Held(_));
                         if let Some(ref mut inp) = virtual_input {
                             let _ = inp.apply(ev);
@@ -1223,18 +1469,27 @@ async fn main() -> Result<()> {
                 if let Some(ref s) = session
                     && s.session_id == pkt_sid
                 {
-                    log::info!("Client {} disconnected cleanly", *s.client_addr.lock().unwrap());
-                    s.stop();
+                    log::info!(
+                        "Client {} disconnected cleanly",
+                        *s.client_addr.lock().unwrap()
+                    );
+                    session = None;
                     if let Some(ref mut inp) = virtual_input {
                         inp.reset_all();
                     }
-                    session = None;
                 }
             }
 
             _ => {}
         }
     }
+
+    log::info!("Shutdown signal received — releasing virtual input and capture cleanly");
+    drop(session);
+    if let Some(ref mut inp) = virtual_input {
+        inp.reset_all();
+    }
+    Ok(())
 }
 
 #[cfg(all(test, target_os = "linux"))]

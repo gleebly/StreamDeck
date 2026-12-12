@@ -175,7 +175,7 @@ PSK=""
 [[ -f "$PSK_FILE" ]] && PSK="$(tr -d ' \r\n' < "$PSK_FILE")"
 
 LAN_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -n1 || true)"
-IPV6_IP="$(ip -6 addr show scope global 2>/dev/null | awk '/inet6/ && !/fd[0-9a-f][0-9a-f]:/ {sub(/\/.*/, "", $2); print $2; exit}' || true)"
+IPV6_IP="$(ip -6 addr show scope global -deprecated -tentative 2>/dev/null | awk '/inet6/ && $2 !~ /^f[cd][0-9a-f][0-9a-f]:/ {sub(/\/.*/, "", $2); print $2; exit}' || true)"
 TS_V4="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
 TS_V6="$(tailscale ip -6 2>/dev/null | head -n1 || true)"
 
@@ -251,13 +251,13 @@ ZERO INSTALL REQUIRED! Unzip anywhere and double-click:
 CONTROLS:
   Launcher   : Arrows / WASD / D-Pad / Stick = Browse | Enter / A / Click = Launch
                Tab / Y = Quality Preset | C / RB = Codec (HEVC10/HEVC/AV1) | R / X = Refresh | Esc / B = Quit
-  In-Stream  : Ctrl+Shift+L or LB+RB+A     = Return to Game Launcher
+  In-Stream  : Ctrl+Shift+L or hold LB+RB+A = Return to Game Launcher
                F3 or LB+RB+View            = Cycle HUD (Compact -> Detailed -> Off)
-               LB+RB+Up / Down             = Max Bitrate (15..120 Mbps)
+               LB+RB+Up / Down             = Max Bitrate (5..120 Mbps)
                LB+RB+B                     = Pacing (Ultra Low-Lag -> Adaptive Smooth -> VSync)
                LB+RB+Y                     = Force Clean Keyframe
-               LB+RB+X                     = Reconnect / Re-race Fastest Path
-               Ctrl+Shift+Q or LB+RB+Menu+View = Quit Cleanly
+               hold LB+RB+X                = Reconnect / Re-race Fastest Path
+               Ctrl+Shift+Q or hold LB+RB+Menu+View = Quit Cleanly
 EOF
 
 # Convert .bat and .txt to CRLF for clean Windows Notepad/cmd.exe compatibility

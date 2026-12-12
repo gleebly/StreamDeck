@@ -287,8 +287,28 @@ pub fn run_launcher(
         .and_then(|aid| catalog.apps.iter().position(|a| a.app_id == aid))
         .unwrap_or(0);
 
-    let mut scroll_y: f32 = 0.0;
-    let mut target_scroll_y: f32 = 0.0;
+    // Scroll the initially selected game card into view (e.g., when returning from a game further down the grid).
+    let (init_w, init_h) = app.canvas.output_size().unwrap_or((1280, 800));
+    let init_layout = compute_grid_layout(init_w, init_h);
+    let init_scroll = if total_apps > 0 {
+        let sel_top = init_layout.origin_y
+            + (selected / init_layout.cols) as i32 * (init_layout.card_h + init_layout.gap_y);
+        let sel_bot = sel_top + init_layout.card_h;
+        let visible_bot = init_layout.viewport_bottom - 16;
+        let total_rows = total_apps.div_ceil(init_layout.cols).max(1) as i32;
+        let content_h =
+            init_layout.origin_y + total_rows * (init_layout.card_h + init_layout.gap_y) + 16;
+        let max_scroll = (content_h - init_layout.viewport_bottom).max(0) as f32;
+        if sel_bot > visible_bot {
+            ((sel_bot - visible_bot).max(0) as f32).clamp(0.0, max_scroll)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    let mut scroll_y: f32 = init_scroll;
+    let mut target_scroll_y: f32 = init_scroll;
 
     let mut preset_idx = QUALITY_PRESETS
         .iter()
@@ -385,8 +405,11 @@ pub fn run_launcher(
                         trigger_quit = true;
                     }
                     Scancode::Q
-                        if keymod.contains(sdl2::keyboard::Mod::LCTRLMOD)
-                            && keymod.contains(sdl2::keyboard::Mod::LSHIFTMOD) =>
+                        if keymod.intersects(
+                            sdl2::keyboard::Mod::LCTRLMOD | sdl2::keyboard::Mod::RCTRLMOD,
+                        ) && keymod.intersects(
+                            sdl2::keyboard::Mod::LSHIFTMOD | sdl2::keyboard::Mod::RSHIFTMOD,
+                        ) =>
                     {
                         trigger_quit = true;
                     }
@@ -400,22 +423,21 @@ pub fn run_launcher(
                     x,
                     y,
                     ..
-                } => {
-                    if y >= layout.viewport_top && y <= layout.viewport_bottom {
-                        for idx in 0..total_apps {
-                            let r = card_rect(idx, &layout, scroll_y);
-                            if x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h {
-                                let is_double = last_click
-                                    .is_some_and(|(li, lt)| li == idx && lt.elapsed() < Duration::from_millis(550));
-                                if selected == idx || is_double {
-                                    selected = idx;
-                                    trigger_launch = true;
-                                } else {
-                                    selected = idx;
-                                    last_click = Some((idx, Instant::now()));
-                                }
-                                break;
+                } if (layout.viewport_top..=layout.viewport_bottom).contains(&y) => {
+                    for idx in 0..total_apps {
+                        let r = card_rect(idx, &layout, scroll_y);
+                        if x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h {
+                            let is_double = last_click.is_some_and(|(li, lt)| {
+                                li == idx && lt.elapsed() < Duration::from_millis(550)
+                            });
+                            if selected == idx || is_double {
+                                selected = idx;
+                                trigger_launch = true;
+                            } else {
+                                selected = idx;
+                                last_click = Some((idx, Instant::now()));
                             }
+                            break;
                         }
                     }
                 }
@@ -477,8 +499,10 @@ pub fn run_launcher(
                 let now = Instant::now();
                 match (cur_dir, held_dir) {
                     (Some(d), Some(old)) if old == d => {
-                        if now.duration_since(dir_pressed_at) >= Duration::from_millis(260)
-                            && now.duration_since(dir_last_step) >= Duration::from_millis(95)
+                        if now.saturating_duration_since(dir_pressed_at)
+                            >= Duration::from_millis(260)
+                            && now.saturating_duration_since(dir_last_step)
+                                >= Duration::from_millis(95)
                         {
                             move_delta = Some(d);
                             dir_last_step = now;

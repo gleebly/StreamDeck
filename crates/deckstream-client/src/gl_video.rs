@@ -137,12 +137,33 @@ struct Scaler {
 }
 
 /// Must be dropped before the canvas whose context it uses.
+struct ScaleXUniforms {
+    luma: Option<glow::UniformLocation>,
+    kernel: Option<glow::UniformLocation>,
+    taps: Option<glow::UniformLocation>,
+}
+
+struct ComposeUniforms {
+    luma: Option<glow::UniformLocation>,
+    kernel: Option<glow::UniformLocation>,
+    chroma: Option<glow::UniformLocation>,
+    taps: Option<glow::UniformLocation>,
+    origin: Option<glow::UniformLocation>,
+    window_height: Option<glow::UniformLocation>,
+    luma_per_pixel: Option<glow::UniformLocation>,
+    black: Option<glow::UniformLocation>,
+    range: Option<glow::UniformLocation>,
+    noise_phase: Option<glow::UniformLocation>,
+}
+
 pub struct GlVideo {
     gl: glow::Context,
     #[cfg(target_os = "linux")]
     egl: Option<egl::Importer>,
     scale_x: glow::Program,
+    scale_x_u: ScaleXUniforms,
     compose: glow::Program,
+    compose_u: ComposeUniforms,
     vao: glow::VertexArray,
     fbo: glow::Framebuffer,
     source: Option<Source>,
@@ -190,16 +211,59 @@ impl GlVideo {
         }
         unsafe {
             let scale_x = link(&gl, SCALE_X)?;
-            let compose = link(&gl, COMPOSE)?;
-            let vao = gl.create_vertex_array().map_err(|e| anyhow!(e))?;
-            let fbo = gl.create_framebuffer().map_err(|e| anyhow!(e))?;
-            log::info!("OpenGL video renderer active: {}", gl.get_parameter_string(glow::RENDERER));
+            let compose = match link(&gl, COMPOSE) {
+                Ok(p) => p,
+                Err(e) => {
+                    gl.delete_program(scale_x);
+                    return Err(e);
+                }
+            };
+            let vao = match gl.create_vertex_array() {
+                Ok(v) => v,
+                Err(e) => {
+                    gl.delete_program(scale_x);
+                    gl.delete_program(compose);
+                    return Err(anyhow!(e));
+                }
+            };
+            let fbo = match gl.create_framebuffer() {
+                Ok(f) => f,
+                Err(e) => {
+                    gl.delete_vertex_array(vao);
+                    gl.delete_program(scale_x);
+                    gl.delete_program(compose);
+                    return Err(anyhow!(e));
+                }
+            };
+            let scale_x_u = ScaleXUniforms {
+                luma: gl.get_uniform_location(scale_x, "luma"),
+                kernel: gl.get_uniform_location(scale_x, "kernel"),
+                taps: gl.get_uniform_location(scale_x, "taps"),
+            };
+            let compose_u = ComposeUniforms {
+                luma: gl.get_uniform_location(compose, "luma"),
+                kernel: gl.get_uniform_location(compose, "kernel"),
+                chroma: gl.get_uniform_location(compose, "chroma"),
+                taps: gl.get_uniform_location(compose, "taps"),
+                origin: gl.get_uniform_location(compose, "origin"),
+                window_height: gl.get_uniform_location(compose, "window_height"),
+                luma_per_pixel: gl.get_uniform_location(compose, "luma_per_pixel"),
+                black: gl.get_uniform_location(compose, "black"),
+                range: gl.get_uniform_location(compose, "range"),
+                noise_phase: gl.get_uniform_location(compose, "noise_phase"),
+            };
+            log::info!(
+                "OpenGL video renderer active: {}",
+                gl.get_parameter_string(glow::RENDERER)
+            );
             Ok(Self {
                 #[cfg(target_os = "linux")]
                 egl: egl::Importer::load(&video),
                 gl,
                 scale_x,
+                scale_x_u,
                 compose,
+                compose_u,
                 vao,
                 fbo,
                 source: None,
@@ -212,6 +276,18 @@ impl GlVideo {
 
     pub fn size(&self) -> Option<(u32, u32)> {
         self.source.as_ref().map(|s| s.size)
+    }
+
+    /// Releases the current video source textures (and any pinned DMA-BUF EGLImage references) between sessions.
+    pub fn clear_source(&mut self, canvas: &WindowCanvas) {
+        if let Some(old) = self.source.take() {
+            let _guard = StateGuard::new(&self.gl, canvas);
+            unsafe {
+                self.gl.delete_texture(old.luma);
+                self.gl.delete_texture(old.chroma);
+            }
+            self.half_is_stale = true;
+        }
     }
 
     pub fn upload(&mut self, canvas: &WindowCanvas, p: &Planes) -> Result<()> {
@@ -232,10 +308,22 @@ impl GlVideo {
                     gl.delete_texture(old.luma);
                     gl.delete_texture(old.chroma);
                 }
-                let (one, two) = if p.ten_bit { (glow::R16, glow::RG16) } else { (glow::R8, glow::RG8) };
+                let (one, two) = if p.ten_bit {
+                    (glow::R16, glow::RG16)
+                } else {
+                    (glow::R8, glow::RG8)
+                };
+                let luma = texture(gl, one, p.width, p.height)?;
+                let chroma = match texture(gl, two, p.width / 2, p.height / 2) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        gl.delete_texture(luma);
+                        return Err(e);
+                    }
+                };
                 self.source = Some(Source {
-                    luma: texture(gl, one, p.width, p.height)?,
-                    chroma: texture(gl, two, p.width / 2, p.height / 2)?,
+                    luma,
+                    chroma,
                     size: (p.width, p.height),
                     ten_bit: p.ten_bit,
                     imported: false,
@@ -275,37 +363,75 @@ impl GlVideo {
     /// Samples a decoder surface in place. The caller keeps the frame alive until the next one is imported.
     #[cfg(target_os = "linux")]
     pub fn import(&mut self, canvas: &WindowCanvas, p: &DmaPicture) -> Result<()> {
+        if p.width < 2 || p.height < 2 || !p.width.is_multiple_of(2) || !p.height.is_multiple_of(2)
+        {
+            bail!("Unusable DMABuf dimensions {}x{}", p.width, p.height);
+        }
         let _guard = StateGuard::new(&self.gl, canvas);
         let gl = &self.gl;
         let egl = self.egl.as_ref().context("No DMABuf import in this context")?;
         unsafe {
-            if !self.source.as_ref().is_some_and(|s| s.imported) {
+            let mut fresh = None;
+            let (luma, chroma) = match self.source.as_ref().filter(|s| s.imported) {
+                Some(s) => (s.luma, s.chroma),
+                None => {
+                    let luma = texture(gl, glow::R8, 1, 1)?;
+                    let chroma = match texture(gl, glow::RG8, 1, 1) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            gl.delete_texture(luma);
+                            return Err(e);
+                        }
+                    };
+                    fresh = Some((luma, chroma));
+                    (luma, chroma)
+                }
+            };
+            let formats = if p.ten_bit {
+                [*b"R16 ", *b"GR32"]
+            } else {
+                [*b"R8  ", *b"GR88"]
+            };
+            let sizes = [(p.width, p.height), (p.width / 2, p.height / 2)];
+            let res: Result<()> = (|| {
+                for (i, tex) in [luma, chroma].into_iter().enumerate() {
+                    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                    egl.attach(
+                        sizes[i],
+                        u32::from_le_bytes(formats[i]),
+                        &p.planes[i],
+                        p.modifier,
+                    )?;
+                }
+                let err = gl.get_error();
+                if err != glow::NO_ERROR {
+                    bail!("OpenGL import error {err:#x}");
+                }
+                Ok(())
+            })();
+            if let Err(e) = res {
+                if let Some((l, c)) = fresh {
+                    gl.delete_texture(l);
+                    gl.delete_texture(c);
+                }
+                return Err(e);
+            }
+            if let Some((l, c)) = fresh {
                 if let Some(old) = self.source.take() {
                     gl.delete_texture(old.luma);
                     gl.delete_texture(old.chroma);
                 }
-                // 1x1 storage only so that the sampling parameters get set; importing replaces it.
                 self.source = Some(Source {
-                    luma: texture(gl, glow::R8, 1, 1)?,
-                    chroma: texture(gl, glow::RG8, 1, 1)?,
-                    size: (0, 0),
+                    luma: l,
+                    chroma: c,
+                    size: (p.width, p.height),
                     ten_bit: p.ten_bit,
                     imported: true,
                 });
+            } else if let Some(src) = self.source.as_mut() {
+                src.size = (p.width, p.height);
+                src.ten_bit = p.ten_bit;
             }
-            let src = self.source.as_mut().context("no source textures")?;
-            let formats = if p.ten_bit { [*b"R16 ", *b"GR32"] } else { [*b"R8  ", *b"GR88"] };
-            let sizes = [(p.width, p.height), (p.width / 2, p.height / 2)];
-            for (i, tex) in [src.luma, src.chroma].into_iter().enumerate() {
-                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                egl.attach(sizes[i], u32::from_le_bytes(formats[i]), &p.planes[i], p.modifier)?;
-            }
-            let err = gl.get_error();
-            if err != glow::NO_ERROR {
-                bail!("OpenGL import error {err:#x}");
-            }
-            src.size = (p.width, p.height);
-            src.ten_bit = p.ten_bit;
         }
         self.half_is_stale = true;
         self.frame = self.frame.wrapping_add(1);
@@ -317,6 +443,10 @@ impl GlVideo {
         let Some(src) = &self.source else { return Ok(()) };
         let (_, window_height) = canvas.output_size().map_err(|e| anyhow!(e))?;
         let to = (dst.width(), dst.height());
+        // Minimized or degenerate tiny window: skip drawing cleanly instead of overflowing kernel sizes.
+        if to.0 < 8 || to.1 < 8 || src.size.0 < 2 || src.size.1 < 2 {
+            return Ok(());
+        }
         let _guard = StateGuard::new(&self.gl, canvas);
         let gl = &self.gl;
         unsafe {
@@ -326,12 +456,28 @@ impl GlVideo {
                         gl.delete_texture(t);
                     }
                 }
+                let kernel_x = kernel_texture(gl, src.size.0, to.0)?;
+                let kernel_y = match kernel_texture(gl, src.size.1, to.1) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        gl.delete_texture(kernel_x.0);
+                        return Err(e);
+                    }
+                };
+                let half = match texture(gl, glow::R16F, to.0, src.size.1) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        gl.delete_texture(kernel_x.0);
+                        gl.delete_texture(kernel_y.0);
+                        return Err(e);
+                    }
+                };
                 self.scaler = Some(Scaler {
                     from: src.size,
                     to,
-                    kernel_x: kernel_texture(gl, src.size.0, to.0)?,
-                    kernel_y: kernel_texture(gl, src.size.1, to.1)?,
-                    half: texture(gl, glow::R16F, to.0, src.size.1)?,
+                    kernel_x,
+                    kernel_y,
+                    half,
                 });
                 self.half_is_stale = true;
                 log::info!("Video {}x{} -> {}x{} on screen", src.size.0, src.size.1, to.0, to.1);
@@ -353,10 +499,9 @@ impl GlVideo {
                 }
                 gl.viewport(0, 0, to.0 as i32, src.size.1 as i32);
                 gl.use_program(Some(self.scale_x));
-                let at = |name| gl.get_uniform_location(self.scale_x, name);
-                bind(gl, 0, src.luma, at("luma").as_ref());
-                bind(gl, 1, scaler.kernel_x.0, at("kernel").as_ref());
-                gl.uniform_1_i32(at("taps").as_ref(), scaler.kernel_x.1);
+                bind(gl, 0, src.luma, self.scale_x_u.luma.as_ref());
+                bind(gl, 1, scaler.kernel_x.0, self.scale_x_u.kernel.as_ref());
+                gl.uniform_1_i32(self.scale_x_u.taps.as_ref(), scaler.kernel_x.1);
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);
                 gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, screen);
                 self.half_is_stale = false;
@@ -364,15 +509,14 @@ impl GlVideo {
 
             gl.viewport(dst.x(), window_height as i32 - dst.y() - to.1 as i32, to.0 as i32, to.1 as i32);
             gl.use_program(Some(self.compose));
-            let at = |name| gl.get_uniform_location(self.compose, name);
-            bind(gl, 0, scaler.half, at("luma").as_ref());
-            bind(gl, 1, scaler.kernel_y.0, at("kernel").as_ref());
-            bind(gl, 2, src.chroma, at("chroma").as_ref());
-            gl.uniform_1_i32(at("taps").as_ref(), scaler.kernel_y.1);
-            gl.uniform_2_i32(at("origin").as_ref(), dst.x(), dst.y());
-            gl.uniform_1_i32(at("window_height").as_ref(), window_height as i32);
+            bind(gl, 0, scaler.half, self.compose_u.luma.as_ref());
+            bind(gl, 1, scaler.kernel_y.0, self.compose_u.kernel.as_ref());
+            bind(gl, 2, src.chroma, self.compose_u.chroma.as_ref());
+            gl.uniform_1_i32(self.compose_u.taps.as_ref(), scaler.kernel_y.1);
+            gl.uniform_2_i32(self.compose_u.origin.as_ref(), dst.x(), dst.y());
+            gl.uniform_1_i32(self.compose_u.window_height.as_ref(), window_height as i32);
             gl.uniform_2_f32(
-                at("luma_per_pixel").as_ref(),
+                self.compose_u.luma_per_pixel.as_ref(),
                 src.size.0 as f32 / to.0 as f32,
                 src.size.1 as f32 / to.1 as f32,
             );
@@ -383,9 +527,17 @@ impl GlVideo {
             } else {
                 (16.0, 128.0, 219.0, 224.0, 1.0 / 255.0)
             };
-            gl.uniform_3_f32(at("black").as_ref(), black * unit, neutral * unit, neutral * unit);
-            gl.uniform_2_f32(at("range").as_ref(), luma * unit, chroma * unit);
-            gl.uniform_1_f32(at("noise_phase").as_ref(), (self.frame % 64) as f32);
+            gl.uniform_3_f32(
+                self.compose_u.black.as_ref(),
+                black * unit,
+                neutral * unit,
+                neutral * unit,
+            );
+            gl.uniform_2_f32(self.compose_u.range.as_ref(), luma * unit, chroma * unit);
+            gl.uniform_1_f32(
+                self.compose_u.noise_phase.as_ref(),
+                (self.frame % 64) as f32,
+            );
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
             let err = gl.get_error();
             if err != glow::NO_ERROR {
@@ -432,13 +584,25 @@ mod egl {
     const MODIFIER_UNKNOWN: u64 = 0x00ff_ffff_ffff_ffff;
 
     pub struct Importer {
+        lib: *mut c_void,
         display: Display,
         create: CreateImage,
         destroy: DestroyImage,
         target_texture: TargetTexture,
     }
 
-    type CreateImage = unsafe extern "C" fn(Display, *mut c_void, u32, *mut c_void, *const i32) -> Image;
+    impl Drop for Importer {
+        fn drop(&mut self) {
+            if !self.lib.is_null() {
+                unsafe {
+                    libc::dlclose(self.lib);
+                }
+            }
+        }
+    }
+
+    type CreateImage =
+        unsafe extern "C" fn(Display, *mut c_void, u32, *mut c_void, *const i32) -> Image;
     type DestroyImage = unsafe extern "C" fn(Display, Image) -> u32;
     type TargetTexture = unsafe extern "C" fn(u32, Image);
 
@@ -450,35 +614,53 @@ mod egl {
                 if lib.is_null() {
                     return None;
                 }
-                let sym = |name: &CStr| Some(libc::dlsym(lib, name.as_ptr())).filter(|p| !p.is_null());
-                type CurrentDisplay = unsafe extern "C" fn() -> Display;
-                type QueryString = unsafe extern "C" fn(Display, c_int) -> *const c_char;
-                type GetProc = unsafe extern "C" fn(*const c_char) -> *mut c_void;
-                let current: CurrentDisplay = std::mem::transmute(sym(c"eglGetCurrentDisplay")?);
-                let query: QueryString = std::mem::transmute(sym(c"eglQueryString")?);
-                let get_proc: GetProc = std::mem::transmute(sym(c"eglGetProcAddress")?);
+                let result = (|| -> Option<Self> {
+                    let sym = |name: &CStr| {
+                        Some(libc::dlsym(lib, name.as_ptr())).filter(|p| !p.is_null())
+                    };
+                    type CurrentDisplay = unsafe extern "C" fn() -> Display;
+                    type QueryString = unsafe extern "C" fn(Display, c_int) -> *const c_char;
+                    type GetProc = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+                    let current: CurrentDisplay =
+                        std::mem::transmute(sym(c"eglGetCurrentDisplay")?);
+                    let query: QueryString = std::mem::transmute(sym(c"eglQueryString")?);
+                    let get_proc: GetProc = std::mem::transmute(sym(c"eglGetProcAddress")?);
 
-                let display = current();
-                if display.is_null() {
-                    return None;
+                    let display = current();
+                    if display.is_null() {
+                        return None;
+                    }
+                    let names = query(display, EXTENSIONS);
+                    if names.is_null() {
+                        return None;
+                    }
+                    let names = CStr::from_ptr(names).to_string_lossy();
+                    if !names
+                        .split(' ')
+                        .any(|e| e == "EGL_EXT_image_dma_buf_import_modifiers")
+                        || !video.gl_extension_supported("GL_OES_EGL_image")
+                    {
+                        return None;
+                    }
+                    let proc = |name: &CStr| Some(get_proc(name.as_ptr())).filter(|p| !p.is_null());
+                    Some(Self {
+                        lib,
+                        display,
+                        create: std::mem::transmute::<*mut c_void, CreateImage>(proc(
+                            c"eglCreateImageKHR",
+                        )?),
+                        destroy: std::mem::transmute::<*mut c_void, DestroyImage>(proc(
+                            c"eglDestroyImageKHR",
+                        )?),
+                        target_texture: std::mem::transmute::<*mut c_void, TargetTexture>(proc(
+                            c"glEGLImageTargetTexture2DOES",
+                        )?),
+                    })
+                })();
+                if result.is_none() {
+                    libc::dlclose(lib);
                 }
-                let names = query(display, EXTENSIONS);
-                if names.is_null() {
-                    return None;
-                }
-                let names = CStr::from_ptr(names).to_string_lossy();
-                if !names.split(' ').any(|e| e == "EGL_EXT_image_dma_buf_import_modifiers")
-                    || !video.gl_extension_supported("GL_OES_EGL_image")
-                {
-                    return None;
-                }
-                let proc = |name: &CStr| Some(get_proc(name.as_ptr())).filter(|p| !p.is_null());
-                Some(Self {
-                    display,
-                    create: std::mem::transmute::<*mut c_void, CreateImage>(proc(c"eglCreateImageKHR")?),
-                    destroy: std::mem::transmute::<*mut c_void, DestroyImage>(proc(c"eglDestroyImageKHR")?),
-                    target_texture: std::mem::transmute::<*mut c_void, TargetTexture>(proc(c"glEGLImageTargetTexture2DOES")?),
-                })
+                result
             }
         }
 
@@ -516,19 +698,33 @@ mod egl {
 unsafe fn link(gl: &glow::Context, fragment: &str) -> Result<glow::Program> {
     unsafe {
         let program = gl.create_program().map_err(|e| anyhow!(e))?;
-        for (kind, text) in [(glow::VERTEX_SHADER, VERTEX), (glow::FRAGMENT_SHADER, fragment)] {
-            let shader = gl.create_shader(kind).map_err(|e| anyhow!(e))?;
+        for (kind, text) in [
+            (glow::VERTEX_SHADER, VERTEX),
+            (glow::FRAGMENT_SHADER, fragment),
+        ] {
+            let shader = match gl.create_shader(kind) {
+                Ok(s) => s,
+                Err(e) => {
+                    gl.delete_program(program);
+                    return Err(anyhow!(e));
+                }
+            };
             gl.shader_source(shader, text);
             gl.compile_shader(shader);
             if !gl.get_shader_compile_status(shader) {
-                bail!("Shader compile: {}", gl.get_shader_info_log(shader));
+                let log = gl.get_shader_info_log(shader);
+                gl.delete_shader(shader);
+                gl.delete_program(program);
+                bail!("Shader compile: {log}");
             }
             gl.attach_shader(program, shader);
             gl.delete_shader(shader);
         }
         gl.link_program(program);
         if !gl.get_program_link_status(program) {
-            bail!("Shader link: {}", gl.get_program_info_log(program));
+            let log = gl.get_program_info_log(program);
+            gl.delete_program(program);
+            bail!("Shader link: {log}");
         }
         Ok(program)
     }
@@ -561,6 +757,7 @@ unsafe fn kernel_texture(gl: &glow::Context, from: u32, to: u32) -> Result<(glow
     let bytes: Vec<u8> = rows.iter().flat_map(|f| f.to_ne_bytes()).collect();
     unsafe {
         let tex = texture(gl, glow::R32F, taps as u32 + 1, to)?;
+        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
         gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
         let data = glow::PixelUnpackData::Slice(Some(&bytes));
         gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, taps as i32 + 1, to as i32, glow::RED, glow::FLOAT, data);
@@ -694,7 +891,7 @@ mod tests {
         canvas.fill_rect(Rect::new(0, 0, 20, 20)).unwrap();
         let px = canvas.read_pixels(None, PixelFormatEnum::RGB24).unwrap();
         canvas.present();
-        px.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect()
+        px.as_chunks::<3>().0.to_vec()
     }
 
     fn mean(px: &[[u8; 3]], x: u32, y: u32, size: u32) -> [f64; 3] {

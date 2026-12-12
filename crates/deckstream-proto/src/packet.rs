@@ -287,9 +287,12 @@ impl InputEvent {
             }
             4 => {
                 ensure_len(buf, 2)?;
-                let mut held = HeldInput { mouse_buttons: buf[1], ..Default::default() };
-                for key in buf[2..].chunks_exact(2) {
-                    held.set_key(u16::from_le_bytes(key.try_into()?), true);
+                let mut held = HeldInput {
+                    mouse_buttons: buf[1],
+                    ..Default::default()
+                };
+                for key in buf[2..].as_chunks::<2>().0 {
+                    held.set_key(u16::from_le_bytes(*key), true);
                 }
                 Ok(Self::Held(held))
             }
@@ -316,6 +319,13 @@ pub fn parse_header(buf: &[u8]) -> Result<(PacketType, u32, &[u8])> {
     let ptype = PacketType::from_u8(buf[3])?;
     let session_id = u32::from_le_bytes(buf[4..8].try_into()?);
     Ok((ptype, session_id, &buf[HEADER_LEN..]))
+}
+
+/// The protocol version of a DeckStream packet from a different build, or `None` when the packet
+/// is ours or not DeckStream at all.
+pub fn foreign_protocol_version(buf: &[u8]) -> Option<u8> {
+    let (&[m0, m1, version], _) = buf.split_first_chunk::<3>()?;
+    ([m0, m1] == MAGIC && version != PROTOCOL_VERSION && buf.len() >= HEADER_LEN).then_some(version)
 }
 
 pub fn encode_ping(session_id: u32, client_time_us: u64) -> Vec<u8> {
@@ -434,11 +444,17 @@ pub fn decode_nack(body: &[u8]) -> Result<(u32, Vec<u16>)> {
     ensure_len(body, 5)?;
     let frame_id = u32::from_le_bytes(body[0..4].try_into()?);
     let count = body[4] as usize;
+    if count > MAX_NACK_SHARDS {
+        bail!("NACK shard count {count} exceeds MAX_NACK_SHARDS ({MAX_NACK_SHARDS})");
+    }
     ensure_len(body, 5 + count * 2)?;
     let mut shards = Vec::with_capacity(count);
     for i in 0..count {
         let off = 5 + i * 2;
-        shards.push(u16::from_le_bytes([body[off], body[off + 1]]));
+        let idx = u16::from_le_bytes([body[off], body[off + 1]]);
+        if !shards.contains(&idx) {
+            shards.push(idx);
+        }
     }
     Ok((frame_id, shards))
 }
@@ -544,6 +560,21 @@ pub fn decode_video_shard(body: &[u8]) -> Result<(VideoShardHeader, &[u8])> {
         parity_shards: u16::from_le_bytes(body[20..22].try_into()?),
         flags: body[22],
     };
+    let total = hdr.data_shards as u32 + hdr.parity_shards as u32;
+    let max_frame_len = (hdr.data_shards as usize).saturating_mul(crate::MAX_SHARD_PAYLOAD);
+    if hdr.data_shards == 0
+        || (hdr.shard_idx as u32) >= total
+        || hdr.frame_len == 0
+        || (hdr.frame_len as usize) > max_frame_len
+    {
+        bail!(
+            "invalid video shard header (idx={}, k={}, p={}, len={})",
+            hdr.shard_idx,
+            hdr.data_shards,
+            hdr.parity_shards,
+            hdr.frame_len
+        );
+    }
     Ok((hdr, &body[VideoShardHeader::LEN..]))
 }
 
@@ -583,7 +614,9 @@ pub fn encode_audio_frame_redundant(
     buf
 }
 
-pub fn decode_audio_frame_redundant(body: &[u8]) -> Result<(u32, u32, &[u8], Option<&[u8]>)> {
+pub type RedundantAudioFrame<'a> = (u32, u32, &'a [u8], Option<&'a [u8]>);
+
+pub fn decode_audio_frame_redundant(body: &[u8]) -> Result<RedundantAudioFrame<'_>> {
     ensure_len(body, 10)?;
     let seq = u32::from_le_bytes(body[0..4].try_into()?);
     let ts = u32::from_le_bytes(body[4..8].try_into()?);
@@ -626,6 +659,14 @@ pub fn encode_feedback(session_id: u32, fb: &FeedbackPayload) -> Vec<u8> {
 
 pub fn decode_feedback(body: &[u8]) -> Result<FeedbackPayload> {
     ensure_len(body, FeedbackPayload::BASE_LEN)?;
+    if body.len() > FeedbackPayload::BASE_LEN && body.len() < FeedbackPayload::LEN {
+        bail!(
+            "feedback packet truncated: got {} bytes, need {} or {}",
+            body.len(),
+            FeedbackPayload::BASE_LEN,
+            FeedbackPayload::LEN
+        );
+    }
     let delay_delta_us = i32::from_le_bytes(body[12..16].try_into()?);
     let queue_min_us = match body.get(FeedbackPayload::BASE_LEN..FeedbackPayload::LEN) {
         Some(b) => Some(u32::from_le_bytes(b.try_into()?)).filter(|&q| q != u32::MAX),
@@ -710,8 +751,8 @@ pub struct LauncherAppList {
 impl LauncherAppList {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(64 + self.apps.len() * 40);
+        let host_len = self.host_name.floor_char_boundary(u16::MAX as usize) as u16;
         let host_b = self.host_name.as_bytes();
-        let host_len = host_b.len().min(u16::MAX as usize) as u16;
         out.extend_from_slice(&host_len.to_le_bytes());
         out.extend_from_slice(&host_b[..host_len as usize]);
         out.extend_from_slice(&self.running_app_id.to_le_bytes());
@@ -728,8 +769,8 @@ impl LauncherAppList {
                 flags |= APP_FLAG_IS_RUNNING;
             }
             out.push(flags);
+            let nlen = app.name.floor_char_boundary(256) as u16;
             let nb = app.name.as_bytes();
-            let nlen = nb.len().min(256) as u16;
             out.extend_from_slice(&nlen.to_le_bytes());
             out.extend_from_slice(&nb[..nlen as usize]);
         }
@@ -897,8 +938,8 @@ pub fn encode_launch_app_ack(
     auth_tag: &[u8; 16],
     message: &str,
 ) -> Vec<u8> {
+    let mlen = message.floor_char_boundary(256) as u16;
     let mb = message.as_bytes();
-    let mlen = mb.len().min(256) as u16;
     let mut buf = Vec::with_capacity(HEADER_LEN + 39 + mlen as usize);
     write_header(&mut buf, PacketType::LaunchAppAck, 0);
     buf.extend_from_slice(&app_id.to_le_bytes());
@@ -910,7 +951,9 @@ pub fn encode_launch_app_ack(
     buf
 }
 
-pub fn decode_launch_app_ack(body: &[u8]) -> Result<(u32, bool, [u8; 16], [u8; 16], String)> {
+pub type LaunchAppAck = (u32, bool, [u8; 16], [u8; 16], String);
+
+pub fn decode_launch_app_ack(body: &[u8]) -> Result<LaunchAppAck> {
     ensure_len(body, 39)?;
     let app_id = u32::from_le_bytes(body[0..4].try_into()?);
     let ok = body[4] != 0;
@@ -1086,5 +1129,46 @@ mod tests {
         let hdec = decode_hello(hbody).unwrap();
         assert_eq!(hdec.preferred_codec, VideoCodec::Hevc10);
         assert_eq!(hdec.max_bitrate_kbps, 120_000);
+    }
+
+    #[test]
+    fn packets_from_another_build_are_recognised() {
+        let mut ping = encode_ping(0, 1);
+        assert_eq!(foreign_protocol_version(&ping), None);
+        ping[2] = PROTOCOL_VERSION - 1;
+        assert_eq!(foreign_protocol_version(&ping), Some(PROTOCOL_VERSION - 1));
+        assert!(parse_header(&ping).is_err());
+        ping[0] = 0;
+        assert_eq!(foreign_protocol_version(&ping), None);
+        assert_eq!(foreign_protocol_version(&[0x44, 0x53]), None);
+    }
+
+    #[test]
+    fn nack_deduplicates_and_rejects_oversized_count() {
+        let mut body = vec![0u8; 5 + 4];
+        body[0..4].copy_from_slice(&12u32.to_le_bytes());
+        body[4] = 2;
+        body[5..7].copy_from_slice(&5u16.to_le_bytes());
+        body[7..9].copy_from_slice(&5u16.to_le_bytes());
+        let (fid, shards) = decode_nack(&body).unwrap();
+        assert_eq!(fid, 12);
+        assert_eq!(shards, vec![5]);
+
+        let mut too_many = vec![0u8; 5 + (MAX_NACK_SHARDS + 1) * 2];
+        too_many[4] = (MAX_NACK_SHARDS + 1) as u8;
+        assert!(decode_nack(&too_many).is_err());
+    }
+
+    #[test]
+    fn utf8_truncation_stays_valid_and_feedback_rejects_partial_extension() {
+        let long_cjk = "あ".repeat(100); // 300 bytes
+        let ack = encode_launch_app_ack(1, true, &[0; 16], &[0; 16], &long_cjk);
+        let (_, _, body) = parse_header(&ack).unwrap();
+        let (_, _, _, _, msg) = decode_launch_app_ack(body).unwrap();
+        assert!(!msg.contains('\u{FFFD}'));
+        assert!(msg.len() <= 256);
+
+        let partial_fb = vec![0u8; FeedbackPayload::BASE_LEN + 2];
+        assert!(decode_feedback(&partial_fb).is_err());
     }
 }

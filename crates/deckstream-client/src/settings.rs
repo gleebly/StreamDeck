@@ -12,11 +12,14 @@ pub struct Settings {
 
 impl Settings {
     pub fn load() -> Self {
-        let dir = std::env::var_os("XDG_CONFIG_HOME")
-            .or_else(|| std::env::var_os("APPDATA"))
+        let non_empty = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
+        let dir = non_empty("XDG_CONFIG_HOME")
+            .or_else(|| non_empty("APPDATA"))
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".config")));
-        let Some(file) = dir.map(|d| d.join("deckstream").join("client.conf")) else { return Self::default() };
+            .or_else(|| non_empty("HOME").map(|home| Path::new(&home).join(".config")));
+        let Some(file) = dir.map(|d| d.join("deckstream").join("client.conf")) else {
+            return Self::default();
+        };
         let text = std::fs::read_to_string(&file).unwrap_or_default();
         Self { file: Some(file), ..Self::parse(&text) }
     }
@@ -28,7 +31,13 @@ impl Settings {
             match key.trim() {
                 "hud" => s.hud = Some(value.to_string()),
                 "pacing" => s.pacing = Some(value.to_string()),
-                "max_bitrate_kbps" => s.max_bitrate_kbps = value.parse().ok(),
+                "max_bitrate_kbps" => {
+                    s.max_bitrate_kbps = value
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|&v| v > 0)
+                        .map(|v| v.clamp(2_000, 300_000));
+                }
                 _ => {}
             }
         }
@@ -48,8 +57,14 @@ impl Settings {
 
     pub fn save(&self) {
         let Some(file) = &self.file else { return };
-        let result = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(file, self.to_text()));
+        let tmp = file.with_extension("conf.tmp");
+        let result = file
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&tmp, self.to_text()))
+            .and_then(|()| std::fs::rename(&tmp, file));
         if let Err(e) = result {
+            let _ = std::fs::remove_file(&tmp);
             log::warn!("Could not save settings to {}: {e}", file.display());
         }
     }

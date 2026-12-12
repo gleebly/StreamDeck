@@ -127,6 +127,10 @@ impl<D: FrameDecoder> AudioBuffer<D> {
         if pkt.cur.is_empty() || (pkt.seq <= self.newest && self.waiting.contains_key(&pkt.seq)) {
             return;
         }
+        // Already played (e.g., delayed original arriving after RFC-2198 recovery): do not pollute jitter.
+        if pkt.seq <= self.newest && self.next.is_some_and(|next| pkt.seq < next) {
+            return;
+        }
         let sent_ms = match self.sent {
             Some((raw, ms)) => ms + f64::from(pkt.sent_us.wrapping_sub(raw) as i32) / 1000.0,
             None => 0.0,
@@ -140,8 +144,9 @@ impl<D: FrameDecoder> AudioBuffer<D> {
             self.next = Some(pkt.seq);
             self.forget_timing();
         }
-        let recovers_previous = pkt.prev.is_some() && self.newest != 0 && pkt.seq > self.newest + 1;
-        self.newest = self.newest.max(pkt.seq);
+        let prev_newest = self.newest;
+        let recovers_previous = pkt.prev.is_some() && prev_newest != 0 && pkt.seq > prev_newest + 1;
+        self.newest = prev_newest.max(pkt.seq);
 
         let offset = now_ms - f64::from(pkt.seq) * self.frame_ms;
         self.base_ms = self.fastest.observe(offset, now_ms);
@@ -156,7 +161,15 @@ impl<D: FrameDecoder> AudioBuffer<D> {
                 .clamp(*JITTER_MS.start(), *JITTER_MS.end());
         }
 
-        let first_useful = self.next.unwrap_or(0);
+        // After a long silence (`self.next == None`), never re-insert a pre-silence `pkt.prev`
+        // that was already seen/played (`<= prev_newest`).
+        let first_useful = self.next.unwrap_or_else(|| {
+            if prev_newest > 0 {
+                prev_newest.saturating_add(1)
+            } else {
+                0
+            }
+        });
         if let Some(prev) = pkt.prev
             && pkt.seq > first_useful
         {
@@ -196,8 +209,11 @@ impl<D: FrameDecoder> AudioBuffer<D> {
         let excess = self.delay_ms - wanted;
         if excess > SKIP_MS {
             self.skip(excess);
-        } else if excess.abs() > TOLERANCE_MS && now_ms - self.last_splice_ms >= SPLICE_EVERY_MS && self.gap_ms == 0.0 {
-            self.splice(excess);
+        } else if excess.abs() > TOLERANCE_MS
+            && now_ms - self.last_splice_ms >= SPLICE_EVERY_MS
+            && self.gap_ms == 0.0
+            && self.splice(excess)
+        {
             self.last_splice_ms = now_ms;
         }
 
@@ -232,7 +248,8 @@ impl<D: FrameDecoder> AudioBuffer<D> {
 
     fn skip(&mut self, excess: f64) {
         let Some(next) = self.next else { return };
-        let target = (next + (excess / self.frame_ms) as u32).min(self.newest);
+        let advance = (excess / self.frame_ms).max(0.0) as u32;
+        let target = next.saturating_add(advance).min(self.newest);
         self.delay_ms -= f64::from(target.saturating_sub(next)) * self.frame_ms;
         self.next = Some(target.max(next));
         self.discard_played();
@@ -258,7 +275,11 @@ impl<D: FrameDecoder> AudioBuffer<D> {
             self.next = Some(next + 1);
             let samples = (self.pcm.len() - before) / CHANNELS;
             if samples > 0 {
-                self.frame_ms = samples as f64 / SAMPLES_PER_MS;
+                let new_frame_ms = samples as f64 / SAMPLES_PER_MS;
+                if (new_frame_ms - self.frame_ms).abs() > 0.01 {
+                    self.frame_ms = new_frame_ms;
+                    self.forget_timing();
+                }
             }
         } else {
             self.decoder.decode(None, &mut self.pcm);
@@ -283,11 +304,14 @@ impl<D: FrameDecoder> AudioBuffer<D> {
     }
 
     /// Takes out (or repeats) a few milliseconds where the sound is most like itself that much later.
-    fn splice(&mut self, excess: f64) {
+    fn splice(&mut self, excess: f64) -> bool {
         let need = (SPLICE.end + FADE) * CHANNELS;
         while self.pcm.len() < need {
-            if self.next.is_none_or(|next| !self.waiting.contains_key(&next)) {
-                return;
+            if self
+                .next
+                .is_none_or(|next| !self.waiting.contains_key(&next))
+            {
+                return false;
             }
             self.decode_next(excess);
         }
@@ -317,6 +341,7 @@ impl<D: FrameDecoder> AudioBuffer<D> {
             self.pcm = longer;
             self.delay_ms += lag as f64 / SAMPLES_PER_MS;
         }
+        true
     }
 
     /// The longest piece that can be left out almost as well as the best one: fewer splices that way.
@@ -416,7 +441,9 @@ mod tests {
         fn roughest_step(&self, from_ms: f64, to_ms: f64) -> i32 {
             let at = |ms: f64| (ms * SAMPLES_PER_MS) as usize * CHANNELS;
             self.out[at(from_ms)..at(to_ms)]
-                .chunks_exact(CHANNELS)
+                .as_chunks::<CHANNELS>()
+                .0
+                .iter()
                 .map(|s| i32::from(s[0]))
                 .collect::<Vec<_>>()
                 .windows(2)
@@ -517,5 +544,45 @@ mod tests {
         let run = play(&packets, 119_000.0);
         assert_eq!(run.concealed(100.0, 118_900.0), 0.0);
         assert!((10.0..24.0).contains(&run.delay(118_900.0)), "{}", run.delay(118_900.0));
+    }
+
+    #[test]
+    fn pause_does_not_replay_stale_prev_packet() {
+        let mut buf = AudioBuffer::new(Tone);
+        let mut out = vec![0i16; PERIOD * CHANNELS];
+        for seq in 1..=10u32 {
+            let t = f64::from(seq) * 10.0;
+            buf.push(
+                AudioPacket {
+                    seq,
+                    sent_us: seq * 10_000,
+                    cur: seq.to_le_bytes().to_vec(),
+                    prev: None,
+                },
+                t,
+            );
+        }
+        for step in 1..=160u32 {
+            buf.fill(&mut out, f64::from(step) * 5.0);
+        }
+        assert!(
+            buf.next.is_none(),
+            "expected buffer to forget after >500ms silence"
+        );
+        // Resume with seq 11 carrying seq 10 as RFC-2198 prev: seq 10 was already played and must not be queued!
+        buf.push(
+            AudioPacket {
+                seq: 11,
+                sent_us: 1_000_000,
+                cur: 11u32.to_le_bytes().to_vec(),
+                prev: Some(10u32.to_le_bytes().to_vec()),
+            },
+            1_000.0,
+        );
+        assert!(
+            !buf.waiting.contains_key(&10),
+            "stale pre-silence packet 10 was re-queued!"
+        );
+        assert!(buf.waiting.contains_key(&11));
     }
 }

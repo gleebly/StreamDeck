@@ -14,19 +14,28 @@
 #
 # Run it on the PC if that is on Wi-Fi, and on the Steam Deck (there with sudo). Undone automatically on failure.
 set -euo pipefail
+export LC_ALL=C
 
 SUFFIX=" (DeckStream)"
-IFACE="$(nmcli -t -f DEVICE,TYPE,STATE dev | awk -F: '$2=="wifi" && $3=="connected" {print $1; exit}')"
+IFACE="$(nmcli -t -f DEVICE,TYPE,STATE dev | awk -F: '$2=="wifi" && $3 ~ /^connected/ {print $1; exit}')"
 [[ -n "$IFACE" ]] || { echo "This machine is not on Wi-Fi; nothing to do."; exit 0; }
 ACTIVE="$(nmcli -g GENERAL.CONNECTION dev show "$IFACE")"
 BASE="${ACTIVE%"$SUFFIX"}"
 PINNED="$BASE$SUFFIX"
-SSID="$(nmcli -g 802-11-wireless.ssid connection show "$BASE")"
+BASE_UUID="$(nmcli -t -f NAME,UUID connection show | awk -F: -v name="$BASE" '$1==name {print $2; exit}')"
+BASE_REF="${BASE_UUID:-$BASE}"
+SSID="$(nmcli -g 802-11-wireless.ssid connection show "$BASE_REF" | head -n1)"
 
 radios() { # signal freq bssid, strongest first
-  nmcli -t -e no -f SIGNAL,FREQ,BSSID,SSID dev wifi list ifname "$IFACE" --rescan no |
-    awk -v ssid="$SSID" '{ split($0, f, ":"); name=substr($0, length(f[1] f[2]) + 21);
-      if (name == ssid) { sub(" MHz", "", f[2]); print f[1], f[2], f[3]":"f[4]":"f[5]":"f[6]":"f[7]":"f[8] } }' |
+  SSID="$SSID" nmcli -t -e no -f SIGNAL,FREQ,BSSID,SSID dev wifi list ifname "$IFACE" --rescan no |
+    awk '{
+      split($0, f, ":");
+      if (length(f[3]) != 2 || length(f[8]) != 2) next;
+      bssid = f[3]":"f[4]":"f[5]":"f[6]":"f[7]":"f[8];
+      prefix_len = length(f[1]) + 1 + length(f[2]) + 1 + length(bssid) + 1;
+      name = substr($0, prefix_len + 1);
+      if (name == ENVIRON["SSID"]) { sub(" MHz", "", f[2]); print f[1], f[2], bssid }
+    }' |
     sort -rn
 }
 address() { ip -4 -br addr show "$IFACE" | awk '{print $3}'; }
@@ -40,13 +49,13 @@ gateway_answers() {
   return 1
 }
 undo() {
-  nmcli -w 30 connection up "$BASE" ifname "$IFACE" >/dev/null || true
+  nmcli -w 30 connection up "$BASE_REF" ifname "$IFACE" >/dev/null || true
   nmcli connection delete "$PINNED" >/dev/null 2>&1 || true
 }
 
 BSSID=""
 case "${1:-}" in
-  --status) echo "In use: $ACTIVE"; iw dev "$IFACE" link | grep -E "Connected|freq|signal"; echo "signal freq radio"; radios; exit 0 ;;
+  --status) echo "In use: $ACTIVE"; iw dev "$IFACE" link | grep -E "Connected|freq|signal" || true; echo "signal freq radio"; radios; exit 0 ;;
   --undo) undo; echo "Back on \"$BASE\"."; exit 0 ;;
   --bssid) BSSID="${2:?--bssid needs an address}" ;;
   "") ;;
@@ -56,19 +65,23 @@ esac
 if [[ -z "$BSSID" ]]; then
   BSSID="$(iw dev "$IFACE" link | awk '/^Connected to/ {print toupper($3)}')"
 fi
-[[ -n "$BSSID" ]] || { echo "Cannot tell which radio is in use."; exit 1; }
+[[ "$BSSID" =~ ^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$ ]] || { echo "Invalid or unknown BSSID: ${BSSID:-none}"; exit 1; }
 
 BEFORE="$(address)"
-PRIORITY="$(nmcli -g connection.autoconnect-priority connection show "$BASE")"
-nmcli connection show "$PINNED" >/dev/null 2>&1 || nmcli connection clone "$BASE" "$PINNED" >/dev/null
+PRIORITY="$(nmcli -g connection.autoconnect-priority connection show "$BASE_REF" | head -n1)"
+[[ "$PRIORITY" =~ ^-?[0-9]+$ ]] || PRIORITY=0
+nmcli connection show "$PINNED" >/dev/null 2>&1 || nmcli connection clone "$BASE_REF" "$PINNED" >/dev/null
 # The same hardware address keeps the same IP address.
-nmcli connection modify "$PINNED" 802-11-wireless.bssid "$BSSID" 802-11-wireless.band "" \
+if ! nmcli connection modify "$PINNED" 802-11-wireless.bssid "$BSSID" 802-11-wireless.band "" \
   802-11-wireless.cloned-mac-address "$(cat "/sys/class/net/$IFACE/address")" \
-  connection.autoconnect yes connection.autoconnect-priority "$((PRIORITY + 10))"
+  connection.autoconnect yes connection.autoconnect-priority "$((PRIORITY + 10))"; then
+  undo
+  exit 1
+fi
 
 if nmcli -w 30 connection up "$PINNED" ifname "$IFACE" >/dev/null && gateway_answers; then
   echo "Pinned \"$SSID\" to $BSSID. Address $BEFORE -> $(address)"
-  iw dev "$IFACE" link | grep -E "freq|signal"
+  iw dev "$IFACE" link | grep -E "freq|signal" || true
 else
   echo "That radio did not work out; going back."
   undo

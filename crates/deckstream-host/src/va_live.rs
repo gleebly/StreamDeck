@@ -9,7 +9,7 @@
 //! If interposition does not take effect for any reason, `set_bitrate` returns false and the caller falls
 //! back to the GStreamer property.
 
-use std::ffi::{c_int, c_uint, c_void};
+use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::sync::{Mutex, OnceLock};
 
 type VaDisplay = *mut c_void;
@@ -18,6 +18,7 @@ type CreateBufferFn =
 type RenderPictureFn = unsafe extern "C" fn(VaDisplay, c_uint, *mut c_uint, c_int) -> c_int;
 type DestroyBufferFn = unsafe extern "C" fn(VaDisplay, c_uint) -> c_int;
 type EndPictureFn = unsafe extern "C" fn(VaDisplay, c_uint) -> c_int;
+type QueryVendorStringFn = unsafe extern "C" fn(VaDisplay) -> *const c_char;
 
 const VA_STATUS_SUCCESS: c_int = 0;
 const VA_STATUS_ERROR_OPERATION_FAILED: c_int = 1;
@@ -39,6 +40,7 @@ struct Libva {
     render_picture: RenderPictureFn,
     destroy_buffer: DestroyBufferFn,
     end_picture: EndPictureFn,
+    query_vendor_string: Option<QueryVendorStringFn>,
 }
 
 fn libva() -> Option<&'static Libva> {
@@ -58,6 +60,8 @@ fn libva() -> Option<&'static Libva> {
             render_picture: std::mem::transmute::<*mut c_void, RenderPictureFn>(sym(c"vaRenderPicture")?),
             destroy_buffer: std::mem::transmute::<*mut c_void, DestroyBufferFn>(sym(c"vaDestroyBuffer")?),
             end_picture: std::mem::transmute::<*mut c_void, EndPictureFn>(sym(c"vaEndPicture")?),
+            query_vendor_string: sym(c"vaQueryVendorString")
+                .map(|p| std::mem::transmute::<*mut c_void, QueryVendorStringFn>(p)),
         })
     })
     .as_ref()
@@ -67,23 +71,29 @@ fn libva() -> Option<&'static Libva> {
 struct LiveRate {
     /// The encoder's own rate-control buffer, replayed with a new bitrate. Empty until the first frame.
     template: Vec<u8>,
+    dpy: usize,
     context: c_uint,
     /// Overrides every rate GStreamer sends (it re-sends its stale property value with each keyframe).
     kbps: Option<u32>,
     dirty: bool,
 }
 
-static LIVE: Mutex<LiveRate> =
-    Mutex::new(LiveRate { template: Vec::new(), context: 0, kbps: None, dirty: false });
+static LIVE: Mutex<LiveRate> = Mutex::new(LiveRate {
+    template: Vec::new(),
+    dpy: 0,
+    context: 0,
+    kbps: None,
+    dirty: false,
+});
 
 /// Forget the previous encoder. Call before starting a new one.
 pub fn reset() {
-    *LIVE.lock().unwrap() = LiveRate::default();
+    *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = LiveRate::default();
 }
 
 /// Retargets the running encoder from its next frame on. Returns false if that is not possible (yet).
 pub fn set_bitrate(kbps: u32) -> bool {
-    let mut live = LIVE.lock().unwrap();
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     if live.template.is_empty() {
         return false;
     }
@@ -110,25 +120,32 @@ pub unsafe extern "C" fn vaCreateBuffer(
     data: *mut c_void,
     buf_id: *mut c_uint,
 ) -> c_int {
-    let Some(va) = libva() else { return VA_STATUS_ERROR_OPERATION_FAILED };
-    let len = size as usize * num as usize;
-    if buf_type == MISC_PARAMETER_BUFFER && !data.is_null() && len >= 8 {
+    let Some(va) = libva() else {
+        return VA_STATUS_ERROR_OPERATION_FAILED;
+    };
+    let len = (size as usize).saturating_mul(num as usize);
+    if buf_type == MISC_PARAMETER_BUFFER && num == 1 && !data.is_null() && len >= 8 {
         let mut copy = unsafe { std::slice::from_raw_parts(data as *const u8, len) }.to_vec();
-        match u32::from_ne_bytes(copy[..4].try_into().unwrap()) {
+        let kind = u32::from_ne_bytes([copy[0], copy[1], copy[2], copy[3]]);
+        match kind {
             MISC_RATE_CONTROL => {
                 if let Some(field) = copy.get_mut(RC_FLAGS) {
-                    let flags = u32::from_ne_bytes(field.try_into().unwrap()) | DISABLE_BIT_STUFFING;
+                    let flags = u32::from_ne_bytes([field[0], field[1], field[2], field[3]])
+                        | DISABLE_BIT_STUFFING;
                     field.copy_from_slice(&flags.to_ne_bytes());
                 }
-                let mut live = LIVE.lock().unwrap();
+                let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
                 live.template = copy.clone();
+                live.dpy = dpy as usize;
                 live.context = context;
                 if let Some(kbps) = live.kbps {
                     patch_first_field(&mut copy, kbps.saturating_mul(1000));
                     live.dirty = false;
                 }
             }
-            MISC_QUALITY_LEVEL if is_mesa() => patch_first_field(&mut copy, MESA_BALANCED_VBAQ),
+            MISC_QUALITY_LEVEL if is_mesa(va, dpy) => {
+                patch_first_field(&mut copy, MESA_BALANCED_VBAQ)
+            }
             _ => {}
         }
         return unsafe {
@@ -144,9 +161,9 @@ pub unsafe extern "C" fn vaCreateBuffer(
 pub unsafe extern "C" fn vaEndPicture(dpy: VaDisplay, context: c_uint) -> c_int {
     let Some(va) = libva() else { return VA_STATUS_ERROR_OPERATION_FAILED };
     let pending = {
-        let mut live = LIVE.lock().unwrap();
+        let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
         match live.kbps {
-            Some(kbps) if live.dirty && live.context == context => {
+            Some(kbps) if live.dirty && live.dpy == dpy as usize && live.context == context => {
                 live.dirty = false;
                 let mut buf = live.template.clone();
                 patch_first_field(&mut buf, kbps.saturating_mul(1000));
@@ -155,24 +172,46 @@ pub unsafe extern "C" fn vaEndPicture(dpy: VaDisplay, context: c_uint) -> c_int 
             _ => None,
         }
     };
+    let mut created_id: Option<c_uint> = None;
     if let Some(mut buf) = pending {
         let mut id: c_uint = 0;
-        unsafe {
+        let submitted = unsafe {
             let len = buf.len() as c_uint;
             let st = (va.create_buffer)(
                 dpy, context, MISC_PARAMETER_BUFFER, len, 1, buf.as_mut_ptr().cast(), &mut id,
             );
             if st == VA_STATUS_SUCCESS {
-                (va.render_picture)(dpy, context, &mut id, 1);
-                (va.destroy_buffer)(dpy, id);
+                created_id = Some(id);
+                (va.render_picture)(dpy, context, &mut id, 1) == VA_STATUS_SUCCESS
+            } else {
+                false
+            }
+        };
+        if !submitted {
+            let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+            if live.dpy == dpy as usize && live.context == context {
+                live.dirty = true;
             }
         }
     }
-    unsafe { (va.end_picture)(dpy, context) }
+    let end_status = unsafe { (va.end_picture)(dpy, context) };
+    if let Some(id) = created_id {
+        unsafe {
+            (va.destroy_buffer)(dpy, id);
+        }
+    }
+    end_status
 }
 
 /// The quality bitfield is Mesa-specific; other drivers read the field as a plain 1..N scale.
-fn is_mesa() -> bool {
+fn is_mesa(va: &Libva, dpy: VaDisplay) -> bool {
+    if let Some(query) = va.query_vendor_string {
+        let ptr = unsafe { query(dpy) };
+        if !ptr.is_null() {
+            let vendor = unsafe { CStr::from_ptr(ptr) }.to_string_lossy();
+            return vendor.contains("Mesa") || vendor.contains("Gallium");
+        }
+    }
     static MESA: OnceLock<bool> = OnceLock::new();
     *MESA.get_or_init(|| {
         std::fs::read_to_string("/sys/class/drm/renderD128/device/vendor")

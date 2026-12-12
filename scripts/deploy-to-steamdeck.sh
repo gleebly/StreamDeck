@@ -23,10 +23,10 @@ HEIGHT=1080
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --lan-ip) LAN_IP="$2"; shift 2 ;;
-    --remote-ip) REMOTE_IP="$2"; shift 2 ;;
-    --ipv6) IPV6_IP="$2"; shift 2 ;;
-    --codec) CODEC="$2"; shift 2 ;;
+    --lan-ip) LAN_IP="${2:?--lan-ip requires a value}"; shift 2 ;;
+    --remote-ip) REMOTE_IP="${2:?--remote-ip requires a value}"; shift 2 ;;
+    --ipv6) IPV6_IP="${2:?--ipv6 requires a value}"; shift 2 ;;
+    --codec) CODEC="${2:?--codec requires a value}"; shift 2 ;;
     --native) WIDTH=1280; HEIGHT=800; shift ;;
     --supersample) shift ;; # the default now
     *) echo "Unknown arg: $1"; exit 1 ;;
@@ -61,20 +61,23 @@ if [[ -z "$REMOTE_IP" ]] && command -v tailscale >/dev/null 2>&1; then
   REMOTE_V6="$(tailscale ip -6 2>/dev/null | head -n1 || true)"
 fi
 if [[ -z "$IPV6_IP" ]]; then
-  IPV6_IP="$(ip -6 addr show scope global 2>/dev/null | awk '/inet6/ && !/fd[0-9a-f][0-9a-f]:/ {sub(/\/.*/, "", $2); print $2; exit}' || true)"
+  IPV6_IP="$(ip -6 addr show scope global -deprecated -tentative 2>/dev/null | awk '/inet6/ && $2 !~ /^f[cd][0-9a-f][0-9a-f]:/ {sub(/\/.*/, "", $2); print $2; exit}' || true)"
 fi
 
 HOST_FLAGS=""
-[[ -n "$LAN_IP" ]] && HOST_FLAGS+=" --host $LAN_IP"
-[[ -n "$IPV6_IP" ]] && HOST_FLAGS+=" --host [$IPV6_IP]:47998"
-[[ -n "$REMOTE_IP" ]] && HOST_FLAGS+=" --host $REMOTE_IP"
-[[ -n "$REMOTE_V6" ]] && HOST_FLAGS+=" --host [$REMOTE_V6]:47998"
+[[ -n "$LAN_IP" ]] && HOST_FLAGS+=" --host $(printf '%q' "$LAN_IP")"
+[[ -n "$IPV6_IP" ]] && HOST_FLAGS+=" --host $(printf '%q' "[$IPV6_IP]:47998")"
+[[ -n "$REMOTE_IP" ]] && HOST_FLAGS+=" --host $(printf '%q' "$REMOTE_IP")"
+[[ -n "$REMOTE_V6" ]] && HOST_FLAGS+=" --host $(printf '%q' "[$REMOTE_V6]:47998")"
+[[ -n "$HOST_FLAGS" ]] || { echo "Error: could not detect any host IP (pass --lan-ip / --remote-ip / --ipv6)."; exit 1; }
+PSK_QUOTED="$(printf '%q' "$PSK")"
+CODEC_QUOTED="$(printf '%q' "$CODEC")"
 
 echo "Staging Zen-2-safe SteamOS bundle (client + complete isolated GStreamer 1.28 VA-API plugins)..."
 STAGE="$(mktemp -d /tmp/deckstream-bundle.XXXXXX)"
-CTL="/tmp/ds-ssh-$$.sock"
+CTL="$STAGE/ssh.sock"
 SSH_OPTS=(-o ControlMaster=auto -o "ControlPath=$CTL" -o ControlPersist=30)
-trap 'ssh -o "ControlPath=$CTL" -O exit "$DECK_SSH" 2>/dev/null || true; rm -rf "$STAGE" "$CTL"' EXIT
+trap 'ssh -o "ControlPath=$CTL" -O exit "$DECK_SSH" 2>/dev/null || true; rm -rf "$STAGE"' EXIT
 
 mkdir -p "$STAGE/lib" "$STAGE/gst-plugins"
 cp "$BIN" "$STAGE/deckstream-client"
@@ -117,7 +120,7 @@ APP_DIR="\$HOME/Applications/deckstream"
 LOG="\$APP_DIR/client.log"
 # Keep the recent past, not everything
 if [[ -f "\$LOG" && \$(stat -c %s "\$LOG") -gt 4000000 ]]; then tail -c 1000000 "\$LOG" > "\$LOG.tmp" && mv "\$LOG.tmp" "\$LOG"; fi
-echo "=== DeckStream v4.0 launch \$(date) ===" >> "\$LOG"
+echo "=== DeckStream v4.0 launch \$(date -u +%FT%TZ) ===" >> "\$LOG"
 
 # Keep Steam's old Scout runtime out of the way and isolate GStreamer 1.28 plugins completely
 # (audio uses native SDL2 + SteamOS's Zen 2 libopus.so.0 directly!)
@@ -128,15 +131,16 @@ export GST_PLUGIN_PATH="\$APP_DIR/gst-plugins"
 export GST_REGISTRY_1_0="\$APP_DIR/gst-registry.bin"
 export RUST_LOG="\${RUST_LOG:-info}"
 
+# Omit --max-bitrate so the client's saved cap in ~/.config/deckstream/client.conf persists (default 65 Mbps).
 exec "\$APP_DIR/deckstream-client" \\
   $HOST_FLAGS \\
-  --psk "$PSK" \\
-  --codec "$CODEC" \\
+  --psk $PSK_QUOTED \\
+  --codec $CODEC_QUOTED \\
   --width $WIDTH --height $HEIGHT --fps 90 \\
-  --max-bitrate 65000 \\
   --fullscreen >> "\$LOG" 2>&1
 EOF
-chmod +x "$STAGE/deckstream-client" "$STAGE/launch-deckstream.sh"
+chmod +x "$STAGE/deckstream-client"
+chmod 700 "$STAGE/launch-deckstream.sh"
 
 echo "Deploying DeckStream v4.0 bundle ($(du -sh "$STAGE" | awk '{print $1}')) to $DECK_SSH (${WIDTH}x${HEIGHT}@90Hz ${CODEC^^})..."
 echo "  Endpoints to race:$HOST_FLAGS"

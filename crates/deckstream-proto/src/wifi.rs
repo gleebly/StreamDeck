@@ -11,13 +11,11 @@ pub struct WifiLink {
 }
 
 impl WifiLink {
-    /// The link behind the default route. `None` on a cable, when disconnected, or without `iw`.
+    /// The link behind the default route, falling back to an active Wi-Fi interface when a VPN/Tailscale
+    /// tunnel owns the default route. `None` on a cable, when disconnected, or without `iw`.
     #[cfg(target_os = "linux")]
     pub fn current() -> Option<Self> {
-        let iface = default_route_iface(&std::fs::read_to_string("/proc/net/route").ok()?)?;
-        if !std::path::Path::new(&format!("/sys/class/net/{iface}/phy80211")).exists() {
-            return None;
-        }
+        let iface = active_wifi_iface()?;
         let out = std::process::Command::new("iw")
             .args(["dev", &iface, "link"])
             // Ours point at the bundled GStreamer.
@@ -39,11 +37,23 @@ impl WifiLink {
             let value = iw_link.lines().find_map(|l| l.trim().strip_prefix(name))?;
             value.split_whitespace().next()?.parse::<f32>().ok()
         };
+        let bitrate_mbps = |name: &str| {
+            let value = iw_link.lines().find_map(|l| l.trim().strip_prefix(name))?;
+            let mut parts = value.split_whitespace();
+            let num: f32 = parts.next()?.parse().ok()?;
+            let scale = match parts.next() {
+                Some("kBit/s") => 0.001,
+                Some("GBit/s") => 1000.0,
+                Some("Bit/s") => 1e-6,
+                _ => 1.0,
+            };
+            Some(num * scale)
+        };
         Some(Self {
             freq_mhz: field("freq:")? as u32,
             signal_dbm: field("signal:")? as i32,
-            rx_mbps: field("rx bitrate:").unwrap_or(0.0),
-            tx_mbps: field("tx bitrate:").unwrap_or(0.0),
+            rx_mbps: bitrate_mbps("rx bitrate:").unwrap_or(0.0),
+            tx_mbps: bitrate_mbps("tx bitrate:").unwrap_or(0.0),
         })
     }
 
@@ -103,9 +113,43 @@ fn default_route_iface(table: &str) -> Option<String> {
         .lines()
         .skip(1)
         .map(|l| l.split_whitespace().collect::<Vec<_>>())
-        .filter(|f| f.len() > 7 && f[1] == "00000000" && f[7] == "00000000")
+        .filter(|f| {
+            f.len() > 7
+                && f[1] == "00000000"
+                && f[7] == "00000000"
+                && (u32::from_str_radix(f[3], 16).unwrap_or(0) & 1) != 0
+        })
         .min_by_key(|f| f[6].parse::<u32>().unwrap_or(u32::MAX))
         .map(|f| f[0].to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn active_wifi_iface() -> Option<String> {
+    if let Some(iface) = std::fs::read_to_string("/proc/net/route")
+        .ok()
+        .and_then(|t| default_route_iface(&t))
+    {
+        if std::path::Path::new(&format!("/sys/class/net/{iface}/phy80211")).exists() {
+            return Some(iface);
+        }
+        // Only fall back to scanning for Wi-Fi when the default route is a virtual/tunnel interface
+        // (no underlying physical `device` symlink, e.g. tailscale0 / wg0 / tun0), not a wired NIC.
+        if std::path::Path::new(&format!("/sys/class/net/{iface}/device")).exists() {
+            return None;
+        }
+    }
+    let entries = std::fs::read_dir("/sys/class/net").ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.join("phy80211").exists() {
+            continue;
+        }
+        let state = std::fs::read_to_string(p.join("operstate")).unwrap_or_default();
+        if state.trim() == "up" {
+            return entry.file_name().into_string().ok();
+        }
+    }
+    None
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -120,6 +164,12 @@ mod tests {
         assert_eq!(link, WifiLink { freq_mhz: 6295, signal_dbm: -81, rx_mbps: 288.2, tx_mbps: 432.3 });
         assert!(link.is_weak() && link.band() == "6 GHz");
         assert_eq!(WifiLink::parse("Not connected.\n"), None);
+
+        let scaled = "Connected to 02:00:00:00:00:01 (on wlan0)\n\tfreq: 5180.0\n\tsignal: -70 dBm\n\t\
+                      rx bitrate: 500.0 kBit/s\n\ttx bitrate: 1.2 GBit/s\n";
+        let link2 = WifiLink::parse(scaled).unwrap();
+        assert!((link2.rx_mbps - 0.5).abs() < 1e-4);
+        assert!((link2.tx_mbps - 1200.0).abs() < 1e-2);
     }
 
     #[cfg(target_os = "linux")]
@@ -128,6 +178,7 @@ mod tests {
         let table = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n\
                      wlan0 00000000 0104A8C0 0003 0 0 600 00000000 0 0 0\n\
                      eth0 00000000 0104A8C0 0003 0 0 100 00000000 0 0 0\n\
+                     down0 00000000 0104A8C0 0002 0 0 10 00000000 0 0 0\n\
                      eth0 0004A8C0 00000000 0001 0 0 10 00FCFFFF 0 0 0\n";
         assert_eq!(default_route_iface(table).as_deref(), Some("eth0"));
     }

@@ -5,6 +5,9 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
+use std::collections::VecDeque;
+#[cfg(target_os = "linux")]
+use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -90,7 +93,7 @@ impl FrameReceiver {
 pub struct HostDelays {
     last_capture: Option<Instant>,
     last_new_picture: Option<Instant>,
-    entered_gpu: Option<Instant>,
+    entered_gpu: VecDeque<Instant>,
     worst: WorstDelays,
 }
 
@@ -122,10 +125,13 @@ pub struct VideoEncoder {
     codec: VideoCodec,
     last_bitrate_kbps: u32,
     last_rate_update: Instant,
-    last_keyframe_req: Instant,
+    last_keyframe_req: Option<Instant>,
     pipeline_failed: Arc<AtomicBool>,
+    stop_bus: Arc<AtomicBool>,
+    bus_thread: Option<std::thread::JoinHandle<()>>,
     started_at: Instant,
-    last_frame_elapsed_ms: Arc<AtomicU64>,
+    last_encoded_elapsed_ms: Arc<AtomicU64>,
+    last_held_back_elapsed_ms: Arc<AtomicU64>,
     frames_encoded: Arc<AtomicU64>,
 }
 
@@ -134,6 +140,7 @@ fn has_element(name: &str) -> bool {
 }
 
 impl VideoEncoder {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         source: &VideoSource,
         codec: VideoCodec,
@@ -149,10 +156,14 @@ impl VideoEncoder {
         #[cfg(not(target_os = "windows"))]
         let initial_cpb_kb: u32 = 1_000;
 
+        #[cfg(target_os = "linux")]
+        let mut owned_dup_fd: Option<OwnedFd> = None;
+
         let src_desc = match source {
             #[cfg(target_os = "linux")]
             VideoSource::PipeWireFd { fd, node_id } => {
-                // Dup the FD because GStreamer's pipewiresrc takes ownership and closes it on stop!
+                // Dup the FD because GStreamer's pipewiresrc takes ownership and closes it on stop.
+                // Hold in OwnedFd until gst::parse::launch succeeds so early errors never leak it!
                 let dup_fd = unsafe { libc::dup(*fd) };
                 if dup_fd < 0 {
                     bail!(
@@ -161,7 +172,9 @@ impl VideoEncoder {
                         std::io::Error::last_os_error()
                     );
                 }
-                format!("pipewiresrc fd={dup_fd} path={node_id} do-timestamp=true keepalive-time=11")
+                let raw = dup_fd;
+                owned_dup_fd = Some(unsafe { OwnedFd::from_raw_fd(dup_fd) });
+                format!("pipewiresrc fd={raw} path={node_id} do-timestamp=true keepalive-time=11")
             }
             #[cfg(target_os = "linux")]
             VideoSource::PipeWireNode(node_id) => {
@@ -313,6 +326,11 @@ impl VideoEncoder {
         crate::va_live::reset();
         let element = gst::parse::launch(&pipeline_str)
             .with_context(|| format!("Failed to construct video pipeline: {pipeline_str}"))?;
+        // pipewiresrc now owns the duplicated fd and will close it when the element is finalized.
+        #[cfg(target_os = "linux")]
+        if let Some(fd) = owned_dup_fd.take() {
+            let _ = fd.into_raw_fd();
+        }
         let pipeline = element
             .downcast::<gst::Pipeline>()
             .map_err(|_| anyhow::anyhow!("Parsed element is not a gst::Pipeline"))?;
@@ -327,9 +345,11 @@ impl VideoEncoder {
             .map_err(|_| anyhow::anyhow!("'sink' is not AppSink"))?;
 
         let started_at = Instant::now();
-        let last_frame_elapsed_ms = Arc::new(AtomicU64::new(0));
+        let last_encoded_elapsed_ms = Arc::new(AtomicU64::new(0));
+        let last_held_back_elapsed_ms = Arc::new(AtomicU64::new(0));
         let frames_encoded = Arc::new(AtomicU64::new(0));
         let pipeline_failed = Arc::new(AtomicBool::new(false));
+        let stop_bus = Arc::new(AtomicBool::new(false));
 
         let delays = Arc::new(Mutex::new(HostDelays::default()));
         // In the capture's own thread, ahead of the queue: a busy encoder does not hold this one up.
@@ -350,11 +370,9 @@ impl VideoEncoder {
                 // Other sources allocate per frame, so the same address there means nothing.
                 let repeats_share_memory = source.is_pipewire();
                 let previous = AtomicUsize::new(0);
-                let last_ms_gate = Arc::clone(&last_frame_elapsed_ms);
                 let delays = Arc::clone(&delays);
                 pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
                     let now = Instant::now();
-                    last_ms_gate.store((now - started_at).as_millis() as u64, Ordering::Relaxed);
                     let memory = info
                         .buffer()
                         .filter(|b| b.n_memory() > 0)
@@ -367,10 +385,20 @@ impl VideoEncoder {
                         HostDelays::since(&mut d.last_new_picture, now, &mut d.worst.new_picture);
                     }
                     if admitted {
-                        d.entered_gpu = Some(now);
+                        if d.entered_gpu.len() >= 16 {
+                            d.entered_gpu.pop_front();
+                        }
+                        d.entered_gpu.push_back(now);
                     }
-                    log::trace!("{:.2} capture: repeat={is_repeat} admitted={admitted}", (now - started_at).as_secs_f64() * 1000.0);
-                    if admitted { gst::PadProbeReturn::Ok } else { gst::PadProbeReturn::Drop }
+                    log::trace!(
+                        "{:.2} capture: repeat={is_repeat} admitted={admitted}",
+                        now.saturating_duration_since(started_at).as_secs_f64() * 1000.0
+                    );
+                    if admitted {
+                        gst::PadProbeReturn::Ok
+                    } else {
+                        gst::PadProbeReturn::Drop
+                    }
                 });
                 Some(gate)
             }
@@ -379,7 +407,7 @@ impl VideoEncoder {
 
         // Skip captured frames while the link is backed up. Dropping them before the encoder keeps the
         // reference chain intact, so playback resumes without a keyframe.
-        let last_ms_probe = Arc::clone(&last_frame_elapsed_ms);
+        let last_held_probe = Arc::clone(&last_held_back_elapsed_ms);
         let tx_probe = frame_tx.clone();
         let delays_probe = Arc::clone(&delays);
         encoder
@@ -387,19 +415,22 @@ impl VideoEncoder {
             .context("Encoder has no sink pad")?
             .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
                 let now = Instant::now();
-                last_ms_probe.store((now - started_at).as_millis() as u64, Ordering::Relaxed);
                 if !tx_probe.is_backed_up() && abr.lock().unwrap().may_encode(now) {
                     gst::PadProbeReturn::Ok
                 } else {
+                    last_held_probe.store(
+                        now.saturating_duration_since(started_at).as_millis() as u64,
+                        Ordering::Relaxed,
+                    );
                     let d = &mut *delays_probe.lock().unwrap();
-                    d.entered_gpu = None;
+                    d.entered_gpu.pop_front();
                     d.worst.held_back += 1;
                     gst::PadProbeReturn::Drop
                 }
             });
 
         let delays_cb = Arc::clone(&delays);
-        let last_ms_cb = Arc::clone(&last_frame_elapsed_ms);
+        let last_enc_cb = Arc::clone(&last_encoded_elapsed_ms);
         let frames_cb = Arc::clone(&frames_encoded);
 
         sink.set_callbacks(
@@ -410,11 +441,11 @@ impl VideoEncoder {
                     let is_keyframe = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
                     let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
                     let frame_id = frame_id_counter.fetch_add(1, Ordering::Relaxed);
-                    last_ms_cb.store(started_at.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    last_enc_cb.store(started_at.elapsed().as_millis() as u64, Ordering::Relaxed);
                     frames_cb.fetch_add(1, Ordering::Relaxed);
                     {
                         let d = &mut *delays_cb.lock().unwrap();
-                        if let Some(t) = d.entered_gpu.take() {
+                        if let Some(t) = d.entered_gpu.pop_front() {
                             d.worst.gpu = d.worst.gpu.max(t.elapsed());
                         }
                     }
@@ -433,25 +464,38 @@ impl VideoEncoder {
             .set_state(gst::State::Playing)
             .context("Failed to set video encoder pipeline to PLAYING")?;
 
+        let mut bus_thread = None;
         if let Some(bus) = pipeline.bus() {
             if let Some(msg) = bus.timed_pop_filtered(
                 gst::ClockTime::from_mseconds(40),
-                &[gst::MessageType::Error],
-            ) && let gst::MessageView::Error(err) = msg.view()
-            {
-                let _ = pipeline.set_state(gst::State::Null);
-                bail!(
-                    "Video pipeline failed to start: {} ({:?})",
-                    err.error(),
-                    err.debug()
-                );
+                &[gst::MessageType::Error, gst::MessageType::Eos],
+            ) {
+                match msg.view() {
+                    gst::MessageView::Error(err) => {
+                        let _ = pipeline.set_state(gst::State::Null);
+                        bail!(
+                            "Video pipeline failed to start: {} ({:?})",
+                            err.error(),
+                            err.debug()
+                        );
+                    }
+                    gst::MessageView::Eos(_) => {
+                        let _ = pipeline.set_state(gst::State::Null);
+                        bail!("Video pipeline reached EOS immediately on startup");
+                    }
+                    _ => {}
+                }
             }
             let bus_clone = bus.clone();
             let failed_bus = Arc::clone(&pipeline_failed);
-            std::thread::Builder::new()
+            let stop_c = Arc::clone(&stop_bus);
+            bus_thread = std::thread::Builder::new()
                 .name("ds-enc-bus".into())
                 .spawn(move || {
-                    for msg in bus_clone.iter_timed(gst::ClockTime::NONE) {
+                    while !stop_c.load(Ordering::Relaxed) {
+                        let Some(msg) = bus_clone.timed_pop(gst::ClockTime::from_mseconds(100)) else {
+                            continue;
+                        };
                         match msg.view() {
                             gst::MessageView::Error(err) => {
                                 log::error!(
@@ -486,10 +530,13 @@ impl VideoEncoder {
             codec,
             last_bitrate_kbps: initial_bitrate_kbps,
             last_rate_update: Instant::now(),
-            last_keyframe_req: Instant::now() - Duration::from_secs(1),
+            last_keyframe_req: None,
             pipeline_failed,
+            stop_bus,
+            bus_thread,
             started_at,
-            last_frame_elapsed_ms,
+            last_encoded_elapsed_ms,
+            last_held_back_elapsed_ms,
             frames_encoded,
         })
     }
@@ -513,12 +560,15 @@ impl VideoEncoder {
         if now_ms < 2_000 {
             return false; // startup grace period
         }
-        let last_ms = self.last_frame_elapsed_ms.load(Ordering::Relaxed);
+        let last_activity_ms = self
+            .last_encoded_elapsed_ms
+            .load(Ordering::Relaxed)
+            .max(self.last_held_back_elapsed_ms.load(Ordering::Relaxed));
         let frames = self.frames_encoded.load(Ordering::Relaxed);
         if frames == 0 {
-            now_ms > 2_500
+            now_ms > 2_500 && now_ms.saturating_sub(last_activity_ms) > 1_500
         } else {
-            now_ms.saturating_sub(last_ms) > 1_500
+            now_ms.saturating_sub(last_activity_ms) > 1_500
         }
     }
 
@@ -526,31 +576,43 @@ impl VideoEncoder {
     /// decision. Elsewhere each change costs an IDR, so small steps are coalesced.
     pub fn update_rate(&mut self, bitrate_kbps: u32) {
         // The encoder divides its bitrate by the nominal frame rate; a 60 fps game would only get two thirds.
-        let scale = self.gate.as_ref().map_or(1.0, |g| g.lock().unwrap().bits_per_frame_scale());
-        let bitrate_kbps = (f64::from(bitrate_kbps) * scale) as u32;
-        let diff = bitrate_kbps.abs_diff(self.last_bitrate_kbps);
+        let scale = self
+            .gate
+            .as_ref()
+            .map_or(1.0, |g| g.lock().unwrap().bits_per_frame_scale());
+        let scaled_kbps = (f64::from(bitrate_kbps) * scale) as u32;
+        let diff = scaled_kbps.abs_diff(self.last_bitrate_kbps);
         #[cfg(target_os = "linux")]
-        if diff * 100 >= self.last_bitrate_kbps && crate::va_live::set_bitrate(bitrate_kbps) {
-            self.last_bitrate_kbps = bitrate_kbps;
+        if diff * 100 >= self.last_bitrate_kbps && crate::va_live::set_bitrate(scaled_kbps) {
+            self.last_bitrate_kbps = scaled_kbps;
             self.last_rate_update = Instant::now();
             return;
         }
 
         let elapsed = self.last_rate_update.elapsed();
         let pct = (diff as f32) / (self.last_bitrate_kbps.max(1) as f32);
-        let apply = if bitrate_kbps < self.last_bitrate_kbps {
+        let apply = if scaled_kbps < self.last_bitrate_kbps {
             (pct >= 0.18 && elapsed >= Duration::from_millis(180))
                 || ((pct >= 0.10 || diff >= 1_500) && elapsed >= Duration::from_millis(320))
         } else {
             (pct >= 0.14 || diff >= 3_000) && elapsed >= Duration::from_millis(1_400)
         };
         if apply {
-            self.force_update_rate(bitrate_kbps);
+            self.apply_rate(scaled_kbps);
         }
     }
 
     /// Applies a bitrate immediately, whatever it costs (used for explicit user cap changes).
     pub fn force_update_rate(&mut self, bitrate_kbps: u32) {
+        let scale = self
+            .gate
+            .as_ref()
+            .map_or(1.0, |g| g.lock().unwrap().bits_per_frame_scale());
+        let scaled_kbps = (f64::from(bitrate_kbps) * scale) as u32;
+        self.apply_rate(scaled_kbps);
+    }
+
+    fn apply_rate(&mut self, bitrate_kbps: u32) {
         if bitrate_kbps == self.last_bitrate_kbps {
             return;
         }
@@ -568,16 +630,21 @@ impl VideoEncoder {
 
     /// Cleanly tears down the current GStreamer pipeline (used before self-heal restart).
     pub fn stop(&self) {
+        self.pipeline_failed.store(true, Ordering::Relaxed);
+        self.stop_bus.store(true, Ordering::Relaxed);
         let _ = self.pipeline.set_state(gst::State::Null);
     }
 
     /// Requests an immediate IDR/keyframe from the hardware encoder (PLI),
     /// rate-limited to >=260ms so lossy Wi-Fi never triggers back-to-back IDR keyframe storms.
     pub fn request_keyframe(&mut self) {
-        if self.last_keyframe_req.elapsed() < Duration::from_millis(260) {
+        if self
+            .last_keyframe_req
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(260))
+        {
             return;
         }
-        self.last_keyframe_req = Instant::now();
+        self.last_keyframe_req = Some(Instant::now());
         if let Some(src_pad) = self.encoder.static_pad("src") {
             let ev = gst_video::UpstreamForceKeyUnitEvent::builder()
                 .all_headers(true)
@@ -590,7 +657,11 @@ impl VideoEncoder {
 
 impl Drop for VideoEncoder {
     fn drop(&mut self) {
+        self.stop_bus.store(true, Ordering::Relaxed);
         let _ = self.pipeline.set_state(gst::State::Null);
+        if let Some(handle) = self.bus_thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 

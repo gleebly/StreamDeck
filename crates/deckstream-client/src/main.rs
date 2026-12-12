@@ -75,9 +75,9 @@ struct Args {
     #[arg(short, long, value_enum, default_value_t = CodecArg::Hevc10)]
     codec: CodecArg,
 
-    /// Maximum target bitrate in kbps
-    #[arg(long, default_value_t = 65_000)]
-    max_bitrate: u32,
+    /// Maximum target bitrate in kbps (default 65000 unless remembered in client.conf)
+    #[arg(long)]
+    max_bitrate: Option<u32>,
 
     /// Launch fullscreen (recommended for Steam Deck Gaming Mode)
     #[arg(long)]
@@ -173,6 +173,7 @@ fn percentile(sorted: &[f64], q: f64) -> f64 {
 
 struct Session {
     welcome: deckstream_proto::packet::WelcomePayload,
+    client_nonce: [u8; 16],
     stats: Arc<Mutex<net::TelemetryStats>>,
     mailbox: Arc<decoder::FrameMailbox>,
     video_dec: Arc<decoder::VideoDecoder>,
@@ -197,7 +198,7 @@ fn open_session(
     let start_decoder =
         |codec| decoder::VideoDecoder::start(codec, output, Arc::clone(&mailbox), Arc::clone(&stats));
     let mut video_dec = start_decoder(profile.codec)?;
-    let welcome = net::handshake(
+    let hs = net::handshake(
         socket,
         peer,
         psk,
@@ -207,13 +208,20 @@ fn open_session(
         profile.codec,
         profile.max_bitrate_kbps,
     )?;
+    let welcome = hs.welcome;
     if video_dec.codec() != welcome.codec {
         drop(video_dec);
         video_dec = start_decoder(welcome.codec)?;
     }
     video_dec.expect_size(welcome.width as u32, welcome.height as u32);
     stats.lock().unwrap().codec = welcome.codec.name().to_string();
-    Ok(Session { welcome, stats, mailbox, video_dec: Arc::new(video_dec) })
+    Ok(Session {
+        welcome,
+        client_nonce: hs.client_nonce,
+        stats,
+        mailbox,
+        video_dec: Arc::new(video_dec),
+    })
 }
 
 fn run_headless_benchmark(
@@ -230,14 +238,28 @@ fn run_headless_benchmark(
         probe_rtt.as_secs_f64() * 1000.0
     );
 
+    let secs = secs.max(1);
+    let fps = args.fps.max(1);
     let profile = StreamProfile {
         width: args.width,
         height: args.height,
-        fps: args.fps,
+        fps,
         codec: negotiated_codec,
-        max_bitrate_kbps: args.max_bitrate,
+        max_bitrate_kbps: args.max_bitrate.unwrap_or(65_000),
     };
-    let Session { welcome, stats, mailbox, video_dec } = open_session(&socket, peer, &args.psk, &profile, decoder::FrameOutput::TenBit)?;
+    let Session {
+        welcome,
+        client_nonce,
+        stats,
+        mailbox,
+        video_dec,
+    } = open_session(
+        &socket,
+        peer,
+        &args.psk,
+        &profile,
+        decoder::FrameOutput::TenBit,
+    )?;
     let (audio_tx, audio_rx) = mpsc::sync_channel::<(Instant, audio_buffer::AudioPacket)>(64);
     let (rumble_tx, _rumble_rx) = mpsc::sync_channel::<(u16, u16, u16)>(16);
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -273,6 +295,8 @@ fn run_headless_benchmark(
         Arc::clone(&peer_shared),
         welcome.session_id,
         &args.psk,
+        &client_nonce,
+        &welcome.nonce,
         Arc::clone(&stats),
     );
 
@@ -284,8 +308,9 @@ fn run_headless_benchmark(
     let mut last_dims = (0u32, 0u32);
     let mut last_frame_at: Option<Instant> = None;
     let mut gaps_ms: Vec<f64> = Vec::new();
-    // (local - host clock) per displayed frame; the minimum is the clock offset + best-case path delay.
+    // (local - host clock) per displayed frame; unwrap u32 host send_time_us so 71.5min wraps never corrupt stats.
     let mut delays_ms: Vec<f64> = Vec::new();
+    let mut unwrapped_send: Option<(u32, i64)> = None;
     while start.elapsed() < Duration::from_secs(secs) {
         while audio_rx.try_recv().is_ok() {}
         if let Some(f) = mailbox.take_timeout(Duration::from_millis(25)) {
@@ -304,7 +329,18 @@ fn run_headless_benchmark(
                 gaps_ms.push((now - prev).as_secs_f64() * 1000.0);
             }
             if let Some(m) = f.meta {
-                delays_ms.push((start.elapsed().as_micros() as i64 - m.send_time_us as i64) as f64 / 1000.0);
+                let host_us = match unwrapped_send {
+                    Some((raw, acc)) => {
+                        let next = acc + i64::from(m.send_time_us.wrapping_sub(raw) as i32);
+                        unwrapped_send = Some((m.send_time_us, next));
+                        next
+                    }
+                    None => {
+                        unwrapped_send = Some((m.send_time_us, 0));
+                        0
+                    }
+                };
+                delays_ms.push((start.elapsed().as_micros() as i64 - host_us) as f64 / 1000.0);
             }
             f.with_planes(|p| {
                 // Little-endian P010 keeps its top 8 bits in the odd bytes.
@@ -344,7 +380,11 @@ fn run_headless_benchmark(
     gaps_ms.sort_by(f64::total_cmp);
     delays_ms.sort_by(f64::total_cmp);
     let best = delays_ms.first().copied().unwrap_or(0.0);
-    let frozen: f64 = gaps_ms.iter().filter(|g| **g > 50.0).map(|g| g - 1000.0 / args.fps as f64).sum();
+    let frozen: f64 = gaps_ms
+        .iter()
+        .filter(|g| **g > 50.0)
+        .map(|g| g - 1000.0 / fps as f64)
+        .sum();
     println!(
         "BENCH_FEEL added_delay_ms p50={:.1} p95={:.1} p99={:.1} | frame_gap_ms p95={:.1} p99={:.1} max={:.0} | freezes>50ms={} >100ms={} frozen_pct={:.2}",
         percentile(&delays_ms, 0.50) - best,
@@ -457,9 +497,13 @@ fn main() -> Result<()> {
     let mut profile = StreamProfile {
         width: args.width,
         height: args.height,
-        fps: args.fps,
+        fps: args.fps.max(1),
         codec: negotiated_codec,
-        max_bitrate_kbps: sdl_app.settings.max_bitrate_kbps.unwrap_or(args.max_bitrate),
+        // Explicit `--max-bitrate` overrides client.conf; otherwise use remembered cap or default 65 Mbps.
+        max_bitrate_kbps: args
+            .max_bitrate
+            .or(sdl_app.settings.max_bitrate_kbps)
+            .unwrap_or(65_000),
     };
 
     let mut mode = if args.direct {
@@ -486,11 +530,18 @@ fn main() -> Result<()> {
                     Ok(x) => x,
                     Err(e) => {
                         log::warn!("{e} — retrying in 1.2s...");
-                        sdl_app.show_status_splash(
-                            "HOST PC UNREACHABLE",
-                            "RETRYING CONNECTION... (ESC OR LB+RB+VIEW+MENU TO QUIT)",
-                            Color::RGB(251, 191, 36),
-                        );
+                        let (title, line) = if e.downcast_ref::<net::OtherBuild>().is_some() {
+                            (
+                                "HOST PC RUNS ANOTHER DECKSTREAM BUILD",
+                                "REDEPLOY THIS DECK SO BOTH MATCH (ESC OR LB+RB+VIEW+MENU TO QUIT)",
+                            )
+                        } else {
+                            (
+                                "HOST PC UNREACHABLE",
+                                "RETRYING CONNECTION... (ESC OR LB+RB+VIEW+MENU TO QUIT)",
+                            )
+                        };
+                        sdl_app.show_status_splash(title, line, Color::RGB(251, 191, 36));
                         for _ in 0..12 {
                             if poll_splash_quit(&mut sdl_app) {
                                 return Ok(());
@@ -587,8 +638,13 @@ fn main() -> Result<()> {
         }
 
         // 3. Authenticated Streaming Session Handshake
-        let Session { welcome, stats, mailbox, video_dec } =
-            match open_session(&socket, peer, &args.psk, &profile, sdl_app.frame_output) {
+        let Session {
+            welcome,
+            client_nonce,
+            stats,
+            mailbox,
+            video_dec,
+        } = match open_session(&socket, peer, &args.psk, &profile, sdl_app.frame_output) {
             Ok(session) => session,
             Err(e) => {
                 log::error!("Handshake failed: {e}");
@@ -649,9 +705,12 @@ fn main() -> Result<()> {
             Arc::clone(&peer_shared),
             welcome.session_id,
             &args.psk,
+            &client_nonce,
+            &welcome.nonce,
             Arc::clone(&stats),
         );
 
+        let prev_saved_bitrate = sdl_app.settings.max_bitrate_kbps;
         let exit_reason = ui::run_ui_session(
             &mut sdl_app,
             welcome.fps,
@@ -668,7 +727,11 @@ fn main() -> Result<()> {
 
         stop_flag.store(true, Ordering::Relaxed);
         let _ = rx_handle.join();
-        profile.max_bitrate_kbps = sdl_app.settings.max_bitrate_kbps.unwrap_or(profile.max_bitrate_kbps);
+        if sdl_app.settings.max_bitrate_kbps != prev_saved_bitrate
+            && let Some(updated) = sdl_app.settings.max_bitrate_kbps
+        {
+            profile.max_bitrate_kbps = updated;
+        }
 
         match exit_reason {
             ui::UiExitReason::UserQuit => {

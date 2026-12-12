@@ -46,12 +46,16 @@ impl FramePacer {
                 }
                 let batch_size = 12;
                 let batches = shard_count.div_ceil(batch_size);
+                if batches <= 1 {
+                    return BatchPlan {
+                        batch_size: shard_count.max(1),
+                        batch_spacing: Duration::ZERO,
+                    };
+                }
                 let budget_us = (interval_us / 10).min(1_000);
                 BatchPlan {
                     batch_size,
-                    batch_spacing: Duration::from_micros(
-                        budget_us / (batches.saturating_sub(1).max(1) as u64),
-                    ),
+                    batch_spacing: Duration::from_micros(budget_us / ((batches - 1) as u64)),
                 }
             }
             LinkClass::WifiLan => {
@@ -71,15 +75,19 @@ impl FramePacer {
                     5
                 };
                 let batches = shard_count.div_ceil(batch_size);
+                if batches <= 1 {
+                    return BatchPlan {
+                        batch_size: shard_count.max(1),
+                        batch_spacing: Duration::ZERO,
+                    };
+                }
                 let frac = if is_keyframe { 0.58 } else { 0.44 };
                 let max_cap = if is_keyframe { 6_500 } else { 4_800 };
                 let budget_us = ((interval_us as f64) * frac) as u64;
                 let budget_us = budget_us.min(max_cap);
                 BatchPlan {
                     batch_size,
-                    batch_spacing: Duration::from_micros(
-                        budget_us / (batches.saturating_sub(1).max(1) as u64),
-                    ),
+                    batch_spacing: Duration::from_micros(budget_us / ((batches - 1) as u64)),
                 }
             }
             LinkClass::RemoteWan => {
@@ -91,15 +99,19 @@ impl FramePacer {
                 }
                 let batch_size = if is_keyframe { 4 } else { 5 };
                 let batches = shard_count.div_ceil(batch_size);
+                if batches <= 1 {
+                    return BatchPlan {
+                        batch_size: shard_count.max(1),
+                        batch_spacing: Duration::ZERO,
+                    };
+                }
                 let frac = if is_keyframe { 0.65 } else { 0.55 };
                 let max_cap = if is_keyframe { 7_500 } else { 6_000 };
                 let budget_us = ((interval_us as f64) * frac) as u64;
                 let budget_us = budget_us.min(max_cap);
                 BatchPlan {
                     batch_size,
-                    batch_spacing: Duration::from_micros(
-                        budget_us / (batches.saturating_sub(1).max(1) as u64),
-                    ),
+                    batch_spacing: Duration::from_micros(budget_us / ((batches - 1) as u64)),
                 }
             }
         }
@@ -110,8 +122,9 @@ impl FramePacer {
         let now = Instant::now();
         if target > now {
             let rem = target - now;
-            // Only sleep when meaningful (>= 120µs) so we never waste context switches
-            if rem >= Duration::from_micros(120) {
+            // Only sleep when meaningful (>= 50µs; host sets PR_SET_TIMERSLACK=1) so large keyframes
+            // with ~100µs batch spacing still pace evenly without wasting context switches on tiny remainders.
+            if rem >= Duration::from_micros(50) {
                 std::thread::sleep(rem);
             }
         }

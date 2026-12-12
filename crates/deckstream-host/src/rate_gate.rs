@@ -38,6 +38,7 @@ impl RateGate {
     pub fn admit(&mut self, now: Instant, is_repeat: bool) -> bool {
         if !is_repeat {
             self.new_pictures.push_back(now);
+            self.prune(now);
         }
         let period_s = self.period.as_secs_f64();
         if let Some(last) = self.last_seen.replace(now) {
@@ -62,11 +63,19 @@ impl RateGate {
         admitted
     }
 
-    /// New pictures per second from the game (or desktop), before limiting.
-    pub fn game_fps(&mut self, now: Instant) -> u8 {
-        while self.new_pictures.front().is_some_and(|&t| now.saturating_duration_since(t) > Duration::from_secs(1)) {
+    fn prune(&mut self, now: Instant) {
+        while self
+            .new_pictures
+            .front()
+            .is_some_and(|&t| now.saturating_duration_since(t) > Duration::from_secs(1))
+        {
             self.new_pictures.pop_front();
         }
+    }
+
+    /// New pictures per second from the game (or desktop), before limiting.
+    pub fn game_fps(&mut self, now: Instant) -> u8 {
+        self.prune(now);
         self.new_pictures.len().min(u8::MAX as usize) as u8
     }
 
@@ -129,5 +138,19 @@ mod tests {
         let mut burst: Vec<_> = (0..6).map(|i| (f64::from(i) * 4.0, i as u32)).collect();
         burst.push((31.0, 5));
         assert_eq!(run(&mut RateGate::new(90), &burst).last(), Some(&5));
+    }
+
+    #[test]
+    fn new_pictures_history_stays_bounded_without_polling_game_fps() {
+        let mut gate = RateGate::new(90);
+        let t0 = Instant::now();
+        for i in 0..500u64 {
+            gate.admit(t0 + Duration::from_millis(i * 16), false);
+        }
+        assert!(
+            gate.new_pictures.len() <= 65,
+            "unpruned len={}",
+            gate.new_pictures.len()
+        );
     }
 }

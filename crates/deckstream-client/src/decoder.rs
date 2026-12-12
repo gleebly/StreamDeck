@@ -58,10 +58,11 @@ impl DecodedFrame {
             let at = *layout.offset().get(i)?;
             let (memories, skip) = buffer.find_memory(at..at + 1)?;
             let memory = buffer.peek_memory(memories.start);
+            let stride = usize::try_from(*layout.stride().get(i)?).ok()?;
             Some(DmaPlane {
                 fd: memory.downcast_memory_ref::<DmaBufMemory>()?.fd(),
                 offset: memory.offset() + skip,
-                stride: *layout.stride().get(i)? as usize,
+                stride,
             })
         };
         let planes = [plane(0)?, plane(1)?];
@@ -73,14 +74,16 @@ impl DecodedFrame {
         let buffer = self.sample.buffer()?;
         let info = self.info.as_ref()?;
         let vframe = gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, info).ok()?;
+        let y_stride = usize::try_from(*vframe.plane_stride().first()?).ok()?;
+        let uv_stride = usize::try_from(*vframe.plane_stride().get(1)?).ok()?;
         Some(f(&Planes {
             width: self.width,
             height: self.height,
             ten_bit: info.format() == gst_video::VideoFormat::P01010le,
             y: vframe.plane_data(0).ok()?,
-            y_stride: vframe.plane_stride()[0] as usize,
+            y_stride,
             uv: vframe.plane_data(1).ok()?,
-            uv_stride: vframe.plane_stride()[1] as usize,
+            uv_stride,
         }))
     }
 }
@@ -119,13 +122,38 @@ impl FrameMailbox {
 /// The GPU may still be writing the surface when the decoder hands it over. A DMABuf becomes readable when done.
 fn wait_until_decoded(_sample: &gst::Sample) {
     #[cfg(target_os = "linux")]
-    if let Some(memory) = _sample.buffer().filter(|b| b.n_memory() > 0).map(|b| b.peek_memory(0))
-        && let Some(dma) = memory.downcast_memory_ref::<gstreamer_allocators::DmaBufMemory>()
-    {
-        let mut fd = libc::pollfd { fd: dma.fd(), events: libc::POLLIN, revents: 0 };
-        unsafe { libc::poll(&mut fd, 1, 50) };
+    if let Some(buf) = _sample.buffer() {
+        for i in 0..buf.n_memory() {
+            if let Some(dma) = buf
+                .peek_memory(i)
+                .downcast_memory_ref::<gstreamer_allocators::DmaBufMemory>()
+            {
+                let mut fd = libc::pollfd {
+                    fd: dma.fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let deadline = Instant::now() + Duration::from_millis(50);
+                loop {
+                    let rem_ms = deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis() as i32;
+                    if rem_ms <= 0 {
+                        break;
+                    }
+                    let rc = unsafe { libc::poll(&mut fd, 1, rem_ms) };
+                    if rc >= 0
+                        || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
     }
 }
+
+type PendingMeta = Arc<Mutex<(u64, VecDeque<(u64, FrameMeta)>)>>;
 
 pub struct VideoDecoder {
     pipeline: gst::Pipeline,
@@ -133,8 +161,10 @@ pub struct VideoDecoder {
     codec: VideoCodec,
     expected_size: Arc<Mutex<(u32, u32)>>,
     decode_epoch: Instant,
-    /// PTS -> metadata for frames currently inside the decoder.
-    pending: Arc<Mutex<VecDeque<(u64, FrameMeta)>>>,
+    /// (last_pts_ns, PTS -> metadata for frames currently inside the decoder).
+    pending: PendingMeta,
+    stop_bus: Arc<std::sync::atomic::AtomicBool>,
+    bus_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 fn has_element(name: &str) -> bool {
@@ -345,7 +375,8 @@ impl VideoDecoder {
             Some(chain) if output != FrameOutput::Nv12 => Some(chain),
             _ => None,
         };
-        let dmabuf = output == FrameOutput::DmaBuf && decode_chain.contains("vah26") | decode_chain.contains("vaav1");
+        let dmabuf = output == FrameOutput::DmaBuf
+            && (decode_chain.contains("vah26") || decode_chain.contains("vaav1"));
         let decode_chain = direct.unwrap_or(decode_chain);
         let post = if dmabuf {
             "video/x-raw(memory:DMABuf),format=DMA_DRM"
@@ -404,7 +435,7 @@ impl VideoDecoder {
 
         let decode_epoch = Instant::now();
         let stats_cb = Arc::clone(&stats);
-        let pending: Arc<Mutex<VecDeque<(u64, FrameMeta)>>> = Arc::default();
+        let pending: PendingMeta = Arc::default();
         let pending_cb = Arc::clone(&pending);
         let expected_size: Arc<Mutex<(u32, u32)>> = Arc::default();
         let expected_cb = Arc::clone(&expected_size);
@@ -422,7 +453,11 @@ impl VideoDecoder {
                     };
                     let (raw_w, raw_h) = caps
                         .structure(0)
-                        .and_then(|s| Some((s.get::<i32>("width").ok()? as u32, s.get::<i32>("height").ok()? as u32)))
+                        .and_then(|s| {
+                            let w = s.get::<i32>("width").ok()?;
+                            let h = s.get::<i32>("height").ok()?;
+                            (w > 0 && h > 0).then_some((w as u32, h as u32))
+                        })
                         .ok_or(gst::FlowError::Error)?;
 
                     // Trim AMD VCN 4.0 AV1 1080->1082 macroblock padding cleanly to exact even dimensions!
@@ -460,11 +495,16 @@ impl VideoDecoder {
 
                     let meta = sample.buffer().and_then(|b| b.pts()).and_then(|pts| {
                         let pts = pts.nseconds();
-                        let mut q = pending_cb.lock().unwrap();
+                        let mut guard = pending_cb.lock().unwrap();
+                        let q = &mut guard.1;
                         while q.front().is_some_and(|&(p, _)| p < pts) {
                             q.pop_front();
                         }
-                        q.front().filter(|&&(p, _)| p == pts).map(|&(_, m)| m)
+                        if q.front().is_some_and(|&(p, _)| p == pts) {
+                            q.pop_front().map(|(_, m)| m)
+                        } else {
+                            None
+                        }
                     });
                     mailbox.publish(DecodedFrame {
                         sample,
@@ -482,6 +522,8 @@ impl VideoDecoder {
             .set_state(gst::State::Playing)
             .context("Failed to start video decoder pipeline")?;
 
+        let stop_bus = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut bus_thread = None;
         if let Some(bus) = pipeline.bus() {
             if let Some(msg) = bus.timed_pop_filtered(
                 gst::ClockTime::from_mseconds(20),
@@ -493,10 +535,15 @@ impl VideoDecoder {
             }
             let bus_clone = bus.clone();
             let stats_bus = Arc::clone(&stats);
-            std::thread::Builder::new()
+            let stop_c = Arc::clone(&stop_bus);
+            bus_thread = std::thread::Builder::new()
                 .name("ds-dec-bus".into())
                 .spawn(move || {
-                    for msg in bus_clone.iter_timed(gst::ClockTime::NONE) {
+                    while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
+                        let Some(msg) = bus_clone.timed_pop(gst::ClockTime::from_mseconds(100))
+                        else {
+                            continue;
+                        };
                         match msg.view() {
                             gst::MessageView::Error(err) => {
                                 let msg_txt = format!(
@@ -535,6 +582,8 @@ impl VideoDecoder {
             expected_size,
             decode_epoch,
             pending,
+            stop_bus,
+            bus_thread,
         })
     }
 
@@ -550,16 +599,19 @@ impl VideoDecoder {
 
     pub fn push_encoded(&self, data: &[u8], meta: FrameMeta) {
         let now_ns = self.decode_epoch.elapsed().as_nanos() as u64;
-        {
-            let mut q = self.pending.lock().unwrap();
-            q.push_back((now_ns, meta));
-            if q.len() > 64 {
-                q.pop_front();
+        let pts_ns = {
+            let mut guard = self.pending.lock().unwrap();
+            let pts = now_ns.max(guard.0.saturating_add(1));
+            guard.0 = pts;
+            guard.1.push_back((pts, meta));
+            if guard.1.len() > 64 {
+                guard.1.pop_front();
             }
-        }
+            pts
+        };
         let mut buf = gst::Buffer::from_slice(data.to_vec());
         if let Some(buf_ref) = buf.get_mut() {
-            buf_ref.set_pts(gst::ClockTime::from_nseconds(now_ns));
+            buf_ref.set_pts(gst::ClockTime::from_nseconds(pts_ns));
             if meta.is_keyframe {
                 buf_ref.unset_flags(gst::BufferFlags::DELTA_UNIT);
                 if meta.after_gap {
@@ -575,7 +627,12 @@ impl VideoDecoder {
 
 impl Drop for VideoDecoder {
     fn drop(&mut self) {
+        self.stop_bus
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = self.pipeline.set_state(gst::State::Null);
+        if let Some(handle) = self.bus_thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 

@@ -43,7 +43,7 @@ On first run, a random pairing key (PSK) is generated at `~/.config/deckstream/p
 ```bash
 ./scripts/deploy-to-steamdeck.sh deck@steamdeck
 ```
-This rebuilds the client and streams at 1920×1080 by default; `--native` requests panel size instead (cheaper to decode, visibly softer). Host and client should come from the same build, so restart the host when you redeploy.
+This rebuilds the client and streams at 1920×1080 by default; `--native` requests panel size instead (cheaper to decode, visibly softer). Host and client should come from the same build, so restart the host when you redeploy. When they speak different protocol versions, the host log says which (`runs a different DeckStream build`), and a Deck whose client is newer than v2 shows it on screen instead of "unreachable".
 
 Then on the Steam Deck, add `~/Applications/deckstream/launch-deckstream.sh` as a **Non-Steam Game** and launch it right from Gaming Mode!
 

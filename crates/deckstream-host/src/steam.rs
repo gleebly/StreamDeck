@@ -78,10 +78,17 @@ struct VdfLexer<'a> {
     pos: usize,
 }
 
+enum VdfToken {
+    OpenBrace,
+    CloseBrace,
+    Str(String),
+}
+
 impl<'a> VdfLexer<'a> {
     fn new(input: &'a str) -> Self {
+        let trimmed = input.strip_prefix('\u{FEFF}').unwrap_or(input);
         Self {
-            bytes: input.as_bytes(),
+            bytes: trimmed.as_bytes(),
             pos: 0,
         }
     }
@@ -102,15 +109,19 @@ impl<'a> VdfLexer<'a> {
         }
     }
 
-    fn next_token(&mut self) -> Option<String> {
+    fn next_token(&mut self) -> Option<VdfToken> {
         self.skip_ws_and_comments();
         if self.pos >= self.bytes.len() {
             return None;
         }
         let b = self.bytes[self.pos];
-        if b == b'{' || b == b'}' {
+        if b == b'{' {
             self.pos += 1;
-            return Some((b as char).to_string());
+            return Some(VdfToken::OpenBrace);
+        }
+        if b == b'}' {
+            self.pos += 1;
+            return Some(VdfToken::CloseBrace);
         }
         if b == b'"' {
             self.pos += 1;
@@ -135,44 +146,60 @@ impl<'a> VdfLexer<'a> {
                     self.pos += 1;
                 }
             }
-            return Some(String::from_utf8_lossy(&out).into_owned());
+            return Some(VdfToken::Str(String::from_utf8_lossy(&out).into_owned()));
         }
         let start = self.pos;
         while self.pos < self.bytes.len() {
             let c = self.bytes[self.pos];
-            if c.is_ascii_whitespace() || c == b'{' || c == b'}' || c == b'"' {
+            if c.is_ascii_whitespace()
+                || c == b'{'
+                || c == b'}'
+                || c == b'"'
+                || (c == b'/'
+                    && self.pos + 1 < self.bytes.len()
+                    && self.bytes[self.pos + 1] == b'/')
+            {
                 break;
             }
             self.pos += 1;
         }
-        Some(String::from_utf8_lossy(&self.bytes[start..self.pos]).into_owned())
+        Some(VdfToken::Str(
+            String::from_utf8_lossy(&self.bytes[start..self.pos]).into_owned(),
+        ))
     }
 
     fn parse_map(&mut self, inside_braces: bool) -> Vec<(String, VdfNode)> {
         let mut entries = Vec::new();
         while let Some(tok) = self.next_token() {
-            if tok == "}" {
-                if inside_braces {
-                    break;
+            let key = match tok {
+                VdfToken::CloseBrace => {
+                    if inside_braces {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            if tok == "{" {
-                let _ = self.parse_map(true);
-                continue;
-            }
+                VdfToken::OpenBrace => {
+                    let _ = self.parse_map(true);
+                    continue;
+                }
+                VdfToken::Str(s) => s,
+            };
             let Some(val_tok) = self.next_token() else {
                 break;
             };
-            if val_tok == "{" {
-                let child = self.parse_map(true);
-                entries.push((tok, VdfNode::Map(child)));
-            } else if val_tok == "}" {
-                if inside_braces {
-                    break;
+            match val_tok {
+                VdfToken::OpenBrace => {
+                    let child = self.parse_map(true);
+                    entries.push((key, VdfNode::Map(child)));
                 }
-            } else {
-                entries.push((tok, VdfNode::Str(val_tok)));
+                VdfToken::CloseBrace => {
+                    if inside_braces {
+                        break;
+                    }
+                }
+                VdfToken::Str(s) => {
+                    entries.push((key, VdfNode::Str(s)));
+                }
             }
         }
         entries
@@ -321,6 +348,13 @@ fn detect_running_steam_app(installed_ids: &HashSet<u32>) -> u32 {
         if !s.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
+        let stat_path = entry.path().join("stat");
+        if let Ok(stat) = std::fs::read_to_string(&stat_path)
+            && let Some(rparen) = stat.rfind(')')
+            && stat[rparen + 1..].trim_start().starts_with('Z')
+        {
+            continue;
+        }
         let env_path = entry.path().join("environ");
         let Ok(bytes) = std::fs::read(&env_path) else {
             continue;
@@ -451,8 +485,25 @@ fn parse_binary_vdf_map(data: &[u8], pos: &mut usize) -> Vec<(String, BinVdfVal)
                 *pos += 4;
                 out.push((key, BinVdfVal::U32(val)));
             }
-            0x07 => {
-                // 64-bit uint (skip cleanly if encountered)
+            0x03 | 0x04 | 0x06 => {
+                // Float32, Ptr, Color (4 bytes each)
+                if *pos + 4 > data.len() {
+                    break;
+                }
+                *pos += 4;
+            }
+            0x05 => {
+                // WString (UTF-16LE NUL-terminated)
+                while *pos + 2 <= data.len() {
+                    let unit = u16::from_le_bytes([data[*pos], data[*pos + 1]]);
+                    *pos += 2;
+                    if unit == 0 {
+                        break;
+                    }
+                }
+            }
+            0x07 | 0x0A => {
+                // 64-bit uint / int64 (8 bytes)
                 if *pos + 8 > data.len() {
                     break;
                 }
@@ -495,7 +546,12 @@ fn parse_shortcuts_vdf(data: &[u8], source_mtime: std::time::SystemTime) -> Vec<
             .map(|s| s.trim().trim_matches('"'))
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
-            .filter(|p| p.is_file());
+            .filter(|p| {
+                p.is_file()
+                    && p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                        matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg")
+                    })
+            });
         out.push(NonSteamShortcut {
             app_id,
             name,
@@ -644,7 +700,7 @@ fn read_hostname() -> String {
 pub struct SteamLibrary {
     steam_roots: Vec<PathBuf>,
     cover_paths: HashMap<u32, PathBuf>,
-    cover_jpeg_cache: HashMap<u32, Vec<u8>>,
+    cover_jpeg_cache: HashMap<u32, (Option<PathBuf>, Option<Vec<u8>>)>,
     app_names: HashMap<u32, String>,
     non_steam_ids: HashSet<u32>,
     recent_launch_nonces: Vec<[u8; 16]>,
@@ -689,6 +745,8 @@ impl SteamLibrary {
             }
         }
 
+        self.cover_paths.clear();
+        self.app_names.clear();
         let mut games_map: HashMap<u32, LauncherApp> = HashMap::new();
         for lib in &lib_paths {
             let steamapps = lib.join("steamapps");
@@ -782,6 +840,9 @@ impl SteamLibrary {
         }
 
         let installed_ids: HashSet<u32> = games_map.keys().copied().collect();
+        self.cover_jpeg_cache.retain(|aid, (cached_path, _)| {
+            installed_ids.contains(aid) && self.cover_paths.get(aid) == cached_path.as_ref()
+        });
         let running_app_id = detect_running_steam_app(&installed_ids);
 
         let mut games: Vec<LauncherApp> = games_map
@@ -820,29 +881,40 @@ impl SteamLibrary {
     /// Returns a resized 200x300 JPEG thumbnail for `app_id` (cached in memory after first encode).
     pub fn get_cover_jpeg(&mut self, app_id: u32) -> Option<&[u8]> {
         if self.cover_jpeg_cache.contains_key(&app_id) {
-            return self.cover_jpeg_cache.get(&app_id).map(|v| v.as_slice());
+            return self
+                .cover_jpeg_cache
+                .get(&app_id)
+                .and_then(|(_, v)| v.as_deref());
         }
         let path = self
             .cover_paths
             .get(&app_id)
             .cloned()
-            .or_else(|| find_cover_art_file(&self.steam_roots, app_id, None))?;
+            .or_else(|| find_cover_art_file(&self.steam_roots, app_id, None));
 
-        let img = image::open(&path).ok()?;
-        let resized = img.resize_to_fill(COVER_W, COVER_H, image::imageops::FilterType::Triangle);
-        let rgb = resized.to_rgb8();
-        let mut jpeg_bytes = Vec::with_capacity(14 * 1024);
-        let mut encoder =
-            image::codecs::jpeg::JpegEncoder::new_with_quality(Cursor::new(&mut jpeg_bytes), COVER_JPEG_QUALITY);
-        encoder.encode_image(&rgb).ok()?;
-        log::debug!(
-            "Encoded cover thumbnail for app_id={} ({} bytes from {:?})",
-            app_id,
-            jpeg_bytes.len(),
-            path.file_name().unwrap_or_default()
-        );
-        self.cover_jpeg_cache.insert(app_id, jpeg_bytes);
-        self.cover_jpeg_cache.get(&app_id).map(|v| v.as_slice())
+        let encoded = path.as_ref().and_then(|path| {
+            let img = image::open(path).ok()?;
+            let resized =
+                img.resize_to_fill(COVER_W, COVER_H, image::imageops::FilterType::Triangle);
+            let rgb = resized.to_rgb8();
+            let mut jpeg_bytes = Vec::with_capacity(14 * 1024);
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
+                Cursor::new(&mut jpeg_bytes),
+                COVER_JPEG_QUALITY,
+            );
+            encoder.encode_image(&rgb).ok()?;
+            log::debug!(
+                "Encoded cover thumbnail for app_id={} ({} bytes from {:?})",
+                app_id,
+                jpeg_bytes.len(),
+                path.file_name().unwrap_or_default()
+            );
+            Some(jpeg_bytes)
+        });
+        self.cover_jpeg_cache.insert(app_id, (path, encoded));
+        self.cover_jpeg_cache
+            .get(&app_id)
+            .and_then(|(_, v)| v.as_deref())
     }
 
     /// Launches a Steam game (or acknowledges Desktop for `app_id == 0`) with UDP retry deduplication.
@@ -860,16 +932,17 @@ impl SteamLibrary {
         if self.recent_launch_nonces.contains(&nonce) {
             return Ok(format!("Launching {name}"));
         }
-        self.recent_launch_nonces.push(nonce);
-        if self.recent_launch_nonces.len() > 32 {
-            self.recent_launch_nonces.remove(0);
-        }
 
         // If already running, just resume without re-invoking Steam!
         let mut check_set = HashSet::new();
         check_set.insert(app_id);
         if detect_running_steam_app(&check_set) == app_id {
-            log::info!("Steam game {} ({}) is already running — resuming stream!", name, app_id);
+            self.record_launch_nonce(nonce);
+            log::info!(
+                "Steam game {} ({}) is already running — resuming stream!",
+                name,
+                app_id
+            );
             return Ok(format!("Resuming {name}"));
         }
 
@@ -894,6 +967,8 @@ impl SteamLibrary {
         #[cfg(not(target_os = "windows"))]
         let spawned = Command::new("steam")
             .arg(&uri)
+            .env_remove("LD_LIBRARY_PATH")
+            .env_remove("LD_PRELOAD")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -901,12 +976,16 @@ impl SteamLibrary {
             .or_else(|_| {
                 Command::new("xdg-open")
                     .arg(&uri)
+                    .env_remove("LD_LIBRARY_PATH")
+                    .env_remove("LD_PRELOAD")
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .spawn()
             })
             .with_context(|| format!("Failed to launch {uri} via steam or xdg-open"))?;
+
+        self.record_launch_nonce(nonce);
 
         // Detach child cleanly (reap in tiny background waiter so no zombie accumulates)
         std::thread::spawn(move || {
@@ -915,6 +994,13 @@ impl SteamLibrary {
         });
 
         Ok(format!("Launching {name}"))
+    }
+
+    fn record_launch_nonce(&mut self, nonce: [u8; 16]) {
+        self.recent_launch_nonces.push(nonce);
+        if self.recent_launch_nonces.len() > 32 {
+            self.recent_launch_nonces.remove(0);
+        }
     }
 }
 
@@ -1003,5 +1089,86 @@ mod tests {
         assert_eq!(parsed[0].name, "Grand Theft Auto VI");
         assert_eq!(parsed[0].last_played, 1796656445);
         assert_eq!(((parsed[0].app_id as u64) << 32) | 0x0200_0000, 17585946217177677824);
+    }
+
+    #[test]
+    fn vdf_handles_quoted_braces_bom_and_extra_binary_tags() {
+        let text =
+            "\u{FEFF}\"AppState\"\n{\n  \"bind\" \"}\"\n  \"open\" \"{\"\n  \"appid\" \"42\"\n}\n";
+        let root = parse_vdf(text);
+        let state = root
+            .get_ci("AppState")
+            .expect("BOM must not break root key");
+        assert_eq!(state.get_str_ci("bind"), Some("}"));
+        assert_eq!(state.get_str_ci("open"), Some("{"));
+        assert_eq!(state.get_str_ci("appid"), Some("42"));
+
+        // Binary VDF with float (0x03), wstring (0x05), and int64 (0x0A) before a second shortcut.
+        let mut buf = Vec::new();
+        buf.push(0x00);
+        buf.extend_from_slice(b"shortcuts\0");
+        buf.push(0x00);
+        buf.extend_from_slice(b"0\0");
+        buf.push(0x03);
+        buf.extend_from_slice(b"scale\0");
+        buf.extend_from_slice(&1.5f32.to_le_bytes());
+        buf.push(0x05);
+        buf.extend_from_slice(b"wstr\0");
+        buf.extend_from_slice(&[b'A', 0, 0, 0]);
+        buf.push(0x0A);
+        buf.extend_from_slice(b"ts64\0");
+        buf.extend_from_slice(&123i64.to_le_bytes());
+        buf.push(0x01);
+        buf.extend_from_slice(b"AppName\0First\0");
+        buf.push(0x08);
+        buf.push(0x00);
+        buf.extend_from_slice(b"1\0");
+        buf.push(0x01);
+        buf.extend_from_slice(b"AppName\0Second\0");
+        buf.push(0x08);
+        buf.push(0x08);
+
+        let parsed = parse_shortcuts_vdf(&buf, std::time::UNIX_EPOCH);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name, "First");
+        assert_eq!(parsed[1].name, "Second");
+    }
+
+    #[test]
+    fn shortcut_icon_fallback_only_accepts_supported_image_formats() {
+        let dir =
+            std::env::temp_dir().join(format!("deckstream-steam-icon-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let png = dir.join("game.png");
+        let ico = dir.join("game.ico");
+        std::fs::write(&png, b"fake").unwrap();
+        std::fs::write(&ico, b"fake").unwrap();
+
+        let mut buf = Vec::new();
+        buf.push(0x00);
+        buf.extend_from_slice(b"shortcuts\0");
+        for (i, (name, icon)) in [("PngGame", &png), ("IcoGame", &ico)]
+            .into_iter()
+            .enumerate()
+        {
+            buf.push(0x00);
+            buf.extend_from_slice(format!("{i}\0").as_bytes());
+            buf.push(0x01);
+            buf.extend_from_slice(b"AppName\0");
+            buf.extend_from_slice(name.as_bytes());
+            buf.push(0);
+            buf.push(0x01);
+            buf.extend_from_slice(b"icon\0");
+            buf.extend_from_slice(icon.to_string_lossy().as_bytes());
+            buf.push(0);
+            buf.push(0x08);
+        }
+        buf.push(0x08);
+
+        let parsed = parse_shortcuts_vdf(&buf, std::time::UNIX_EPOCH);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].icon.as_deref(), Some(png.as_path()));
+        assert_eq!(parsed[1].icon, None);
     }
 }

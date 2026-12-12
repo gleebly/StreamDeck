@@ -14,30 +14,37 @@ PSK = "bench-only-key"
 
 def run(a, profile, seed, port):
     width, height = map(int, a.source_size.split("x"))
-    feeder = subprocess.Popen(
-        ["ffmpeg", "-v", "error", "-stream_loop", "-1", "-i", a.clip, "-vf", f"scale={width}:{height}",
-         "-pix_fmt", "nv12", "-f", "rawvideo", "-"],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     src = (f"fdsrc fd=0 blocksize={width * height * 3 // 2} ! rawvideoparse format=nv12 width={width} "
            f"height={height} framerate={a.source_fps}/1 colorimetry=bt709 ! identity sync=true")
-    env = dict(os.environ, RUST_LOG=os.environ.get("BENCH_LOG", "debug"))
-    host_log = open(os.path.join(a.out, f"{profile}-{seed}.host.log"), "w")
-    host = subprocess.Popen(
-        [f"{BIN}/deckstream-host", "--port", str(port), "--source", "test", "--test-source", src,
-         "--psk", PSK, "--no-input", "--local-only", *a.host_arg],
-        stdin=feeder.stdout, stdout=host_log, stderr=subprocess.STDOUT, env=env)
-    time.sleep(1.2)
-    sim = subprocess.Popen(
-        [f"{BIN}/deckstream-netsim", "--listen", str(port + 1), "--host-port", str(port),
-         "--profile", profile, "--seed", str(seed), "--secs", str(a.secs + 1)],
-        stdout=subprocess.PIPE, text=True)
-    time.sleep(0.2)
-    cmd = [f"{BIN}/deckstream-client", "--host", f"127.0.0.1:{port + 1}", "--psk", PSK, "--codec", a.codec,
-           "--width", a.size.split("x")[0], "--height", a.size.split("x")[1],
-           "--max-bitrate", str(a.max_bitrate), "--headless-bench", str(a.secs)]
-    if a.dump:
-        cmd += ["--bench-dump", os.path.join(a.out, f"{profile}-{seed}.h265")]
+    base_log = os.environ.get("BENCH_LOG", "debug")
+    host_log_level = base_log if "debug" in base_log or "trace" in base_log else f"{base_log},deckstream_host::video=debug"
+    env = dict(os.environ, RUST_LOG=base_log)
+    host_env = dict(os.environ, RUST_LOG=host_log_level)
+    host_log_path = os.path.join(a.out, f"{profile}-{seed}.host.log")
+    feeder = host = sim = None
+    host_log = open(host_log_path, "w")
     try:
+        feeder = subprocess.Popen(
+            ["ffmpeg", "-v", "error", "-stream_loop", "-1", "-i", a.clip, "-vf", f"scale={width}:{height}",
+             "-pix_fmt", "nv12", "-f", "rawvideo", "-"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        host = subprocess.Popen(
+            [f"{BIN}/deckstream-host", "--port", str(port), "--source", "test", "--test-source", src,
+             "--psk", PSK, "--no-input", "--local-only", *a.host_arg],
+            stdin=feeder.stdout, stdout=host_log, stderr=subprocess.STDOUT, env=host_env)
+        feeder.stdout.close()
+        time.sleep(1.2)
+        sim = subprocess.Popen(
+            [f"{BIN}/deckstream-netsim", "--listen", str(port + 1), "--host-port", str(port),
+             "--profile", profile, "--seed", str(seed), "--secs", str(a.secs + 1)],
+            stdout=subprocess.PIPE, text=True)
+        time.sleep(0.2)
+        cmd = [f"{BIN}/deckstream-client", "--host", f"127.0.0.1:{port + 1}", "--psk", PSK, "--codec", a.codec,
+               "--width", a.size.split("x")[0], "--height", a.size.split("x")[1],
+               "--fps", str(a.source_fps),
+               "--max-bitrate", str(a.max_bitrate), "--headless-bench", str(a.secs)]
+        if a.dump:
+            cmd += ["--bench-dump", os.path.join(a.out, f"{profile}-{seed}.h265")]
         client = subprocess.run(cmd, capture_output=True, text=True, timeout=a.secs + 25, env=env)
         with open(os.path.join(a.out, f"{profile}-{seed}.client.log"), "w") as f:
             f.write(client.stderr)
@@ -47,10 +54,12 @@ def run(a, profile, seed, port):
             sim_out = ""
     finally:
         for p in (sim, host, feeder):
-            p.kill()
-            p.wait()
+            if p is not None:
+                p.kill()
+                p.wait()
         host_log.close()
-    log = open(host_log.name).read()
+    with open(host_log_path) as f:
+        log = f.read()
     out = client.stdout
     if "BENCH_FEEL" not in out:
         sys.exit(f"{profile}: client failed\n{client.stderr[-1500:]}\n{log[-1500:]}")

@@ -153,7 +153,8 @@ impl Drop for OpusDecoder {
 struct Player {
     buffer: AudioBuffer<OpusDecoder>,
     packets: Receiver<(Instant, AudioPacket)>,
-    epoch: Instant,
+    batch: Vec<(Instant, AudioPacket)>,
+    epoch: Option<Instant>,
     stats: Arc<Mutex<TelemetryStats>>,
     reported_at: Instant,
 }
@@ -162,12 +163,29 @@ impl AudioCallback for Player {
     type Channel = i16;
 
     fn callback(&mut self, out: &mut [i16]) {
-        let ms = |t: Instant, epoch: Instant| t.saturating_duration_since(epoch).as_secs_f64() * 1000.0;
-        while let Ok((at, packet)) = self.packets.try_recv() {
-            self.buffer.push(packet, ms(at, self.epoch));
+        let mut epoch = self.epoch;
+        self.batch.clear();
+        while let Ok(item) = self.packets.try_recv() {
+            if let Some(cur) = epoch {
+                if item.0 < cur {
+                    epoch = Some(item.0);
+                }
+            } else {
+                epoch = Some(item.0);
+            }
+            self.batch.push(item);
         }
         let now = Instant::now();
-        self.buffer.fill(out, ms(now, self.epoch));
+        let e = *epoch.get_or_insert(now);
+        self.epoch = Some(e);
+        for (at, packet) in self.batch.drain(..) {
+            self.buffer.push(
+                packet,
+                at.saturating_duration_since(e).as_secs_f64() * 1000.0,
+            );
+        }
+        self.buffer
+            .fill(out, now.saturating_duration_since(e).as_secs_f64() * 1000.0);
         if now.saturating_duration_since(self.reported_at) >= Duration::from_secs(1)
             && let Ok(mut stats) = self.stats.try_lock()
         {
@@ -201,7 +219,8 @@ impl AudioOutput {
             .open_playback(None, &spec, |_| Player {
                 buffer: AudioBuffer::new(decoder),
                 packets,
-                epoch: now,
+                batch: Vec::with_capacity(64),
+                epoch: None,
                 stats,
                 reported_at: now,
             })

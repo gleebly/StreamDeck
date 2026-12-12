@@ -8,6 +8,7 @@ use std::collections::HashMap;
 /// while guaranteeing `shard_size` NEVER exceeds `MAX_SHARD_PAYLOAD` (1140 bytes — zero IP/Tailscale fragmentation!).
 const MAX_BLOCK_DATA_SHARDS: usize = 160;
 const MAX_BLOCK_TOTAL_SHARDS: usize = 250;
+const MAX_CACHED_CODECS: usize = 512;
 
 /// Parity shards needed to ride out packet loss rate `loss` on a frame of `data_shards`.
 ///
@@ -15,7 +16,7 @@ const MAX_BLOCK_TOTAL_SHARDS: usize = 250;
 /// short runs. Unlike a fixed percentage this spends little on large frames, where losses average out, and
 /// enough on small ones, where a single burst is fatal. What still slips through is retransmitted.
 pub fn parity_for(data_shards: usize, loss: f32, keyframe: bool) -> usize {
-    if loss <= 0.0 || data_shards == 0 {
+    if !loss.is_finite() || loss <= 0.0 || data_shards == 0 {
         return 0;
     }
     const BURST: f32 = 2.2;
@@ -42,15 +43,17 @@ pub fn compute_stripes(data_shards: usize, parity_shards: usize) -> Vec<FecStrip
     if data_shards == 0 {
         return Vec::new();
     }
-    let num_blocks = if data_shards <= MAX_BLOCK_DATA_SHARDS
-        && data_shards + parity_shards <= MAX_BLOCK_TOTAL_SHARDS
-    {
-        1
-    } else {
-        let by_data = data_shards.div_ceil(MAX_BLOCK_DATA_SHARDS);
-        let by_total = (data_shards + parity_shards).div_ceil(MAX_BLOCK_TOTAL_SHARDS);
-        by_data.max(by_total)
+    let Some(total_shards) = data_shards.checked_add(parity_shards) else {
+        return Vec::new();
     };
+    let num_blocks =
+        if data_shards <= MAX_BLOCK_DATA_SHARDS && total_shards <= MAX_BLOCK_TOTAL_SHARDS {
+            1
+        } else {
+            let by_data = data_shards.div_ceil(MAX_BLOCK_DATA_SHARDS);
+            let by_total = total_shards.div_ceil(MAX_BLOCK_TOTAL_SHARDS);
+            by_data.max(by_total).min(data_shards)
+        };
 
     let d_base = data_shards / num_blocks;
     let d_rem = data_shards % num_blocks;
@@ -81,11 +84,13 @@ pub fn is_frame_ready(
     parity_shards: usize,
     shards: &[Option<Vec<u8>>],
 ) -> bool {
-    if data_shards == 0 || shards.len() != data_shards + parity_shards {
+    let Some(total) = data_shards.checked_add(parity_shards) else {
+        return false;
+    };
+    if data_shards == 0 || shards.len() != total {
         return false;
     }
-    if data_shards <= MAX_BLOCK_DATA_SHARDS && data_shards + parity_shards <= MAX_BLOCK_TOTAL_SHARDS
-    {
+    if data_shards <= MAX_BLOCK_DATA_SHARDS && total <= MAX_BLOCK_TOTAL_SHARDS {
         let present = shards.iter().filter(|s| s.is_some()).count();
         return present >= data_shards;
     }
@@ -122,13 +127,22 @@ impl FecCodecCache {
     }
 
     fn get(&mut self, data: usize, parity: usize) -> Result<&ReedSolomon> {
-        let key = (data, parity);
-        if !self.cache.contains_key(&key) {
-            let rs = ReedSolomon::new(data, parity)
-                .map_err(|e| anyhow::anyhow!("ReedSolomon({data}, {parity}) init failed: {e}"))?;
-            self.cache.insert(key, rs);
+        if data == 0 || parity == 0 || data.saturating_add(parity) > 255 {
+            bail!("invalid ReedSolomon dimensions ({data}, {parity})");
         }
-        Ok(self.cache.get(&key).unwrap())
+        let key = (data, parity);
+        if !self.cache.contains_key(&key) && self.cache.len() >= MAX_CACHED_CODECS {
+            self.cache.clear();
+        }
+        match self.cache.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => Ok(e.into_mut()),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let rs = ReedSolomon::new(data, parity).map_err(|err| {
+                    anyhow::anyhow!("ReedSolomon({data}, {parity}) init failed: {err}")
+                })?;
+                Ok(e.insert(rs))
+            }
+        }
     }
 
     /// Splits a frame into equally sized data shards (never above the MTU-safe `MAX_SHARD_PAYLOAD`) plus
@@ -142,9 +156,15 @@ impl FecCodecCache {
         if data_shards > 4096 {
             bail!("frame too large ({} bytes)", frame.len());
         }
+        let Some(total_shards) = data_shards.checked_add(parity_shards) else {
+            bail!("too many parity shards ({parity_shards})");
+        };
+        if parity_shards > u16::MAX as usize || total_shards > u16::MAX as usize {
+            bail!("too many total shards ({data_shards} + {parity_shards})");
+        }
         let shard_size = frame.len().div_ceil(data_shards);
 
-        let mut data_vecs: Vec<Vec<u8>> = Vec::with_capacity(data_shards + parity_shards);
+        let mut data_vecs: Vec<Vec<u8>> = Vec::with_capacity(total_shards);
         for i in 0..data_shards {
             let start = i * shard_size;
             let end = ((i + 1) * shard_size).min(frame.len());
@@ -160,6 +180,12 @@ impl FecCodecCache {
         }
 
         let stripes = compute_stripes(data_shards, parity_shards);
+        if stripes
+            .iter()
+            .any(|st| st.data_count == 0 || st.data_count + st.parity_count > 255)
+        {
+            bail!("invalid FEC stripe layout for ({data_shards}, {parity_shards})");
+        }
 
         // Zero-clone fast path for 99.9% of frames (single Reed-Solomon block <= 182 KB):
         // encodes parity shards completely IN-PLACE without cloning any data shards!
@@ -179,8 +205,8 @@ impl FecCodecCache {
                 continue;
             }
             let mut block: Vec<Vec<u8>> = Vec::with_capacity(st.data_count + st.parity_count);
-            for i in st.data_offset..st.data_offset + st.data_count {
-                block.push(data_vecs[i].clone());
+            for shard in &data_vecs[st.data_offset..st.data_offset + st.data_count] {
+                block.push(shard.clone());
             }
             for _ in 0..st.parity_count {
                 block.push(vec![0u8; shard_size]);
@@ -204,11 +230,21 @@ impl FecCodecCache {
         frame_len: usize,
         shards: &mut [Option<Vec<u8>>],
     ) -> Result<(Vec<u8>, bool)> {
-        if shards.len() != data_shards + parity_shards {
+        if data_shards == 0 || frame_len == 0 {
+            bail!("invalid frame geometry (data_shards={data_shards}, frame_len={frame_len})");
+        }
+        let max_len = data_shards.saturating_mul(MAX_SHARD_PAYLOAD);
+        if frame_len > max_len {
+            bail!("frame_len {frame_len} exceeds max {max_len} for {data_shards} shards");
+        }
+        let Some(total) = data_shards.checked_add(parity_shards) else {
+            bail!("shard count overflow");
+        };
+        if shards.len() != total {
             bail!(
                 "shard slot mismatch: got {}, expected {}",
                 shards.len(),
-                data_shards + parity_shards
+                total
             );
         }
 
@@ -221,35 +257,69 @@ impl FecCodecCache {
             }
             let stripes = compute_stripes(data_shards, parity_shards);
             for st in stripes {
-                let d_all = shards[st.data_offset..st.data_offset + st.data_count]
+                let d_present = shards[st.data_offset..st.data_offset + st.data_count]
                     .iter()
-                    .all(|s| s.is_some());
-                if d_all {
+                    .filter(|s| s.is_some())
+                    .count();
+                if d_present == st.data_count {
                     continue;
                 }
                 if st.parity_count == 0 {
                     bail!("missing data shard in stripe with no parity");
                 }
+                let p_present = shards[st.parity_offset..st.parity_offset + st.parity_count]
+                    .iter()
+                    .filter(|s| s.is_some())
+                    .count();
+                if d_present + p_present < st.data_count {
+                    bail!(
+                        "not enough shards in stripe ({}/{})",
+                        d_present + p_present,
+                        st.data_count
+                    );
+                }
                 let mut block: Vec<Option<Vec<u8>>> =
                     Vec::with_capacity(st.data_count + st.parity_count);
-                for i in st.data_offset..st.data_offset + st.data_count {
-                    block.push(shards[i].take());
+                for slot in &mut shards[st.data_offset..st.data_offset + st.data_count] {
+                    block.push(slot.take());
                 }
-                for i in st.parity_offset..st.parity_offset + st.parity_count {
-                    block.push(shards[i].take());
+                for slot in &mut shards[st.parity_offset..st.parity_offset + st.parity_count] {
+                    block.push(slot.take());
                 }
-                let present = block.iter().filter(|s| s.is_some()).count();
-                if present < st.data_count {
-                    bail!("not enough shards in stripe ({present}/{})", st.data_count);
+                let res = self.get(st.data_count, st.parity_count).and_then(|rs| {
+                    rs.reconstruct_data(&mut block)
+                        .map_err(|e| anyhow::anyhow!("FEC reconstruct failed: {e}"))
+                });
+                if let Err(e) = res {
+                    // Restore shards so a failed reconstruct never destroys received data.
+                    let mut it = block.into_iter();
+                    for slot in &mut shards[st.data_offset..st.data_offset + st.data_count] {
+                        *slot = it.next().flatten();
+                    }
+                    for slot in &mut shards[st.parity_offset..st.parity_offset + st.parity_count] {
+                        *slot = it.next().flatten();
+                    }
+                    return Err(e);
                 }
-                let rs = self.get(st.data_count, st.parity_count)?;
-                rs.reconstruct_data(&mut block)
-                    .map_err(|e| anyhow::anyhow!("FEC reconstruct failed: {e}"))?;
-                for (local_i, slot) in block.into_iter().take(st.data_count).enumerate() {
-                    shards[st.data_offset + local_i] = slot;
+                let mut it = block.into_iter();
+                for slot in &mut shards[st.data_offset..st.data_offset + st.data_count] {
+                    *slot = it.next().flatten();
+                }
+                for slot in &mut shards[st.parity_offset..st.parity_offset + st.parity_count] {
+                    *slot = it.next().flatten();
                 }
                 recovered = true;
             }
+        }
+
+        let total_bytes: usize = shards[..data_shards].iter().try_fold(0usize, |acc, s| {
+            let chunk = s
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing shard after reconstruct"))?;
+            Ok::<usize, anyhow::Error>(acc.saturating_add(chunk.len()))
+        })?;
+        if total_bytes < frame_len {
+            bail!("truncated frame shards: have {total_bytes} bytes, need {frame_len}");
         }
 
         let mut out = Vec::with_capacity(frame_len);
@@ -343,6 +413,26 @@ mod tests {
         assert!(parity_for(60, 0.01, true) > parity_for(60, 0.01, false));
         // Huge keyframes are striped; every stripe gets protection and stays within GF(256).
         let p = parity_for(520, 0.05, true);
-        assert!(compute_stripes(520, p).iter().all(|s| s.parity_count >= 2 && s.data_count + s.parity_count <= 255));
+        assert!(
+            compute_stripes(520, p)
+                .iter()
+                .all(|s| s.parity_count >= 2 && s.data_count + s.parity_count <= 255)
+        );
+        assert_eq!(parity_for(40, f32::NAN, false), 0);
+        assert_eq!(parity_for(40, f32::NEG_INFINITY, true), 0);
+    }
+
+    #[test]
+    fn decode_rejects_bogus_len_and_preserves_shards_on_error() {
+        let mut fec = FecCodecCache::new();
+        let mut one = vec![Some(vec![1u8; 10])];
+        assert!(fec.decode_frame(1, 0, u32::MAX as usize, &mut one).is_err());
+        assert!(fec.decode_frame(1, 0, 50, &mut one).is_err());
+
+        // Mismatched shard size triggers Reed-Solomon error; existing shards must not be wiped.
+        let mut bad = vec![Some(vec![1u8; 10]), None, Some(vec![2u8; 8])];
+        assert!(fec.decode_frame(2, 1, 20, &mut bad).is_err());
+        assert_eq!(bad[0].as_deref(), Some(&[1u8; 10][..]));
+        assert_eq!(bad[2].as_deref(), Some(&[2u8; 8][..]));
     }
 }

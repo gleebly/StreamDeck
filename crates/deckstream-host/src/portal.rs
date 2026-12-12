@@ -19,8 +19,17 @@ pub struct PortalCapture {
 }
 
 fn token_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join(".config/deckstream/portal_token")
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let home = std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            home.join(".config")
+        });
+    base.join("deckstream").join("portal_token")
 }
 
 fn load_restore_token() -> Option<String> {
@@ -35,7 +44,14 @@ fn save_restore_token(token: &str) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Err(e) = std::fs::write(&path, token) {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let res = opts
+        .open(&path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, token.as_bytes()));
+    if let Err(e) = res {
         log::warn!("Could not save portal restore_token to {:?}: {e}", path);
     } else {
         log::info!("Saved KDE portal restore_token to {:?}", path);
@@ -174,14 +190,24 @@ where
     let req_proxy = zbus::Proxy::new(conn, PORTAL_BUS, expected_req_path, REQUEST_IFACE).await?;
     let mut responses = req_proxy.receive_signal("Response").await?;
 
-    let _returned_path: OwnedObjectPath = proxy
+    let returned_path: OwnedObjectPath = proxy
         .call(method, &body)
         .await
         .with_context(|| format!("Portal {method} call failed"))?;
+    if returned_path.as_str() != expected_req_path {
+        let actual_proxy =
+            zbus::Proxy::new(conn, PORTAL_BUS, returned_path.as_str(), REQUEST_IFACE).await?;
+        responses = actual_proxy.receive_signal("Response").await?;
+    }
 
-    let sig = responses
-        .next()
+    let timeout_dur = if method == "Start" {
+        std::time::Duration::from_secs(120)
+    } else {
+        std::time::Duration::from_secs(15)
+    };
+    let sig = tokio::time::timeout(timeout_dur, responses.next())
         .await
+        .with_context(|| format!("Portal {method} timed out waiting for Response signal"))?
         .with_context(|| format!("Portal {method} closed before Response signal"))?;
     let (code, results): (u32, HashMap<String, OwnedValue>) = sig.body().deserialize()?;
     if code != 0 {

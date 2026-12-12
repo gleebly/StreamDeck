@@ -195,10 +195,10 @@ impl SdlApp {
                     }
                 }
             }
-            Event::ControllerDeviceRemoved { which, .. } => {
-                if self.controllers.remove(&which).is_some() {
-                    log::info!("Removed GameController [instance={which}]");
-                }
+            Event::ControllerDeviceRemoved { which, .. }
+                if self.controllers.remove(&which).is_some() =>
+            {
+                log::info!("Removed GameController [instance={which}]");
             }
             _ => {}
         }
@@ -388,7 +388,17 @@ impl<'a> VideoTexture<'a> {
         frame
             .with_planes(|p| {
                 if p.ten_bit {
-                    let high = |plane: &[u8]| plane.iter().skip(1).step_by(2).copied().collect::<Vec<u8>>();
+                    if !p.y_stride.is_multiple_of(2) || !p.uv_stride.is_multiple_of(2) {
+                        anyhow::bail!("Odd 10-bit strides {}/{}", p.y_stride, p.uv_stride);
+                    }
+                    let high = |plane: &[u8]| {
+                        plane
+                            .iter()
+                            .skip(1)
+                            .step_by(2)
+                            .copied()
+                            .collect::<Vec<u8>>()
+                    };
                     let (y, uv) = (high(p.y), high(p.uv));
                     let (y_stride, uv_stride) = (p.y_stride / 2, p.uv_stride / 2);
                     self.upload_nv12(creator, &Planes { ten_bit: false, y: &y, y_stride, uv: &uv, uv_stride, ..*p })
@@ -396,12 +406,28 @@ impl<'a> VideoTexture<'a> {
                     self.upload_nv12(creator, p)
                 }
             })
-            .unwrap_or(Ok(()))
+            .ok_or_else(|| anyhow!("failed to map decoded video planes"))?
     }
 
     fn upload_nv12(&mut self, creator: &'a TextureCreator<WindowContext>, p: &Planes) -> Result<()> {
         let fw = p.width.max(2) & !1;
         let fh = p.height.max(2) & !1;
+        let (w, h) = (fw as usize, fh as usize);
+        if p.y_stride < w
+            || p.uv_stride < w
+            || p.y.len() < p.y_stride * (h - 1) + w
+            || p.uv.len() < p.uv_stride * (h / 2 - 1) + w
+        {
+            anyhow::bail!(
+                "Invalid NV12 plane bounds {}x{} (strides {}/{}, lens {}/{})",
+                w,
+                h,
+                p.y_stride,
+                p.uv_stride,
+                p.y.len(),
+                p.uv.len()
+            );
+        }
         if fw != self.width || fh != self.height {
             self.recreate(creator, self.mode, fw, fh)?;
         }
@@ -436,7 +462,7 @@ impl<'a> VideoTexture<'a> {
             let src_off = row * p.uv_stride;
             let dst_off = row * cw;
             if let Some(src) = p.uv.get(src_off..src_off + cw * 2) {
-                for (x, uv) in src.chunks_exact(2).enumerate() {
+                for (x, uv) in src.as_chunks::<2>().0.iter().enumerate() {
                     self.u_scratch[dst_off + x] = uv[0];
                     self.v_scratch[dst_off + x] = uv[1];
                 }
@@ -504,7 +530,11 @@ impl<'a> VideoOutput<'a> {
             };
             if let Err(e) = imported {
                 log::error!("Zero-copy video failed ({e:#}); reconnecting without it");
-                app.frame_output = FrameOutput::TenBit;
+                app.frame_output = if app.gl_video.is_some() {
+                    FrameOutput::TenBit
+                } else {
+                    FrameOutput::Nv12
+                };
                 return Ok(false);
             }
             self.in_use = [Some(frame), self.in_use[0].take()];
@@ -512,7 +542,11 @@ impl<'a> VideoOutput<'a> {
         }
         if let Some(gl) = &mut app.gl_video {
             match frame.with_planes(|p| gl.upload(&app.canvas, p)) {
-                Some(Ok(())) | None => return Ok(true),
+                Some(Ok(())) => return Ok(true),
+                None => {
+                    log::warn!("Failed to map video frame planes; skipping frame");
+                    return Ok(true);
+                }
                 Some(Err(e)) => {
                     log::error!("OpenGL video failed ({e:#}); switching to SDL video output");
                     app.gl_video = None;
@@ -527,20 +561,28 @@ impl<'a> VideoOutput<'a> {
         Ok(true)
     }
 
-    fn draw(&mut self, app: &mut SdlApp) {
-        let Ok((win_w, win_h)) = app.canvas.output_size() else { return };
+    /// Returns true if zero-copy OpenGL output failed and a reconnect is needed to reopen the decoder.
+    fn draw(&mut self, app: &mut SdlApp) -> bool {
+        let Ok((win_w, win_h)) = app.canvas.output_size() else {
+            return false;
+        };
         if let Some(gl) = &mut app.gl_video {
-            let Some((w, h)) = gl.size() else { return };
+            let Some((w, h)) = gl.size() else {
+                return false;
+            };
             if let Err(e) = gl.draw(&app.canvas, fit_aspect(w, h, win_w, win_h)) {
                 log::error!("OpenGL video failed ({e:#}); switching to SDL video output");
+                let was_dmabuf = app.frame_output == FrameOutput::DmaBuf;
                 app.gl_video = None;
                 app.frame_output = FrameOutput::Nv12;
+                return was_dmabuf;
             }
         } else if let Some(t) = &self.fallback
             && let Err(e) = app.canvas.copy(&t.tex, None, Some(fit_aspect(t.width, t.height, win_w, win_h)))
         {
             log::error!("canvas.copy failed: {e}");
         }
+        false
     }
 }
 
@@ -680,9 +722,27 @@ fn scancode_to_linux_key(sc: Scancode) -> Option<u16> {
         Scancode::F8 => 66,
         Scancode::F9 => 67,
         Scancode::F10 => 68,
+        Scancode::NumLockClear => 69,
+        Scancode::ScrollLock => 70,
+        Scancode::Kp7 => 71,
+        Scancode::Kp8 => 72,
+        Scancode::Kp9 => 73,
+        Scancode::KpMinus => 74,
+        Scancode::Kp4 => 75,
+        Scancode::Kp5 => 76,
+        Scancode::Kp6 => 77,
+        Scancode::KpPlus => 78,
+        Scancode::Kp1 => 79,
+        Scancode::Kp2 => 80,
+        Scancode::Kp3 => 81,
+        Scancode::Kp0 => 82,
+        Scancode::KpPeriod => 83,
         Scancode::F11 => 87,
         Scancode::F12 => 88,
+        Scancode::KpEnter => 96,
         Scancode::RCtrl => 97,
+        Scancode::KpDivide => 98,
+        Scancode::PrintScreen => 99,
         Scancode::RAlt => 100,
         Scancode::Home => 102,
         Scancode::Up => 103,
@@ -694,7 +754,11 @@ fn scancode_to_linux_key(sc: Scancode) -> Option<u16> {
         Scancode::PageDown => 109,
         Scancode::Insert => 110,
         Scancode::Delete => 111,
+        Scancode::Pause => 119,
         Scancode::LGui => 125,
+        Scancode::RGui => 126,
+        Scancode::Application => 127,
+        Scancode::KpMultiply => 55,
         _ => return None,
     })
 }
@@ -749,14 +813,28 @@ pub fn run_ui_session(
     let mut last_mouse_sent = Instant::now();
     let mut last_gp = GamepadState::default();
     let mut last_gp_sent = Instant::now();
-    let mut last_present = Instant::now() - Duration::from_secs(1);
+    let mut had_controller = !app.controllers.is_empty();
+    let mut suppressed_until_release: u32 = 0;
+    let mut last_present: Option<Instant> = None;
     let mut has_video = false;
     let mut last_new_frame_at = Instant::now();
     let mut force_redraw = true;
 
     // Live Steam Deck chord state, 3-mode HUD, 3-mode Frame Pacing & toast notifications
-    let default_hud = if initial_show_hud { HudMode::Compact } else { HudMode::Off };
-    let mut hud_mode = app.settings.hud.as_deref().and_then(HudMode::from_label).unwrap_or(default_hud);
+    let default_hud = if initial_show_hud {
+        HudMode::Compact
+    } else {
+        HudMode::Off
+    };
+    let mut hud_mode = if !initial_show_hud {
+        HudMode::Off
+    } else {
+        app.settings
+            .hud
+            .as_deref()
+            .and_then(HudMode::from_label)
+            .unwrap_or(default_hud)
+    };
     let mut playout = Playout::new(Instant::now(), target_fps);
     let mut held_frames: VecDeque<(Instant, DecodedFrame)> = VecDeque::new();
     let mut hud_chord = HudChord::Idle;
@@ -771,11 +849,10 @@ pub fn run_ui_session(
     let mut toast: Option<(String, Instant, Duration)> = None;
     let mut last_timing_log = Instant::now();
 
-    loop {
+    let result: Result<UiExitReason> = (|| loop {
         {
             let st = stats.lock().unwrap();
             if !st.connected {
-                app.stop_all_rumble();
                 return Ok(UiExitReason::ReconnectNeeded);
             }
             match st.wifi.filter(WifiLink::is_weak) {
@@ -797,7 +874,6 @@ pub fn run_ui_session(
             if let (Some(e), FrameOutput::DmaBuf) = (&st.decoder_error, app.frame_output) {
                 log::error!("Decoder failed with zero-copy output ({e}); reconnecting without it");
                 app.frame_output = FrameOutput::TenBit;
-                app.stop_all_rumble();
                 input_sender.send_disconnect();
                 return Ok(UiExitReason::ReconnectNeeded);
             }
@@ -835,20 +911,16 @@ pub fn run_ui_session(
                         force_redraw = true;
                         continue;
                     }
-                    if sc == Scancode::Q
-                        && keymod.contains(sdl2::keyboard::Mod::LCTRLMOD)
-                        && keymod.contains(sdl2::keyboard::Mod::LSHIFTMOD)
-                    {
-                        app.stop_all_rumble();
+                    let ctrl_shift = keymod
+                        .intersects(sdl2::keyboard::Mod::LCTRLMOD | sdl2::keyboard::Mod::RCTRLMOD)
+                        && keymod.intersects(
+                            sdl2::keyboard::Mod::LSHIFTMOD | sdl2::keyboard::Mod::RSHIFTMOD,
+                        );
+                    if sc == Scancode::Q && ctrl_shift {
                         input_sender.send_disconnect();
                         return Ok(UiExitReason::UserQuit);
                     }
-                    if has_launcher
-                        && sc == Scancode::L
-                        && keymod.contains(sdl2::keyboard::Mod::LCTRLMOD)
-                        && keymod.contains(sdl2::keyboard::Mod::LSHIFTMOD)
-                    {
-                        app.stop_all_rumble();
+                    if has_launcher && sc == Scancode::L && ctrl_shift {
                         input_sender.send_disconnect();
                         return Ok(UiExitReason::ReturnToLauncher);
                     }
@@ -866,6 +938,9 @@ pub fn run_ui_session(
                 Event::KeyUp {
                     scancode: Some(sc), ..
                 } => {
+                    if sc == Scancode::F3 {
+                        continue;
+                    }
                     if let Some(code) = scancode_to_linux_key(sc) {
                         held.set_key(code, false);
                         input_sender.send_input(
@@ -882,6 +957,13 @@ pub fn run_ui_session(
                     held = HeldInput::default();
                     input_sender.send_input(InputEvent::Held(held), true);
                     held_sent = Instant::now();
+                }
+                Event::Window {
+                    win_event:
+                        WindowEvent::Resized(..) | WindowEvent::SizeChanged(..) | WindowEvent::Exposed,
+                    ..
+                } => {
+                    force_redraw = true;
                 }
                 Event::MouseMotion { xrel, yrel, .. } => {
                     pending_mouse_dx = pending_mouse_dx.saturating_add(xrel);
@@ -995,7 +1077,6 @@ pub fn run_ui_session(
                 (Some((reason, label)), Some((pending, since))) if reason == pending => {
                     if since.elapsed() >= LEAVE_HOLD {
                         log::info!("Shortcut held: {label}");
-                        app.stop_all_rumble();
                         input_sender.send_disconnect();
                         return Ok(reason);
                     }
@@ -1005,7 +1086,12 @@ pub fn run_ui_session(
                     toast = Some((format!("KEEP HOLDING TO {label}"), Instant::now(), LEAVE_HOLD));
                     force_redraw = true;
                 }
-                (None, _) => leaving = None,
+                (None, Some(_)) => {
+                    leaving = None;
+                    toast = None;
+                    force_redraw = true;
+                }
+                (None, None) => {}
             }
             if let Some((reason, _)) = leaving {
                 suppress_mask |= match reason {
@@ -1086,6 +1172,11 @@ pub fn run_ui_session(
                 suppress_mask |= buttons::B;
                 if vsync_chord_armed {
                     pacing_mode = pacing_mode.next();
+                    if pacing_mode != PacingMode::AdaptiveSmooth {
+                        for (due, _) in &mut held_frames {
+                            *due = Instant::now();
+                        }
+                    }
                     app.settings.pacing = Some(pacing_mode.hud_tag().to_string());
                     app.settings.save();
                     unsafe {
@@ -1124,8 +1215,13 @@ pub fn run_ui_session(
                 help_chord_armed = true;
             }
 
-            // Strip shortcut trigger buttons before forwarding gamepad state to the host game
-            gp.buttons &= !suppress_mask;
+            // Remember any button consumed by a shortcut chord until it is physically released,
+            // so releasing LB/RB first never leaks chord buttons into the game (here or on post-present flush).
+            let raw_buttons = gp.buttons;
+            suppressed_until_release |= suppress_mask;
+            suppressed_until_release &= raw_buttons;
+            gp.buttons &= !suppressed_until_release;
+            had_controller = true;
 
             let buttons_changed = gp.buttons != last_gp.buttons;
             // Ignore tiny 1-LSB stick ADC jitter and coalesce analog-only updates to 125Hz on Wi-Fi
@@ -1150,8 +1246,11 @@ pub fn run_ui_session(
                 last_gp = gp;
                 last_gp_sent = Instant::now();
             }
-        } else if last_gp_sent.elapsed() >= Duration::from_millis(100) {
-            // No controller, or no longer: it may have gone with its stick pushed forward.
+        } else if had_controller {
+            // Controller disconnected: send a neutral state once so sticks/buttons cannot stay stuck,
+            // without spamming neutral gamepad packets forever for keyboard/mouse users!
+            had_controller = false;
+            suppressed_until_release = 0;
             last_gp = GamepadState::default();
             input_sender.send_input(InputEvent::Gamepad(last_gp), true);
             last_gp_sent = Instant::now();
@@ -1176,7 +1275,6 @@ pub fn run_ui_session(
             last_new_frame_at = Instant::now();
             let started = Instant::now();
             if !video_out.show(app, frame)? {
-                app.stop_all_rumble();
                 input_sender.send_disconnect();
                 return Ok(UiExitReason::ReconnectNeeded);
             }
@@ -1185,16 +1283,20 @@ pub fn run_ui_session(
         }
 
         // Always redraw when a fresh frame arrived, when a shortcut/HUD changed, or at 30Hz while idle/waiting
-        let periodic_redraw = last_present.elapsed() >= Duration::from_millis(33);
+        let periodic_redraw = last_present.is_none_or(|t| t.elapsed() >= Duration::from_millis(33));
         let stalled = last_new_frame_at.elapsed() >= STALL_NOTICE_AFTER;
         if force_redraw || (periodic_redraw && (!has_video || toast.is_some() || stalled)) {
             force_redraw = false;
-            last_present = Instant::now();
+            let present_started = Instant::now();
+            last_present = Some(present_started);
 
             if has_video {
                 app.canvas.set_draw_color(Color::RGB(0, 0, 0));
                 app.canvas.clear();
-                video_out.draw(app);
+                if video_out.draw(app) {
+                    input_sender.send_disconnect();
+                    return Ok(UiExitReason::ReconnectNeeded);
+                }
 
                 if hud_mode != HudMode::Off {
                     let st = stats.lock().unwrap().clone();
@@ -1274,7 +1376,7 @@ pub fn run_ui_session(
 
             app.canvas.present();
             if let Some(upload) = upload_time {
-                let ms = (upload + last_present.elapsed()).as_secs_f32() * 1000.0;
+                let ms = (upload + present_started.elapsed()).as_secs_f32() * 1000.0;
                 let mut st = stats.lock().unwrap();
                 st.render_ms = if st.render_ms == 0.0 { ms } else { 0.9 * st.render_ms + 0.1 * ms };
                 if last_timing_log.elapsed() >= Duration::from_secs(5) {
@@ -1285,8 +1387,10 @@ pub fn run_ui_session(
 
             // Post-present immediate controller flush: captures button presses that landed during GPU upload/present!
             app.event_pump.pump_events();
-            if let Some(gp) = read_merged_controllers(&app.controllers) {
+            if let Some(mut gp) = read_merged_controllers(&app.controllers) {
                 let lb_rb = buttons::LB | buttons::RB;
+                suppressed_until_release &= gp.buttons;
+                gp.buttons &= !suppressed_until_release;
                 if (gp.buttons & lb_rb) != lb_rb && gp.buttons != last_gp.buttons {
                     input_sender.send_input(InputEvent::Gamepad(gp), true);
                     last_gp = gp;
@@ -1294,7 +1398,15 @@ pub fn run_ui_session(
                 }
             }
         }
+    })();
+
+    // Release GL textures referencing imported DMABufs BEFORE dropping `video_out.in_use` surfaces!
+    if let Some(gl) = &mut app.gl_video {
+        gl.clear_source(&app.canvas);
     }
+    drop(video_out);
+    app.stop_all_rumble();
+    result
 }
 
 fn fit_aspect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Rect {

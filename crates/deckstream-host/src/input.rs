@@ -195,6 +195,7 @@ mod linux_impl {
         last_mouse_btns: u8,
         pressed_keys: HashSet<u16>,
         ff_effects: HashMap<i16, StoredRumble>,
+        active_ff_id: Option<i16>,
     }
 
     impl VirtualInput {
@@ -211,6 +212,7 @@ mod linux_impl {
                 last_mouse_btns: 0,
                 pressed_keys: HashSet::new(),
                 ff_effects: HashMap::new(),
+                active_ff_id: None,
             })
         }
 
@@ -226,6 +228,7 @@ mod linux_impl {
                 last_mouse_btns: 0,
                 pressed_keys: HashSet::new(),
                 ff_effects: HashMap::new(),
+                active_ff_id: None,
             };
             let mut log = File::open(&path).unwrap();
             std::fs::remove_file(&path).unwrap();
@@ -234,9 +237,11 @@ mod linux_impl {
                 log.read_to_end(&mut bytes).unwrap();
                 let field = |e: &[u8], at: usize| u16::from_ne_bytes([e[at], e[at + 1]]);
                 bytes
-                    .chunks_exact(std::mem::size_of::<InputEventRaw>())
-                    .filter(|e| field(e, 16) == EV_KEY)
-                    .map(|e| (field(e, 18), i32::from(field(e, 20))))
+                    .as_chunks::<{ std::mem::size_of::<InputEventRaw>() }>()
+                    .0
+                    .iter()
+                    .filter(|e| field(e.as_slice(), 16) == EV_KEY)
+                    .map(|e| (field(e.as_slice(), 18), i32::from(field(e.as_slice(), 20))))
                     .collect()
             };
             (input, events)
@@ -254,8 +259,9 @@ mod linux_impl {
             for _ in 0..32 {
                 match self.gamepad.read(&mut raw_buf) {
                     Ok(n) if n == ev_size => {
-                        let ev: InputEventRaw =
-                            unsafe { std::ptr::read(raw_buf.as_ptr() as *const InputEventRaw) };
+                        let ev: InputEventRaw = unsafe {
+                            std::ptr::read_unaligned(raw_buf.as_ptr() as *const InputEventRaw)
+                        };
                         match ev.type_ {
                             EV_UINPUT if ev.code == UI_FF_UPLOAD => {
                                 let mut upload: UinputFfUpload = unsafe { std::mem::zeroed() };
@@ -290,7 +296,12 @@ mod linux_impl {
                                 let mut erase: UinputFfErase = unsafe { std::mem::zeroed() };
                                 erase.request_id = ev.value as u32;
                                 if unsafe { libc::ioctl(fd, UI_BEGIN_FF_ERASE, &mut erase) } == 0 {
-                                    self.ff_effects.remove(&(erase.effect_id as i16));
+                                    let id = erase.effect_id as i16;
+                                    self.ff_effects.remove(&id);
+                                    if self.active_ff_id == Some(id) {
+                                        self.active_ff_id = None;
+                                        out.push((0, 0, 0));
+                                    }
                                     erase.retval = 0;
                                     unsafe {
                                         libc::ioctl(fd, UI_END_FF_ERASE, &mut erase);
@@ -301,9 +312,14 @@ mod linux_impl {
                                 let eff_id = ev.code as i16;
                                 if ev.value > 0 {
                                     if let Some(r) = self.ff_effects.get(&eff_id) {
+                                        self.active_ff_id = Some(eff_id);
                                         out.push((r.low_freq, r.high_freq, r.duration_ms));
                                     }
-                                } else {
+                                } else if self.ff_effects.contains_key(&eff_id)
+                                    && (self.active_ff_id.is_none()
+                                        || self.active_ff_id == Some(eff_id))
+                                {
+                                    self.active_ff_id = None;
                                     out.push((0, 0, 0));
                                 }
                             }
@@ -329,18 +345,25 @@ mod linux_impl {
                     linux_keycode,
                     pressed,
                 } => {
+                    if !(1..=248).contains(&linux_keycode) {
+                        return Ok(());
+                    }
+                    write_events(
+                        &mut self.kb_mouse,
+                        &[(EV_KEY, linux_keycode, i32::from(pressed))],
+                    )?;
                     if pressed {
                         self.pressed_keys.insert(linux_keycode);
                     } else {
                         self.pressed_keys.remove(&linux_keycode);
                     }
-                    write_events(
-                        &mut self.kb_mouse,
-                        &[(EV_KEY, linux_keycode, i32::from(pressed))],
-                    )
+                    Ok(())
                 }
                 InputEvent::Held(held) => {
-                    let keys = super::key_corrections(&self.pressed_keys, &held);
+                    let keys: Vec<(u16, bool)> = super::key_corrections(&self.pressed_keys, &held)
+                        .into_iter()
+                        .filter(|&(code, _)| (1..=248).contains(&code))
+                        .collect();
                     if held.mouse_buttons != self.last_mouse_btns || !keys.is_empty() {
                         log::info!("Corrected mouse buttons or keys after a lost message");
                     }
@@ -414,10 +437,10 @@ mod linux_impl {
                 evs.push((EV_ABS, ABS_RZ, g.rt as i32));
             }
 
-            self.last_gamepad = g;
             if !evs.is_empty() {
                 write_events(&mut self.gamepad, &evs)?;
             }
+            self.last_gamepad = g;
             Ok(())
         }
 
@@ -439,10 +462,10 @@ mod linux_impl {
                     evs.push((EV_KEY, code, i32::from(now_on)));
                 }
             }
-            self.last_mouse_btns = btns;
             if !evs.is_empty() {
                 write_events(&mut self.kb_mouse, &evs)?;
             }
+            self.last_mouse_btns = btns;
             Ok(())
         }
 
@@ -683,6 +706,7 @@ mod windows_impl {
     type VigemX360NotifCb = unsafe extern "system" fn(*mut c_void, *mut c_void, u8, u8, u8, *mut c_void);
     type VigemX360RegNotifFn =
         unsafe extern "C" fn(*mut c_void, *mut c_void, VigemX360NotifCb, *mut c_void) -> u32;
+    type VigemX360UnregNotifFn = unsafe extern "C" fn(*mut c_void);
 
     const VIGEM_ERROR_NONE: u32 = 0x2000_0000;
 
@@ -712,6 +736,7 @@ mod windows_impl {
         client: *mut c_void,
         target: *mut c_void,
         update_fn: VigemX360UpdateFn,
+        unreg_notif_fn: Option<VigemX360UnregNotifFn>,
         remove_fn: VigemTargetRemoveFn,
         target_free_fn: VigemTargetFreeFn,
         disconnect_fn: VigemDisconnectFn,
@@ -777,9 +802,19 @@ mod windows_impl {
 
                 let rumble_queue = Arc::new(Mutex::new(Vec::new()));
                 let rumble_raw_ptr = Arc::as_ptr(&rumble_queue);
+                let mut unreg_notif_fn = None;
                 if let Some(reg_p) = sym(c"vigem_target_x360_register_notification") {
                     let reg_fn: VigemX360RegNotifFn = std::mem::transmute(reg_p);
-                    let _ = reg_fn(client, target, vigem_rumble_cb, rumble_raw_ptr as *mut c_void);
+                    if reg_fn(
+                        client,
+                        target,
+                        vigem_rumble_cb,
+                        rumble_raw_ptr as *mut c_void,
+                    ) == VIGEM_ERROR_NONE
+                    {
+                        unreg_notif_fn = sym(c"vigem_target_x360_unregister_notification")
+                            .map(|p| std::mem::transmute::<*mut c_void, VigemX360UnregNotifFn>(p));
+                    }
                 }
 
                 Some(Self {
@@ -787,6 +822,7 @@ mod windows_impl {
                     client,
                     target,
                     update_fn,
+                    unreg_notif_fn,
                     remove_fn,
                     target_free_fn,
                     disconnect_fn,
@@ -849,6 +885,9 @@ mod windows_impl {
         fn drop(&mut self) {
             self.update(GamepadState::default());
             unsafe {
+                if let Some(unreg) = self.unreg_notif_fn {
+                    unreg(self.target);
+                }
                 let _ = (self.remove_fn)(self.client, self.target);
                 (self.target_free_fn)(self.target);
                 (self.disconnect_fn)(self.client);
@@ -865,7 +904,10 @@ mod windows_impl {
             return Some((code, false));
         }
         Some(match code {
+            96 => (0x1C, true),  // KP Enter
             97 => (0x1D, true),  // RCtrl
+            98 => (0x35, true),  // KP Slash
+            99 => (0x37, true),  // SysRq / PrintScreen
             100 => (0x38, true), // RAlt
             102 => (0x47, true), // Home
             103 => (0x48, true), // Up
@@ -878,6 +920,8 @@ mod windows_impl {
             110 => (0x52, true), // Insert
             111 => (0x53, true), // Delete
             125 => (0x5B, true), // LWin / Super
+            126 => (0x5C, true), // RWin / Super
+            127 => (0x5D, true), // Menu / Compose
             _ => return None,
         })
     }

@@ -60,12 +60,12 @@ impl MinWindow {
     }
 
     fn observe(&mut self, val: u32, now: Instant) -> u32 {
-        let cur = now.duration_since(self.epoch).as_secs() / 5;
+        let cur = now.saturating_duration_since(self.epoch).as_secs() / 5;
         let slot = &mut self.buckets[(cur % 4) as usize];
         *slot = if slot.0 == cur { (cur, slot.1.min(val)) } else { (cur, val) };
         self.buckets
             .iter()
-            .filter(|(idx, _)| *idx != u64::MAX && cur - idx < 4)
+            .filter(|(idx, _)| *idx != u64::MAX && *idx <= cur && cur - idx < 4)
             .map(|&(_, v)| v)
             .min()
             .unwrap_or(val)
@@ -178,6 +178,7 @@ impl AbrController {
     /// what follows it; the queue signal alone decides whether the bitrate was at fault.
     pub fn on_keyframe_request(&mut self) {
         self.unacked.clear();
+        self.waiting_since = None;
         self.loss_slow = self.loss_slow.max(0.03);
     }
 
@@ -196,6 +197,9 @@ impl AbrController {
     pub fn may_encode(&mut self, now: Instant) -> bool {
         while self.unacked.front().is_some_and(|&(_, _, at)| now.saturating_duration_since(at) > PRESUMED_LOST) {
             self.unacked.pop_front();
+        }
+        if self.unacked.is_empty() {
+            self.waiting_since = None;
         }
         let in_flight: usize = self.unacked.iter().map(|&(_, bytes, _)| bytes).sum();
         let rtt_ms = if self.min_rtt_us == u32::MAX { 20.0 } else { self.min_rtt_us as f32 / 1000.0 };
@@ -224,6 +228,9 @@ impl AbrController {
         while self.unacked.front().is_some_and(|f| fb.latest_packet_seq.wrapping_sub(f.0) as i32 >= 0) {
             self.unacked.pop_front();
         }
+        if self.unacked.is_empty() {
+            self.waiting_since = None;
+        }
 
         let Some(queue_us) = fb.queue_min_us else {
             // Nothing arrived: a stall in progress, or nothing was sent. Neither says anything about capacity;
@@ -235,7 +242,7 @@ impl AbrController {
         self.queue_ms.rotate_left(1);
         self.queue_ms[QUEUE_WINDOWS - 1] = queue_us as f32 / 1000.0;
 
-        let loss = fb.loss_permille as f32 / 1000.0;
+        let loss = fb.loss_permille.min(1000) as f32 / 1000.0;
         self.loss_fast += (loss - self.loss_fast) * (dt / 0.12).min(1.0);
         let tau = if loss > self.loss_slow { 0.8 } else { 8.0 };
         self.loss_slow += (loss - self.loss_slow) * (dt / tau).min(1.0);
@@ -244,6 +251,8 @@ impl AbrController {
         let draining = self.queue_ms[QUEUE_WINDOWS - 1] < self.queue_ms[0] * 0.75;
         let queued_for = if standing < self.queue_limit_ms * 0.5 {
             self.queued_since = None;
+            self.futile_cuts = 0;
+            self.last_cut_queue_ms = f32::MAX;
             Duration::ZERO
         } else {
             now.saturating_duration_since(*self.queued_since.get_or_insert(now))
@@ -262,8 +271,12 @@ impl AbrController {
         let app_limited = best(&self.sent_kbps) < best(&self.offered_kbps) * 0.55;
 
         // Let the previous cut reach the client before judging it.
-        let settle = Duration::from_secs_f32(0.1 + standing / 1000.0)
-            + Duration::from_micros(if self.min_rtt_us == u32::MAX { 0 } else { self.min_rtt_us as u64 });
+        let settle = Duration::from_secs_f32(0.1 + standing.min(1000.0) / 1000.0)
+            + Duration::from_micros(if self.min_rtt_us == u32::MAX {
+                0
+            } else {
+                self.min_rtt_us as u64
+            });
         let may_cut = now.saturating_duration_since(self.last_cut_at) >= settle;
 
         if congested {
@@ -615,5 +628,26 @@ mod tests {
         }
         assert!(!abr.may_encode(now));
         assert!(abr.may_encode(now + Duration::from_millis(260)));
+    }
+
+    #[test]
+    fn acknowledged_empty_window_does_not_throttle_idle_game() {
+        let mut abr = AbrController::new(40_000, 2_500, 120_000, 90);
+        let now = Instant::now();
+        abr.on_frame_sent(10, 40_000, now);
+        // Client received seq 10 earlier (feedback lost); next feedback has no new packets (queue_min_us = None)
+        // but acknowledges seq 10.
+        let ack_idle = FeedbackPayload {
+            latest_packet_seq: 10,
+            rtt_us: 5_000,
+            queue_min_us: None,
+            ..Default::default()
+        };
+        let d = abr.on_feedback(&ack_idle, now + Duration::from_millis(120));
+        assert!(
+            d.target_bitrate_kbps > 35_000,
+            "idle game after ack must not be crushed to 20%: got {}",
+            d.target_bitrate_kbps
+        );
     }
 }

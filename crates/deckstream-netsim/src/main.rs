@@ -163,6 +163,7 @@ impl Wire {
 }
 
 fn low_timer_slack() {
+    #[cfg(target_os = "linux")]
     unsafe {
         libc::prctl(libc::PR_SET_TIMERSLACK, 1, 0, 0, 0);
     }
@@ -223,7 +224,10 @@ fn main() -> Result<()> {
                 let delay = link.base_delay_ms + rng.next() * link.jitter_ms;
                 last = last.max(Instant::now() + Duration::from_secs_f64(delay / 1000.0));
                 if let Some(t0) = *started.lock().unwrap()
-                    && let Some(back) = away_until(args.profile, (last - t0).as_secs_f64())
+                    && let Some(back) = away_until(
+                        args.profile,
+                        last.saturating_duration_since(t0).as_secs_f64(),
+                    )
                 {
                     last = t0 + Duration::from_secs_f64(back);
                 }
@@ -268,9 +272,12 @@ fn main() -> Result<()> {
         let now = Instant::now();
         let t0 = *start.get_or_insert(now);
         started.lock().unwrap().get_or_insert(t0);
-        let t = (now - t0).as_secs_f64();
-        // Hide the host's advertised direct endpoints so the client cannot route around the simulator.
-        let n = if n >= 16 && &buf[..2] == b"DS" && buf[3] == 2 { 16 } else { n };
+        let t = now.saturating_duration_since(t0).as_secs_f64();
+        // Hide the host's advertised direct endpoints on discovery Pongs (session_id == 0) so the client
+        // cannot route around the simulator, without stripping game_fps from in-session Pongs (session_id != 0).
+        let is_discovery_pong =
+            n >= 16 && &buf[..2] == b"DS" && buf[3] == 2 && buf[4..8] == [0, 0, 0, 0];
+        let n = if is_discovery_pong { 16 } else { n };
 
         while secs.len() <= t as usize {
             let s = secs.len() as f64;
@@ -280,13 +287,22 @@ fn main() -> Result<()> {
         let sec = &mut secs[t as usize];
         let cap = capacity(t);
 
-        while next_stall_s <= t {
-            let stall = rng.range(link.stall_ms) / 1000.0;
-            busy_until = busy_until.max(now) + Duration::from_secs_f64(stall);
-            next_stall_s += -rng.next().max(1e-9).ln() / link.stalls_per_s;
+        if link.stalls_per_s > 0.0 {
+            while next_stall_s <= t {
+                let stall_at = t0 + Duration::from_secs_f64(next_stall_s);
+                let stall = rng.range(link.stall_ms) / 1000.0;
+                busy_until = busy_until.max(stall_at) + Duration::from_secs_f64(stall);
+                next_stall_s += -rng.next().max(1e-9).ln() / link.stalls_per_s;
+            }
         }
 
-        if let Some(back) = away_until(args.profile, (busy_until.max(now) - t0).as_secs_f64()) {
+        if let Some(back) = away_until(
+            args.profile,
+            busy_until
+                .max(now)
+                .saturating_duration_since(t0)
+                .as_secs_f64(),
+        ) {
             busy_until = t0 + Duration::from_secs_f64(back);
         }
         let backlog = busy_until.saturating_duration_since(now);

@@ -65,28 +65,40 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
 
 fn is_global_v6(ip: Ipv6Addr) -> bool {
     let seg0 = ip.segments()[0];
-    // Exclude loopback (::1), link-local (fe80::), ULA / Tailscale (fc00::/7 -> fdxx::), multicast (ff00::)
-    !ip.is_loopback()
-        && !ip.is_unspecified()
-        && (seg0 & 0xfe00) != 0xfc00
-        && (seg0 & 0xffc0) != 0xfe80
-        && (seg0 & 0xff00) != 0xff00
+    // Global unicast IPv6 (2000::/3): excludes loopback, link-local, ULA/Tailscale, multicast, and IPv4-mapped.
+    (seg0 & 0xe000) == 0x2000
+}
+
+#[cfg(target_os = "linux")]
+fn clean_cmd(prog: &str) -> Command {
+    let mut cmd = Command::new(prog);
+    cmd.env_remove("LD_LIBRARY_PATH").env_remove("LD_PRELOAD");
+    cmd
 }
 
 #[cfg(target_os = "linux")]
 fn detect_default_gateway() -> Option<String> {
-    let out = Command::new("ip").args(["route"]).output().ok()?;
+    let out = clean_cmd("ip").args(["route"]).output().ok()?;
     let txt = String::from_utf8_lossy(&out.stdout);
+    let mut best: Option<(u32, String)> = None;
     for line in txt.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.first() == Some(&"default")
             && let Some(pos) = parts.iter().position(|&p| p == "via")
             && let Some(gw) = parts.get(pos + 1)
         {
-            return Some((*gw).to_string());
+            let metric = parts
+                .iter()
+                .position(|&p| p == "metric")
+                .and_then(|i| parts.get(i + 1))
+                .and_then(|m| m.parse::<u32>().ok())
+                .unwrap_or(0);
+            if best.as_ref().is_none_or(|(bm, _)| metric < *bm) {
+                best = Some((metric, (*gw).to_string()));
+            }
         }
     }
-    None
+    best.map(|(_, gw)| gw)
 }
 
 fn detect_lan_ipv4() -> Option<Ipv4Addr> {
@@ -101,7 +113,7 @@ fn detect_lan_ipv4() -> Option<Ipv4Addr> {
     }
     #[cfg(target_os = "linux")]
     {
-        let out = Command::new("ip")
+        let out = clean_cmd("ip")
             .args(["-4", "route", "get", "1.1.1.1"])
             .output()
             .ok()?;
@@ -128,13 +140,27 @@ fn detect_global_ipv6s() -> Vec<Ipv6Addr> {
     }
     #[cfg(target_os = "linux")]
     {
-        if let Ok(out) = Command::new("ip")
-            .args(["-6", "addr", "show", "scope", "global"])
+        if let Ok(out) = clean_cmd("ip")
+            .args([
+                "-6",
+                "addr",
+                "show",
+                "scope",
+                "global",
+                "-deprecated",
+                "-tentative",
+            ])
             .output()
         {
             let txt = String::from_utf8_lossy(&out.stdout);
             for line in txt.lines() {
                 let line = line.trim();
+                if line.contains("deprecated")
+                    || line.contains("tentative")
+                    || line.contains("dadfailed")
+                {
+                    continue;
+                }
                 if let Some(rest) = line.strip_prefix("inet6 ")
                     && let Some(cidr) = rest.split_whitespace().next()
                     && let Some(ip_str) = cidr.split('/').next()
@@ -152,23 +178,77 @@ fn detect_global_ipv6s() -> Vec<Ipv6Addr> {
 
 #[cfg(target_os = "linux")]
 fn try_upnp_map(lan_ip: Ipv4Addr, port: u16) -> Option<Ipv4Addr> {
-    let gw = detect_default_gateway()?;
-    let igd_url = format!("http://{gw}:1900/igd.xml");
-
-    // Try mapping UDP port via direct IGD URL (works reliably with eero & multi-homed Tailscale hosts!)
     let port_str = port.to_string();
     let lan_str = lan_ip.to_string();
-    let _ = Command::new("upnpc")
-        .args([
-            "-u", &igd_url, "-e", "DeckStream", "-a", &lan_str, &port_str, &port_str, "UDP", "3600",
-        ])
-        .output();
 
-    // Query router's external IPv4 address
-    let out = Command::new("upnpc")
-        .args(["-u", &igd_url, "-s"])
-        .output()
-        .ok()?;
+    // Try direct IGD URL first (works reliably with eero & multi-homed Tailscale hosts),
+    // then fall back to standard SSDP discovery bound to the LAN IP.
+    let direct_url = detect_default_gateway().map(|gw| format!("http://{gw}:1900/igd.xml"));
+    let mut mapped_via_url: Option<String> = None;
+
+    if let Some(ref igd_url) = direct_url
+        && let Ok(out) = clean_cmd("upnpc")
+            .args([
+                "-u",
+                igd_url,
+                "-e",
+                "DeckStream",
+                "-a",
+                &lan_str,
+                &port_str,
+                &port_str,
+                "UDP",
+                "3600",
+            ])
+            .output()
+        && out.status.success()
+    {
+        let txt = String::from_utf8_lossy(&out.stdout);
+        if txt.contains("is redirected to internal") {
+            mapped_via_url = Some(igd_url.clone());
+        }
+    }
+
+    let mapped_ssdp = if mapped_via_url.is_none() {
+        clean_cmd("upnpc")
+            .args([
+                "-m",
+                &lan_str,
+                "-e",
+                "DeckStream",
+                "-a",
+                &lan_str,
+                &port_str,
+                &port_str,
+                "UDP",
+                "3600",
+            ])
+            .output()
+            .ok()
+            .is_some_and(|out| {
+                out.status.success()
+                    && String::from_utf8_lossy(&out.stdout).contains("is redirected to internal")
+            })
+    } else {
+        false
+    };
+
+    if mapped_via_url.is_none() && !mapped_ssdp {
+        return None;
+    }
+
+    // Query router's external IPv4 address using the same discovery mode that succeeded
+    let out = if let Some(ref igd_url) = mapped_via_url {
+        clean_cmd("upnpc")
+            .args(["-u", igd_url, "-s"])
+            .output()
+            .ok()?
+    } else {
+        clean_cmd("upnpc")
+            .args(["-m", &lan_str, "-s"])
+            .output()
+            .ok()?
+    };
     let txt = String::from_utf8_lossy(&out.stdout);
     for line in txt.lines() {
         if let Some(rest) = line.trim().strip_prefix("ExternalIPAddress =")
