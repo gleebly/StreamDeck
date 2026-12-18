@@ -86,6 +86,20 @@ static LIVE: Mutex<LiveRate> = Mutex::new(LiveRate {
     dirty: false,
 });
 
+thread_local! {
+    /// Set on the threads that feed an encoder other than the Deck's (the browser's): its rate stays its own.
+    static FOREIGN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the encoder fed by the calling thread is left out of live retargeting (`true`: the browser's) or is the one
+/// `set_bitrate` retargets (`false`: the Deck's). GStreamer's VA encoders create their rate-control buffers in the
+/// thread that pushes the frame, so a pad probe on each encoder's sink pad sets this for every frame: streaming threads
+/// come from a pool, and a thread that fed the browser's encoder may feed the Deck's next. Without it a second encoder
+/// in the process would become the one `set_bitrate` retargets, or take the Deck's rate.
+pub fn set_thread_foreign(foreign: bool) {
+    FOREIGN.with(|f| f.set(foreign));
+}
+
 /// Forget the previous encoder. Call before starting a new one.
 pub fn reset() {
     *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = LiveRate::default();
@@ -133,6 +147,11 @@ pub unsafe extern "C" fn vaCreateBuffer(
                     let flags = u32::from_ne_bytes([field[0], field[1], field[2], field[3]])
                         | DISABLE_BIT_STUFFING;
                     field.copy_from_slice(&flags.to_ne_bytes());
+                }
+                if FOREIGN.with(std::cell::Cell::get) {
+                    return unsafe {
+                        (va.create_buffer)(dpy, context, buf_type, size, num, copy.as_mut_ptr().cast(), buf_id)
+                    };
                 }
                 let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
                 live.template = copy.clone();

@@ -1,0 +1,624 @@
+//! Browser client: open `https://<PC's address>:47990` on a TV (or anything with a browser) on the same network, and
+//! the PC's screen plays there, with sound, over WebRTC.
+//!
+//! Controllers: a gamepad connected to the TV or the browser's computer works through the browser's Gamepad API, and
+//! keyboard and mouse work too. Or the Deck keeps its own session and is the controller (and a second screen) while
+//! the TV only watches: the two streams run side by side.
+//!
+//! HTTPS, with a certificate the host makes for itself, because browsers only give pages from secure origins the
+//! Gamepad API. The browser warns about the certificate once. Plain HTTP on the same port is sent to HTTPS.
+//! Only addresses on the local network, link-local, loopback and Tailscale are served.
+
+mod auth;
+mod protocol;
+mod session;
+mod tls;
+
+pub use session::WebSource;
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use session::{StreamParams, WebSession};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+pub const DEFAULT_PORT: u16 = 47990;
+/// UDP ports the browser stream's WebRTC traffic uses on the PC, so that a firewall can allow them.
+pub const WEBRTC_UDP_PORTS: std::ops::RangeInclusive<u16> = 47991..=47995;
+
+const INDEX_HTML: &str = include_str!("../../web/index.html");
+const APP_JS: &str = include_str!("../../web/app.js");
+
+const MAX_HEAD: usize = 16 * 1024;
+/// An SDP answer is a few kilobytes.
+const MAX_BODY: usize = 64 * 1024;
+
+pub struct WebOptions {
+    pub port: u16,
+    /// Listen on loopback only (benchmarks).
+    pub local_only: bool,
+    pub source: WebSource,
+    pub audio: bool,
+    pub input: bool,
+}
+
+struct Server {
+    tls: tokio_rustls::TlsAcceptor,
+    pairing: Mutex<auth::Pairing>,
+    clients: auth::Clients,
+    session: Mutex<Option<WebSession>>,
+    next_id: AtomicU64,
+    opts: WebOptions,
+}
+
+/// The running browser server. Dropping it ends the browser stream, if one runs; the server itself lives as long as
+/// the process.
+pub struct WebServer {
+    server: Arc<Server>,
+}
+
+impl Drop for WebServer {
+    fn drop(&mut self) {
+        let session = self.server.session.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(session);
+    }
+}
+
+fn config_dir() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".config")
+        })
+        .join("deckstream")
+}
+
+/// Binds the port and serves browsers from a thread of its own.
+pub fn start(opts: WebOptions) -> Result<WebServer> {
+    let dir = config_dir();
+    let tls = tls::acceptor(&dir)?;
+    let listener = bind(opts.port, opts.local_only)?;
+    let server = Arc::new(Server {
+        tls,
+        pairing: Mutex::default(),
+        clients: auth::Clients::new(dir.join("web-clients")),
+        session: Mutex::new(None),
+        next_id: AtomicU64::new(1),
+        opts,
+    });
+    let serving = Arc::clone(&server);
+    std::thread::Builder::new()
+        .name("ds-web".into())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => rt,
+                Err(e) => {
+                    log::error!("Browser server: no runtime ({e})");
+                    return;
+                }
+            };
+            runtime.block_on(serve(serving, listener));
+        })
+        .context("starting the browser server thread")?;
+    Ok(WebServer { server })
+}
+
+fn bind(port: u16, local_only: bool) -> Result<std::net::TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let (domain, addr): (Domain, SocketAddr) = if local_only {
+        (Domain::IPV4, (Ipv4Addr::LOCALHOST, port).into())
+    } else {
+        (Domain::IPV6, (Ipv6Addr::UNSPECIFIED, port).into())
+    };
+    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    if !local_only {
+        socket.set_only_v6(false)?;
+    }
+    socket.set_reuse_address(true)?;
+    socket.bind(&addr.into()).with_context(|| format!("TCP port {port} for the browser stream is taken"))?;
+    socket.listen(64)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
+}
+
+async fn serve(server: Arc<Server>, listener: std::net::TcpListener) {
+    let listener = match tokio::net::TcpListener::from_std(listener) {
+        Ok(l) => l,
+        Err(e) => {
+            log::error!("Browser server: {e}");
+            return;
+        }
+    };
+    // A session whose browser left is cleaned up within a second, so that its capture and encoder stop.
+    let reaping = Arc::clone(&server);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tick.tick().await;
+            let ended = {
+                let mut slot = reaping.session.lock().unwrap_or_else(|e| e.into_inner());
+                if slot.as_ref().is_some_and(WebSession::has_ended) { slot.take() } else { None }
+            };
+            if let Some(ended) = ended {
+                let _ = tokio::task::spawn_blocking(move || drop(ended)).await;
+            }
+        }
+    });
+    loop {
+        let (stream, peer) = match listener.accept().await {
+            Ok(conn) => conn,
+            Err(e) => {
+                log::warn!("Browser server: accept failed: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        if !is_local_peer(peer.ip()) {
+            log::warn!("Browser server: turned away {peer}, which is not on the local network");
+            continue;
+        }
+        let server = Arc::clone(&server);
+        tokio::spawn(async move { serve_connection(server, stream, peer).await });
+    }
+}
+
+/// Private and link-local IPv4 and IPv6, loopback, and Tailscale's 100.64.0.0/10 and fd7a:115c:a1e0::/48 (inside fc00::/7).
+fn is_local_peer(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(a) => {
+            let [first, second, ..] = a.octets();
+            a.is_loopback() || a.is_private() || a.is_link_local() || (first == 100 && (64..128).contains(&second))
+        }
+        IpAddr::V6(a) => {
+            let first = a.segments()[0];
+            a.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+async fn serve_connection(server: Arc<Server>, stream: TcpStream, peer: SocketAddr) {
+    let _ = stream.set_nodelay(true);
+    let mut first = [0u8; 1];
+    match tokio::time::timeout(Duration::from_secs(10), stream.peek(&mut first)).await {
+        Ok(Ok(1)) => {}
+        _ => return,
+    }
+    // 0x16 starts every TLS handshake; anything else is plain HTTP, which goes to HTTPS.
+    if first[0] == 0x16 {
+        let Ok(Ok(tls)) = tokio::time::timeout(Duration::from_secs(10), server.tls.accept(stream)).await else {
+            return;
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(30), handle(server, tls, peer)).await;
+    } else {
+        let _ = tokio::time::timeout(Duration::from_secs(10), redirect_to_https(stream, server.opts.port)).await;
+    }
+}
+
+struct Request {
+    method: String,
+    path: String,
+    host: Option<String>,
+    bearer: Option<String>,
+    body: Vec<u8>,
+}
+
+async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Option<Request>> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        let mut headers = [httparse::EMPTY_HEADER; 48];
+        let mut parsed = httparse::Request::new(&mut headers);
+        let head_len = match parsed.parse(&buf)? {
+            httparse::Status::Complete(len) => len,
+            httparse::Status::Partial if buf.len() > MAX_HEAD => anyhow::bail!("request head too long"),
+            httparse::Status::Partial => continue,
+        };
+        let header = |name: &str| {
+            parsed
+                .headers
+                .iter()
+                .find(|h| h.name.eq_ignore_ascii_case(name))
+                .and_then(|h| std::str::from_utf8(h.value).ok())
+                .map(str::to_owned)
+        };
+        let length: usize = match header("content-length") {
+            Some(v) => v.trim().parse().context("bad content-length")?,
+            None => 0,
+        };
+        anyhow::ensure!(length <= MAX_BODY, "request body too long");
+        let mut request = Request {
+            method: parsed.method.unwrap_or("").to_string(),
+            path: parsed.path.unwrap_or("/").to_string(),
+            host: header("host"),
+            bearer: header("authorization").and_then(|v| v.strip_prefix("Bearer ").map(|t| t.trim().to_string())),
+            body: buf[head_len..].to_vec(),
+        };
+        while request.body.len() < length {
+            let n = stream.read(&mut chunk).await?;
+            anyhow::ensure!(n > 0, "request body cut short");
+            request.body.extend_from_slice(&chunk[..n]);
+        }
+        request.body.truncate(length);
+        return Ok(Some(request));
+    }
+}
+
+struct Response {
+    status: u16,
+    content_type: &'static str,
+    body: Vec<u8>,
+    location: Option<String>,
+}
+
+impl Response {
+    fn json(status: u16, value: serde_json::Value) -> Self {
+        Self { status, content_type: "application/json", body: value.to_string().into_bytes(), location: None }
+    }
+
+    fn error(status: u16, message: impl std::fmt::Display) -> Self {
+        Self::json(status, serde_json::json!({ "error": message.to_string() }))
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        let reason = match self.status {
+            200 => "OK",
+            204 => "No Content",
+            308 => "Permanent Redirect",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "Not Found",
+            409 => "Conflict",
+            429 => "Too Many Requests",
+            _ => "Error",
+        };
+        let mut head = format!(
+            "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\
+             Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
+             X-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; \
+             media-src 'self' blob:; frame-ancestors 'none'\r\n",
+            self.status,
+            self.content_type,
+            self.body.len()
+        );
+        if let Some(location) = &self.location {
+            head.push_str(&format!("Location: {location}\r\n"));
+        }
+        head.push_str("\r\n");
+        let mut out = head.into_bytes();
+        out.extend_from_slice(&self.body);
+        out
+    }
+}
+
+async fn redirect_to_https(mut stream: TcpStream, port: u16) -> Result<()> {
+    let Some(request) = read_request(&mut stream).await? else { return Ok(()) };
+    // The Host header comes from the browser, so only its address part is used, and only if it looks like one.
+    let host = request
+        .host
+        .as_deref()
+        .map(host_without_port)
+        .filter(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c)))
+        .unwrap_or("localhost")
+        .to_string();
+    let response = Response {
+        status: 308,
+        content_type: "text/plain",
+        body: b"DeckStream needs https\n".to_vec(),
+        location: Some(format!("https://{host}:{port}/")),
+    };
+    stream.write_all(&response.bytes()).await?;
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
+/// `example:47990` -> `example`, `[fe80::1]:47990` -> `[fe80::1]`.
+fn host_without_port(host: &str) -> &str {
+    if host.starts_with('[') {
+        return host.find(']').map_or(host, |end| &host[..=end]);
+    }
+    match host.rsplit_once(':') {
+        Some((name, port)) if !name.contains(':') && port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => host,
+    }
+}
+
+async fn handle<S: AsyncRead + AsyncWrite + Unpin>(server: Arc<Server>, mut stream: S, peer: SocketAddr) -> Result<()> {
+    let Some(request) = read_request(&mut stream).await? else { return Ok(()) };
+    let response = route(&server, request, peer).await;
+    stream.write_all(&response.bytes()).await?;
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct PairBody {
+    code: String,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct SessionBody {
+    width: u32,
+    height: u32,
+    fps: u32,
+    kbps: u32,
+    #[serde(default)]
+    high_profile: bool,
+    #[serde(default = "yes")]
+    audio: bool,
+    #[serde(default = "yes")]
+    input: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct AnswerBody {
+    id: u64,
+    sdp: String,
+}
+
+#[derive(Deserialize)]
+struct StopBody {
+    id: u64,
+}
+
+async fn route(server: &Arc<Server>, request: Request, peer: SocketAddr) -> Response {
+    let paired = request.bearer.as_deref().is_some_and(|t| server.clients.is_paired(t));
+    let path = request.path.split('?').next().unwrap_or("/");
+    match (request.method.as_str(), path) {
+        ("GET", "/" | "/index.html") => Response {
+            status: 200,
+            content_type: "text/html; charset=utf-8",
+            body: INDEX_HTML.as_bytes().to_vec(),
+            location: None,
+        },
+        ("GET", "/app.js") => Response {
+            status: 200,
+            content_type: "text/javascript; charset=utf-8",
+            body: APP_JS.as_bytes().to_vec(),
+            location: None,
+        },
+        ("GET", "/favicon.ico") => {
+            Response { status: 204, content_type: "text/plain", body: Vec::new(), location: None }
+        }
+        ("GET", "/api/status") => Response::json(
+            200,
+            serde_json::json!({
+                "paired": paired,
+                "host": hostname(),
+                "input": server.opts.input,
+                "audio": server.opts.audio,
+            }),
+        ),
+        ("POST", "/api/pair/request") => request_code(server, peer).await,
+        ("POST", "/api/pair") => {
+            let Ok(body) = serde_json::from_slice::<PairBody>(&request.body) else {
+                return Response::error(400, "Bad request");
+            };
+            let result = server.pairing.lock().unwrap_or_else(|e| e.into_inner()).attempt(&body.code, Instant::now());
+            match result {
+                Ok(()) => match server.clients.add(&body.name) {
+                    Ok(token) => {
+                        log::info!("Browser server: paired {peer} ({})", auth::clean_name(&body.name));
+                        Response::json(200, serde_json::json!({ "token": token }))
+                    }
+                    Err(e) => {
+                        log::error!("Browser server: could not store the pairing: {e:#}");
+                        Response::error(500, "The PC could not store the pairing")
+                    }
+                },
+                Err(e) => {
+                    log::warn!("Browser server: {peer} entered a wrong pairing code");
+                    Response::error(if matches!(e, auth::PairError::Locked(_)) { 429 } else { 403 }, e)
+                }
+            }
+        }
+        ("POST", _) if path.starts_with("/api/session") && !paired => Response::error(401, "Not paired"),
+        ("POST", "/api/session") => {
+            let Ok(body) = serde_json::from_slice::<SessionBody>(&request.body) else {
+                return Response::error(400, "Bad request");
+            };
+            start_session(server, body, peer).await
+        }
+        ("POST", "/api/session/answer") => {
+            let Ok(body) = serde_json::from_slice::<AnswerBody>(&request.body) else {
+                return Response::error(400, "Bad request");
+            };
+            let server = Arc::clone(server);
+            tokio::task::spawn_blocking(move || {
+                let slot = server.session.lock().unwrap_or_else(|e| e.into_inner());
+                match slot.as_ref().filter(|s| s.id == body.id) {
+                    Some(session) => match session.accept_answer(&body.sdp) {
+                        Ok(()) => Response::json(200, serde_json::json!({})),
+                        Err(e) => {
+                            log::warn!("Browser stream {}: {e:#}", body.id);
+                            Response::error(400, format!("{e:#}"))
+                        }
+                    },
+                    None => Response::error(409, "That stream has ended"),
+                }
+            })
+            .await
+            .unwrap_or_else(|_| Response::error(500, "The PC failed"))
+        }
+        ("POST", "/api/session/stop") => {
+            let Ok(body) = serde_json::from_slice::<StopBody>(&request.body) else {
+                return Response::error(400, "Bad request");
+            };
+            let server = Arc::clone(server);
+            let _ = tokio::task::spawn_blocking(move || {
+                let ended = {
+                    let mut slot = server.session.lock().unwrap_or_else(|e| e.into_inner());
+                    if slot.as_ref().is_some_and(|s| s.id == body.id) { slot.take() } else { None }
+                };
+                drop(ended);
+            })
+            .await;
+            Response::json(200, serde_json::json!({}))
+        }
+        _ => Response::error(404, "Not found"),
+    }
+}
+
+async fn request_code(server: &Arc<Server>, peer: SocketAddr) -> Response {
+    let code = server.pairing.lock().unwrap_or_else(|e| e.into_inner()).request(Instant::now());
+    match code {
+        Ok(code) => {
+            log::info!("Browser server: {peer} asks to pair; the code is shown on the PC");
+            announce_code(&code, peer).await;
+            Response::json(200, serde_json::json!({}))
+        }
+        Err(e) => Response::error(429, e),
+    }
+}
+
+/// Shows the pairing code on the PC: a desktop notification (urgent, so it shows over a game too, and in the Deck's
+/// picture), the terminal if there is one, and a file only this user can read. Never the log.
+async fn announce_code(code: &str, peer: SocketAddr) {
+    if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+        eprintln!("Browser pairing code: {code}  (asked by {peer})");
+    }
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
+        let path = dir.join("deckstream-web-code");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        if let Ok(mut f) = opts.open(&path) {
+            use std::io::Write;
+            let _ = writeln!(f, "{code}");
+        }
+    }
+    let body = format!("Code for the browser at {}: {code}", peer.ip().to_canonical());
+    if let Err(e) = notify("DeckStream pairing", &body).await {
+        log::warn!(
+            "Browser server: no desktop notification for the pairing code ({e}); it is in $XDG_RUNTIME_DIR/deckstream-web-code"
+        );
+    }
+}
+
+async fn notify(summary: &str, body: &str) -> Result<()> {
+    use std::collections::HashMap;
+    use zbus::zvariant::Value;
+    let conn = zbus::Connection::session().await?;
+    let hints: HashMap<&str, Value> = HashMap::from([("urgency", Value::U8(2))]);
+    conn.call_method(
+        Some("org.freedesktop.Notifications"),
+        "/org/freedesktop/Notifications",
+        Some("org.freedesktop.Notifications"),
+        "Notify",
+        &("DeckStream", 0u32, "video-display", summary, body, Vec::<&str>::new(), hints, 120_000i32),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn start_session(server: &Arc<Server>, body: SessionBody, peer: SocketAddr) -> Response {
+    let params = StreamParams::bounded(
+        body.width,
+        body.height,
+        body.fps,
+        body.kbps,
+        body.high_profile,
+        body.audio && server.opts.audio,
+    );
+    let input = body.input && server.opts.input;
+    let server = Arc::clone(server);
+    tokio::task::spawn_blocking(move || {
+        // One browser stream at a time: a new one (say, after a reload) replaces the old.
+        let old = server.session.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(old);
+        let id = server.next_id.fetch_add(1, Ordering::Relaxed);
+        log::info!("Browser stream {id} for {peer}");
+        match WebSession::start(id, &server.opts.source, params, input) {
+            Ok((session, sdp)) => {
+                *server.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
+                Response::json(200, serde_json::json!({ "id": id, "sdp": sdp }))
+            }
+            Err(e) => {
+                log::error!("Browser stream {id} failed to start: {e:#}");
+                Response::error(500, format!("The PC could not start the stream: {e:#}"))
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| Response::error(500, "The PC failed"))
+}
+
+fn hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|h| h.trim().to_string())
+        .unwrap_or_else(|_| "PC".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serves_only_the_local_network() {
+        for ok in [
+            "192.168.5.13",
+            "10.0.0.2",
+            "172.20.1.1",
+            "127.0.0.1",
+            "169.254.3.4",
+            "100.101.102.103",
+            "::1",
+            "fe80::1",
+            "fd7a:115c:a1e0::1",
+            "::ffff:192.168.1.2",
+        ] {
+            assert!(is_local_peer(ok.parse().unwrap()), "{ok}");
+        }
+        for no in ["8.8.8.8", "100.128.0.1", "2403:581b:8899::1", "::ffff:8.8.8.8"] {
+            assert!(!is_local_peer(no.parse().unwrap()), "{no}");
+        }
+    }
+
+    #[test]
+    fn host_header_loses_its_port() {
+        assert_eq!(host_without_port("192.168.5.13:47990"), "192.168.5.13");
+        assert_eq!(host_without_port("192.168.5.13"), "192.168.5.13");
+        assert_eq!(host_without_port("[fe80::1]:47990"), "[fe80::1]");
+        assert_eq!(host_without_port("pc.local"), "pc.local");
+    }
+
+    #[tokio::test]
+    async fn reads_a_request_with_body_and_token() {
+        let raw =
+            b"POST /api/pair HTTP/1.1\r\nHost: pc:47990\r\nAuthorization: Bearer abc\r\nContent-Length: 5\r\n\r\nhello";
+        let mut reader: &[u8] = raw;
+        let r = read_request(&mut reader).await.unwrap().unwrap();
+        assert_eq!((r.method.as_str(), r.path.as_str()), ("POST", "/api/pair"));
+        assert_eq!(r.bearer.as_deref(), Some("abc"));
+        assert_eq!(r.host.as_deref(), Some("pc:47990"));
+        assert_eq!(r.body, b"hello");
+    }
+
+    #[tokio::test]
+    async fn refuses_oversized_bodies() {
+        let raw = format!("POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n", MAX_BODY + 1);
+        let mut reader: &[u8] = raw.as_bytes();
+        assert!(read_request(&mut reader).await.is_err());
+    }
+}

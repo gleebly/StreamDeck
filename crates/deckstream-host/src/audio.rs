@@ -18,7 +18,7 @@ pub struct AudioEncoder {
 }
 
 #[cfg(target_os = "linux")]
-fn detect_default_monitor() -> Option<String> {
+pub(crate) fn detect_default_monitor() -> Option<String> {
     let out = Command::new("pactl")
         .arg("get-default-sink")
         .env_remove("LD_LIBRARY_PATH")
@@ -48,7 +48,7 @@ const SINK_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 /// `@DEFAULT_MONITOR@`. Only monitors: a `pulsesrc` without a device records the default *source*, which is the
 /// host's microphone.
 #[cfg(target_os = "linux")]
-fn linux_monitor_candidates(detected: Option<String>) -> Vec<String> {
+pub(crate) fn linux_monitor_candidates(detected: Option<String>) -> Vec<String> {
     let mut candidates: Vec<String> = detected
         .into_iter()
         .filter(|d| d != DEFAULT_MONITOR)

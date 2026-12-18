@@ -47,6 +47,22 @@ This rebuilds client and host, copies the client to the Deck, installs the host 
 
 Then on the Steam Deck, add `~/Applications/deckstream/launch-deckstream.sh` as a **Non-Steam Game** and launch it right from Gaming Mode!
 
+### 4. Play on a TV (or in any browser)
+Open `https://<the PC's address>:47990` in the TV's browser, for example `https://192.168.5.13:47990`. The browser warns about the certificate once: the host makes its own (`~/.config/deckstream/web-cert.pem`), and installing that file as trusted on the device removes the warning. The page has to be HTTPS because browsers show controllers only to secure pages. Plain `http://` on the same port is redirected.
+
+The first time, *Show a code on the PC* puts a six-digit code in a notification on the PC (and so in the Deck's picture, if it is streaming). It is also in `$XDG_RUNTIME_DIR/deckstream-web-code`, never in the log. Each code lives 5 minutes and allows 5 tries. After 10 wrong tries in an hour, pairing closes until the hour is up. Paired browsers are listed in `~/.config/deckstream/web-clients`, one line each; delete a line to unpair it.
+
+Controllers, three ways:
+* **The Deck as controller and second screen** (like a Wii U): keep the Deck's own DeckStream session running and turn off *Controls on this screen* on the TV. The TV only watches, and no extra controller appears on the PC. The TV's sound arrives a little later than the Deck's, so mute one of them.
+* **A controller connected to the TV** (or to whatever runs the browser) works through the browser's Gamepad API and appears on the PC as one more Xbox 360 controller. It rumbles where the browser supports that (Chrome-based browsers).
+* **Keyboard and mouse**: a click puts the pointer where you clicked. For games that turn the camera with the mouse, use *Capture the mouse* in the menu (Esc releases it).
+
+The menu: hold `LB + RB + View`, press Back on a TV remote, or press `Ctrl + Shift + M`.
+
+The browser gets its own KWin capture and its own H.264 encoder (browsers cannot decode the Deck's HEVC 10-bit), sent over WebRTC with Opus sound. It runs next to a Deck session. Unlike the Deck's stream, its bitrate is fixed: pick a lower one on the page if the TV is on Wi-Fi. Turn on the TV's game mode for the least delay. Only addresses on the local network, link-local addresses and Tailscale are served.
+
+With a firewall, allow TCP 47990 (the page) and UDP 47991–47995 (the stream), for example `sudo ufw allow 47990/tcp` and `sudo ufw allow 47991:47995/udp`. `--web-port` moves the page; `--no-web` turns the browser client off.
+
 ### Controls & Shortcuts
 * **Touchscreen and trackpads:** the PC's pointer goes exactly where the Deck's is in the picture, on the streamed monitor only. A touch puts it under your finger, and with Steam's default touchscreen setting a tap is a left click and dragging drags. The Deck hides its own pointer; the one you see is the PC's. Games that hold on to the mouse still get its motion. Positions need host and Deck from December 13, 2026 on; a Windows host still moves the pointer by motion only.
 * **Toggle Live Telemetry HUD:** `LB + RB + View (Back)` on Steam Deck, or `F3` on keyboard. `GAME nFPS` is what the game itself produces; the stream cannot look smoother than that.

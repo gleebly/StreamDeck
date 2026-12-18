@@ -48,7 +48,7 @@ pub struct EncodedFrame {
 /// range:matrix:transfer:primaries). Plain `bt709` makes vapostproc re-encode the desktop with the BT.709 camera
 /// curve, which the Deck then shows as sRGB: shadows come out far too bright (level 8 shown as 21).
 #[cfg(not(target_os = "windows"))]
-const SRGB_AS_YUV: &str = "2:3:7:1";
+pub(crate) const SRGB_AS_YUV: &str = "2:3:7:1";
 
 /// Encoder -> network hand-off that never discards an encoded frame: losing one breaks the reference chain
 /// and costs a keyframe. Backpressure is applied by not encoding the next frame instead.
@@ -337,6 +337,15 @@ impl VideoEncoder {
         let encoder = pipeline
             .by_name("enc")
             .context("Encoder element 'enc' missing from pipeline")?;
+        // The thread feeding this encoder may have fed a browser's before (threads come from a pool): it is the
+        // Deck's now, so `va_live` retargets this one.
+        #[cfg(target_os = "linux")]
+        if let Some(pad) = encoder.static_pad("sink") {
+            pad.add_probe(gst::PadProbeType::BUFFER, |_, _| {
+                crate::va_live::set_thread_foreign(false);
+                gst::PadProbeReturn::Ok
+            });
+        }
         let sink = pipeline
             .by_name("sink")
             .context("Sink element 'sink' missing from pipeline")?

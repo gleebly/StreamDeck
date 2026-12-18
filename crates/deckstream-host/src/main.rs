@@ -13,6 +13,8 @@ mod va_live;
 mod video;
 #[cfg(target_os = "linux")]
 mod vram_guard;
+#[cfg(target_os = "linux")]
+mod web;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
@@ -127,6 +129,16 @@ struct Args {
     /// Disable kernel uinput controller/mouse/keyboard injection
     #[arg(long)]
     no_input: bool,
+
+    /// TCP port of the browser client (https://<this PC>:PORT on a TV or any browser on the local network)
+    #[cfg(target_os = "linux")]
+    #[arg(long, default_value_t = web::DEFAULT_PORT)]
+    web_port: u16,
+
+    /// Do not serve the browser client
+    #[cfg(target_os = "linux")]
+    #[arg(long)]
+    no_web: bool,
 }
 
 fn load_or_create_psk(cli_psk: Option<String>) -> Result<String> {
@@ -1090,6 +1102,34 @@ async fn main() -> Result<()> {
             Ok(v) => Some(v),
             Err(e) => {
                 log::warn!("Virtual input disabled (/dev/uinput error: {e})");
+                None
+            }
+        }
+    };
+
+    // Browsers get a capture of their own, so a KWin capture is opened afresh for each; other sources are shared.
+    #[cfg(target_os = "linux")]
+    let _web = if args.no_web {
+        None
+    } else {
+        let source = if kwin_guard.is_some() {
+            web::WebSource::Kwin { monitor: args.monitor.clone() }
+        } else {
+            web::WebSource::Fixed(video_source.clone())
+        };
+        match web::start(web::WebOptions {
+            port: args.web_port,
+            local_only: args.local_only,
+            source,
+            audio: !args.no_audio,
+            input: !args.no_input,
+        }) {
+            Ok(server) => {
+                log::info!("Browser client     : https://<this PC>:{} (TCP)", args.web_port);
+                Some(server)
+            }
+            Err(e) => {
+                log::warn!("Browser client unavailable: {e:#}");
                 None
             }
         }

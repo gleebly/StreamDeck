@@ -1,0 +1,806 @@
+//! One browser watching (and maybe playing): its own capture, H.264 encoder, Opus and a WebRTC connection.
+//!
+//! It runs beside a Deck session rather than instead of it. Browsers cannot decode the Deck's HEVC 10-bit, so the
+//! picture is encoded a second time, as H.264 over WebRTC, from a capture of its own. With the Deck as the controller
+//! and the TV as a second screen (like a Wii U) the browser sends no input at all, and no extra controller appears on
+//! the PC: the virtual devices are only made once the browser sends input.
+
+use super::protocol::{self, BrowserMessage};
+use crate::input::{PointerArea, VirtualInput};
+use crate::kwin_capture::{self, KwinCapture};
+use crate::video::VideoSource;
+use anyhow::{Context, Result, bail};
+use gstreamer as gst;
+use gstreamer::glib;
+use gstreamer::prelude::*;
+use gstreamer_sdp as gst_sdp;
+use gstreamer_webrtc as gst_webrtc;
+use std::os::fd::IntoRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Where the browser's picture comes from.
+#[derive(Debug, Clone)]
+pub enum WebSource {
+    /// A KWin screencast of its own, of this monitor (or the main one): the Deck's capture may be reopened or closed
+    /// at any time, and one each keeps them apart.
+    Kwin { monitor: Option<String> },
+    /// The source the host was started with (portal, PipeWire node, test pattern).
+    Fixed(VideoSource),
+}
+
+/// What the browser asked for, already within bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamParams {
+    pub width: u16,
+    pub height: u16,
+    pub fps: u16,
+    pub kbps: u32,
+    /// The browser decodes H.264 High profile; otherwise Constrained Baseline, which every WebRTC browser does.
+    pub high_profile: bool,
+    pub audio: bool,
+}
+
+impl StreamParams {
+    pub fn bounded(width: u32, height: u32, fps: u32, kbps: u32, high_profile: bool, audio: bool) -> Self {
+        // The VA H.264 encoder takes at most 4096 either way; even sizes keep 4:2:0 chroma whole.
+        let even = |v: u32, lo: u32, hi: u32| (v.clamp(lo, hi) & !1) as u16;
+        Self {
+            width: even(width, 320, 3840),
+            height: even(height, 240, 2160),
+            fps: fps.clamp(24, 120) as u16,
+            kbps: kbps.clamp(2_000, 100_000),
+            high_profile,
+            audio,
+        }
+    }
+}
+
+/// The browser has this long to set up the connection after receiving the offer.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// The browser sends something at least every 250 ms while connected; this much silence means it is gone (a closed
+/// tab, a TV switched off) even when WebRTC has not noticed yet.
+const SILENCE_TIMEOUT: Duration = Duration::from_secs(6);
+/// Like the Deck: without input for this long, nothing stays held on the PC.
+const RELEASE_AFTER: Duration = Duration::from_millis(700);
+/// How often the session thread looks at rumble and timers.
+const TICK: Duration = Duration::from_millis(4);
+
+pub struct WebSession {
+    pub id: u64,
+    pipeline: gst::Pipeline,
+    webrtc: gst::Element,
+    stop: Arc<AtomicBool>,
+    ended: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    /// Keeps the session's own KWin screencast open.
+    _kwin: Arc<Option<KwinCapture>>,
+}
+
+impl WebSession {
+    /// Starts capturing and encoding and returns the session with its complete SDP offer, ICE candidates included,
+    /// so that one answer is all the browser has to send back. Blocks for up to a few seconds.
+    pub fn start(id: u64, source: &WebSource, params: StreamParams, input_enabled: bool) -> Result<(Self, String)> {
+        let (video_source, kwin) = match source {
+            WebSource::Kwin { monitor } => {
+                let kwin = kwin_capture::open_kwin_primary_screencast(monitor.as_deref())
+                    .context("Could not open a KWin screencast for the browser")?;
+                (VideoSource::PipeWireNode(kwin.node_id), Some(kwin))
+            }
+            WebSource::Fixed(s) => (s.clone(), None),
+        };
+        let (width, height) = match kwin.as_ref().and_then(|k| k.size) {
+            Some(size) => crate::fit_stream_size((params.width, params.height), size),
+            None => (params.width, params.height),
+        };
+        let params = StreamParams { width, height, ..params };
+        let pointer_area = kwin
+            .as_ref()
+            .and_then(|k| kwin_capture::desktop_layout(&k.output_name))
+            .map(|(monitor, desktop)| PointerArea { monitor, desktop })
+            .unwrap_or_default();
+
+        let audio_monitor = params
+            .audio
+            .then(|| crate::audio::linux_monitor_candidates(crate::audio::detect_default_monitor()).into_iter().next())
+            .flatten();
+        let kwin = Arc::new(kwin);
+        if let Some(monitor) = audio_monitor.as_deref() {
+            match Self::start_with(id, &video_source, &params, Some(monitor), input_enabled, pointer_area, &kwin) {
+                Ok(started) => return Ok(started),
+                Err(e) => log::warn!("Browser stream {id}: not with sound ({e:#}); trying the picture alone"),
+            }
+        }
+        let params = StreamParams { audio: false, ..params };
+        Self::start_with(id, &video_source, &params, None, input_enabled, pointer_area, &kwin)
+    }
+
+    fn start_with(
+        id: u64,
+        video_source: &VideoSource,
+        params: &StreamParams,
+        audio_monitor: Option<&str>,
+        input_enabled: bool,
+        pointer_area: PointerArea,
+        kwin: &Arc<Option<KwinCapture>>,
+    ) -> Result<(Self, String)> {
+        let pipeline = build_pipeline(video_source, params, audio_monitor)?;
+        let webrtc = pipeline.by_name("web").context("webrtcbin missing from the browser pipeline")?;
+        // Fixed UDP ports, so that a firewall can let them in (`ufw allow 47991:47995/udp`); otherwise the picture
+        // would leave from a random port that a default-deny firewall drops the browser's connection checks to.
+        let ice = webrtc.property::<gst::Object>("ice-agent");
+        ice.set_property("min-rtp-port", u32::from(*super::WEBRTC_UDP_PORTS.start()));
+        ice.set_property("max-rtp-port", u32::from(*super::WEBRTC_UDP_PORTS.end()));
+        ice.set_property("ice-tcp", false);
+        // From here on, dropping `session` (an error included) tears the pipeline down again.
+        let mut session = Self {
+            id,
+            pipeline: pipeline.clone(),
+            webrtc: webrtc.clone(),
+            stop: Arc::new(AtomicBool::new(false)),
+            ended: Arc::new(AtomicBool::new(false)),
+            worker: None,
+            _kwin: Arc::clone(kwin),
+        };
+
+        let candidates: Arc<Mutex<Vec<(u32, String)>>> = Arc::default();
+        let gathered = Arc::clone(&candidates);
+        webrtc.connect("on-ice-candidate", false, move |values| {
+            if let (Ok(mline), Ok(candidate)) = (values[1].get::<u32>(), values[2].get::<String>()) {
+                gathered.lock().unwrap_or_else(|e| e.into_inner()).push((mline, candidate));
+            }
+            None
+        });
+
+        // Data channels have to exist before the offer, so that it carries them, and webrtcbin makes them only once
+        // it is READY.
+        pipeline.set_state(gst::State::Ready).context("The browser pipeline did not get ready")?;
+        let (msg_tx, msg_rx) = mpsc::channel::<Vec<u8>>();
+        let opened = Arc::new(AtomicBool::new(false));
+        let closed = Arc::new(AtomicBool::new(false));
+        let to_browser = Arc::new(Mutex::new(None::<gst_webrtc::WebRTCDataChannel>));
+        let reliable = create_channel(&webrtc, "input", None)?;
+        let snapshots = create_channel(
+            &webrtc,
+            "pad",
+            Some(gst::Structure::builder("config").field("ordered", false).field("max-retransmits", 0i32).build()),
+        )?;
+        for channel in [&reliable, &snapshots] {
+            let tx: Sender<Vec<u8>> = msg_tx.clone();
+            channel.connect_on_message_data(move |_, data| {
+                if let Some(data) = data {
+                    let _ = tx.send(data.to_vec());
+                }
+            });
+            let opened = Arc::clone(&opened);
+            channel.connect_on_open(move |_| opened.store(true, Ordering::Relaxed));
+            let closed = Arc::clone(&closed);
+            channel.connect_on_close(move |_| closed.store(true, Ordering::Relaxed));
+        }
+        *to_browser.lock().unwrap_or_else(|e| e.into_inner()) = Some(reliable.clone());
+        drop(msg_tx);
+
+        for i in 0.. {
+            let Some(transceiver) =
+                webrtc.emit_by_name::<Option<gst_webrtc::WebRTCRTPTransceiver>>("get-transceiver", &[&i])
+            else {
+                break;
+            };
+            transceiver.set_property("direction", gst_webrtc::WebRTCRTPTransceiverDirection::Sendonly);
+            // Resends of lost video packets: on a LAN they arrive long before the picture is due.
+            transceiver.set_property("do-nack", true);
+        }
+
+        pipeline.set_state(gst::State::Playing).context("The browser pipeline did not start")?;
+
+        // The offer has to name the H.264 profile and carry the parameter sets, which only the first encoded picture
+        // gives the payloader.
+        wait_for_caps(&pipeline, &webrtc, Duration::from_secs(5))?;
+
+        let offer = create_offer(&webrtc)?;
+        wait_for_gathering(&webrtc, Duration::from_secs(3));
+        let sdp = complete_description(&webrtc, offer, &candidates.lock().unwrap_or_else(|e| e.into_inner()))?;
+
+        let worker = Worker {
+            id,
+            pipeline,
+            webrtc,
+            msg_rx,
+            opened,
+            closed,
+            to_browser,
+            stop: Arc::clone(&session.stop),
+            ended: Arc::clone(&session.ended),
+            input_enabled,
+            pointer_area,
+        };
+        let id = session.id;
+        session.worker = Some(
+            std::thread::Builder::new()
+                .name("ds-web-session".into())
+                .spawn(move || worker.run())
+                .context("starting the browser session thread")?,
+        );
+        log::info!(
+            "Browser stream {id}: {}x{}@{} H.264 {} at {} kbps{}",
+            params.width,
+            params.height,
+            params.fps,
+            if params.high_profile { "High" } else { "Constrained Baseline" },
+            params.kbps,
+            if params.audio { " with sound" } else { "" }
+        );
+        Ok((session, sdp))
+    }
+
+    /// The browser's answer to the offer.
+    pub fn accept_answer(&self, sdp: &str) -> Result<()> {
+        let sdp = gst_sdp::SDPMessage::parse_buffer(sdp.as_bytes()).context("The answer is not SDP")?;
+        let answer = gst_webrtc::WebRTCSessionDescription::new(gst_webrtc::WebRTCSDPType::Answer, sdp);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let promise = gst::Promise::with_change_func(move |reply| {
+            let _ = tx.send(match reply {
+                Ok(Some(s)) if s.has_field("error") => Err(format!("{s}")),
+                Ok(_) => Ok(()),
+                Err(e) => Err(format!("{e:?}")),
+            });
+        });
+        self.webrtc.emit_by_name::<()>("set-remote-description", &[&answer, &promise]);
+        match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => bail!("The browser's answer was refused: {e}"),
+            Err(_) => bail!("The browser's answer was not taken in time"),
+        }
+    }
+
+    /// The browser left, the connection failed or the pipeline broke.
+    pub fn has_ended(&self) -> bool {
+        self.ended.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for WebSession {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        let _ = self.pipeline.set_state(gst::State::Null);
+        log::info!("Browser stream {} closed", self.id);
+    }
+}
+
+fn create_channel(
+    webrtc: &gst::Element,
+    label: &str,
+    config: Option<gst::Structure>,
+) -> Result<gst_webrtc::WebRTCDataChannel> {
+    webrtc
+        .emit_by_name::<Option<gst_webrtc::WebRTCDataChannel>>("create-data-channel", &[&label, &config])
+        .with_context(|| format!("webrtcbin refused data channel '{label}' (is the sctp plugin installed?)"))
+}
+
+/// The GStreamer pipeline for one browser. `audio_monitor`: the Pulse monitor to send, or no sound.
+fn build_pipeline(source: &VideoSource, params: &StreamParams, audio_monitor: Option<&str>) -> Result<gst::Pipeline> {
+    let StreamParams { width, height, fps, kbps, high_profile, .. } = *params;
+    let mut owned_fd = None;
+    let src = match source {
+        VideoSource::PipeWirePortal(portal) => {
+            let fd = portal.open_pipewire_fd().context("Could not open a PipeWire connection for the browser")?;
+            let desc = format!(
+                "pipewiresrc fd={} path={} do-timestamp=true keepalive-time=11",
+                std::os::fd::AsRawFd::as_raw_fd(&fd),
+                portal.node_id
+            );
+            owned_fd = Some(fd);
+            desc
+        }
+        VideoSource::PipeWireNode(node) => format!("pipewiresrc path={node} do-timestamp=true keepalive-time=11"),
+        VideoSource::TestPattern => format!(
+            "videotestsrc is-live=true pattern=ball horizontal-speed=16 ! \
+             video/x-raw,width={width},height={height},framerate={fps}/1,format=BGRx"
+        ),
+        VideoSource::Custom(desc) => desc.clone(),
+    };
+    if gst::ElementFactory::find("vapostproc").is_none() || gst::ElementFactory::find("vah264enc").is_none() {
+        bail!("The browser stream needs GStreamer's VA plugin (vapostproc, vah264enc)");
+    }
+    let profile = if high_profile { "high" } else { "constrained-baseline" };
+    // About three frames of buffer: frames stay even in size without a keyframe flooding the link.
+    let cpb_kb = (kbps * 3 / u32::from(fps)).max(300);
+    // A keyframe every ten seconds as a last resort; lost packets are resent, and the browser asks for a keyframe
+    // when that is not enough.
+    let key_int = u32::from(fps) * 10;
+    let srgb = crate::video::SRGB_AS_YUV;
+    let video = format!(
+        "{src} ! queue max-size-buffers=1 leaky=downstream ! vapostproc qos=false ! \
+         video/x-raw(memory:VAMemory),width={width},height={height},format=NV12,colorimetry={srgb} ! \
+         videorate drop-only=true max-rate={fps} ! \
+         capssetter join=true caps=\"video/x-raw(memory:VAMemory),framerate={fps}/1\" ! \
+         vah264enc name=venc rate-control=cbr bitrate={kbps} cpb-size={cpb_kb} b-frames=0 ref-frames=1 \
+           key-int-max={key_int} num-slices=1 ! \
+         video/x-h264,profile={profile} ! h264parse config-interval=-1 ! \
+         rtph264pay config-interval=-1 aggregate-mode=zero-latency mtu=1200 pt=96 ! \
+         application/x-rtp,media=video,encoding-name=H264,payload=96,clock-rate=90000 ! web."
+    );
+    let audio = match audio_monitor {
+        Some(device) => format!(
+            "pulsesrc device=\"{device}\" do-timestamp=true buffer-time=20000 latency-time=10000 ! \
+             audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! \
+             opusenc bitrate=128000 frame-size=10 audio-type=restricted-lowdelay inband-fec=true ! \
+             rtpopuspay pt=111 ! application/x-rtp,media=audio,encoding-name=OPUS,payload=111,clock-rate=48000 ! web. "
+        ),
+        None => String::new(),
+    };
+    let desc = format!("webrtcbin name=web bundle-policy=max-bundle {audio}{video}");
+    let pipeline = gst::parse::launch(&desc)
+        .with_context(|| format!("Failed to build the browser pipeline: {desc}"))?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| anyhow::anyhow!("The browser pipeline is not a pipeline"))?;
+    // pipewiresrc closes the fd when it is finalized.
+    if let Some(fd) = owned_fd.take() {
+        let _ = fd.into_raw_fd();
+    }
+    // VA encoders create their rate-control buffers in the thread that pushes the frame: this encoder keeps its own
+    // rate instead of following the Deck's.
+    if let Some(pad) = pipeline.by_name("venc").and_then(|e| e.static_pad("sink")) {
+        pad.add_probe(gst::PadProbeType::BUFFER, |_, _| {
+            crate::va_live::set_thread_foreign(true);
+            gst::PadProbeReturn::Ok
+        });
+    }
+    Ok(pipeline)
+}
+
+/// Waits until every stream into webrtcbin has caps, failing early when the pipeline reports an error.
+fn wait_for_caps(pipeline: &gst::Pipeline, webrtc: &gst::Element, timeout: Duration) -> Result<()> {
+    let bus = pipeline.bus().context("pipeline without bus")?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        let pads = webrtc.sink_pads();
+        if !pads.is_empty() && pads.iter().all(|p| p.current_caps().is_some()) {
+            return Ok(());
+        }
+        if let Some(msg) = bus.timed_pop_filtered(gst::ClockTime::from_mseconds(20), &[gst::MessageType::Error])
+            && let gst::MessageView::Error(err) = msg.view()
+        {
+            bail!("The browser pipeline failed: {} ({:?})", err.error(), err.debug());
+        }
+        if Instant::now() >= deadline {
+            bail!("No picture from the capture within {timeout:?}");
+        }
+    }
+}
+
+fn create_offer(webrtc: &gst::Element) -> Result<gst_webrtc::WebRTCSessionDescription> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let promise = gst::Promise::with_change_func(move |reply| {
+        let offer = match reply {
+            Ok(Some(s)) => s.get::<gst_webrtc::WebRTCSessionDescription>("offer").map_err(|e| e.to_string()),
+            Ok(None) => Err("empty reply".to_string()),
+            Err(e) => Err(format!("{e:?}")),
+        };
+        let _ = tx.send(offer);
+    });
+    webrtc.emit_by_name::<()>("create-offer", &[&None::<gst::Structure>, &promise]);
+    let offer = match rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(offer)) => offer,
+        Ok(Err(e)) => bail!("webrtcbin made no offer: {e}"),
+        Err(_) => bail!("webrtcbin made no offer in time"),
+    };
+    webrtc.emit_by_name::<()>("set-local-description", &[&offer, &None::<gst::Promise>]);
+    Ok(offer)
+}
+
+fn wait_for_gathering(webrtc: &gst::Element, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while webrtc.property::<gst_webrtc::WebRTCICEGatheringState>("ice-gathering-state")
+        != gst_webrtc::WebRTCICEGatheringState::Complete
+    {
+        if Instant::now() >= deadline {
+            log::warn!("Browser stream: ICE gathering incomplete after {timeout:?}; offering what there is");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The local description (the offer, here) with all candidates in it (no trickle ICE: one request, one answer).
+fn complete_description(
+    webrtc: &gst::Element,
+    offer: gst_webrtc::WebRTCSessionDescription,
+    candidates: &[(u32, String)],
+) -> Result<String> {
+    // webrtcbin may already have put the candidates into its local description.
+    let local = webrtc.property::<Option<gst_webrtc::WebRTCSessionDescription>>("local-description").unwrap_or(offer);
+    let mut sdp = local.sdp().to_owned();
+    let text = sdp.as_text().context("SDP to text")?;
+    let mut added = 0;
+    for (mline, candidate) in candidates {
+        let value = candidate.strip_prefix("candidate:").unwrap_or(candidate);
+        if text.contains(value) {
+            continue;
+        }
+        if let Some(media) = sdp.media_mut(*mline) {
+            media.add_attribute("candidate", Some(value));
+            added += 1;
+        }
+    }
+    for i in 0..sdp.medias_len() {
+        if let Some(media) = sdp.media_mut(i)
+            && media.attribute_val("end-of-candidates").is_none()
+        {
+            media.add_attribute("end-of-candidates", None);
+        }
+    }
+    log::debug!("Browser offer: {} candidates, {added} added", candidates.len());
+    sdp.as_text().context("SDP to text")
+}
+
+/// Everything that happens while the session runs, on its own thread.
+struct Worker {
+    id: u64,
+    pipeline: gst::Pipeline,
+    webrtc: gst::Element,
+    msg_rx: Receiver<Vec<u8>>,
+    opened: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
+    to_browser: Arc<Mutex<Option<gst_webrtc::WebRTCDataChannel>>>,
+    stop: Arc<AtomicBool>,
+    ended: Arc<AtomicBool>,
+    input_enabled: bool,
+    pointer_area: PointerArea,
+}
+
+impl Worker {
+    fn run(self) {
+        let reason = self.serve();
+        log::info!("Browser stream {} ends: {reason}", self.id);
+        self.ended.store(true, Ordering::Relaxed);
+    }
+
+    fn serve(&self) -> String {
+        let started = Instant::now();
+        let bus = self.pipeline.bus();
+        let mut input: Option<VirtualInput> = None;
+        let mut input_failed = false;
+        let mut filter = protocol::SnapshotFilter::default();
+        let mut heard_at: Option<Instant> = None;
+        let mut input_at = Instant::now();
+        let mut released = true;
+        loop {
+            if self.stop.load(Ordering::Relaxed) {
+                return "replaced or host stopping".into();
+            }
+            match self.msg_rx.recv_timeout(TICK) {
+                Ok(bytes) => {
+                    heard_at = Some(Instant::now());
+                    let Some(msg) = protocol::parse(&bytes) else { continue };
+                    let event = match msg {
+                        BrowserMessage::Alive => continue,
+                        BrowserMessage::Snapshot { seq, event } => {
+                            if !filter.is_current(&event, seq) {
+                                continue;
+                            }
+                            event
+                        }
+                        BrowserMessage::Event(event) => event,
+                    };
+                    if !self.input_enabled || input_failed {
+                        continue;
+                    }
+                    if input.is_none() {
+                        match VirtualInput::new() {
+                            Ok(mut v) => {
+                                v.set_pointer_area(self.pointer_area);
+                                log::info!("Browser stream {}: input from the browser reaches the PC", self.id);
+                                input = Some(v);
+                            }
+                            Err(e) => {
+                                log::warn!("Browser stream {}: no virtual input ({e:#})", self.id);
+                                input_failed = true;
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some(inp) = input.as_mut() {
+                        let _ = inp.apply(event);
+                        input_at = Instant::now();
+                        released = false;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return "data channels gone".into(),
+            }
+
+            if let Some(inp) = input.as_mut() {
+                if !released && input_at.elapsed() >= RELEASE_AFTER {
+                    inp.reset_all();
+                    released = true;
+                }
+                for (low, high, dur) in inp.poll_rumble() {
+                    self.send(&protocol::encode_rumble(low, high, dur));
+                }
+            }
+
+            if let Some(msg) =
+                bus.as_ref().and_then(|b| b.pop_filtered(&[gst::MessageType::Error, gst::MessageType::Eos]))
+            {
+                return match msg.view() {
+                    gst::MessageView::Error(err) => format!("pipeline error: {} ({:?})", err.error(), err.debug()),
+                    _ => "end of stream".into(),
+                };
+            }
+            if self.closed.load(Ordering::Relaxed) {
+                return "the browser closed the connection".into();
+            }
+            match self.webrtc.property::<gst_webrtc::WebRTCPeerConnectionState>("connection-state") {
+                gst_webrtc::WebRTCPeerConnectionState::Failed => return "connection failed".into(),
+                gst_webrtc::WebRTCPeerConnectionState::Closed => return "connection closed".into(),
+                _ => {}
+            }
+            match heard_at {
+                Some(at) if at.elapsed() >= SILENCE_TIMEOUT => return "the browser fell silent".into(),
+                None if started.elapsed() >= CONNECT_TIMEOUT => {
+                    return if self.opened.load(Ordering::Relaxed) {
+                        "the browser connected but sent nothing".into()
+                    } else {
+                        "the browser never connected".into()
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn send(&self, bytes: &[u8]) {
+        if let Some(channel) = self.to_browser.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            && channel.ready_state() == gst_webrtc::WebRTCDataChannelState::Open
+        {
+            let _ = channel.send_data_full(Some(&glib::Bytes::from(bytes)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_are_bounded() {
+        let p = StreamParams::bounded(99_999, 1, 1_000, 1, true, false);
+        assert_eq!((p.width, p.height, p.fps, p.kbps), (3840, 240, 120, 2_000));
+        let p = StreamParams::bounded(1921, 1081, 60, 20_000, false, true);
+        assert_eq!((p.width, p.height), (1920, 1080), "sizes stay even");
+    }
+
+    /// A second webrtcbin playing the browser: answers `offer`, decodes the picture (counted in the returned counter)
+    /// and collects the data channels the host opens.
+    struct Peer {
+        pipe: gst::Pipeline,
+        decoded: Arc<std::sync::atomic::AtomicU32>,
+        channels: Arc<Mutex<Vec<gst_webrtc::WebRTCDataChannel>>>,
+    }
+
+    impl Peer {
+        fn connect(session: &WebSession, offer: &str) -> Self {
+            use std::sync::atomic::AtomicU32;
+            let pipe = gst::Pipeline::new();
+            let peer = gst::ElementFactory::make("webrtcbin")
+                .property_from_str("bundle-policy", "max-bundle")
+                .build()
+                .unwrap();
+            pipe.add(&peer).unwrap();
+            let decoded = Arc::new(AtomicU32::new(0));
+            let pipe_weak = pipe.downgrade();
+            let counter = Arc::clone(&decoded);
+            peer.connect_pad_added(move |_, pad| {
+                let Some(pipe) = pipe_weak.upgrade() else { return };
+                let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
+                let media = caps.structure(0).and_then(|s| s.get::<&str>("media").ok()).unwrap_or("").to_string();
+                let desc = if media == "video" {
+                    "queue ! rtph264depay ! h264parse ! avdec_h264 ! fakesink name=out signal-handoffs=true sync=false"
+                } else {
+                    "fakesink sync=false"
+                };
+                let bin = gst::parse::bin_from_description(desc, true).unwrap();
+                if let Some(out) = bin.by_name("out") {
+                    let counter = Arc::clone(&counter);
+                    out.connect("handoff", false, move |_| {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        None
+                    });
+                }
+                pipe.add(&bin).unwrap();
+                bin.sync_state_with_parent().unwrap();
+                pad.link(&bin.static_pad("sink").unwrap()).unwrap();
+            });
+            let channels = Arc::new(Mutex::new(Vec::<gst_webrtc::WebRTCDataChannel>::new()));
+            let seen = Arc::clone(&channels);
+            peer.connect("on-data-channel", false, move |values| {
+                seen.lock().unwrap().push(values[1].get::<gst_webrtc::WebRTCDataChannel>().unwrap());
+                None
+            });
+            let candidates: Arc<Mutex<Vec<(u32, String)>>> = Arc::default();
+            let gathered = Arc::clone(&candidates);
+            peer.connect("on-ice-candidate", false, move |values| {
+                gathered.lock().unwrap().push((values[1].get::<u32>().unwrap(), values[2].get::<String>().unwrap()));
+                None
+            });
+            pipe.set_state(gst::State::Playing).unwrap();
+
+            let offer = gst_sdp::SDPMessage::parse_buffer(offer.as_bytes()).unwrap();
+            let offer = gst_webrtc::WebRTCSessionDescription::new(gst_webrtc::WebRTCSDPType::Offer, offer);
+            let promise = gst::Promise::new();
+            peer.emit_by_name::<()>("set-remote-description", &[&offer, &promise]);
+            promise.wait();
+            let promise = gst::Promise::new();
+            peer.emit_by_name::<()>("create-answer", &[&None::<gst::Structure>, &promise]);
+            promise.wait();
+            let answer = promise.get_reply().unwrap().get::<gst_webrtc::WebRTCSessionDescription>("answer").unwrap();
+            peer.emit_by_name::<()>("set-local-description", &[&answer, &None::<gst::Promise>]);
+            wait_for_gathering(&peer, Duration::from_secs(3));
+            let answer = complete_description(&peer, answer, &candidates.lock().unwrap()).unwrap();
+            session.accept_answer(&answer).unwrap();
+            Self { pipe, decoded, channels }
+        }
+
+        /// What a browser sends when there is nothing else to say.
+        fn keep_alive(&self) {
+            for channel in self.channels.lock().unwrap().iter() {
+                if channel.ready_state() == gst_webrtc::WebRTCDataChannelState::Open {
+                    channel.send_data(Some(&glib::Bytes::from(&[0u8][..])));
+                }
+            }
+        }
+    }
+
+    /// Answers the offer, decodes the picture and keeps the data channel alive, then leaves and expects the host to
+    /// notice.
+    fn peer_receives_the_picture(high_profile: bool) {
+        gst::init().unwrap();
+        let params = StreamParams::bounded(640, 360, 30, 4_000, high_profile, false);
+        let (session, offer) =
+            WebSession::start(7, &WebSource::Fixed(VideoSource::TestPattern), params, false).unwrap();
+        assert!(offer.contains("H264"), "{offer}");
+        assert!(offer.contains("a=candidate:"), "{offer}");
+        assert!(offer.contains("webrtc-datachannel"), "{offer}");
+        let profile = if high_profile { "profile-level-id=64" } else { "profile-level-id=42" };
+        assert!(offer.contains(profile), "{offer}");
+        for line in offer.lines().filter(|l| l.starts_with("a=candidate:")) {
+            // foundation component transport priority address port "typ" type
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            assert_eq!(fields[2], "UDP", "{line}");
+            let port: u16 = fields[5].parse().unwrap();
+            assert!(super::super::WEBRTC_UDP_PORTS.contains(&port), "{line}");
+        }
+
+        let peer = Peer::connect(&session, &offer);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while peer.decoded.load(Ordering::Relaxed) < 30 && Instant::now() < deadline {
+            peer.keep_alive();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let labels: Vec<String> = peer
+            .channels
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c.label().map(|l| l.to_string()).unwrap_or_default())
+            .collect();
+        assert!(labels.contains(&"input".to_string()) && labels.contains(&"pad".to_string()), "{labels:?}");
+        assert!(
+            peer.decoded.load(Ordering::Relaxed) >= 30,
+            "decoded {} pictures",
+            peer.decoded.load(Ordering::Relaxed)
+        );
+        assert!(!session.has_ended());
+
+        // The browser goes away without a word: the host has to notice.
+        peer.channels.lock().unwrap().clear();
+        peer.pipe.set_state(gst::State::Null).unwrap();
+        let deadline = Instant::now() + SILENCE_TIMEOUT + Duration::from_secs(2);
+        while !session.has_ended() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(session.has_ended(), "the host kept streaming to a browser that left");
+    }
+
+    /// The Deck's encoder and a browser's run at once; retargeting the Deck's bitrate live must not move the browser's.
+    #[test]
+    #[ignore = "needs the GPU's VA encoder"]
+    fn deck_rate_changes_leave_the_browser_alone() {
+        use crate::video::{VideoEncoder, frame_channel};
+        use deckstream_proto::{abr::AbrController, packet::VideoCodec};
+        use std::sync::atomic::AtomicU64;
+        gst::init().unwrap();
+        // Noise: every bit of the target is spent, so a rate change shows in the output.
+        let noise = VideoSource::Custom(
+            "videotestsrc is-live=true pattern=snow ! video/x-raw,width=640,height=360,framerate=30/1,format=BGRx"
+                .into(),
+        );
+        let (frame_tx, frame_rx) = frame_channel();
+        let abr = Arc::new(Mutex::new(AbrController::new(16_000, 1_000, 16_000, 30)));
+        let mut deck =
+            VideoEncoder::start(&noise, VideoCodec::Hevc, 640, 360, 30, 16_000, frame_tx, Arc::default(), abr).unwrap();
+        let deck_bytes = Arc::new(AtomicU64::new(0));
+        let counting = Arc::clone(&deck_bytes);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stop);
+        let drain = std::thread::spawn(move || {
+            while !stopping.load(Ordering::Relaxed) {
+                if let Ok(frame) = frame_rx.recv_timeout(Duration::from_millis(50)) {
+                    counting.fetch_add(frame.data.len() as u64, Ordering::Relaxed);
+                }
+            }
+        });
+
+        let params = StreamParams::bounded(640, 360, 30, 8_000, true, false);
+        let (web, offer) = WebSession::start(9, &WebSource::Fixed(noise), params, false).unwrap();
+        // Without a connected browser webrtcbin holds the encoder back.
+        let peer = Peer::connect(&web, &offer);
+        let alive = Arc::new(AtomicBool::new(true));
+        let pinging = Arc::clone(&alive);
+        let channels = Arc::clone(&peer.channels);
+        let pinger = std::thread::spawn(move || {
+            let peer = Peer { pipe: gst::Pipeline::new(), decoded: Arc::default(), channels };
+            while pinging.load(Ordering::Relaxed) {
+                peer.keep_alive();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let web_bytes = Arc::new(AtomicU64::new(0));
+        let counting = Arc::clone(&web_bytes);
+        web.pipeline.by_name("venc").unwrap().static_pad("src").unwrap().add_probe(
+            gst::PadProbeType::BUFFER,
+            move |_, info| {
+                if let Some(buffer) = info.buffer() {
+                    counting.fetch_add(buffer.size() as u64, Ordering::Relaxed);
+                }
+                gst::PadProbeReturn::Ok
+            },
+        );
+        let kbps = |bytes: &AtomicU64| {
+            let before = bytes.load(Ordering::Relaxed);
+            std::thread::sleep(Duration::from_secs(3));
+            (bytes.load(Ordering::Relaxed) - before) * 8 / 3 / 1000
+        };
+        std::thread::sleep(Duration::from_secs(1));
+        let (deck_before, web_before) = std::thread::scope(|s| {
+            let d = s.spawn(|| kbps(&deck_bytes));
+            (d.join().unwrap(), kbps(&web_bytes))
+        });
+        deck.force_update_rate(2_000);
+        std::thread::sleep(Duration::from_millis(500));
+        let (deck_after, web_after) = std::thread::scope(|s| {
+            let d = s.spawn(|| kbps(&deck_bytes));
+            (d.join().unwrap(), kbps(&web_bytes))
+        });
+        stop.store(true, Ordering::Relaxed);
+        drain.join().unwrap();
+        alive.store(false, Ordering::Relaxed);
+        pinger.join().unwrap();
+        assert!(!web.has_ended(), "the browser stream broke during the test");
+        let _ = peer.pipe.set_state(gst::State::Null);
+        drop(web);
+        drop(deck);
+        eprintln!("Deck {deck_before} -> {deck_after} kbps, browser {web_before} -> {web_after} kbps");
+        assert!(deck_after * 3 < deck_before, "the Deck's encoder did not follow its new rate");
+        assert!(web_after * 3 > web_before * 2, "the browser's encoder followed the Deck's rate");
+        assert!(web_after > 4_000, "the browser's encoder lost its own rate");
+    }
+
+    #[test]
+    #[ignore = "needs the GPU's VA encoder"]
+    fn peer_receives_high_profile() {
+        peer_receives_the_picture(true);
+    }
+
+    #[test]
+    #[ignore = "needs the GPU's VA encoder"]
+    fn peer_receives_constrained_baseline() {
+        peer_receives_the_picture(false);
+    }
+}

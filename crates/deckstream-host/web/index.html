@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>DeckStream</title>
+<style>
+  :root {
+    --bg: #0b0d12; --panel: #161a23; --line: #2a3140; --text: #e9edf5; --dim: #9aa4b6;
+    --accent: #4ea1ff; --bad: #ff6b6b; --focus: #ffd166;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #000; color: var(--text);
+    font: 20px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
+  video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000;
+    outline: none; touch-action: none; }
+  body.idle video { cursor: none; }
+  .screen { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    background: var(--bg); padding: 4vh 4vw; }
+  .card { width: min(720px, 100%); background: var(--panel); border: 1px solid var(--line); border-radius: 16px;
+    padding: 32px 36px; box-shadow: 0 20px 60px rgba(0,0,0,.5); max-height: 92vh; overflow: auto; }
+  h1 { margin: 0 0 4px; font-size: 32px; letter-spacing: .2px; }
+  h2 { margin: 0 0 16px; font-size: 24px; }
+  p { margin: 8px 0; color: var(--dim); }
+  .host { color: var(--accent); }
+  .row { display: grid; grid-template-columns: 1fr 1.2fr; gap: 12px; align-items: center; margin: 14px 0; }
+  label { color: var(--text); }
+  select, input[type=text], button { font: inherit; color: var(--text); background: #0f1219; border: 2px solid var(--line);
+    border-radius: 10px; padding: 10px 14px; min-height: 52px; }
+  select, input[type=text] { width: 100%; }
+  input[type=checkbox] { width: 28px; height: 28px; accent-color: var(--accent); vertical-align: middle; }
+  .check { display: flex; gap: 14px; align-items: center; margin: 14px 0; }
+  .check span { display: block; }
+  .check small { display: block; color: var(--dim); font-size: 16px; }
+  button { cursor: pointer; padding: 10px 22px; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #031021; font-weight: 600; }
+  :focus-visible, select:focus, input:focus, button:focus { outline: 3px solid var(--focus); outline-offset: 2px; }
+  .actions { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 22px; }
+  .code { font-size: 40px; letter-spacing: 10px; text-align: center; font-variant-numeric: tabular-nums; }
+  .error { color: var(--bad); min-height: 1.45em; }
+  .note { font-size: 16px; color: var(--dim); border-top: 1px solid var(--line); margin-top: 22px; padding-top: 14px; }
+  #toast { position: fixed; left: 50%; bottom: 6vh; transform: translateX(-50%); background: rgba(10,12,18,.88);
+    border: 1px solid var(--line); border-radius: 12px; padding: 12px 20px; max-width: 80vw; text-align: center;
+    pointer-events: none; }
+  #stats { position: fixed; top: 12px; left: 12px; background: rgba(0,0,0,.6); padding: 8px 12px; border-radius: 8px;
+    font: 15px/1.4 ui-monospace, "SF Mono", Menlo, Consolas, monospace; white-space: pre; pointer-events: none; }
+  #menuButton { position: fixed; top: 14px; right: 14px; opacity: .85; min-height: 44px; padding: 6px 16px; }
+  body.idle #menuButton { opacity: 0; pointer-events: none; }
+  #menu { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,.55); }
+  #menu .card { width: min(560px, 100%); }
+  #menu .actions { flex-direction: column; }
+  #menu button { width: 100%; text-align: left; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<video id="video" playsinline autoplay muted tabindex="-1"></video>
+
+<section id="loading" class="screen"><div class="card"><h1>DeckStream</h1><p>Looking for the PC…</p></div></section>
+
+<section id="pair" class="screen" hidden>
+  <div class="card">
+    <h1>DeckStream</h1>
+    <p>Pair this screen with <span class="host"></span> once. The PC shows a six-digit code.</p>
+    <div class="actions"><button id="askCode" class="primary">Show a code on the PC</button></div>
+    <div class="row">
+      <label for="code">Code</label>
+      <input id="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" class="code" placeholder="000000">
+    </div>
+    <p class="error" id="pairError" role="alert"></p>
+    <div class="actions"><button id="pairButton" class="primary">Pair</button></div>
+    <p class="note">The code appears as a notification on the PC (and in the Deck's picture, if it is streaming).
+      It is also in <code>$XDG_RUNTIME_DIR/deckstream-web-code</code> on the PC.</p>
+  </div>
+</section>
+
+<section id="home" class="screen" hidden>
+  <div class="card">
+    <h1>DeckStream</h1>
+    <p>Play <span class="host"></span> on this screen.</p>
+    <div class="row"><label for="resolution">Picture</label>
+      <select id="resolution">
+        <option value="1280x720">720p</option>
+        <option value="1920x1080" selected>1080p</option>
+        <option value="2560x1440">1440p</option>
+        <option value="3840x2160">4K</option>
+      </select></div>
+    <div class="row"><label for="fps">Frames per second</label>
+      <select id="fps">
+        <option value="30">30</option>
+        <option value="60" selected>60</option>
+        <option value="90">90</option>
+        <option value="120">120</option>
+      </select></div>
+    <div class="row"><label for="kbps">Bitrate</label>
+      <select id="kbps">
+        <option value="10000">10 Mbps</option>
+        <option value="20000" selected>20 Mbps</option>
+        <option value="35000">35 Mbps</option>
+        <option value="50000">50 Mbps</option>
+        <option value="80000">80 Mbps</option>
+      </select></div>
+    <label class="check"><input id="audio" type="checkbox" checked>
+      <span>Sound on this screen</span></label>
+    <label class="check"><input id="input" type="checkbox" checked>
+      <span>Controls on this screen<small>Controllers, keyboard and mouse here reach the PC. Turn off to only
+        watch, for example while the Steam Deck is the controller.</small></span></label>
+    <p class="error" id="homeError" role="alert"></p>
+    <div class="actions"><button id="start" class="primary">Start</button></div>
+    <p class="note" id="gamepadNote"></p>
+  </div>
+</section>
+
+<div id="stats" hidden></div>
+<button id="menuButton" hidden>Menu</button>
+<div id="toast" hidden></div>
+
+<section id="menu" hidden>
+  <div class="card">
+    <h2>DeckStream</h2>
+    <div class="actions">
+      <button id="resume" class="primary">Back to the game</button>
+      <button id="fullscreen">Full screen</button>
+      <button id="lockMouse">Capture the mouse (for games that turn the camera with it)</button>
+      <button id="toggleStats">Show statistics</button>
+      <button id="stop">Stop streaming</button>
+    </div>
+    <p class="note">Open this menu: hold LB + RB + View on a controller, press Back on a remote, or Ctrl + Shift + M.</p>
+  </div>
+</section>
+
+<script src="/app.js"></script>
+</body>
+</html>
