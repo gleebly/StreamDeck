@@ -276,7 +276,7 @@ fn run_headless_benchmark(
         welcome.codec,
         move |bytes, meta| {
             if let Some(d) = &dump {
-                d.lock().unwrap().frame(bytes, &meta);
+                d.lock().unwrap().frame(&bytes, &meta);
             }
             vdec_cb.push_encoded(bytes, meta)
         },

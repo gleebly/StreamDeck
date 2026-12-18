@@ -83,6 +83,35 @@ pub fn text_width(text: &str, scale: i32) -> i32 {
     }
 }
 
+/// The glyph pixels of `text` at `scale`, with each row's horizontally adjacent lit pixels merged into one rect.
+fn text_rects(x: i32, y: i32, scale: i32, text: &str) -> Vec<Rect> {
+    let mut rects = Vec::with_capacity(text.len() * 7);
+    let mut cx = x;
+    for ch in text.chars() {
+        for (ry, row) in glyph_rows(ch).iter().enumerate() {
+            let mut rx = 0;
+            while rx < 5 {
+                if row & (1 << (4 - rx)) == 0 {
+                    rx += 1;
+                    continue;
+                }
+                let start = rx;
+                while rx < 5 && row & (1 << (4 - rx)) != 0 {
+                    rx += 1;
+                }
+                rects.push(Rect::new(
+                    cx + start * scale,
+                    y + ry as i32 * scale,
+                    ((rx - start) * scale) as u32,
+                    scale as u32,
+                ));
+            }
+        }
+        cx += 6 * scale;
+    }
+    rects
+}
+
 pub fn draw_text(
     canvas: &mut Canvas<Window>,
     x: i32,
@@ -91,24 +120,10 @@ pub fn draw_text(
     text: &str,
     color: Color,
 ) {
-    let char_w = 6 * scale;
     canvas.set_draw_color(color);
-    let mut cx = x;
-    for ch in text.chars() {
-        let rows = glyph_rows(ch);
-        for (ry, row) in rows.iter().enumerate() {
-            for rx in 0..5 {
-                if (row & (1 << (4 - rx))) != 0 {
-                    let _ = canvas.fill_rect(Rect::new(
-                        cx + rx * scale,
-                        y + (ry as i32) * scale,
-                        scale as u32,
-                        scale as u32,
-                    ));
-                }
-            }
-        }
-        cx += char_w;
+    let rects = text_rects(x, y, scale, text);
+    if !rects.is_empty() {
+        let _ = canvas.fill_rects(&rects);
     }
 }
 
@@ -180,4 +195,73 @@ pub fn draw_hud_pill(
         text,
         Color::RGBA(236, 242, 248, 245),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    /// Every pixel the per-pixel glyph bitmap lights, as drawn one `scale`x`scale` square per lit bit.
+    fn lit_pixels(x: i32, y: i32, scale: i32, text: &str) -> HashSet<(i32, i32)> {
+        let mut lit = HashSet::new();
+        for (i, ch) in text.chars().enumerate() {
+            let cx = x + i as i32 * 6 * scale;
+            for (ry, row) in glyph_rows(ch).iter().enumerate() {
+                for rx in 0..5 {
+                    if row & (1 << (4 - rx)) != 0 {
+                        for dy in 0..scale {
+                            for dx in 0..scale {
+                                lit.insert((cx + rx * scale + dx, y + ry as i32 * scale + dy));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        lit
+    }
+
+    #[test]
+    fn text_rects_matches_exact_glyph_pixels_and_merges_runs() {
+        let samples = [
+            "GAME 90FPS | HEVC 90FPS | 45.2MBPS | 3.1MS | LOSS 0.0% | WI-FI 6E",
+            "EST ~4.5MS | DEC 1.2MS | DRAW 0.8MS | JIT 0.3MS | FEC 12 NACK 3 | CAP 60M | SMOOTH",
+            "NO NEW PICTURE FOR 3 S - THE WI-FI LOSES 12% OF IT",
+            "deckstream [lan] #@&*^~ <>=+ ()/\\ ?!",
+            "W",
+        ];
+        for scale in [1, 2, 3] {
+            for (x, y) in [(0, 0), (12, 36), (-7, 5)] {
+                for text in samples {
+                    let rects = text_rects(x, y, scale, text);
+                    let expected = lit_pixels(x, y, scale, text);
+                    let mut covered = HashSet::new();
+                    let mut area = 0;
+                    for r in &rects {
+                        assert_eq!(r.height(), scale as u32, "one glyph row per rect in {text:?}");
+                        for py in r.y()..r.y() + r.height() as i32 {
+                            for px in r.x()..r.x() + r.width() as i32 {
+                                covered.insert((px, py));
+                                area += 1;
+                            }
+                        }
+                    }
+                    assert_eq!(covered, expected, "pixels differ for {text:?} at scale {scale}");
+                    assert_eq!(area, covered.len(), "rects overlap for {text:?} at scale {scale}");
+                    let lit_bits = expected.len() / (scale * scale) as usize;
+                    assert!(rects.len() < lit_bits, "{} rects for {lit_bits} lit bits in {text:?}", rects.len());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn text_rects_is_empty_without_lit_pixels() {
+        assert!(text_rects(0, 0, 1, "").is_empty());
+        assert!(text_rects(0, 0, 2, "   ").is_empty());
+        // A full glyph row is one rect, five pixels wide.
+        let rects = text_rects(10, 20, 2, "-");
+        assert_eq!(rects, vec![Rect::new(10, 26, 10, 2)]);
+    }
 }

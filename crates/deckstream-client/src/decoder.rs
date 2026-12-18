@@ -597,7 +597,7 @@ impl VideoDecoder {
         *self.expected_size.lock().unwrap() = (width, height);
     }
 
-    pub fn push_encoded(&self, data: &[u8], meta: FrameMeta) {
+    pub fn push_encoded(&self, data: Vec<u8>, meta: FrameMeta) {
         let now_ns = self.decode_epoch.elapsed().as_nanos() as u64;
         let pts_ns = {
             let mut guard = self.pending.lock().unwrap();
@@ -609,7 +609,7 @@ impl VideoDecoder {
             }
             pts
         };
-        let mut buf = gst::Buffer::from_slice(data.to_vec());
+        let mut buf = gst::Buffer::from_slice(data);
         if let Some(buf_ref) = buf.get_mut() {
             buf_ref.set_pts(gst::ClockTime::from_nseconds(pts_ns));
             if meta.is_keyframe {
@@ -674,7 +674,7 @@ mod tests {
         let mut shown = None;
         for (i, au) in stream.iter().enumerate() {
             let meta = FrameMeta { frame_id: i as u32, is_keyframe: i == 0, after_gap: false, send_time_us: 0 };
-            decoder.push_encoded(au, meta);
+            decoder.push_encoded(au.clone(), meta);
             let frame = mailbox.take_timeout(Duration::from_secs(2)).expect("no picture");
             assert_eq!(frame.meta.map(|m| m.frame_id), Some(i as u32));
             assert_eq!(frame.is_dmabuf(), output == FrameOutput::DmaBuf);

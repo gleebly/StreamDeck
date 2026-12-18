@@ -272,7 +272,10 @@ mod linux_impl {
         /// value), each report ending in (0, 0, 0).
         #[cfg(test)]
         pub fn recording() -> (Self, impl FnMut() -> Vec<(u16, u16, i32)>) {
-            let path = std::env::temp_dir().join(format!("deckstream-input-{}", std::process::id()));
+            // One file per call: tests run in parallel within this process.
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("deckstream-input-{}-{seq}", std::process::id()));
             let open = || OpenOptions::new().create(true).append(true).open(&path).unwrap();
             let input = Self {
                 gamepad: OpenOptions::new().write(true).open("/dev/null").unwrap(),

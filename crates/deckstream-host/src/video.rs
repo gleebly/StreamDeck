@@ -371,6 +371,9 @@ impl VideoEncoder {
                 let repeats_share_memory = source.is_pipewire();
                 let previous = AtomicUsize::new(0);
                 let delays = Arc::clone(&delays);
+                let abr_probe = Arc::clone(&abr);
+                let tx_probe = frame_tx.clone();
+                let last_held_probe = Arc::clone(&last_held_back_elapsed_ms);
                 pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
                     let now = Instant::now();
                     let memory = info
@@ -379,6 +382,25 @@ impl VideoEncoder {
                         .map_or(0, |b| b.peek_memory(0).as_ptr() as usize);
                     let is_repeat =
                         previous.swap(memory, Ordering::Relaxed) == memory && memory != 0 && repeats_share_memory;
+                    // While the link is backed up, skip the frame here rather than after conversion: no GPU work,
+                    // and nothing enters `entered_gpu` that the encoder will never pop.
+                    if tx_probe.is_backed_up() || !abr_probe.lock().unwrap().may_encode(now) {
+                        last_held_probe.store(
+                            now.saturating_duration_since(started_at).as_millis() as u64,
+                            Ordering::Relaxed,
+                        );
+                        gate_probe.lock().unwrap().note_held_back(now, is_repeat);
+                        let d = &mut *delays.lock().unwrap();
+                        d.worst.held_back += 1;
+                        if !is_repeat {
+                            HostDelays::since(&mut d.last_new_picture, now, &mut d.worst.new_picture);
+                        }
+                        log::trace!(
+                            "{:.2} capture: repeat={is_repeat} held back",
+                            now.saturating_duration_since(started_at).as_secs_f64() * 1000.0
+                        );
+                        return gst::PadProbeReturn::Drop;
+                    }
                     let admitted = gate_probe.lock().unwrap().admit(now, is_repeat);
                     let d = &mut *delays.lock().unwrap();
                     if !is_repeat {
@@ -406,28 +428,31 @@ impl VideoEncoder {
         };
 
         // Skip captured frames while the link is backed up. Dropping them before the encoder keeps the
-        // reference chain intact, so playback resumes without a keyframe.
-        let last_held_probe = Arc::clone(&last_held_back_elapsed_ms);
-        let tx_probe = frame_tx.clone();
-        let delays_probe = Arc::clone(&delays);
-        encoder
-            .static_pad("sink")
-            .context("Encoder has no sink pad")?
-            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-                let now = Instant::now();
-                if !tx_probe.is_backed_up() && abr.lock().unwrap().may_encode(now) {
-                    gst::PadProbeReturn::Ok
-                } else {
-                    last_held_probe.store(
-                        now.saturating_duration_since(started_at).as_millis() as u64,
-                        Ordering::Relaxed,
-                    );
-                    let d = &mut *delays_probe.lock().unwrap();
-                    d.entered_gpu.pop_front();
-                    d.worst.held_back += 1;
-                    gst::PadProbeReturn::Drop
-                }
-            });
+        // reference chain intact, so playback resumes without a keyframe. With `post` present the gate's probe
+        // already does this, ahead of the GPU.
+        if gate.is_none() {
+            let last_held_probe = Arc::clone(&last_held_back_elapsed_ms);
+            let tx_probe = frame_tx.clone();
+            let delays_probe = Arc::clone(&delays);
+            encoder
+                .static_pad("sink")
+                .context("Encoder has no sink pad")?
+                .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                    let now = Instant::now();
+                    if !tx_probe.is_backed_up() && abr.lock().unwrap().may_encode(now) {
+                        gst::PadProbeReturn::Ok
+                    } else {
+                        last_held_probe.store(
+                            now.saturating_duration_since(started_at).as_millis() as u64,
+                            Ordering::Relaxed,
+                        );
+                        let d = &mut *delays_probe.lock().unwrap();
+                        d.entered_gpu.pop_front();
+                        d.worst.held_back += 1;
+                        gst::PadProbeReturn::Drop
+                    }
+                });
+        }
 
         let delays_cb = Arc::clone(&delays);
         let last_enc_cb = Arc::clone(&last_encoded_elapsed_ms);

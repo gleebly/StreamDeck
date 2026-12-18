@@ -227,7 +227,27 @@ impl LossTracker {
         }
 
         let diff = seq.wrapping_sub(self.max_seq) as i32;
-        if diff > 0 {
+        if diff >= 256 {
+            // A jump past the whole bitmap (a blackout): settle what the bitmap still holds, then start over at
+            // `seq`. What was never seen in the jump is a discontinuity, not hundreds of measured losses.
+            for _ in 0..256 {
+                let age = self.max_seq.wrapping_sub(self.eval_seq);
+                if age as i32 >= 0 && age < 256 && self.total_in_window < 10_000 {
+                    self.total_in_window += 1;
+                    if !self.get_bit(age) {
+                        self.lost_in_window += 1;
+                    }
+                }
+                if self.eval_seq == self.max_seq {
+                    break;
+                }
+                self.eval_seq = self.eval_seq.wrapping_add(1);
+            }
+            self.max_seq = seq;
+            self.eval_seq = seq;
+            self.bitmap = [0; 4];
+            self.set_bit(0);
+        } else if diff > 0 {
             let steps = diff as u32;
             // First evaluate any packets that would fall past the 256-bit bitmap edge!
             let min_keep = seq.wrapping_sub(255);
@@ -749,6 +769,20 @@ pub struct FrameMeta {
     pub send_time_us: u32,
 }
 
+/// Resend requests are worth sending while the path itself is short. The smoothed RTT is no guide: one Pong held
+/// up by a stall drags it far past the cut-off for a while, and turning every loss in that time into a keyframe
+/// makes the stall worse.
+fn nacks_allowed(min_rtt_us: u32, link_silent: bool) -> bool {
+    (min_rtt_us == u32::MAX || min_rtt_us <= 180_000) && !link_silent
+}
+
+/// How long a request sent now takes to reach the host: the path plus whatever is queued on the way up, which
+/// is the RTT less the queue measured on the way down. Never less than the path, never more than 250 ms.
+fn request_delay_us(rtt_us: u32, min_rtt_us: u32, downlink_queue_us: u32) -> u32 {
+    let base_rtt = if min_rtt_us == u32::MAX { rtt_us } else { min_rtt_us };
+    rtt_us.saturating_sub(downlink_queue_us).max(base_rtt).min(250_000)
+}
+
 struct InFlightFrame {
     data_shards: usize,
     parity_shards: usize,
@@ -756,6 +790,8 @@ struct InFlightFrame {
     is_keyframe: bool,
     first_send_time_us: u32,
     shards: Vec<Option<Vec<u8>>>,
+    /// How many of `shards` are filled; a frame needs at least `data_shards` before it can be ready.
+    received_shards: usize,
     /// `packet_seq` of shard 0.
     base_seq: u32,
     /// Outstanding resend requests, per shard.
@@ -856,7 +892,7 @@ pub fn run_recv_loop(
     candidates: Vec<SocketAddr>,
     session_id: u32,
     codec: VideoCodec,
-    on_video_frame: impl Fn(&[u8], FrameMeta) + Send + 'static,
+    on_video_frame: impl Fn(Vec<u8>, FrameMeta) + Send + 'static,
     on_audio_frame: impl Fn(u32, u32, &[u8], Option<&[u8]>) + Send + 'static,
     on_rumble: impl Fn(u16, u16, u16) + Send + 'static,
     stats: Arc<Mutex<TelemetryStats>>,
@@ -1103,12 +1139,14 @@ pub fn run_recv_loop(
                         now,
                         highest_seq: arrived.0,
                         newest_send_us: arrived.1,
-                        request_lands_us: owd_tracker.host_clock_us(now).wrapping_add(min_rtt_us.min(rtt_us)),
+                        request_lands_us: owd_tracker
+                            .host_clock_us(now)
+                            .wrapping_add(request_delay_us(rtt_us, min_rtt_us, last_queue_us)),
                         patience: Duration::from_millis((rtt_ms * 2.0 + queue_ms + 40.0) as u64),
                     };
                     arrived = (highest_seq, newest_send_us);
                     let mut requests: Vec<(u32, Vec<u16>)> = Vec::new();
-                    if rtt_us <= 180_000 && !link_silent {
+                    if nacks_allowed(min_rtt_us, link_silent) {
                         // Frames that vanished completely, e.g. a small one hit by a burst.
                         let newest = inflight
                             .iter()
@@ -1413,6 +1451,7 @@ pub fn run_recv_loop(
                                         is_keyframe: is_key,
                                         first_send_time_us: hdr.send_time_us,
                                         shards: vec![None; k + p],
+                                        received_shards: 0,
                                         base_seq: hdr.packet_seq.wrapping_sub(hdr.shard_idx as u32),
                                         asked,
                                         first_seen: link.at(pkt_now),
@@ -1432,6 +1471,7 @@ pub fn run_recv_loop(
                             entry.last_shard_at = link.at(pkt_now);
                             if let Some(slot @ None) = entry.shards.get_mut(idx) {
                                 *slot = Some(payload.to_vec());
+                                entry.received_shards += 1;
                             }
 
                             // Deliver ready frames in strict contiguous frame_id order:
@@ -1445,6 +1485,7 @@ pub fn run_recv_loop(
                                     .rev()
                                     .find(|(_, f)| {
                                         f.is_keyframe
+                                            && f.received_shards >= f.data_shards
                                             && is_frame_ready(
                                                 f.data_shards,
                                                 f.parity_shards,
@@ -1457,6 +1498,7 @@ pub fn run_recv_loop(
                                     || last_delivered_frame == 0
                                     || first_fid == last_delivered_frame.wrapping_add(1);
                                 let ready = contiguous
+                                    && first_f.received_shards >= first_f.data_shards
                                     && is_frame_ready(
                                         first_f.data_shards,
                                         first_f.parity_shards,
@@ -1552,7 +1594,7 @@ pub fn run_recv_loop(
                                                 st.frames_received += 1;
                                             }
                                             on_video_frame(
-                                                &frame_bytes,
+                                                frame_bytes,
                                                 FrameMeta {
                                                     frame_id: deliver_id,
                                                     is_keyframe: f.is_keyframe,
@@ -2068,6 +2110,25 @@ mod tests {
             seen
         }
 
+        /// Answers the first Ping sent from now on at once, so the client measures a short path.
+        fn answer_next_ping(&self) {
+            let mut buf = [0u8; 2048];
+            while self.socket.recv(&mut buf).is_ok() {}
+            let started = Instant::now();
+            loop {
+                assert!(started.elapsed() < Duration::from_millis(500), "no Ping arrived");
+                while let Ok(n) = self.socket.recv(&mut buf) {
+                    if let Ok((PacketType::Ping, _, body)) = parse_header(&buf[..n]) {
+                        let sent_us = decode_ping_pong(body).unwrap();
+                        let pong = encode_pong(Self::SESSION, sent_us, 0);
+                        self.socket.send_to(&pong, self.client).unwrap();
+                        return;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
         fn delivered(&self) -> Vec<u32> {
             self.delivered.lock().unwrap().iter().map(|&(id, _)| id).collect()
         }
@@ -2170,6 +2231,82 @@ mod tests {
         host.stream(5);
         assert_eq!(*host.delivered().last().unwrap(), host.frame - 1);
         assert!(host.delivered().contains(&key_id));
+    }
+
+    /// A Wi-Fi blackout makes `packet_seq` jump past the whole 256-packet bitmap. What was never seen in that
+    /// jump is a discontinuity, not hundreds of measured losses, so the window must not read 100% loss.
+    #[test]
+    fn loss_tracker_blackout_jump_does_not_pin_100_percent_loss() {
+        let mut lt = LossTracker::new();
+        for seq in 1..=200 {
+            lt.record(seq);
+        }
+        assert_eq!(lt.take_loss_permille(), 0);
+
+        // The radio comes back 1,000 packets later and the stream carries on cleanly.
+        for seq in 1_200..=1_260 {
+            lt.record(seq);
+        }
+        let after_jump = lt.take_loss_permille();
+        assert!(after_jump < 100, "blackout jump reported as {after_jump} permille loss");
+
+        // Then a few sparse arrivals, each jumping past the bitmap again, with silent ticks between them.
+        let mut seq = 1_260;
+        for _ in 0..3 {
+            seq += 300;
+            lt.record(seq);
+            let pm = lt.take_loss_permille();
+            assert!(pm < 100, "sparse blackout arrival reported as {pm} permille loss");
+            assert!(lt.take_loss_permille() < 100, "silent tick after a jump stayed at high loss");
+        }
+
+        // Real loss after the blackout is still measured.
+        let base = seq + 1;
+        for s in base..base + 300 {
+            if s % 10 != 0 {
+                lt.record(s);
+            }
+        }
+        let pm = lt.take_loss_permille();
+        assert!(pm > 25, "real 10% loss after a blackout went unmeasured: {pm}");
+    }
+
+    /// One Pong delayed by a stall drags the smoothed RTT far above the NACK cut-off, while the path itself
+    /// is still short. Shards lost after that must still be asked for rather than turned into a keyframe.
+    #[test]
+    fn nacks_continue_after_transient_rtt_spike() {
+        let mut host = FakeHost::new();
+        let key = host.encode(true);
+        host.send(&key);
+        host.stream(20);
+        host.answer_next_ping();
+        host.stream(2);
+        host.requests();
+
+        // Pongs echoing the client's clock zero: as if answered after the whole session so far.
+        let started = Instant::now();
+        while host.stats.lock().unwrap().rtt_ms <= 200.0 {
+            assert!(started.elapsed() < Duration::from_secs(3), "rtt never spiked");
+            host.socket.send_to(&encode_pong(FakeHost::SESSION, 0, 0), host.client).unwrap();
+            host.stream(1);
+        }
+        host.requests();
+
+        let cut = host.encode(false);
+        host.send(&cut[..4]);
+        let started = Instant::now();
+        loop {
+            host.stream(1);
+            let (keyframes, resends) = host.requests();
+            assert_eq!(keyframes, 0, "gave up instead of asking for the missing packets");
+            if resends > 0 {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_millis(100), "no NACK after an RTT spike");
+        }
+        host.send(&cut[4..]);
+        host.stream(3);
+        assert_eq!(host.delivered(), (1..host.frame).collect::<Vec<_>>());
     }
 
     #[test]

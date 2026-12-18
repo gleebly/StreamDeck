@@ -863,9 +863,10 @@ pub fn run_ui_session(
     let mut preset_idx: usize = nearest_bitrate_preset_idx(initial_max_bitrate_kbps);
     let mut toast: Option<(String, Instant, Duration)> = None;
     let mut last_timing_log = Instant::now();
+    let mut events: Vec<Event> = Vec::with_capacity(16);
 
     let result: Result<UiExitReason> = (|| loop {
-        {
+        let is_wifi_rtt = {
             let st = stats.lock().unwrap();
             if !st.connected {
                 return Ok(UiExitReason::ReconnectNeeded);
@@ -892,7 +893,8 @@ pub fn run_ui_session(
                 input_sender.send_disconnect();
                 return Ok(UiExitReason::ReconnectNeeded);
             }
-        }
+            st.rtt_ms >= 2.0
+        };
 
         // Forward real-time hardware Force Feedback (FF_RUMBLE) to Steam Deck HD haptics!
         while let Ok((low, high, dur_ms)) = rumble_rx.try_recv() {
@@ -901,8 +903,8 @@ pub fn run_ui_session(
             }
         }
 
-        let events: Vec<Event> = app.event_pump.poll_iter().collect();
-        for event in events {
+        events.extend(app.event_pump.poll_iter());
+        for event in events.drain(..) {
             match event {
                 Event::Quit { .. } => {
                     app.stop_all_rumble();
@@ -1015,8 +1017,6 @@ pub fn run_ui_session(
                 _ => {}
             }
         }
-
-        let is_wifi_rtt = stats.lock().unwrap().rtt_ms >= 2.0;
 
         // Flush coalesced mouse motion (250Hz on Wi-Fi, 500Hz on Wired — avoids 1000Hz Wi-Fi uplink floods!)
         let mouse_min_gap = if is_wifi_rtt {
@@ -1245,9 +1245,10 @@ pub fn run_ui_session(
             last_gp_sent = Instant::now();
         }
 
-        // Wakes for a new frame, for a held one coming due, or after 1 ms to poll the controls again.
+        // Wakes for a new frame, for a held one coming due, or after 2 ms (3 ms on Wi-Fi) to poll the controls again.
         let next_due = held_frames.front().map(|(due, _)| due.saturating_duration_since(Instant::now()));
-        let wait = next_due.unwrap_or(Duration::MAX).min(Duration::from_millis(1));
+        let poll_gap = if is_wifi_rtt { Duration::from_millis(3) } else { Duration::from_millis(2) };
+        let wait = next_due.unwrap_or(Duration::MAX).min(poll_gap);
         if let Some(frame) = mailbox.take_timeout(wait) {
             let now = Instant::now();
             let due = frame.meta.map_or(now, |m| playout.due(m.send_time_us, now));
@@ -1287,8 +1288,8 @@ pub fn run_ui_session(
                     return Ok(UiExitReason::ReconnectNeeded);
                 }
 
-                if hud_mode != HudMode::Off {
-                    let st = stats.lock().unwrap().clone();
+                let hud_stats = (hud_mode != HudMode::Off).then(|| stats.lock().unwrap().clone());
+                if let Some(st) = &hud_stats {
                     let accent = if st.loss_pct > 2.5 || st.rtt_ms > 70.0 {
                         Color::RGB(255, 105, 97)
                     } else if st.loss_pct > 0.5 || st.rtt_ms > 25.0 {
@@ -1329,7 +1330,12 @@ pub fn run_ui_session(
                         }
                     }
                 }
-                if let Some(notice) = stall_notice(last_new_frame_at.elapsed(), &stats.lock().unwrap()) {
+                let notice = match &hud_stats {
+                    Some(st) => stall_notice(last_new_frame_at.elapsed(), st),
+                    None if stalled => stall_notice(last_new_frame_at.elapsed(), &stats.lock().unwrap()),
+                    None => None,
+                };
+                if let Some(notice) = notice {
                     let (_, h) = app.canvas.output_size().unwrap_or((1280, 800));
                     draw_hud_pill(&mut app.canvas, 12, h as i32 - 44, 2, &notice, Color::RGB(255, 195, 75));
                 }

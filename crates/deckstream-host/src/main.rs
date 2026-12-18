@@ -252,9 +252,11 @@ fn fit_stream_size(requested: (u16, u16), source: (u32, u32)) -> (u16, u16) {
     (even(w * scale), even(h * scale))
 }
 
-/// Fixed-size ring cache of recent video shards for <1ms selective NACK retransmission.
+/// Fixed-size ring cache of recent video shards for <1ms selective NACK retransmission. Shards are shared, so a NACK
+/// takes its handles and lets go of the lock before it sends. `Arc<Vec<u8>>` rather than `Arc<[u8]>`: the encoded
+/// datagram moves in without copying its bytes.
 struct ShardRetransmitCache {
-    map: HashMap<(u32, u16), Vec<u8>>,
+    map: HashMap<(u32, u16), Arc<Vec<u8>>>,
     order: VecDeque<(u32, u16)>,
     capacity: usize,
 }
@@ -268,7 +270,7 @@ impl ShardRetransmitCache {
         }
     }
 
-    fn insert_batch(&mut self, frame_id: u32, packets: Vec<(u16, Vec<u8>)>) {
+    fn insert_batch(&mut self, frame_id: u32, packets: Vec<(u16, Arc<Vec<u8>>)>) {
         for (shard_idx, datagram) in packets {
             let key = (frame_id, shard_idx);
             if self.order.len() >= self.capacity
@@ -281,8 +283,137 @@ impl ShardRetransmitCache {
         }
     }
 
-    fn get(&self, frame_id: u32, shard_idx: u16) -> Option<&Vec<u8>> {
-        self.map.get(&(frame_id, shard_idx))
+    fn get(&self, frame_id: u32, shard_idx: u16) -> Option<Arc<Vec<u8>>> {
+        self.map.get(&(frame_id, shard_idx)).cloned()
+    }
+}
+
+/// How many shards a session keeps for retransmission: about a second of video at 65-100 Mbps.
+const RETRANSMIT_CACHE_SHARDS: usize = 8192;
+
+/// Something to do at most once per `period`, checked from a loop that wakes far more often.
+struct Every {
+    period: Duration,
+    next: Instant,
+}
+
+impl Every {
+    fn new(period: Duration, now: Instant) -> Self {
+        Self { period, next: now }
+    }
+
+    /// True at most once per period, the first time at `now` of `new`.
+    fn due(&mut self, now: Instant) -> bool {
+        if now < self.next {
+            return false;
+        }
+        self.next = now + self.period;
+        true
+    }
+}
+
+/// Launcher work from an authenticated client: disk scans, image transcoding and starting games take milliseconds
+/// to seconds, which the UDP loop does not have.
+enum LauncherJob {
+    AppList { peer: SocketAddr, nonce: [u8; 16] },
+    CoverArt { peer: SocketAddr, app_id: u32, want_chunk: u16 },
+    Launch { peer: SocketAddr, app_id: u32, nonce: [u8; 16] },
+}
+
+/// Room for a burst of cover requests from the launcher grid; beyond it requests are dropped and the client asks again.
+const LAUNCHER_QUEUE: usize = 32;
+
+/// Serves launcher jobs on their own thread until every sender is gone.
+fn spawn_launcher(
+    mut steam_lib: steam::SteamLibrary,
+    socket: Arc<UdpSocket>,
+    psk: String,
+) -> Result<(mpsc::SyncSender<LauncherJob>, std::thread::JoinHandle<()>)> {
+    let (tx, rx) = mpsc::sync_channel::<LauncherJob>(LAUNCHER_QUEUE);
+    let handle = std::thread::Builder::new()
+        .name("ds-launcher".into())
+        .spawn(move || {
+            for job in rx {
+                serve_launcher_job(&mut steam_lib, &socket, &psk, job);
+            }
+            log::debug!("Launcher thread exited");
+        })
+        .context("spawn launcher thread")?;
+    Ok((tx, handle))
+}
+
+fn serve_launcher_job(steam_lib: &mut steam::SteamLibrary, socket: &UdpSocket, psk: &str, job: LauncherJob) {
+    match job {
+        LauncherJob::AppList { peer, nonce } => {
+            let list = steam_lib.build_app_list();
+            let payload = list.encode();
+            let total_chunks = payload.len().div_ceil(LAUNCHER_CHUNK_SIZE).max(1) as u16;
+            for (idx, chunk) in payload.chunks(LAUNCHER_CHUNK_SIZE).enumerate() {
+                let pkt = encode_app_list_chunk(&nonce, idx as u16, total_chunks, chunk);
+                let _ = socket.send_to(&pkt, peer);
+            }
+            log::info!(
+                "Served launcher catalog to {peer}: {} apps ({} chunks, running_app={})",
+                list.apps.len(),
+                total_chunks,
+                list.running_app_id
+            );
+        }
+        LauncherJob::CoverArt { peer, app_id, want_chunk } => {
+            if let Some(jpeg) = steam_lib.get_cover_jpeg(app_id) {
+                let total_len = jpeg.len() as u32;
+                let total_chunks = jpeg.len().div_ceil(LAUNCHER_CHUNK_SIZE).max(1) as u16;
+                if want_chunk == COVER_WANT_ALL {
+                    for (idx, chunk) in jpeg.chunks(LAUNCHER_CHUNK_SIZE).enumerate() {
+                        let pkt = encode_cover_art_chunk(app_id, idx as u16, total_chunks, total_len, chunk);
+                        let _ = socket.send_to(&pkt, peer);
+                        if idx % 4 == 3 {
+                            std::thread::sleep(Duration::from_micros(250));
+                        }
+                    }
+                } else if (want_chunk as usize) < (total_chunks as usize) {
+                    let start_off = want_chunk as usize * LAUNCHER_CHUNK_SIZE;
+                    let end_off = (start_off + LAUNCHER_CHUNK_SIZE).min(jpeg.len());
+                    let pkt = encode_cover_art_chunk(
+                        app_id,
+                        want_chunk,
+                        total_chunks,
+                        total_len,
+                        &jpeg[start_off..end_off],
+                    );
+                    let _ = socket.send_to(&pkt, peer);
+                }
+            } else {
+                // Signal "no cover available" cleanly so client stops requesting
+                let pkt = encode_cover_art_chunk(app_id, 0, 0, 0, &[]);
+                let _ = socket.send_to(&pkt, peer);
+            }
+        }
+        LauncherJob::Launch { peer, app_id, nonce } => {
+            let (ok, msg) = match steam_lib.launch_app(app_id, nonce) {
+                Ok(m) => (true, m),
+                Err(e) => {
+                    log::error!("Failed to launch app_id={app_id}: {e:?}");
+                    (false, format!("Launch failed: {e}"))
+                }
+            };
+            let ack_tag = handshake_tag(psk, "LAUNCH_ACK", &nonce, &app_id.to_le_bytes());
+            let ack = encode_launch_app_ack(app_id, ok, &nonce, &ack_tag, &msg);
+            let _ = socket.send_to(&ack, peer);
+        }
+    }
+}
+
+/// Hands an authenticated launcher request to the worker without waiting for it.
+fn queue_launcher_job(launcher: &mpsc::SyncSender<LauncherJob>, job: LauncherJob, peer: SocketAddr) {
+    match launcher.try_send(job) {
+        Ok(()) => {}
+        Err(mpsc::TrySendError::Full(_)) => {
+            log::warn!("Launcher busy: dropped a request from {peer} ({LAUNCHER_QUEUE} waiting)");
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => {
+            log::error!("Launcher thread is gone: dropped a request from {peer}");
+        }
     }
 }
 
@@ -727,7 +858,11 @@ async fn main() -> Result<()> {
         initial_apps.host_name,
         initial_apps.apps.len().saturating_sub(1)
     );
+    let (launcher, launcher_thread) = spawn_launcher(steam_lib, Arc::clone(&socket), psk.clone())?;
     let epoch = Instant::now();
+    // Each packet wakes the loop; the checks below need far less often than that.
+    let mut rumble_poll = Every::new(Duration::from_millis(4), epoch);
+    let mut watchdog = Every::new(Duration::from_millis(200), epoch);
     let mut recv_buf = vec![0u8; 65536];
     let mut session: Option<ActiveSession> = None;
     let mut told_mismatch: Option<Instant> = None;
@@ -766,8 +901,14 @@ async fn main() -> Result<()> {
         #[cfg(not(target_os = "linux"))]
         let (kwin_reopened, kwin_is_closed) = (false, false);
 
+        let now = Instant::now();
+        // A reopened capture needs its new encoder at once; everything else waits for its turn.
+        let watchdog_due = watchdog.due(now) || kwin_reopened;
+
         // Forward any hardware game Force Feedback (FF_RUMBLE) events straight to Steam Deck HD haptics!
-        if let Some(ref mut inp) = virtual_input {
+        if rumble_poll.due(now)
+            && let Some(ref mut inp) = virtual_input
+        {
             let rumbles = inp.poll_rumble();
             if !rumbles.is_empty()
                 && let Some(ref s) = session
@@ -782,7 +923,8 @@ async fn main() -> Result<()> {
 
         // Self-healing video pipeline watchdog: if KWin renegotiates a DRM modifier or PipeWire stalls
         // for >1.5s, restart ONLY the VideoEncoder seamlessly in <50ms (zero disconnect, zero audio drop!)
-        if let Some(ref mut s) = session
+        if watchdog_due
+            && let Some(ref mut s) = session
             && !kwin_is_closed
             && (kwin_reopened || s.last_heal_attempt.elapsed() >= Duration::from_secs(2))
         {
@@ -825,7 +967,8 @@ async fn main() -> Result<()> {
         }
 
         // Self-healing audio pipeline watchdog (handles output device switch, DPMS, or PipeWire restart).
-        if let Some(ref mut s) = session
+        if watchdog_due
+            && let Some(ref mut s) = session
             && s.audio.as_ref().is_none_or(|a| a.needs_restart())
             && s.last_audio_heal.elapsed() >= Duration::from_secs(2)
             && let Some(ref audio_tx) = s.audio_tx
@@ -848,7 +991,8 @@ async fn main() -> Result<()> {
 
         // Let go of everything when the input stops coming: whoever sits at this PC needs its mouse, and no game
         // character should run on for the eight seconds below. The client's next message restores what is held.
-        if let Some(ref mut s) = session
+        if watchdog_due
+            && let Some(ref mut s) = session
             && s.repeats_input
             && s.last_input_at.elapsed() > Duration::from_millis(700)
         {
@@ -859,7 +1003,8 @@ async fn main() -> Result<()> {
         }
 
         // Expire idle session after 8s of client silence (survives brief mesh Wi-Fi roams!)
-        if let Some(ref s) = session
+        if watchdog_due
+            && let Some(ref s) = session
             && s.last_activity.elapsed() > Duration::from_secs(8)
         {
             log::info!(
@@ -1073,7 +1218,7 @@ async fn main() -> Result<()> {
                     inp.set_pointer_area(area);
                 }
 
-                let retransmit_cache = Arc::new(Mutex::new(ShardRetransmitCache::new(4096)));
+                let retransmit_cache = Arc::new(Mutex::new(ShardRetransmitCache::new(RETRANSMIT_CACHE_SHARDS)));
                 let stop_flag = Arc::new(AtomicBool::new(false));
                 let client_addr_shared = Arc::new(Mutex::new(peer));
 
@@ -1146,7 +1291,7 @@ async fn main() -> Result<()> {
                                     }
                                     let send_time_us = epoch.elapsed().as_micros() as u32;
                                     let start_idx = batch_i * plan.batch_size;
-                                    let mut batch_pkts: Vec<(u16, Vec<u8>)> =
+                                    let mut batch_pkts: Vec<(u16, Arc<Vec<u8>>)> =
                                         Vec::with_capacity(chunk.len());
                                     for (j, shard) in chunk.iter().enumerate() {
                                         let idx = (start_idx + j) as u16;
@@ -1160,11 +1305,10 @@ async fn main() -> Result<()> {
                                             parity_shards,
                                             flags,
                                         };
-                                        batch_pkts.push((idx, encode_video_shard(session_id, &hdr, shard)));
+                                        batch_pkts.push((idx, Arc::new(encode_video_shard(session_id, &hdr, shard))));
                                         packet_seq = packet_seq.wrapping_add(1);
                                     }
-                                    let slices: Vec<&[u8]> =
-                                        batch_pkts.iter().map(|(_, b)| b.as_slice()).collect();
+                                    let slices: Vec<&[u8]> = batch_pkts.iter().map(|(_, b)| &b[..]).collect();
                                     sent_bytes += send_udp_batch(&sock, dst, &slices);
                                     // Insert IMMEDIATELY after sending each batch so early NACKs NEVER miss the cache!
                                     cache_c.lock().unwrap().insert_batch(frame_id, batch_pkts);
@@ -1334,15 +1478,14 @@ async fn main() -> Result<()> {
                 {
                     s.last_activity = Instant::now();
                     let dst = *s.client_addr.lock().unwrap();
-                    let cache = s.retransmit_cache.lock().unwrap();
-                    let mut to_send: Vec<&[u8]> = Vec::with_capacity(missing_shards.len());
-                    for shard_idx in missing_shards {
-                        if let Some(pkt_bytes) = cache.get(frame_id, shard_idx) {
-                            to_send.push(pkt_bytes.as_slice());
-                        }
-                    }
-                    let resent = to_send.len();
+                    // Only the handles under the lock: the video thread inserts into it after every batch.
+                    let shards: Vec<Arc<Vec<u8>>> = {
+                        let cache = s.retransmit_cache.lock().unwrap();
+                        missing_shards.into_iter().filter_map(|idx| cache.get(frame_id, idx)).collect()
+                    };
+                    let resent = shards.len();
                     if resent > 0 {
+                        let to_send: Vec<&[u8]> = shards.iter().map(|p| &p[..]).collect();
                         let bytes = send_udp_batch(&socket, dst, &to_send);
                         if bytes > 0 {
                             s.abr.lock().unwrap().on_retransmit(bytes);
@@ -1372,25 +1515,14 @@ async fn main() -> Result<()> {
                 }
             }
 
+            // Authenticated here, so that only the paired client's requests take a place in the launcher's queue.
             PacketType::AppListReq => {
                 if let Ok((nonce, auth_tag)) = decode_app_list_req(body) {
                     if !verify_handshake_tag(&psk, "APPLIST", &nonce, b"", &auth_tag) {
                         log::warn!("Rejected unauthorized AppListReq from {peer} (bad PSK)");
                         continue;
                     }
-                    let list = steam_lib.build_app_list();
-                    let payload = list.encode();
-                    let total_chunks = payload.len().div_ceil(LAUNCHER_CHUNK_SIZE).max(1) as u16;
-                    for (idx, chunk) in payload.chunks(LAUNCHER_CHUNK_SIZE).enumerate() {
-                        let pkt = encode_app_list_chunk(&nonce, idx as u16, total_chunks, chunk);
-                        let _ = socket.send_to(&pkt, peer);
-                    }
-                    log::info!(
-                        "Served launcher catalog to {peer}: {} apps ({} chunks, running_app={})",
-                        list.apps.len(),
-                        total_chunks,
-                        list.running_app_id
-                    );
+                    queue_launcher_job(&launcher, LauncherJob::AppList { peer, nonce }, peer);
                 }
             }
 
@@ -1406,40 +1538,7 @@ async fn main() -> Result<()> {
                         log::warn!("Rejected unauthorized CoverArtReq from {peer} (bad PSK)");
                         continue;
                     }
-                    if let Some(jpeg) = steam_lib.get_cover_jpeg(app_id) {
-                        let total_len = jpeg.len() as u32;
-                        let total_chunks = jpeg.len().div_ceil(LAUNCHER_CHUNK_SIZE).max(1) as u16;
-                        if want_chunk == COVER_WANT_ALL {
-                            for (idx, chunk) in jpeg.chunks(LAUNCHER_CHUNK_SIZE).enumerate() {
-                                let pkt = encode_cover_art_chunk(
-                                    app_id,
-                                    idx as u16,
-                                    total_chunks,
-                                    total_len,
-                                    chunk,
-                                );
-                                let _ = socket.send_to(&pkt, peer);
-                                if idx % 4 == 3 {
-                                    std::thread::sleep(Duration::from_micros(250));
-                                }
-                            }
-                        } else if (want_chunk as usize) < (total_chunks as usize) {
-                            let start_off = want_chunk as usize * LAUNCHER_CHUNK_SIZE;
-                            let end_off = (start_off + LAUNCHER_CHUNK_SIZE).min(jpeg.len());
-                            let pkt = encode_cover_art_chunk(
-                                app_id,
-                                want_chunk,
-                                total_chunks,
-                                total_len,
-                                &jpeg[start_off..end_off],
-                            );
-                            let _ = socket.send_to(&pkt, peer);
-                        }
-                    } else {
-                        // Signal "no cover available" cleanly so client stops requesting
-                        let pkt = encode_cover_art_chunk(app_id, 0, 0, 0, &[]);
-                        let _ = socket.send_to(&pkt, peer);
-                    }
+                    queue_launcher_job(&launcher, LauncherJob::CoverArt { peer, app_id, want_chunk }, peer);
                 }
             }
 
@@ -1455,16 +1554,7 @@ async fn main() -> Result<()> {
                         log::warn!("Rejected unauthorized LaunchApp from {peer} (bad PSK)");
                         continue;
                     }
-                    let (ok, msg) = match steam_lib.launch_app(app_id, nonce) {
-                        Ok(m) => (true, m),
-                        Err(e) => {
-                            log::error!("Failed to launch app_id={app_id}: {e:?}");
-                            (false, format!("Launch failed: {e}"))
-                        }
-                    };
-                    let ack_tag = handshake_tag(&psk, "LAUNCH_ACK", &nonce, &app_id.to_le_bytes());
-                    let ack = encode_launch_app_ack(app_id, ok, &nonce, &ack_tag, &msg);
-                    let _ = socket.send_to(&ack, peer);
+                    queue_launcher_job(&launcher, LauncherJob::Launch { peer, app_id, nonce }, peer);
                 }
             }
 
@@ -1514,15 +1604,25 @@ async fn main() -> Result<()> {
     if let Some(ref mut inp) = virtual_input {
         inp.reset_all();
     }
+    // The worker finishes what is queued, then sees the channel closed.
+    drop(launcher);
+    if launcher_thread.join().is_err() {
+        log::error!("Launcher thread panicked");
+    }
     Ok(())
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::{bind_dual_stack_udp, fit_stream_size};
+    use super::{
+        Every, LauncherJob, ShardRetransmitCache, bind_dual_stack_udp, fit_stream_size, queue_launcher_job,
+        spawn_launcher,
+    };
+    use deckstream_proto::packet::{PacketType, decode_app_list_chunk, parse_header};
     use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
     use std::os::fd::AsRawFd;
-    use std::time::Duration;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     /// A socket on `addr` that is told the traffic class of what arrives.
     fn receiver(addr: &str) -> UdpSocket {
@@ -1604,6 +1704,69 @@ mod tests {
         let af41 = 34 << 2;
         assert_eq!(received_class(&v4), af41, "IPv4");
         assert_eq!(received_class(&v6), af41, "IPv6");
+    }
+
+    #[test]
+    fn retransmit_cache_evicts_oldest_and_returns_shared_slices() {
+        let shard = |n: u8| -> Arc<Vec<u8>> { Arc::new(vec![n; 3]) };
+        let mut cache = ShardRetransmitCache::new(4);
+        cache.insert_batch(1, vec![(0, shard(10)), (1, shard(11)), (2, shard(12))]);
+        let held = cache.get(1, 1).expect("cached shard");
+        assert_eq!(&held[..], [11, 11, 11]);
+        // Three more push out the two oldest, and the cache never grows past its capacity.
+        cache.insert_batch(2, vec![(0, shard(20)), (1, shard(21)), (2, shard(22))]);
+        assert_eq!((cache.map.len(), cache.order.len()), (4, 4));
+        assert!(cache.get(1, 0).is_none());
+        assert!(cache.get(1, 1).is_none());
+        assert_eq!(cache.get(1, 2).as_deref().map(Vec::as_slice), Some(&[12u8, 12, 12][..]));
+        assert_eq!(cache.get(2, 1).as_deref().map(Vec::as_slice), Some(&[21u8, 21, 21][..]));
+        assert!(cache.get(3, 0).is_none());
+        // A NACK holding a shard keeps it whole after the cache let go of it, without a copy.
+        assert_eq!(&held[..], [11, 11, 11]);
+        assert_eq!(Arc::strong_count(&held), 1);
+        let again = cache.get(2, 0).unwrap();
+        assert!(Arc::ptr_eq(&again, &cache.get(2, 0).unwrap()));
+        // The encoded datagram moves into the cache: the bytes a NACK sends are the ones the encoder wrote.
+        let datagram = vec![7u8; 1200];
+        let bytes_at = datagram.as_ptr();
+        cache.insert_batch(3, vec![(0, Arc::new(datagram))]);
+        assert_eq!(cache.get(3, 0).expect("cached shard").as_ptr(), bytes_at);
+    }
+
+    #[test]
+    fn housekeeping_runs_at_most_once_per_period() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut every = Every::new(Duration::from_millis(200), t0);
+        // Packets every millisecond: the check runs on the first and then once per 200 ms.
+        let ran: Vec<u64> = (0..=450).filter(|&n| every.due(ms(n))).collect();
+        assert_eq!(ran, [0, 200, 400]);
+        // After a quiet spell it runs at once, and the next period starts from then.
+        assert!(every.due(ms(1_000)));
+        assert!(!every.due(ms(1_199)));
+        assert!(every.due(ms(1_200)));
+    }
+
+    #[test]
+    fn the_launcher_answers_on_its_own_thread_and_stops_with_the_host() {
+        let host = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let deck = UdpSocket::bind("127.0.0.1:0").unwrap();
+        deck.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let (launcher, thread) =
+            spawn_launcher(crate::steam::SteamLibrary::new(), Arc::clone(&host), "psk".into()).unwrap();
+        let nonce = [7u8; 16];
+        let peer = deck.local_addr().unwrap();
+        queue_launcher_job(&launcher, LauncherJob::AppList { peer, nonce }, peer);
+        let mut buf = [0u8; 2048];
+        let n = deck.recv(&mut buf).expect("the catalog arrives");
+        let (ptype, _, body) = parse_header(&buf[..n]).unwrap();
+        assert!(matches!(ptype, PacketType::AppListChunk));
+        let (got_nonce, idx, total, _) = decode_app_list_chunk(body).unwrap();
+        assert_eq!((got_nonce, idx), (nonce, 0));
+        assert!(total >= 1);
+        // Once the host lets go of its end, the worker returns.
+        drop(launcher);
+        thread.join().unwrap();
     }
 
     #[test]

@@ -19,6 +19,8 @@ pub struct RateGate {
     spacing_s: f64,
     /// Arrivals of new pictures within the last second.
     new_pictures: VecDeque<Instant>,
+    /// The link held frames back since the last admitted one, so the gap to the next says nothing about the game.
+    held_back: bool,
 }
 
 impl RateGate {
@@ -32,6 +34,7 @@ impl RateGate {
             owed: false,
             spacing_s: period.as_secs_f64(),
             new_pictures: VecDeque::new(),
+            held_back: false,
         }
     }
 
@@ -55,12 +58,25 @@ impl RateGate {
         if admitted {
             self.credit -= 1.0;
             self.last_admitted = Some(now);
-            if let Some(t) = since_admitted {
+            if let Some(t) = since_admitted.filter(|_| !self.held_back) {
                 self.spacing_s += (t.as_secs_f64().min(period_s * 2.0) - self.spacing_s) * 0.15;
             }
+            self.held_back = false;
         }
         self.owed = !admitted && (self.owed || !is_repeat);
         admitted
+    }
+
+    /// A frame was skipped before reaching the gate because the link is backed up. A new picture still counts
+    /// towards the game's frame rate, and is owed: its repeat is the first thing to send once the link recovers.
+    /// Spends no credit, since nothing was encoded, and keeps the stall out of the frame spacing.
+    pub fn note_held_back(&mut self, now: Instant, is_repeat: bool) {
+        self.held_back = true;
+        if !is_repeat {
+            self.new_pictures.push_back(now);
+            self.prune(now);
+            self.owed = true;
+        }
     }
 
     fn prune(&mut self, now: Instant) {
@@ -138,6 +154,72 @@ mod tests {
         let mut burst: Vec<_> = (0..6).map(|i| (f64::from(i) * 4.0, i as u32)).collect();
         burst.push((31.0, 5));
         assert_eq!(run(&mut RateGate::new(90), &burst).last(), Some(&5));
+    }
+
+    /// The link held back a new picture. When it recovers, the repeat of that picture is news and goes out at
+    /// once, instead of waiting out the slow keep-alive spacing for repeats.
+    #[test]
+    fn held_back_new_frame_is_owed_on_recovery() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut gate = RateGate::new(90);
+        assert!(gate.admit(at(0), false));
+        gate.note_held_back(at(5), false);
+        // Well inside the 1.8-period spacing that an ordinary repeat has to wait for.
+        assert!(gate.admit(at(16), true), "the held-back picture's repeat was refused on recovery");
+        assert_eq!(gate.game_fps(at(16)), 2, "a held-back picture is still one the game produced");
+        // Once sent, it is no longer owed: the next repeat waits as usual.
+        assert!(!gate.admit(at(27), true));
+
+        // A held-back repeat owes nothing.
+        let mut gate = RateGate::new(90);
+        assert!(gate.admit(at(0), false));
+        gate.note_held_back(at(5), true);
+        assert!(!gate.admit(at(16), true));
+        assert_eq!(gate.game_fps(at(16)), 1);
+    }
+
+    /// A stall on the link is not the game slowing down: the gap it leaves before the next admitted frame must not
+    /// count as frame spacing, or the encoder is told to make bigger frames in the middle of congestion.
+    #[test]
+    fn hold_backs_do_not_inflate_bits_per_frame_scale() {
+        // Feeds `count` pictures `period_ms` apart, each repeated `repeat_ms` later if given. Within every `cycle`
+        // pictures, those from `held_from` on are held back by the link along with their repeats.
+        fn feed(gate: &mut RateGate, t0: Instant, period_ms: f64, repeat_ms: Option<f64>, held_from: u32) {
+            let at = |ms: f64| t0 + Duration::from_secs_f64(ms / 1000.0);
+            let cycle = 8;
+            for i in 0..900u32 {
+                let held = i % cycle >= held_from;
+                let ms = f64::from(i) * period_ms;
+                let mut send = |ms: f64, is_repeat: bool| {
+                    if held {
+                        gate.note_held_back(at(ms), is_repeat);
+                    } else {
+                        gate.admit(at(ms), is_repeat);
+                    }
+                };
+                send(ms, false);
+                if let Some(d) = repeat_ms {
+                    send(ms + d, true);
+                }
+            }
+        }
+        let t0 = Instant::now();
+
+        // 90 fps game; three of every eight pictures held back (a 44 ms gap per stall).
+        let mut gate = RateGate::new(90);
+        feed(&mut gate, t0, 1000.0 / 90.0, None, 5);
+        assert_eq!(gate.bits_per_frame_scale(), 1.0, "spacing {} ms", gate.spacing_s * 1000.0);
+
+        // 60 fps game on a 90 fps stream, repeats 11 ms after each picture: ~1.45x before, during and after stalls.
+        let mut gate = RateGate::new(90);
+        feed(&mut gate, t0, 1000.0 / 60.0, Some(11.0), 8);
+        let before = gate.bits_per_frame_scale();
+        assert!((1.4..=1.5).contains(&before), "{before}");
+        let mut gate = RateGate::new(90);
+        feed(&mut gate, t0, 1000.0 / 60.0, Some(11.0), 6);
+        let scale = gate.bits_per_frame_scale();
+        assert!((1.4..=1.5).contains(&scale), "{scale}");
     }
 
     #[test]

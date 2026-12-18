@@ -34,9 +34,15 @@ impl Hold {
             self.recent.pop_front();
         }
         self.recent.push_back(late_us);
-        let mut sorted: Vec<f64> = self.recent.iter().copied().collect();
-        sorted.sort_unstable_by(f64::total_cmp);
-        let want = sorted[((sorted.len() - 1) as f64 * self.covered) as usize].clamp(0.0, self.max_us);
+        // Only one order statistic is needed: select it on the stack instead of sorting a fresh copy every frame.
+        let mut buf = [0.0f64; HISTORY];
+        let n = self.recent.len();
+        for (slot, &v) in buf.iter_mut().zip(&self.recent) {
+            *slot = v;
+        }
+        let idx = ((n - 1) as f64 * self.covered) as usize;
+        let (_, &mut nth, _) = buf[..n].select_nth_unstable_by(idx, f64::total_cmp);
+        let want = nth.clamp(0.0, self.max_us);
         // Widen promptly, narrow slowly: changing the delay is itself a small jolt.
         self.us += (want - self.us) * if want > self.us { 0.2 } else { 0.01 };
         self.us
@@ -144,6 +150,29 @@ mod tests {
         // One 40 ms stall per second, draining over four frames.
         let shown = play(|i| [40.0, 29.0, 18.0, 7.0].get(i as usize % 90).copied().unwrap_or(0.0), 0);
         assert!(shown[200..].iter().all(|f| f.0 < 0.5));
+    }
+
+    /// The selected percentile is the one a full sort of the window gives, including before the window fills.
+    #[test]
+    fn hold_picks_the_same_percentile_as_a_sort() {
+        let mut hold = Hold::new(0.96, f64::MAX);
+        let mut reference = Hold::new(0.96, f64::MAX);
+        let mut seed = 0x2545_f491_u64;
+        for i in 0..(HISTORY * 3) {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            // Negative values and repeats included.
+            let late = (seed >> 40) as f64 % 20_000.0 - 5_000.0 + if i % 7 == 0 { 0.0 } else { 0.5 };
+            let late = if i % 11 == 0 { 1_234.0 } else { late };
+            if reference.recent.len() == HISTORY {
+                reference.recent.pop_front();
+            }
+            reference.recent.push_back(late);
+            let mut sorted: Vec<f64> = reference.recent.iter().copied().collect();
+            sorted.sort_unstable_by(f64::total_cmp);
+            let want = sorted[((sorted.len() - 1) as f64 * reference.covered) as usize].clamp(0.0, reference.max_us);
+            reference.us += (want - reference.us) * if want > reference.us { 0.2 } else { 0.01 };
+            assert_eq!(hold.update(late).to_bits(), reference.us.to_bits(), "frame {i}");
+        }
     }
 
     #[test]

@@ -235,6 +235,12 @@ impl AbrController {
         let Some(queue_us) = fb.queue_min_us else {
             // Nothing arrived: a stall in progress, or nothing was sent. Neither says anything about capacity;
             // `drain_factor` already throttles the encoder during a stall.
+            if self.unacked.is_empty() {
+                // Everything sent has arrived, so whatever was queued before has drained with it. A reading from
+                // before the lull must not keep throttling the encoder.
+                self.queue_ms.rotate_left(1);
+                self.queue_ms[QUEUE_WINDOWS - 1] = 0.0;
+            }
             self.state = CongestionState::Hold;
             return self.decision(now);
         };
@@ -244,7 +250,14 @@ impl AbrController {
 
         let loss = fb.loss_permille.min(1000) as f32 / 1000.0;
         self.loss_fast += (loss - self.loss_fast) * (dt / 0.12).min(1.0);
-        let tau = if loss > self.loss_slow { 0.8 } else { 8.0 };
+        // Back to clean, a single burst (a blackout, a keyframe request) must not keep parity and loss cuts up for long.
+        let tau = if loss > self.loss_slow {
+            0.8
+        } else if loss < 0.005 {
+            2.5
+        } else {
+            5.0
+        };
         self.loss_slow += (loss - self.loss_slow) * (dt / tau).min(1.0);
 
         let standing = self.queue_ms.iter().copied().fold(f32::MAX, f32::min);
@@ -628,6 +641,37 @@ mod tests {
         }
         assert!(!abr.may_encode(now));
         assert!(abr.may_encode(now + Duration::from_millis(260)));
+    }
+
+    /// A stall leaves a 500 ms queue reading behind. Once the client has everything and nothing new is sent, the
+    /// queue is gone too, and the encoder must not stay throttled to a fifth of its budget.
+    #[test]
+    fn stale_queue_clears_when_unacked_drains_during_idle() {
+        let mut abr = AbrController::new(40_000, 2_500, 120_000, 90);
+        let mut now = Instant::now();
+        let full = abr.decision(now).target_bitrate_kbps;
+        abr.on_frame_sent(10, 40_000, now);
+        now += Duration::from_millis(20);
+        let stalled = FeedbackPayload {
+            latest_packet_seq: 9,
+            rtt_us: 5_000,
+            queue_min_us: Some(500_000),
+            ..Default::default()
+        };
+        let d = abr.on_feedback(&stalled, now);
+        assert!(d.target_bitrate_kbps < full / 3, "setup: the queue should throttle, got {}", d.target_bitrate_kbps);
+
+        // Frame 10 is acknowledged, then nothing new is sent or received.
+        let idle = FeedbackPayload { latest_packet_seq: 10, rtt_us: 5_000, queue_min_us: None, ..Default::default() };
+        for _ in 0..3 {
+            now += Duration::from_millis(20);
+            let d = abr.on_feedback(&idle, now);
+            assert!(
+                d.target_bitrate_kbps > full * 9 / 10,
+                "stale queue kept throttling an idle, fully acknowledged link: {full} -> {}",
+                d.target_bitrate_kbps
+            );
+        }
     }
 
     #[test]

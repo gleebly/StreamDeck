@@ -281,7 +281,7 @@ impl GlVideo {
     /// Releases the current video source textures (and any pinned DMA-BUF EGLImage references) between sessions.
     pub fn clear_source(&mut self, canvas: &WindowCanvas) {
         if let Some(old) = self.source.take() {
-            let _guard = StateGuard::new(&self.gl, canvas);
+            let _guard = TextureGuard::new(&self.gl, canvas);
             unsafe {
                 self.gl.delete_texture(old.luma);
                 self.gl.delete_texture(old.chroma);
@@ -299,11 +299,18 @@ impl GlVideo {
         if w < 2 || h < 2 || w % 2 != 0 || h % 2 != 0 || !fits(p.y, p.y_stride, h) || !fits(p.uv, p.uv_stride, h / 2) {
             bail!("Unusable picture layout {w}x{h}, strides {}/{}", p.y_stride, p.uv_stride);
         }
-        let _guard = StateGuard::new(&self.gl, canvas);
+        // Only the active unit's 2D texture and the unpack layout change here; the guards put both back.
+        let _guard = TextureGuard::new(&self.gl, canvas);
+        let _unpack = UnpackGuard::new(&self.gl);
         let gl = &self.gl;
+        // SAFETY: SDL's context is current on this thread, the guards put back the state SDL caches, and every
+        // slice handed to GL was checked above to hold `w`x`h` samples at its stride.
         unsafe {
             let reusable = |s: &Source| !s.imported && s.size == (p.width, p.height) && s.ten_bit == p.ten_bit;
-            if !self.source.as_ref().is_some_and(reusable) {
+            // Errors are only read back when the textures change: `glGetError` waits for the GL thread.
+            let changed = !self.source.as_ref().is_some_and(reusable);
+            if changed {
+                drain_errors(gl);
                 if let Some(old) = self.source.take() {
                     gl.delete_texture(old.luma);
                     gl.delete_texture(old.chroma);
@@ -342,9 +349,11 @@ impl GlVideo {
                 let data = glow::PixelUnpackData::Slice(Some(data));
                 gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, w as i32, h as i32, format, kind, data);
             }
-            let err = gl.get_error();
-            if err != glow::NO_ERROR {
-                bail!("OpenGL upload error {err:#x}");
+            if changed {
+                let err = gl.get_error();
+                if err != glow::NO_ERROR {
+                    bail!("OpenGL upload error {err:#x}");
+                }
             }
         }
         self.half_is_stale = true;
@@ -367,10 +376,20 @@ impl GlVideo {
         {
             bail!("Unusable DMABuf dimensions {}x{}", p.width, p.height);
         }
-        let _guard = StateGuard::new(&self.gl, canvas);
+        // Importing only rebinds the active unit's 2D texture, which the guard puts back.
+        let _guard = TextureGuard::new(&self.gl, canvas);
         let gl = &self.gl;
         let egl = self.egl.as_ref().context("No DMABuf import in this context")?;
+        // SAFETY: SDL's context is current on this thread, the guard puts back the state SDL caches, and the
+        // caller keeps the planes' file descriptors open for the duration of the call.
         unsafe {
+            // Errors are only read back for a new size or format: `glGetError` waits for the GL thread.
+            let changed = self.source.as_ref().is_none_or(|s| {
+                !s.imported || s.size != (p.width, p.height) || s.ten_bit != p.ten_bit
+            });
+            if changed {
+                drain_errors(gl);
+            }
             let mut fresh = None;
             let (luma, chroma) = match self.source.as_ref().filter(|s| s.imported) {
                 Some(s) => (s.luma, s.chroma),
@@ -403,9 +422,11 @@ impl GlVideo {
                         p.modifier,
                     )?;
                 }
-                let err = gl.get_error();
-                if err != glow::NO_ERROR {
-                    bail!("OpenGL import error {err:#x}");
+                if changed {
+                    let err = gl.get_error();
+                    if err != glow::NO_ERROR {
+                        bail!("OpenGL import error {err:#x}");
+                    }
                 }
                 Ok(())
             })();
@@ -447,10 +468,18 @@ impl GlVideo {
         if to.0 < 8 || to.1 < 8 || src.size.0 < 2 || src.size.1 < 2 {
             return Ok(());
         }
-        let _guard = StateGuard::new(&self.gl, canvas);
+        let guard = StateGuard::new(&self.gl, canvas);
         let gl = &self.gl;
+        // SAFETY: SDL's context is current on this thread, the guard puts back the state SDL caches, and every
+        // object used here was created in this context and is still alive.
         unsafe {
-            if self.scaler.as_ref().is_none_or(|s| s.from != src.size || s.to != to) {
+            let screen = guard.framebuffer;
+            // Setting up checks itself once; every other frame skips `glGetError`, which waits for the GL thread.
+            let rebuilt = self.scaler.as_ref().is_none_or(|s| s.from != src.size || s.to != to);
+            if rebuilt {
+                // Only the kernel uploads touch the unpack layout, so steady frames never query it.
+                let _unpack = UnpackGuard::new(gl);
+                drain_errors(gl);
                 if let Some(old) = self.scaler.take() {
                     for t in [old.kernel_x.0, old.kernel_y.0, old.half] {
                         gl.delete_texture(t);
@@ -472,6 +501,19 @@ impl GlVideo {
                         return Err(e);
                     }
                 };
+                // The half-scaled picture stays attached for as long as this scaler lives.
+                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.fbo));
+                gl.framebuffer_texture_2d(glow::DRAW_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(half), 0);
+                let status = gl.check_framebuffer_status(glow::DRAW_FRAMEBUFFER);
+                if status != glow::FRAMEBUFFER_COMPLETE {
+                    gl.framebuffer_texture_2d(glow::DRAW_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, None, 0);
+                    gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, screen);
+                    for t in [kernel_x.0, kernel_y.0, half] {
+                        gl.delete_texture(t);
+                    }
+                    bail!("Scaling framebuffer incomplete ({status:#x})");
+                }
+                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, screen);
                 self.scaler = Some(Scaler {
                     from: src.size,
                     to,
@@ -483,7 +525,6 @@ impl GlVideo {
                 log::info!("Video {}x{} -> {}x{} on screen", src.size.0, src.size.1, to.0, to.1);
             }
             let scaler = self.scaler.as_ref().context("no scaler")?;
-            let screen = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
             gl.bind_vertex_array(Some(self.vao));
             for cap in [glow::BLEND, glow::SCISSOR_TEST, glow::CULL_FACE, glow::DEPTH_TEST] {
                 gl.disable(cap);
@@ -491,12 +532,6 @@ impl GlVideo {
 
             if self.half_is_stale {
                 gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.fbo));
-                let half = Some(scaler.half);
-                gl.framebuffer_texture_2d(glow::DRAW_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, half, 0);
-                let status = gl.check_framebuffer_status(glow::DRAW_FRAMEBUFFER);
-                if status != glow::FRAMEBUFFER_COMPLETE {
-                    bail!("Scaling framebuffer incomplete ({status:#x})");
-                }
                 gl.viewport(0, 0, to.0 as i32, src.size.1 as i32);
                 gl.use_program(Some(self.scale_x));
                 bind(gl, 0, src.luma, self.scale_x_u.luma.as_ref());
@@ -539,9 +574,11 @@ impl GlVideo {
                 (self.frame % 64) as f32,
             );
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
-            let err = gl.get_error();
-            if err != glow::NO_ERROR {
-                bail!("OpenGL draw error {err:#x}");
+            if rebuilt {
+                let err = gl.get_error();
+                if err != glow::NO_ERROR {
+                    bail!("OpenGL draw error {err:#x}");
+                }
             }
         }
         Ok(())
@@ -666,20 +703,27 @@ mod egl {
 
         /// Makes the bound 2D texture a view of `plane`.
         pub unsafe fn attach(&self, size: (u32, u32), fourcc: u32, plane: &DmaPlane, modifier: u64) -> Result<()> {
-            let mut attributes = vec![
-                (0x3057, size.0 as i32),       // EGL_WIDTH
-                (0x3056, size.1 as i32),       // EGL_HEIGHT
-                (0x3271, fourcc as i32),       // EGL_LINUX_DRM_FOURCC_EXT
-                (0x3272, plane.fd),            // EGL_DMA_BUF_PLANE0_FD_EXT
-                (0x3273, plane.offset as i32), // EGL_DMA_BUF_PLANE0_OFFSET_EXT
-                (0x3274, plane.stride as i32), // EGL_DMA_BUF_PLANE0_PITCH_EXT
-            ];
+            // Up to 8 key/value pairs and EGL_NONE, on the stack: this runs twice a frame.
+            let mut list = [0i32; 17];
+            let mut len = 0;
+            let mut push = |key: i32, value: i32| {
+                list[len] = key;
+                list[len + 1] = value;
+                len += 2;
+            };
+            push(0x3057, size.0 as i32); // EGL_WIDTH
+            push(0x3056, size.1 as i32); // EGL_HEIGHT
+            push(0x3271, fourcc as i32); // EGL_LINUX_DRM_FOURCC_EXT
+            push(0x3272, plane.fd); // EGL_DMA_BUF_PLANE0_FD_EXT
+            push(0x3273, plane.offset as i32); // EGL_DMA_BUF_PLANE0_OFFSET_EXT
+            push(0x3274, plane.stride as i32); // EGL_DMA_BUF_PLANE0_PITCH_EXT
             if modifier != MODIFIER_UNKNOWN {
-                attributes.push((0x3443, modifier as u32 as i32)); // EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT
-                attributes.push((0x3444, (modifier >> 32) as i32)); // EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT
+                push(0x3443, modifier as u32 as i32); // EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT
+                push(0x3444, (modifier >> 32) as i32); // EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT
             }
-            let mut list: Vec<i32> = attributes.into_iter().flat_map(|(k, v)| [k, v]).collect();
-            list.push(0x3038); // EGL_NONE
+            list[len] = 0x3038; // EGL_NONE
+            // SAFETY: `list` is EGL_NONE-terminated and outlives the call; `display` and the entry points were
+            // loaded for the display SDL's current context uses; the caller has the target texture bound.
             unsafe {
                 let none = std::ptr::null_mut();
                 let image = (self.create)(self.display, none, LINUX_DMA_BUF, none, list.as_ptr());
@@ -773,6 +817,18 @@ unsafe fn bind(gl: &glow::Context, unit: u32, tex: glow::Texture, sampler: Optio
     }
 }
 
+/// Errors SDL left behind must not be blamed on our calls. Only for setup: `glGetError` waits for the GL thread.
+unsafe fn drain_errors(gl: &glow::Context) {
+    // SAFETY: the caller has `gl`'s context current; reading the error flag has no other effect.
+    unsafe {
+        for _ in 0..8 {
+            if gl.get_error() == glow::NO_ERROR {
+                break;
+            }
+        }
+    }
+}
+
 /// SDL caches what it last set in this context, so everything changed here is put back on drop.
 struct StateGuard<'a> {
     gl: &'a glow::Context,
@@ -782,20 +838,14 @@ struct StateGuard<'a> {
     viewport: [i32; 4],
     active_texture: i32,
     textures: [i32; 3],
-    unpack: [i32; 2],
     caps: [(u32, bool); 4],
 }
 
 impl<'a> StateGuard<'a> {
     fn new(gl: &'a glow::Context, canvas: &WindowCanvas) -> Self {
+        // SAFETY: `gl` was loaded from SDL's context, which `canvas` keeps current on this thread.
         unsafe {
             sdl2::sys::SDL_RenderFlush(canvas.raw());
-            // Errors SDL left behind must not be blamed on our calls.
-            for _ in 0..8 {
-                if gl.get_error() == glow::NO_ERROR {
-                    break;
-                }
-            }
             let active_texture = gl.get_parameter_i32(glow::ACTIVE_TEXTURE);
             let textures = std::array::from_fn(|i| {
                 gl.active_texture(glow::TEXTURE0 + i as u32);
@@ -811,7 +861,6 @@ impl<'a> StateGuard<'a> {
                 viewport,
                 active_texture,
                 textures,
-                unpack: [glow::UNPACK_ALIGNMENT, glow::UNPACK_ROW_LENGTH].map(|k| gl.get_parameter_i32(k)),
                 caps: [glow::BLEND, glow::SCISSOR_TEST, glow::CULL_FACE, glow::DEPTH_TEST]
                     .map(|c| (c, gl.is_enabled(c))),
                 gl,
@@ -824,6 +873,8 @@ impl Drop for StateGuard<'_> {
     fn drop(&mut self) {
         let gl = self.gl;
         let id = |v: i32| NonZeroU32::new(v as u32);
+        // SAFETY: the context is still current (the guard lives inside one call on SDL's thread) and every value
+        // put back was read from this context when the guard was made.
         unsafe {
             gl.use_program(id(self.program).map(glow::NativeProgram));
             gl.bind_vertex_array(id(self.vao).map(glow::NativeVertexArray));
@@ -835,11 +886,63 @@ impl Drop for StateGuard<'_> {
                 gl.bind_texture(glow::TEXTURE_2D, id(t).map(glow::NativeTexture));
             }
             gl.active_texture(self.active_texture as u32);
-            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, self.unpack[0]);
-            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, self.unpack[1]);
             for (cap, on) in self.caps {
                 if on { gl.enable(cap) } else { gl.disable(cap) }
             }
+        }
+    }
+}
+
+/// For calls that only rebind the 2D texture of the active unit: one query instead of [`StateGuard`]'s dozen.
+struct TextureGuard<'a> {
+    gl: &'a glow::Context,
+    texture: i32,
+}
+
+impl<'a> TextureGuard<'a> {
+    fn new(gl: &'a glow::Context, canvas: &WindowCanvas) -> Self {
+        // SAFETY: `gl` was loaded from SDL's context, which `canvas` keeps current on this thread.
+        unsafe {
+            sdl2::sys::SDL_RenderFlush(canvas.raw());
+            Self {
+                texture: gl.get_parameter_i32(glow::TEXTURE_BINDING_2D),
+                gl,
+            }
+        }
+    }
+}
+
+impl Drop for TextureGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the context is still current (the guard lives inside one call on SDL's thread) and the active
+        // unit is the one the binding was read from, since nothing guarded by this changes it.
+        unsafe {
+            let id = NonZeroU32::new(self.texture as u32).map(glow::NativeTexture);
+            self.gl.bind_texture(glow::TEXTURE_2D, id);
+        }
+    }
+}
+
+/// Puts back the pixel unpack layout SDL uses for its own texture uploads.
+struct UnpackGuard<'a> {
+    gl: &'a glow::Context,
+    unpack: [i32; 2],
+}
+
+impl<'a> UnpackGuard<'a> {
+    fn new(gl: &'a glow::Context) -> Self {
+        // SAFETY: the caller has `gl`'s context current; reading pixel store state has no other effect.
+        let unpack = unsafe { [glow::UNPACK_ALIGNMENT, glow::UNPACK_ROW_LENGTH].map(|k| gl.get_parameter_i32(k)) };
+        Self { gl, unpack }
+    }
+}
+
+impl Drop for UnpackGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the context is still current (the guard lives inside one call on SDL's thread).
+        unsafe {
+            self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, self.unpack[0]);
+            self.gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, self.unpack[1]);
         }
     }
 }
