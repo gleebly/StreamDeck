@@ -362,23 +362,25 @@ fn build_pipeline(source: &VideoSource, params: &StreamParams, audio_monitor: Op
     // A keyframe every ten seconds as a last resort; lost packets are resent, and the browser asks for a keyframe
     // when that is not enough.
     let key_int = u32::from(fps) * 10;
+    // The Deck comes first on the GPU's one video encode engine, which both streams share: the encoder's default
+    // effort (target usage 4). The slowest settings (target usage 1, trellis) raised the Deck's longest encode wait
+    // from 11-13 ms to 19-20 ms with the TV streaming, longer than a 60 fps frame, and the Deck stuttered.
     let encoder = if params.av1 {
-        // The Deck's AV1 settings on the same GPU: one reference frame and no golden-frame hierarchy (nothing waits
-        // for a later frame), two tile columns, bitrate shared out per block. AV1 needs about a third fewer bits than
-        // H.264 Main for the same picture.
+        // One reference frame and no golden-frame hierarchy (nothing waits for a later frame), two tile columns,
+        // bitrate shared out per block, as the Deck's AV1. AV1 needs about a third fewer bits than H.264 Main for the
+        // same picture.
         format!(
             "vaav1enc name=venc rate-control=cbr bitrate={kbps} cpb-size={cpb_kb} key-int-max={key_int} ref-frames=1 \
-               hierarchical-level=1 gf-group-size=1 num-tile-cols=2 mbbrc=enabled target-usage=2 ! \
+               hierarchical-level=1 gf-group-size=1 num-tile-cols=2 mbbrc=enabled target-usage=4 ! \
              av1parse ! video/x-av1,stream-format=obu-stream,alignment=tu ! rtpav1pay mtu=1200 pt=96 ! \
              application/x-rtp,media=video,encoding-name=AV1,payload=96,clock-rate=90000 ! web."
         )
     } else {
-        // The Deck's H.264 settings on the same GPU: the slowest, best target usage, bitrate shared out per
-        // macroblock, trellis quantization, two reference frames. A fixed bitrate, so every bit has to count.
+        // Bitrate shared out per macroblock costs the encoder next to nothing.
         let profile = h264.profile.encoder_profile();
         format!(
-            "vah264enc name=venc rate-control=cbr bitrate={kbps} cpb-size={cpb_kb} b-frames=0 ref-frames=2 \
-               key-int-max={key_int} num-slices=1 target-usage=1 mbbrc=enabled trellis=true min-qp=10 max-qp=51 ! \
+            "vah264enc name=venc rate-control=cbr bitrate={kbps} cpb-size={cpb_kb} b-frames=0 ref-frames=1 \
+               key-int-max={key_int} num-slices=1 target-usage=4 mbbrc=enabled ! \
              video/x-h264,profile={profile} ! h264parse config-interval=-1 ! \
              rtph264pay config-interval=-1 aggregate-mode=zero-latency mtu=1200 pt=96 ! \
              application/x-rtp,media=video,encoding-name=H264,payload=96,clock-rate=90000 ! web."
