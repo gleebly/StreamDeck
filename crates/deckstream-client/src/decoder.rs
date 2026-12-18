@@ -10,6 +10,7 @@ use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 use gstreamer_video::VideoFrameExt;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -93,6 +94,8 @@ impl DecodedFrame {
 pub struct FrameMailbox {
     slot: Mutex<Option<DecodedFrame>>,
     cv: Condvar,
+    /// The decoder fell behind and lost encoded frames: the pictures after them lack their references.
+    input_dropped: AtomicBool,
 }
 
 impl FrameMailbox {
@@ -100,7 +103,13 @@ impl FrameMailbox {
         Arc::new(Self {
             slot: Mutex::new(None),
             cv: Condvar::new(),
+            input_dropped: AtomicBool::new(false),
         })
+    }
+
+    /// True once after the decoder dropped encoded frames, so that the UI asks the host for a keyframe.
+    pub fn take_input_dropped(&self) -> bool {
+        self.input_dropped.swap(false, Ordering::Relaxed)
     }
 
     pub fn publish(&self, frame: DecodedFrame) {
@@ -155,6 +164,20 @@ fn wait_until_decoded(_sample: &gst::Sample) {
 
 type PendingMeta = Arc<Mutex<(u64, VecDeque<(u64, FrameMeta)>)>>;
 
+/// Encoded frames that may wait in front of a stalled decoder; older ones are dropped, so latency cannot pile up.
+const MAX_QUEUED_INPUT: u64 = 2;
+/// Decoder surfaces held downstream at once in zero-copy mode: two being drawn (`in_use`), two waiting for their
+/// time (`held_frames`), one in the mailbox and one in the appsink.
+const DOWNSTREAM_SURFACES: u32 = 6;
+
+/// The VA and D3D11 decoders hand out P010 themselves, so a 10-bit picture needs no conversion step after them.
+fn direct_ten_bit_chain(chain: &str, output: FrameOutput) -> Option<&str> {
+    if output == FrameOutput::Nv12 {
+        return None;
+    }
+    chain.strip_suffix(" ! vapostproc qos=false").or_else(|| chain.strip_suffix(" ! d3d11convert"))
+}
+
 pub struct VideoDecoder {
     pipeline: gst::Pipeline,
     appsrc: gst_app::AppSrc,
@@ -163,6 +186,9 @@ pub struct VideoDecoder {
     decode_epoch: Instant,
     /// (last_pts_ns, PTS -> metadata for frames currently inside the decoder).
     pending: PendingMeta,
+    mailbox: Arc<FrameMailbox>,
+    /// The appsrc's count of dropped frames as last seen; `None` when it keeps no such count.
+    input_dropped: Option<AtomicU64>,
     stop_bus: Arc<std::sync::atomic::AtomicBool>,
     bus_thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -370,11 +396,7 @@ impl VideoDecoder {
             }
         };
 
-        // The VA decoder hands out P010 itself, so a 10-bit picture needs no post-processing step at all.
-        let direct = match decode_chain.strip_suffix(" ! vapostproc qos=false") {
-            Some(chain) if output != FrameOutput::Nv12 => Some(chain),
-            _ => None,
-        };
+        let direct = direct_ten_bit_chain(decode_chain, output);
         let dmabuf = output == FrameOutput::DmaBuf
             && (decode_chain.contains("vah26") || decode_chain.contains("vaav1"));
         let decode_chain = direct.unwrap_or(decode_chain);
@@ -414,6 +436,19 @@ impl VideoDecoder {
             .downcast::<gst_app::AppSrc>()
             .map_err(|_| anyhow::anyhow!("src is not AppSrc"))?;
 
+        // A decoder that stalls must not leave the frames after it queued for good: keep only the newest. Older
+        // GStreamer builds lack these properties and keep the unbounded queue.
+        let bounded_input = ["max-buffers", "leaky-type"].iter().all(|p| appsrc.find_property(p).is_some());
+        if bounded_input {
+            // One keyframe can exceed the 200 kB default, which would drop it as well: count frames only.
+            appsrc.set_property("max-bytes", 0u64);
+            appsrc.set_property("max-buffers", MAX_QUEUED_INPUT);
+            appsrc.set_property_from_str("leaky-type", "downstream");
+        } else {
+            log::warn!("This GStreamer's appsrc cannot drop old frames; a stalled decoder may queue up delay");
+        }
+        let input_dropped = (bounded_input && appsrc.find_property("dropped").is_some()).then(|| AtomicU64::new(0));
+
         let sink = pipeline
             .by_name("sink")
             .context("appsink missing")?
@@ -422,11 +457,22 @@ impl VideoDecoder {
 
         // Without this the decoder copies every picture whose coded size is padded (1080p is coded as 1088).
         if let Some(pad) = sink.static_pad("sink") {
-            pad.add_probe(gst::PadProbeType::QUERY_DOWNSTREAM, |_, info| {
+            pad.add_probe(gst::PadProbeType::QUERY_DOWNSTREAM, move |_, info| {
                 if let Some(query) = info.query_mut()
                     && let gst::QueryViewMut::Allocation(q) = query.view_mut()
                 {
                     q.add_allocation_meta::<gst_video::VideoMeta>(None);
+                    if dmabuf {
+                        // Ask for enough surfaces that the decoder never waits for one held by the renderer. The
+                        // decoder sizes DMA_DRM surfaces itself, so their size stays 0.
+                        let size = q
+                            .get()
+                            .0
+                            .and_then(|caps| gst_video::VideoInfo::from_caps(caps).ok())
+                            .and_then(|info| u32::try_from(info.size()).ok())
+                            .unwrap_or(0);
+                        q.add_allocation_pool(None::<&gst::BufferPool>, size, DOWNSTREAM_SURFACES, 0);
+                    }
                     return gst::PadProbeReturn::Handled;
                 }
                 gst::PadProbeReturn::Ok
@@ -439,6 +485,7 @@ impl VideoDecoder {
         let pending_cb = Arc::clone(&pending);
         let expected_size: Arc<Mutex<(u32, u32)>> = Arc::default();
         let expected_cb = Arc::clone(&expected_size);
+        let mailbox_cb = Arc::clone(&mailbox);
 
         sink.set_callbacks(
             gst_app::AppSinkCallbacks::builder()
@@ -506,7 +553,7 @@ impl VideoDecoder {
                             None
                         }
                     });
-                    mailbox.publish(DecodedFrame {
+                    mailbox_cb.publish(DecodedFrame {
                         sample,
                         info,
                         width,
@@ -582,6 +629,8 @@ impl VideoDecoder {
             expected_size,
             decode_epoch,
             pending,
+            mailbox,
+            input_dropped,
             stop_bus,
             bus_thread,
         })
@@ -622,6 +671,13 @@ impl VideoDecoder {
             }
         }
         let _ = self.appsrc.push_buffer(buf);
+        if let Some(seen) = &self.input_dropped {
+            let dropped = self.appsrc.property::<u64>("dropped");
+            if dropped > seen.swap(dropped, Ordering::Relaxed) {
+                log::warn!("The decoder fell behind: dropped queued frames ({dropped} so far); asking for a keyframe");
+                self.mailbox.input_dropped.store(true, Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -690,6 +746,24 @@ mod tests {
         drop(shown);
         drop(gl);
         pixels
+    }
+
+    #[test]
+    fn ten_bit_skips_the_conversion_after_the_decoder() {
+        let va = "h265parse ! vah265dec discard-corrupted-frames=true ! vapostproc qos=false";
+        let d3d11 = "h265parse ! d3d11h265dec ! d3d11convert";
+        for output in [FrameOutput::TenBit, FrameOutput::DmaBuf] {
+            assert_eq!(direct_ten_bit_chain(va, output), Some("h265parse ! vah265dec discard-corrupted-frames=true"));
+            assert_eq!(direct_ten_bit_chain(d3d11, output), Some("h265parse ! d3d11h265dec"));
+            assert_eq!(direct_ten_bit_chain("d3d11h265dec ! d3d11convert", output), Some("d3d11h265dec"));
+            // Nothing to skip: 8-bit chains and software decoders stay as they are.
+            assert_eq!(direct_ten_bit_chain("h265parse ! vah265dec discard-corrupted-frames=true", output), None);
+            assert_eq!(direct_ten_bit_chain("av1parse ! dav1ddec", output), None);
+            assert_eq!(direct_ten_bit_chain("", output), None);
+        }
+        // An NV12 renderer needs the conversion.
+        assert_eq!(direct_ten_bit_chain(va, FrameOutput::Nv12), None);
+        assert_eq!(direct_ten_bit_chain(d3d11, FrameOutput::Nv12), None);
     }
 
     /// Needs a GPU: `SDL_VIDEODRIVER=offscreen cargo test -p deckstream-client -- --ignored --test-threads=1`

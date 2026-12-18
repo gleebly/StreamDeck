@@ -4,6 +4,7 @@ use anyhow::{Result, bail};
 use sdl2::AudioSubsystem;
 use sdl2::audio::{AudioCallback, AudioDevice, AudioSpecDesired};
 use std::ffi::{c_int, c_void};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -157,12 +158,15 @@ struct Player {
     epoch: Option<Instant>,
     stats: Arc<Mutex<TelemetryStats>>,
     reported_at: Instant,
+    /// Counts callbacks, so that the UI can tell a device that stopped asking for sound. Lock-free for this thread.
+    callbacks: Arc<AtomicU64>,
 }
 
 impl AudioCallback for Player {
     type Channel = i16;
 
     fn callback(&mut self, out: &mut [i16]) {
+        self.callbacks.fetch_add(1, Ordering::Relaxed);
         let mut epoch = self.epoch;
         self.batch.clear();
         while let Ok(item) = self.packets.try_recv() {
@@ -197,36 +201,74 @@ impl AudioCallback for Player {
     }
 }
 
+/// The packets the network hands to the sound card.
+pub type AudioPackets = Receiver<(Instant, AudioPacket)>;
+
+/// Why the sound could not start, with the packets handed back so that a later attempt can take them.
+pub struct OpenFailed {
+    pub error: anyhow::Error,
+    pub packets: AudioPackets,
+}
+
+/// Stands in for packets that are already taken; SDL calls the player's constructor at most once, so it never does.
+fn no_packets() -> AudioPackets {
+    std::sync::mpsc::sync_channel(0).1
+}
+
 /// Plays until dropped.
 pub struct AudioOutput {
-    _device: AudioDevice<Player>,
+    device: AudioDevice<Player>,
+    callbacks: Arc<AtomicU64>,
 }
 
 impl AudioOutput {
     pub fn open(
         audio: &AudioSubsystem,
-        packets: Receiver<(Instant, AudioPacket)>,
+        packets: AudioPackets,
         stats: Arc<Mutex<TelemetryStats>>,
-    ) -> Result<Self> {
-        let decoder = OpusDecoder::new()?;
+    ) -> Result<Self, OpenFailed> {
+        let decoder = match OpusDecoder::new() {
+            Ok(decoder) => decoder,
+            Err(error) => return Err(OpenFailed { error, packets }),
+        };
         let spec = AudioSpecDesired {
             freq: Some(SAMPLE_RATE),
             channels: Some(CHANNELS as u8),
             samples: Some(240), // 5 ms
         };
         let now = Instant::now();
-        let device = audio
-            .open_playback(None, &spec, |_| Player {
-                buffer: AudioBuffer::new(decoder),
-                packets,
-                batch: Vec::with_capacity(64),
-                epoch: None,
-                stats,
-                reported_at: now,
-            })
-            .map_err(|e| anyhow::anyhow!("SDL2 open_playback failed: {e}"))?;
-        device.resume();
-        log::info!("Audio: {} samples per callback", device.spec().samples);
-        Ok(Self { _device: device })
+        let callbacks = Arc::new(AtomicU64::new(0));
+        // SDL builds the player only once the device is open, so the packets stay here when it does not open.
+        let mut packets = Some(packets);
+        let opened = audio.open_playback(None, &spec, |_| Player {
+            buffer: AudioBuffer::new(decoder),
+            packets: packets.take().unwrap_or_else(no_packets),
+            batch: Vec::with_capacity(64),
+            epoch: None,
+            stats,
+            reported_at: now,
+            callbacks: Arc::clone(&callbacks),
+        });
+        match opened {
+            Ok(device) => {
+                device.resume();
+                log::info!("Audio: {} samples per callback", device.spec().samples);
+                Ok(Self { device, callbacks })
+            }
+            Err(e) => Err(OpenFailed {
+                error: anyhow::anyhow!("SDL2 open_playback failed: {e}"),
+                packets: packets.unwrap_or_else(no_packets),
+            }),
+        }
+    }
+
+    /// How often the sound card has asked for sound so far.
+    pub fn callback_count(&self) -> u64 {
+        self.callbacks.load(Ordering::Relaxed)
+    }
+
+    /// Closes the device and hands back the packets, for opening it again.
+    pub fn into_packets(self) -> AudioPackets {
+        self.device.close_and_get_callback().packets
     }
 }

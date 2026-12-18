@@ -1,5 +1,4 @@
-use crate::audio::AudioOutput;
-use crate::audio_buffer::AudioPacket;
+use crate::audio::{AudioOutput, AudioPackets, OpenFailed};
 use crate::decoder::{DecodedFrame, FrameMailbox, FrameOutput};
 use crate::gl_video::{GlVideo, Planes};
 use crate::hud::{
@@ -23,7 +22,7 @@ use sdl2::render::{Canvas, Texture, TextureCreator};
 use sdl2::video::{Window, WindowContext};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CStr;
-use std::sync::{Arc, Mutex, mpsc::Receiver};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +36,8 @@ pub enum UiExitReason {
 const LEAVE_HOLD: Duration = Duration::from_millis(800);
 /// How long the signal must stay weak before mentioning it, once per session.
 const WEAK_WIFI_FOR: Duration = Duration::from_secs(10);
+/// Least time between keyframe requests after the decoder dropped frames that had queued up.
+const DECODER_RESYNC_GAP: Duration = Duration::from_millis(250);
 
 const BITRATE_PRESETS_KBPS: &[u32] = &[
     5_000, 10_000, 15_000, 25_000, 40_000, 65_000, 85_000, 100_000, 120_000,
@@ -734,9 +735,14 @@ impl<'a> VideoOutput<'a> {
                     return Ok(true);
                 }
                 Some(Err(e)) => {
+                    // SDL's textures would convert every 10-bit picture on the CPU: have the decoder make NV12.
+                    let reconnect = app.frame_output != FrameOutput::Nv12;
                     log::error!("OpenGL video failed ({e:#}); switching to SDL video output");
                     app.gl_video = None;
                     app.frame_output = FrameOutput::Nv12;
+                    if reconnect {
+                        return Ok(false);
+                    }
                 }
             }
         }
@@ -758,7 +764,8 @@ impl<'a> VideoOutput<'a> {
         Some((r.x(), r.y(), r.width(), r.height()))
     }
 
-    /// Returns true if zero-copy OpenGL output failed and a reconnect is needed to reopen the decoder.
+    /// Returns true if OpenGL output failed while the decoder makes frames only it takes well (DMABuf or P010), so a
+    /// reconnect is needed to reopen the decoder for NV12.
     fn draw(&mut self, app: &mut SdlApp) -> bool {
         let Ok((win_w, win_h)) = app.canvas.output_size() else {
             return false;
@@ -769,10 +776,10 @@ impl<'a> VideoOutput<'a> {
             };
             if let Err(e) = gl.draw(&app.canvas, fit_aspect(w, h, win_w, win_h)) {
                 log::error!("OpenGL video failed ({e:#}); switching to SDL video output");
-                let was_dmabuf = app.frame_output == FrameOutput::DmaBuf;
+                let reconnect = app.frame_output != FrameOutput::Nv12;
                 app.gl_video = None;
                 app.frame_output = FrameOutput::Nv12;
-                return was_dmabuf;
+                return reconnect;
             }
         } else if let Some(t) = &self.fallback
             && let Err(e) = app.canvas.copy(&t.tex, None, Some(fit_aspect(t.width, t.height, win_w, win_h)))
@@ -1002,7 +1009,7 @@ pub fn run_ui_session(
     enable_audio: bool,
     has_launcher: bool,
     mailbox: Arc<FrameMailbox>,
-    audio_rx: Receiver<(Instant, AudioPacket)>,
+    audio_rx: AudioPackets,
     rumble: RumbleSlot,
     mut input_sender: InputSender,
     stats: Arc<Mutex<TelemetryStats>>,
@@ -1017,12 +1024,14 @@ pub fn run_ui_session(
         let _ = SDL_RenderSetVSync(app.canvas.raw(), i32::from(pacing_mode == PacingMode::Vsync));
     }
 
-    let _audio = if enable_audio {
-        let opened = app.sdl.audio().map_err(anyhow::Error::msg).and_then(|a| AudioOutput::open(&a, audio_rx, stats.clone()));
-        opened.inspect_err(|e| log::warn!("No sound ({e}); continuing with video only")).ok()
-    } else {
-        None
-    };
+    let mut audio = enable_audio.then(|| match open_audio(app, audio_rx, &stats) {
+        Ok(output) => AudioState::Open(output),
+        Err(e) => {
+            log::warn!("No sound ({:#}); continuing with video only, retrying", e.error);
+            AudioState::Closed(e.packets)
+        }
+    });
+    let mut audio_recovery = AudioRecovery::new(Instant::now());
 
     let texture_creator = app.canvas.texture_creator();
     let mut video_out = VideoOutput { creator: &texture_creator, fallback: None, in_use: [None, None] };
@@ -1079,6 +1088,8 @@ pub fn run_ui_session(
     let mut toast: Option<(String, Instant, Duration)> = None;
     let mut last_timing_log = Instant::now();
     let mut events: Vec<Event> = Vec::with_capacity(16);
+    let mut resync_wanted = false;
+    let mut last_resync: Option<Instant> = None;
 
     let result: Result<UiExitReason> = (|| loop {
         let is_wifi_rtt = {
@@ -1102,9 +1113,11 @@ pub fn run_ui_session(
                 }
                 None => weak_wifi_since = None,
             }
-            if let (Some(e), FrameOutput::DmaBuf) = (&st.decoder_error, app.frame_output) {
-                log::error!("Decoder failed with zero-copy output ({e}); reconnecting without it");
-                app.frame_output = FrameOutput::TenBit;
+            // A decoder that failed makes no more pictures: reopen it, one output simpler each time.
+            if let Some(e) = &st.decoder_error {
+                let next = next_frame_output_on_decoder_error(app.frame_output);
+                log::error!("Decoder failed with {:?} output ({e}); reconnecting with {next:?}", app.frame_output);
+                app.frame_output = next;
                 input_sender.send_disconnect();
                 return Ok(UiExitReason::ReconnectNeeded);
             }
@@ -1122,6 +1135,14 @@ pub fn run_ui_session(
             }
         }
 
+        // Frames after one the decoder dropped lack their references until the next keyframe.
+        resync_wanted |= mailbox.take_input_dropped();
+        if resync_wanted && last_resync.is_none_or(|t| t.elapsed() >= DECODER_RESYNC_GAP) {
+            input_sender.send_keyframe_req();
+            last_resync = Some(Instant::now());
+            resync_wanted = false;
+        }
+
         events.extend(app.event_pump.poll_iter());
         for event in events.drain(..) {
             match event {
@@ -1132,6 +1153,9 @@ pub fn run_ui_session(
                 }
                 Event::ControllerDeviceAdded { .. } | Event::ControllerDeviceRemoved { .. } => {
                     app.handle_controller_hotplug(&event);
+                }
+                Event::AudioDeviceAdded { iscapture: false, .. } | Event::AudioDeviceRemoved { iscapture: false, .. } => {
+                    audio_recovery.device_changed(Instant::now());
                 }
                 Event::KeyDown {
                     scancode: Some(sc),
@@ -1279,11 +1303,50 @@ pub fn run_ui_session(
             }
         }
 
+        // A device that went away, came back or stopped asking for sound: open the sound output again.
+        if let Some(state) = &audio {
+            let callbacks = match state {
+                AudioState::Open(output) => Some(output.callback_count()),
+                AudioState::Closed(_) => None,
+            };
+            if audio_recovery.should_reopen(Instant::now(), callbacks)
+                && let Some(state) = audio.take()
+            {
+                let packets = match state {
+                    AudioState::Open(output) => {
+                        log::warn!("Sound output stalled or its device changed; reopening it");
+                        output.into_packets()
+                    }
+                    AudioState::Closed(packets) => packets,
+                };
+                audio = Some(match open_audio(app, packets, &stats) {
+                    Ok(output) => {
+                        log::info!("Sound output reopened");
+                        audio_recovery.opened(Instant::now(), output.callback_count());
+                        AudioState::Open(output)
+                    }
+                    Err(e) => {
+                        log::debug!("Sound output still unavailable ({:#})", e.error);
+                        audio_recovery.open_failed(Instant::now());
+                        AudioState::Closed(e.packets)
+                    }
+                });
+            }
+        }
+
         // Flush coalesced mouse motion (250Hz on Wi-Fi, 500Hz on Wired — avoids 1000Hz Wi-Fi uplink floods!)
         let mouse_min_gap = if is_wifi_rtt {
             Duration::from_millis(4)
         } else {
             Duration::from_millis(2)
+        };
+        // Ignore tiny 1-LSB stick ADC jitter and coalesce analog-only updates to 125Hz on Wi-Fi
+        // (250Hz on Wired) so half-duplex Wi-Fi uplink packets don't preempt video downlink TXOPs!
+        // Button presses/releases are ALWAYS sent instantaneously (0ms delay)!
+        let analog_min_gap = if is_wifi_rtt {
+            Duration::from_millis(8)
+        } else {
+            Duration::from_millis(4)
         };
         if pointer.has_news() && last_mouse_sent.elapsed() >= mouse_min_gap {
             input_sender.send_input(pointer.message(0, held.mouse_buttons), false);
@@ -1422,10 +1485,11 @@ pub fn run_ui_session(
                 suppress_mask |= buttons::B;
                 if vsync_chord_armed {
                     pacing_mode = pacing_mode.next();
-                    if pacing_mode != PacingMode::AdaptiveSmooth {
-                        for (due, _) in &mut held_frames {
-                            *due = Instant::now();
-                        }
+                    // What the last mode learned about lateness (under VSync, its waits) does not carry over.
+                    let now = Instant::now();
+                    playout = Playout::new(now, target_fps);
+                    for (due, _) in &mut held_frames {
+                        *due = (*due).min(now);
                     }
                     app.settings.pacing = Some(pacing_mode.hud_tag().to_string());
                     app.settings.save();
@@ -1485,22 +1549,8 @@ pub fn run_ui_session(
             had_controller = true;
 
             let buttons_changed = gp.buttons != last_gp.buttons;
-            // Ignore tiny 1-LSB stick ADC jitter and coalesce analog-only updates to 125Hz on Wi-Fi
-            // (250Hz on Wired) so half-duplex Wi-Fi uplink packets don't preempt video downlink TXOPs!
-            // Button presses/releases are ALWAYS sent instantaneously (0ms delay)!
-            let analog_moved = gp.lx.abs_diff(last_gp.lx) > 96
-                || gp.ly.abs_diff(last_gp.ly) > 96
-                || gp.rx.abs_diff(last_gp.rx) > 96
-                || gp.ry.abs_diff(last_gp.ry) > 96
-                || gp.lt.abs_diff(last_gp.lt) > 1
-                || gp.rt.abs_diff(last_gp.rt) > 1;
-            let analog_min_gap = if is_wifi_rtt {
-                Duration::from_millis(8)
-            } else {
-                Duration::from_millis(4)
-            };
             if buttons_changed
-                || (analog_moved && last_gp_sent.elapsed() >= analog_min_gap)
+                || (analog_moved(&gp, &last_gp) && last_gp_sent.elapsed() >= analog_min_gap)
                 || last_gp_sent.elapsed() >= Duration::from_millis(35)
             {
                 input_sender.send_input(InputEvent::Gamepad(gp), buttons_changed);
@@ -1517,10 +1567,10 @@ pub fn run_ui_session(
             last_gp_sent = Instant::now();
         }
 
-        // Wakes for a new frame, for a held one coming due, or after 2 ms (3 ms on Wi-Fi) to poll the controls again.
+        // Wakes for a new frame, for a held one coming due, or after 1 ms to poll the controls again: a longer gap
+        // delays every press and beats against the mouse's send rate.
         let next_due = held_frames.front().map(|(due, _)| due.saturating_duration_since(Instant::now()));
-        let poll_gap = if is_wifi_rtt { Duration::from_millis(3) } else { Duration::from_millis(2) };
-        let wait = next_due.unwrap_or(Duration::MAX).min(poll_gap);
+        let wait = next_due.unwrap_or(Duration::MAX).min(Duration::from_millis(1));
         if let Some(frame) = mailbox.take_timeout(wait) {
             let now = Instant::now();
             let due = frame.meta.map_or(now, |m| playout.due(m.send_time_us, now));
@@ -1678,9 +1728,12 @@ pub fn run_ui_session(
                 draw_progress_pill(&mut app.canvas, at, scale, pill_max_w, &fitted, progress, accent);
             }
 
+            // Under VSync, present() mostly waits for the next refresh; that is no drawing time.
+            let drawn_before_present = present_started.elapsed();
             app.canvas.present();
+            let drawn = if pacing_mode == PacingMode::Vsync { drawn_before_present } else { present_started.elapsed() };
             if let Some(upload) = upload_time {
-                let ms = (upload + present_started.elapsed()).as_secs_f32() * 1000.0;
+                let ms = (upload + drawn).as_secs_f32() * 1000.0;
                 let mut st = stats.lock().unwrap();
                 st.render_ms = if st.render_ms == 0.0 { ms } else { 0.9 * st.render_ms + 0.1 * ms };
                 if last_timing_log.elapsed() >= Duration::from_secs(5) {
@@ -1689,14 +1742,17 @@ pub fn run_ui_session(
                 }
             }
 
-            // Post-present immediate controller flush: captures button presses that landed during GPU upload/present!
+            // Post-present immediate controller flush: captures presses and stick moves that landed during
+            // GPU upload/present!
             app.event_pump.pump_events();
             if has_focus && let Some(mut gp) = read_merged_controllers(&app.controllers) {
                 let lb_rb = buttons::LB | buttons::RB;
                 suppressed_until_release &= gp.buttons;
                 gp.buttons &= !suppressed_until_release;
-                if (gp.buttons & lb_rb) != lb_rb && gp.buttons != last_gp.buttons {
-                    input_sender.send_input(InputEvent::Gamepad(gp), true);
+                let buttons_changed = gp.buttons != last_gp.buttons;
+                let analog_due = analog_moved(&gp, &last_gp) && last_gp_sent.elapsed() >= analog_min_gap;
+                if (gp.buttons & lb_rb) != lb_rb && (buttons_changed || analog_due) {
+                    input_sender.send_input(InputEvent::Gamepad(gp), buttons_changed);
                     last_gp = gp;
                     last_gp_sent = Instant::now();
                 }
@@ -1713,6 +1769,100 @@ pub fn run_ui_session(
     app.sdl.mouse().set_relative_mouse_mode(false);
     app.sdl.mouse().show_cursor(cursor_was_showing);
     result
+}
+
+/// Whether a stick or trigger moved by more than ADC jitter.
+fn analog_moved(gp: &GamepadState, last: &GamepadState) -> bool {
+    gp.lx.abs_diff(last.lx) > 96
+        || gp.ly.abs_diff(last.ly) > 96
+        || gp.rx.abs_diff(last.rx) > 96
+        || gp.ry.abs_diff(last.ry) > 96
+        || gp.lt.abs_diff(last.lt) > 1
+        || gp.rt.abs_diff(last.rt) > 1
+}
+
+/// What to ask the decoder for after it failed: one step simpler each time, and NV12 again once nothing simpler is
+/// left. The session always reconnects, so a failed decoder never leaves the last picture frozen on screen.
+fn next_frame_output_on_decoder_error(current: FrameOutput) -> FrameOutput {
+    match current {
+        FrameOutput::DmaBuf => FrameOutput::TenBit,
+        FrameOutput::TenBit | FrameOutput::Nv12 => FrameOutput::Nv12,
+    }
+}
+
+/// The session's sound output. Closed, it keeps the packets for the next attempt.
+enum AudioState {
+    Open(AudioOutput),
+    Closed(AudioPackets),
+}
+
+/// Opens the sound output, starting with what is newest: packets that queued while it was closed are stale.
+fn open_audio(app: &SdlApp, packets: AudioPackets, stats: &Arc<Mutex<TelemetryStats>>) -> Result<AudioOutput, OpenFailed> {
+    while packets.try_recv().is_ok() {}
+    match app.sdl.audio() {
+        Ok(subsystem) => AudioOutput::open(&subsystem, packets, Arc::clone(stats)),
+        Err(e) => Err(OpenFailed { error: anyhow!("SDL2 audio subsystem failed: {e}"), packets }),
+    }
+}
+
+/// Rapid add/remove events (Bluetooth, PipeWire) settle for this long before one reopen.
+const AUDIO_DEBOUNCE: Duration = Duration::from_millis(250);
+/// A device that has not asked for sound for this long is gone, though SDL may not say so (sleep/wake, PipeWire restart).
+const AUDIO_STALL: Duration = Duration::from_millis(1500);
+/// How often to try again while there is no sound output.
+const AUDIO_RETRY: Duration = Duration::from_millis(1500);
+/// SDL announces every device present when its sound subsystem starts, so device changes this soon after an attempt
+/// are its own doing, not the user's.
+const AUDIO_SETTLE: Duration = Duration::from_secs(1);
+
+/// Decides when to (re)open the sound output. Pure: the caller tells it the time and what happened.
+struct AudioRecovery {
+    /// The device's callback count as last seen, and when it last moved.
+    callbacks: u64,
+    moved_at: Instant,
+    /// The last open or attempt to open.
+    attempted_at: Instant,
+    /// When a device change has settled and the output should reopen.
+    reopen_at: Option<Instant>,
+}
+
+impl AudioRecovery {
+    fn new(now: Instant) -> Self {
+        Self { callbacks: 0, moved_at: now, attempted_at: now, reopen_at: None }
+    }
+
+    /// A device appeared or went away. Every further change within the debounce delays the reopen again.
+    fn device_changed(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.attempted_at) >= AUDIO_SETTLE {
+            self.reopen_at = Some(now + AUDIO_DEBOUNCE);
+        }
+    }
+
+    /// Whether to reopen now. `callbacks` is the open device's callback count, `None` while there is none.
+    fn should_reopen(&mut self, now: Instant, callbacks: Option<u64>) -> bool {
+        if self.reopen_at.is_some_and(|at| now >= at) {
+            return true;
+        }
+        match callbacks {
+            None => now.saturating_duration_since(self.attempted_at) >= AUDIO_RETRY,
+            Some(count) => {
+                if count != self.callbacks {
+                    self.callbacks = count;
+                    self.moved_at = now;
+                }
+                now.saturating_duration_since(self.moved_at) >= AUDIO_STALL
+            }
+        }
+    }
+
+    fn opened(&mut self, now: Instant, callbacks: u64) {
+        *self = Self { callbacks, ..Self::new(now) };
+    }
+
+    fn open_failed(&mut self, now: Instant) {
+        self.attempted_at = now;
+        self.reopen_at = None;
+    }
 }
 
 fn fit_aspect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Rect {
@@ -1830,6 +1980,76 @@ mod tests {
         }
         // The Deck gets the large text.
         assert!(help_overlay_layout(1280, 800, true).items.iter().any(|i| i.3 == HELP_TITLE && i.2 == 2));
+    }
+
+    #[test]
+    fn a_failed_decoder_reopens_one_output_simpler() {
+        assert_eq!(next_frame_output_on_decoder_error(FrameOutput::DmaBuf), FrameOutput::TenBit);
+        assert_eq!(next_frame_output_on_decoder_error(FrameOutput::TenBit), FrameOutput::Nv12);
+        // Nothing simpler is left: the decoder is reopened as it was.
+        assert_eq!(next_frame_output_on_decoder_error(FrameOutput::Nv12), FrameOutput::Nv12);
+    }
+
+    #[test]
+    fn rapid_device_changes_reopen_the_sound_once() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut r = AudioRecovery::new(t0);
+        // Playing normally: callbacks keep coming every 5 ms.
+        for (i, at) in (0..2000).step_by(5).enumerate() {
+            assert!(!r.should_reopen(ms(at), Some(i as u64)), "reopened at {at} ms while playing");
+        }
+        // Bluetooth headphones: removed and added again within 100 ms.
+        r.device_changed(ms(2000));
+        r.device_changed(ms(2040));
+        r.device_changed(ms(2100));
+        assert!(!r.should_reopen(ms(2200), Some(500)), "before the events settled");
+        assert!(!r.should_reopen(ms(2349), Some(501)));
+        assert!(r.should_reopen(ms(2350), Some(502)), "250 ms after the last event");
+        r.opened(ms(2360), 0);
+        // Reopening restarts SDL's sound, which announces every device again: no second reopen.
+        r.device_changed(ms(2365));
+        for (i, at) in (2370..4000).step_by(5).enumerate() {
+            assert!(!r.should_reopen(ms(at), Some(i as u64 + 1)), "reopened again at {at} ms");
+        }
+        // A real change later on counts again.
+        r.device_changed(ms(4000));
+        assert!(r.should_reopen(ms(4250), Some(400)));
+    }
+
+    #[test]
+    fn a_device_that_stops_asking_for_sound_is_reopened() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut r = AudioRecovery::new(t0);
+        r.opened(t0, 7);
+        assert!(!r.should_reopen(ms(100), Some(8)));
+        // No callback since 100 ms (sleep/wake, a sink that vanished without an event).
+        assert!(!r.should_reopen(ms(1000), Some(8)));
+        assert!(!r.should_reopen(ms(1599), Some(8)));
+        assert!(r.should_reopen(ms(1600), Some(8)), "1.5 s without a callback");
+        // A device that never asked at all after opening counts too.
+        r.opened(ms(2000), 0);
+        assert!(!r.should_reopen(ms(3499), Some(0)));
+        assert!(r.should_reopen(ms(3500), Some(0)));
+    }
+
+    #[test]
+    fn closed_sound_is_retried_every_one_and_a_half_seconds() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut r = AudioRecovery::new(t0);
+        assert!(!r.should_reopen(t0, None));
+        assert!(!r.should_reopen(ms(1499), None));
+        assert!(r.should_reopen(ms(1500), None));
+        r.open_failed(ms(1500));
+        assert!(!r.should_reopen(ms(2999), None));
+        assert!(r.should_reopen(ms(3000), None));
+        r.open_failed(ms(3000));
+        // A device showing up shortens the wait to the debounce.
+        r.device_changed(ms(4100));
+        assert!(!r.should_reopen(ms(4349), None));
+        assert!(r.should_reopen(ms(4350), None));
     }
 
     #[test]
