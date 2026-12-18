@@ -10,7 +10,9 @@
 //! Only addresses on the local network, link-local, loopback and Tailscale are served.
 
 mod auth;
+mod h264;
 mod protocol;
+mod quality;
 mod session;
 mod tls;
 
@@ -359,12 +361,30 @@ struct SessionBody {
     height: u32,
     fps: u32,
     kbps: u32,
+    /// Every H.264 `profile-level-id` the browser decodes, from `RTCRtpReceiver.getCapabilities`.
     #[serde(default)]
-    high_profile: bool,
+    h264_profiles: Vec<String>,
+    /// The browser's codecs (`video/H264`, `audio/opus`, ...), for the log only.
+    #[serde(default)]
+    codecs: Vec<String>,
     #[serde(default = "yes")]
     audio: bool,
     #[serde(default = "yes")]
     input: bool,
+}
+
+impl SessionBody {
+    /// At most 32 of each, in the shapes a browser writes them: these reach the log.
+    fn is_valid(&self) -> bool {
+        let profile = |p: &String| p.len() == 6 && p.bytes().all(|b| b.is_ascii_hexdigit());
+        let codec = |c: &String| {
+            (1..=32).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+        };
+        self.h264_profiles.len() <= 32
+            && self.h264_profiles.iter().all(profile)
+            && self.codecs.len() <= 32
+            && self.codecs.iter().all(codec)
+    }
 }
 
 fn yes() -> bool {
@@ -438,6 +458,9 @@ async fn route(server: &Arc<Server>, request: Request, peer: SocketAddr) -> Resp
             let Ok(body) = serde_json::from_slice::<SessionBody>(&request.body) else {
                 return Response::error(400, "Bad request");
             };
+            if !body.is_valid() {
+                return Response::error(400, "Bad request");
+            }
             start_session(server, body, peer).await
         }
         ("POST", "/api/session/answer") => {
@@ -538,9 +561,10 @@ async fn start_session(server: &Arc<Server>, body: SessionBody, peer: SocketAddr
         body.height,
         body.fps,
         body.kbps,
-        body.high_profile,
+        h264::choose(&body.h264_profiles),
         body.audio && server.opts.audio,
     );
+    let codecs = if body.codecs.is_empty() { "nothing it named".to_string() } else { body.codecs.join(" ") };
     let input = body.input && server.opts.input;
     let server = Arc::clone(server);
     tokio::task::spawn_blocking(move || {
@@ -548,11 +572,12 @@ async fn start_session(server: &Arc<Server>, body: SessionBody, peer: SocketAddr
         let old = server.session.lock().unwrap_or_else(|e| e.into_inner()).take();
         drop(old);
         let id = server.next_id.fetch_add(1, Ordering::Relaxed);
-        log::info!("Browser stream {id} for {peer}");
+        log::info!("Browser stream {id} for {peer}, which decodes {codecs}");
         match WebSession::start(id, &server.opts.source, params, input) {
             Ok((session, sdp)) => {
                 *server.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
-                Response::json(200, serde_json::json!({ "id": id, "sdp": sdp }))
+                let video = format!("H.264 {}", params.h264.profile.name());
+                Response::json(200, serde_json::json!({ "id": id, "sdp": sdp, "video": video }))
             }
             Err(e) => {
                 log::error!("Browser stream {id} failed to start: {e:#}");
@@ -573,6 +598,32 @@ fn hostname() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_requests_name_codecs_the_way_browsers_do() {
+        let body = |extra: &str| {
+            serde_json::from_str::<SessionBody>(&format!(
+                r#"{{"width":1920,"height":1080,"fps":60,"kbps":20000{extra}}}"#
+            ))
+            .unwrap()
+        };
+        let plain = body("");
+        assert!(plain.is_valid() && plain.h264_profiles.is_empty() && plain.audio && plain.input);
+        assert!(
+            body(r#","h264_profiles":["42e01f","640C1f"],"codecs":["video/H264","audio/opus","video/rtx"]"#).is_valid()
+        );
+        for bad in [
+            r#","h264_profiles":["42e01"]"#,
+            r#","h264_profiles":["42e01g"]"#,
+            r#","codecs":["video/H264\nforged log line"]"#,
+            r#","codecs":[""]"#,
+            r#","codecs":["video/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]"#,
+        ] {
+            assert!(!body(bad).is_valid(), "{bad}");
+        }
+        let many = format!(r#","codecs":[{}]"#, vec![r#""video/H264""#; 33].join(","));
+        assert!(!body(&many).is_valid());
+    }
 
     #[test]
     fn serves_only_the_local_network() {

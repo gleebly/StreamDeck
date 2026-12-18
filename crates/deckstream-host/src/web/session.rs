@@ -5,7 +5,9 @@
 //! and the TV as a second screen (like a Wii U) the browser sends no input at all, and no extra controller appears on
 //! the PC: the virtual devices are only made once the browser sends input.
 
+use super::h264::{self, H264Choice};
 use super::protocol::{self, BrowserMessage};
+use super::quality::{self, HostStats, QualityLog};
 use crate::input::{PointerArea, VirtualInput};
 use crate::kwin_capture::{self, KwinCapture};
 use crate::video::VideoSource;
@@ -38,13 +40,13 @@ pub struct StreamParams {
     pub height: u16,
     pub fps: u16,
     pub kbps: u32,
-    /// The browser decodes H.264 High profile; otherwise Constrained Baseline, which every WebRTC browser does.
-    pub high_profile: bool,
+    /// The best H.264 profile the browser decodes, and how it names it.
+    pub h264: H264Choice,
     pub audio: bool,
 }
 
 impl StreamParams {
-    pub fn bounded(width: u32, height: u32, fps: u32, kbps: u32, high_profile: bool, audio: bool) -> Self {
+    pub fn bounded(width: u32, height: u32, fps: u32, kbps: u32, h264: H264Choice, audio: bool) -> Self {
         // The VA H.264 encoder takes at most 4096 either way; even sizes keep 4:2:0 chroma whole.
         let even = |v: u32, lo: u32, hi: u32| (v.clamp(lo, hi) & !1) as u16;
         Self {
@@ -52,7 +54,7 @@ impl StreamParams {
             height: even(height, 240, 2160),
             fps: fps.clamp(24, 120) as u16,
             kbps: kbps.clamp(2_000, 100_000),
-            high_profile,
+            h264,
             audio,
         }
     }
@@ -67,6 +69,11 @@ const SILENCE_TIMEOUT: Duration = Duration::from_secs(6);
 const RELEASE_AFTER: Duration = Duration::from_millis(700);
 /// How often the session thread looks at rumble and timers.
 const TICK: Duration = Duration::from_millis(4);
+/// How often `host.log` gets a `quality:` line for a connected browser, like the Deck's.
+const QUALITY_EVERY: Duration = Duration::from_secs(5);
+
+/// webrtcbin's newest statistics and when they came.
+type StatsSlot = Arc<Mutex<Option<(Instant, HostStats)>>>;
 
 pub struct WebSession {
     pub id: u64,
@@ -193,6 +200,9 @@ impl WebSession {
         let offer = create_offer(&webrtc)?;
         wait_for_gathering(&webrtc, Duration::from_secs(3));
         let sdp = complete_description(&webrtc, offer, &candidates.lock().unwrap_or_else(|e| e.into_inner()))?;
+        // The encoder's caps name its profile as GStreamer writes it (`640028` for High, `4d0028` for Main); the
+        // browser accepts only the bytes it listed itself, such as Constrained High's `640c`.
+        let sdp = h264::rewrite_offer(&sdp, params.h264);
 
         let worker = Worker {
             id,
@@ -219,7 +229,7 @@ impl WebSession {
             params.width,
             params.height,
             params.fps,
-            if params.high_profile { "High" } else { "Constrained Baseline" },
+            params.h264.profile.name(),
             params.kbps,
             if params.audio { " with sound" } else { "" }
         );
@@ -290,7 +300,7 @@ fn configure_transceivers(webrtc: &gst::Element) -> Result<()> {
 
 /// The GStreamer pipeline for one browser. `audio_monitor`: the Pulse monitor to send, or no sound.
 fn build_pipeline(source: &VideoSource, params: &StreamParams, audio_monitor: Option<&str>) -> Result<gst::Pipeline> {
-    let StreamParams { width, height, fps, kbps, high_profile, .. } = *params;
+    let StreamParams { width, height, fps, kbps, h264, .. } = *params;
     let mut owned_fd = None;
     let src = match source {
         VideoSource::PipeWirePortal(portal) => {
@@ -313,7 +323,7 @@ fn build_pipeline(source: &VideoSource, params: &StreamParams, audio_monitor: Op
     if gst::ElementFactory::find("vapostproc").is_none() || gst::ElementFactory::find("vah264enc").is_none() {
         bail!("The browser stream needs GStreamer's VA plugin (vapostproc, vah264enc)");
     }
-    let profile = if high_profile { "high" } else { "constrained-baseline" };
+    let profile = h264.profile.encoder_profile();
     // About three frames of buffer: frames stay even in size without a keyframe flooding the link.
     let cpb_kb = (kbps * 3 / u32::from(fps)).max(300);
     // A keyframe every ten seconds as a last resort; lost packets are resent, and the browser asks for a keyframe
@@ -461,6 +471,17 @@ struct Worker {
 }
 
 impl Worker {
+    /// Asks webrtcbin for its statistics without waiting: the answer lands in `slot` from its own thread.
+    fn request_stats(&self, slot: &StatsSlot) {
+        let slot = Arc::clone(slot);
+        let promise = gst::Promise::with_change_func(move |reply| {
+            if let Ok(Some(report)) = reply {
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), quality::host_stats(report)));
+            }
+        });
+        self.webrtc.emit_by_name::<()>("get-stats", &[&None::<gst::Pad>, &promise]);
+    }
+
     fn run(self) {
         let reason = self.serve();
         log::info!("Browser stream {} ends: {reason}", self.id);
@@ -476,6 +497,10 @@ impl Worker {
         let mut heard_at: Option<Instant> = None;
         let mut input_at = Instant::now();
         let mut released = true;
+        let mut quality = QualityLog::default();
+        let mut browser_stats = None;
+        let host_stats = StatsSlot::default();
+        let mut stats_at: Option<Instant> = None;
         loop {
             if self.stop.load(Ordering::Relaxed) {
                 return "replaced or host stopping".into();
@@ -493,6 +518,10 @@ impl Worker {
                             event
                         }
                         BrowserMessage::Event(event) => event,
+                        BrowserMessage::Stats(stats) => {
+                            browser_stats = Some(stats);
+                            continue;
+                        }
                     };
                     if !self.input_enabled || input_failed {
                         continue;
@@ -545,6 +574,17 @@ impl Worker {
             match self.webrtc.property::<gst_webrtc::WebRTCPeerConnectionState>("connection-state") {
                 gst_webrtc::WebRTCPeerConnectionState::Failed => return "connection failed".into(),
                 gst_webrtc::WebRTCPeerConnectionState::Closed => return "connection closed".into(),
+                gst_webrtc::WebRTCPeerConnectionState::Connected
+                    if stats_at.is_none_or(|at| at.elapsed() >= QUALITY_EVERY) =>
+                {
+                    stats_at = Some(Instant::now());
+                    // The reply to the previous request; the first only sets the baseline.
+                    let newest = host_stats.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    if let Some(line) = newest.and_then(|(at, host)| quality.line(at, host, browser_stats)) {
+                        log::info!("Browser stream {} {line}", self.id);
+                    }
+                    self.request_stats(&host_stats);
+                }
                 _ => {}
             }
             match heard_at {
@@ -635,11 +675,67 @@ mod tests {
         assert!(video.2 && video.1.len() == 2, "video lost its resends\n{sdp}");
     }
 
+    /// The host's webrtcbin takes an answer for the profile bytes the browser listed (`640c`, Constrained High),
+    /// though its own offer said `6400`: the offer the browser gets is rewritten (see `h264::rewrite_offer`).
+    #[test]
+    fn answers_to_a_rewritten_profile_are_taken() {
+        gst::init().unwrap();
+        if gst::ElementFactory::find("x264enc").is_none() {
+            eprintln!("skipped: needs x264enc");
+            return;
+        }
+        let pipeline = gst::parse::launch(
+            "webrtcbin name=web bundle-policy=max-bundle \
+             videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=15/1 ! \
+             x264enc tune=zerolatency speed-preset=superfast bframes=0 ! video/x-h264,profile=high ! \
+             h264parse config-interval=-1 ! rtph264pay config-interval=-1 pt=96 ! \
+             application/x-rtp,media=video,encoding-name=H264,payload=96,clock-rate=90000 ! web.",
+        )
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let webrtc = pipeline.by_name("web").unwrap();
+        pipeline.set_state(gst::State::Ready).unwrap();
+        configure_transceivers(&webrtc).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        wait_for_caps(&pipeline, &webrtc, Duration::from_secs(5)).unwrap();
+        let offer = create_offer(&webrtc).unwrap().sdp().as_text().unwrap();
+        assert!(offer.contains("profile-level-id=6400"), "{offer}");
+        let offer = h264::rewrite_offer(&offer, h264::classify("640c1f").unwrap());
+        assert!(offer.contains("profile-level-id=640c"), "{offer}");
+
+        let peer = gst::ElementFactory::make("webrtcbin").build().unwrap();
+        let peer_pipe = gst::Pipeline::new();
+        peer_pipe.add(&peer).unwrap();
+        peer_pipe.set_state(gst::State::Playing).unwrap();
+        let offer = gst_sdp::SDPMessage::parse_buffer(offer.as_bytes()).unwrap();
+        let offer = gst_webrtc::WebRTCSessionDescription::new(gst_webrtc::WebRTCSDPType::Offer, offer);
+        let promise = gst::Promise::new();
+        peer.emit_by_name::<()>("set-remote-description", &[&offer, &promise]);
+        promise.wait();
+        let promise = gst::Promise::new();
+        peer.emit_by_name::<()>("create-answer", &[&None::<gst::Structure>, &promise]);
+        promise.wait();
+        let answer = promise.get_reply().unwrap().get::<gst_webrtc::WebRTCSessionDescription>("answer").unwrap();
+        let answer = answer.sdp().as_text().unwrap();
+        // What a browser answers: its own profile bytes.
+        let answer = answer.replace("profile-level-id=6400", "profile-level-id=640c");
+        let answer = gst_sdp::SDPMessage::parse_buffer(answer.as_bytes()).unwrap();
+        let answer = gst_webrtc::WebRTCSessionDescription::new(gst_webrtc::WebRTCSDPType::Answer, answer);
+        let promise = gst::Promise::new();
+        webrtc.emit_by_name::<()>("set-remote-description", &[&answer, &promise]);
+        promise.wait();
+        let reply = promise.get_reply().map(|r| r.to_string());
+        pipeline.set_state(gst::State::Null).unwrap();
+        peer_pipe.set_state(gst::State::Null).unwrap();
+        assert!(!reply.as_deref().unwrap_or_default().contains("error"), "{reply:?}");
+    }
+
     #[test]
     fn requests_are_bounded() {
-        let p = StreamParams::bounded(99_999, 1, 1_000, 1, true, false);
+        let p = StreamParams::bounded(99_999, 1, 1_000, 1, H264Choice::default(), false);
         assert_eq!((p.width, p.height, p.fps, p.kbps), (3840, 240, 120, 2_000));
-        let p = StreamParams::bounded(1921, 1081, 60, 20_000, false, true);
+        let p = StreamParams::bounded(1921, 1081, 60, 20_000, H264Choice::default(), true);
         assert_eq!((p.width, p.height), (1920, 1080), "sizes stay even");
     }
 
@@ -726,16 +822,17 @@ mod tests {
 
     /// Answers the offer, decodes the picture and keeps the data channel alive, then leaves and expects the host to
     /// notice.
-    fn peer_receives_the_picture(high_profile: bool) {
+    fn peer_receives_the_picture(listed: &str) {
         gst::init().unwrap();
-        let params = StreamParams::bounded(640, 360, 30, 4_000, high_profile, false);
+        let choice = h264::classify(listed).unwrap();
+        let params = StreamParams::bounded(640, 360, 30, 4_000, choice, false);
         let (session, offer) =
             WebSession::start(7, &WebSource::Fixed(VideoSource::TestPattern), params, false).unwrap();
         assert!(offer.contains("H264"), "{offer}");
         assert!(offer.contains("a=candidate:"), "{offer}");
         assert!(offer.contains("webrtc-datachannel"), "{offer}");
-        let profile = if high_profile { "profile-level-id=64" } else { "profile-level-id=42" };
-        assert!(offer.contains(profile), "{offer}");
+        // The browser's own profile bytes, at the encoder's level.
+        assert!(offer.contains(&format!("profile-level-id={}", &listed[..4])), "{offer}");
         for line in offer.lines().filter(|l| l.starts_with("a=candidate:")) {
             // foundation component transport priority address port "typ" type
             let fields: Vec<&str> = line.split_whitespace().collect();
@@ -804,7 +901,7 @@ mod tests {
             }
         });
 
-        let params = StreamParams::bounded(640, 360, 30, 8_000, true, false);
+        let params = StreamParams::bounded(640, 360, 30, 8_000, h264::classify("640c1f").unwrap(), false);
         let (web, offer) = WebSession::start(9, &WebSource::Fixed(noise), params, false).unwrap();
         // Without a connected browser webrtcbin holds the encoder back.
         let peer = Peer::connect(&web, &offer);
@@ -862,12 +959,24 @@ mod tests {
     #[test]
     #[ignore = "needs the GPU's VA encoder"]
     fn peer_receives_high_profile() {
-        peer_receives_the_picture(true);
+        peer_receives_the_picture("64001f");
+    }
+
+    #[test]
+    #[ignore = "needs the GPU's VA encoder"]
+    fn peer_receives_constrained_high_profile() {
+        peer_receives_the_picture("640c1f");
+    }
+
+    #[test]
+    #[ignore = "needs the GPU's VA encoder"]
+    fn peer_receives_main_profile() {
+        peer_receives_the_picture("4d001f");
     }
 
     #[test]
     #[ignore = "needs the GPU's VA encoder"]
     fn peer_receives_constrained_baseline() {
-        peer_receives_the_picture(false);
+        peer_receives_the_picture("42e01f");
     }
 }

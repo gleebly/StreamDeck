@@ -159,10 +159,22 @@
   let disconnectTimer = 0;
   let wakeLock = null;
 
-  function h264HighSupported() {
-    if (!window.RTCRtpReceiver || !RTCRtpReceiver.getCapabilities) return false;
-    const caps = RTCRtpReceiver.getCapabilities('video');
-    return !!caps && caps.codecs.some((c) => /h264/i.test(c.mimeType) && /profile-level-id=64/i.test(c.sdpFmtpLine || ''));
+  // What this browser decodes: every H.264 profile-level-id it lists (the PC encodes the best of them; most list
+  // High or Main besides the Constrained Baseline every browser has), and its codec names for the PC's log.
+  function receiverCodecs() {
+    const out = { h264: [], codecs: [] };
+    if (!window.RTCRtpReceiver || !RTCRtpReceiver.getCapabilities) return out;
+    ['video', 'audio'].forEach((kind) => {
+      const caps = RTCRtpReceiver.getCapabilities(kind);
+      (caps ? caps.codecs : []).forEach((c) => {
+        const m = /profile-level-id=([0-9a-f]{6})/i.exec(c.sdpFmtpLine || '');
+        if (/^video\/h264$/i.test(c.mimeType) && m && out.h264.indexOf(m[1].toLowerCase()) < 0) out.h264.push(m[1].toLowerCase());
+        if (/^[a-z0-9\/._-]{1,32}$/i.test(c.mimeType) && out.codecs.indexOf(c.mimeType) < 0) out.codecs.push(c.mimeType);
+      });
+    });
+    out.h264 = out.h264.slice(0, 32);
+    out.codecs = out.codecs.slice(0, 32);
+    return out;
   }
 
   // Browsers play Opus in mono unless the answer says stereo.
@@ -190,6 +202,7 @@
     }
     pc = null;
     channels = { input: null, pad: null };
+    lastStats = null;
     video.srcObject = null;
   }
 
@@ -284,12 +297,14 @@
       }
     };
 
+    const codecs = receiverCodecs();
     const offer = await api('/api/session', {
       width: current.width, height: current.height, fps: current.fps, kbps: current.kbps,
-      high_profile: h264HighSupported(), audio: current.audio, input: current.input,
+      h264_profiles: codecs.h264, codecs: codecs.codecs, audio: current.audio, input: current.input,
     });
     if (pc !== conn) return;
     sessionId = offer.id;
+    videoName = offer.video || 'H.264';
     await conn.setRemoteDescription({ type: 'offer', sdp: offer.sdp });
     const answer = await conn.createAnswer();
     await conn.setLocalDescription({ type: 'answer', sdp: stereo(answer.sdp) });
@@ -768,10 +783,35 @@
 
   // --------------------------------------------------------------------------------------------------- stats
   let lastStats = null;
+  let videoName = '';
+
+  // [3, fps u16, decoded, dropped, freezes, freeze ms, decode ms (u32 each), buffer ms u16, lost u32], little-endian:
+  // the PC writes it into its quality line, beside what it sent, so a weak link tells from a slow screen.
+  function sendStats(v, last) {
+    const ch = channels.input;
+    if (!ch || ch.readyState !== 'open' || ch.bufferedAmount > 65536) return;
+    const u32 = (x) => Math.min(Math.max(Math.round(x || 0), 0), 0xffffffff);
+    const u16 = (x) => Math.min(Math.max(Math.round(x || 0), 0), 0xffff);
+    // The jitter buffer's wait over the last second; its totals would average the whole stream.
+    let buffer = 0;
+    const emitted = (v.jitterBufferEmittedCount || 0) - (last ? last.jitterBufferEmittedCount || 0 : 0);
+    if (emitted > 0) buffer = ((v.jitterBufferDelay || 0) - (last ? last.jitterBufferDelay || 0 : 0)) / emitted * 1000;
+    const out = new DataView(new ArrayBuffer(29));
+    out.setUint8(0, 3);
+    out.setUint16(1, u16(v.framesPerSecond), true);
+    [v.framesDecoded, v.framesDropped, v.freezeCount, (v.totalFreezesDuration || 0) * 1000, (v.totalDecodeTime || 0) * 1000]
+      .forEach((x, i) => out.setUint32(3 + i * 4, u32(x), true));
+    out.setUint16(23, u16(buffer), true);
+    out.setUint32(25, u32(v.packetsLost), true);
+    ch.send(out.buffer);
+  }
+
   setInterval(async () => {
-    if (!pc || $('stats').hidden) return;
+    const conn = pc;
+    if (!conn || conn.connectionState !== 'connected') return;
     let report;
-    try { report = await pc.getStats(); } catch (e) { return; }
+    try { report = await conn.getStats(); } catch (e) { return; }
+    if (pc !== conn) return;
     let v = null;
     let rtt = null;
     report.forEach((s) => {
@@ -781,21 +821,29 @@
       }
     });
     if (!v) return;
+    const last = lastStats && lastStats.id === v.id ? lastStats : null;
+    sendStats(v, last);
+    lastStats = v;
+    if ($('stats').hidden) return;
     const lines = [];
-    lines.push((v.frameWidth || 0) + 'x' + (v.frameHeight || 0) + ' ' + Math.round(v.framesPerSecond || 0) + ' fps');
-    if (lastStats) {
-      const secs = (v.timestamp - lastStats.timestamp) / 1000;
-      if (secs > 0) lines.push(((v.bytesReceived - lastStats.bytesReceived) * 8 / secs / 1e6).toFixed(1) + ' Mbps');
-    }
-    if (v.jitterBufferEmittedCount) {
-      lines.push('buffer ' + Math.round(v.jitterBufferDelay / v.jitterBufferEmittedCount * 1000) + ' ms');
+    lines.push((v.frameWidth || 0) + 'x' + (v.frameHeight || 0) + ' ' + Math.round(v.framesPerSecond || 0) + ' fps ' + videoName);
+    if (last) {
+      const secs = (v.timestamp - last.timestamp) / 1000;
+      if (secs > 0) lines.push(((v.bytesReceived - last.bytesReceived) * 8 / secs / 1e6).toFixed(1) + ' Mbps');
+      const decoded = (v.framesDecoded || 0) - (last.framesDecoded || 0);
+      if (decoded > 0 && v.totalDecodeTime !== undefined) {
+        lines.push('decode ' + (((v.totalDecodeTime - (last.totalDecodeTime || 0)) / decoded) * 1000).toFixed(1) + ' ms');
+      }
+      const emitted = (v.jitterBufferEmittedCount || 0) - (last.jitterBufferEmittedCount || 0);
+      if (emitted > 0) {
+        lines.push('buffer ' + Math.round((v.jitterBufferDelay - last.jitterBufferDelay) / emitted * 1000) + ' ms');
+      }
     }
     if (rtt !== null) lines.push('round trip ' + Math.round(rtt * 1000) + ' ms');
     lines.push('lost ' + (v.packetsLost || 0) + ' packets, dropped ' + (v.framesDropped || 0) + ' frames');
     const pad = activePad();
     lines.push(pad ? 'controller: ' + pad.id.slice(0, 40) : 'no controller seen yet (press a button)');
     $('stats').textContent = lines.join('\n');
-    lastStats = v;
   }, 1000);
 
   window.addEventListener('gamepadconnected', (e) => {

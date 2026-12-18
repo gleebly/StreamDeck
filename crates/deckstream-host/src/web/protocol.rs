@@ -5,6 +5,8 @@
 //! - `[1, seq: u32 LE, InputEvent]`: the whole state of the gamepad or of what is held on mouse and keyboard. Sent on
 //!   the unreliable channel, so it may arrive late or not at all; a newer one replaces it.
 //! - `[2, InputEvent]`: a key or mouse change, on the reliable ordered channel.
+//! - `[3, BrowserStats]`: what the browser received and showed, once a second on the reliable channel (exactly
+//!   `BrowserStats::LEN` bytes; see there).
 //!
 //! Host to browser: `[1, low: u16 LE, high: u16 LE, duration ms: u16 LE]`, rumble; `(0, 0, 0)` stops it.
 //!
@@ -17,6 +19,63 @@ pub enum BrowserMessage {
     Alive,
     Snapshot { seq: u32, event: InputEvent },
     Event(InputEvent),
+    Stats(BrowserStats),
+}
+
+/// The browser's own view of the picture (its `inbound-rtp` statistics). Counters run from the start of the stream;
+/// the host logs their change over each five seconds. All little-endian, after the kind byte:
+/// `fps: u16, decoded: u32, dropped: u32, freezes: u32, freeze_ms: u32, decode_ms: u32, buffer_ms: u16, lost: u32`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BrowserStats {
+    /// Pictures decoded per second, now.
+    pub fps: u16,
+    pub decoded: u32,
+    /// Decoded but never shown.
+    pub dropped: u32,
+    /// Times the picture stood still noticeably long (Chrome's freeze count), and for how long in all.
+    pub freezes: u32,
+    pub freeze_ms: u32,
+    /// Time spent decoding, in all.
+    pub decode_ms: u32,
+    /// How long pictures waited in the jitter buffer lately, on average.
+    pub buffer_ms: u16,
+    /// RTP packets that never arrived, not even resent.
+    pub lost: u32,
+}
+
+impl BrowserStats {
+    pub const LEN: usize = 29;
+
+    /// Parses the part after the kind byte; it has to be exactly that long.
+    fn decode(body: &[u8]) -> Option<Self> {
+        if body.len() != Self::LEN - 1 {
+            return None;
+        }
+        let u16_at = |i: usize| Some(u16::from_le_bytes(body.get(i..i + 2)?.try_into().ok()?));
+        let u32_at = |i: usize| Some(u32::from_le_bytes(body.get(i..i + 4)?.try_into().ok()?));
+        Some(Self {
+            fps: u16_at(0)?,
+            decoded: u32_at(2)?,
+            dropped: u32_at(6)?,
+            freezes: u32_at(10)?,
+            freeze_ms: u32_at(14)?,
+            decode_ms: u32_at(18)?,
+            buffer_ms: u16_at(22)?,
+            lost: u32_at(24)?,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = vec![3];
+        out.extend_from_slice(&self.fps.to_le_bytes());
+        for v in [self.decoded, self.dropped, self.freezes, self.freeze_ms, self.decode_ms] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&self.buffer_ms.to_le_bytes());
+        out.extend_from_slice(&self.lost.to_le_bytes());
+        out
+    }
 }
 
 /// The message in `bytes`, or `None` for anything malformed or of the wrong kind.
@@ -33,6 +92,7 @@ pub fn parse(bytes: &[u8]) -> Option<BrowserMessage> {
             let event = InputEvent::decode(bytes.get(1..)?).ok()?;
             matches!(event, InputEvent::Key { .. } | InputEvent::Mouse { .. }).then_some(BrowserMessage::Event(event))
         }
+        3 => BrowserStats::decode(bytes.get(1..)?).map(BrowserMessage::Stats),
         _ => None,
     }
 }
@@ -120,6 +180,55 @@ mod tests {
         assert!(f.is_current(&held, 3), "each kind counts on its own");
         assert!(f.is_current(&pad, 11));
         assert!(f.is_current(&pad, 11u32.wrapping_add(u32::MAX / 4)), "wraps around");
+    }
+
+    /// Bytes app.js's `sendStats` wrote for a known `inbound-rtp` report (framesPerSecond 89.6, 445 decoded, ...).
+    #[test]
+    fn reads_the_stats_app_js_sends() {
+        let bytes: Vec<u8> = (0..29)
+            .map(|i| {
+                u8::from_str_radix(&"035a00bd0100000200000001000000780000007a0300001f0007000000"[i * 2..i * 2 + 2], 16)
+            })
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            parse(&bytes),
+            Some(BrowserMessage::Stats(BrowserStats {
+                fps: 90,
+                decoded: 445,
+                dropped: 2,
+                freezes: 1,
+                freeze_ms: 120,
+                decode_ms: 890,
+                buffer_ms: 31,
+                lost: 7
+            }))
+        );
+    }
+
+    #[test]
+    fn browser_stats_round_trip_and_refuse_wrong_lengths() {
+        let stats = BrowserStats {
+            fps: 89,
+            decoded: 1_000_000,
+            dropped: 3,
+            freezes: 2,
+            freeze_ms: 450,
+            decode_ms: u32::MAX,
+            buffer_ms: 31,
+            lost: 17,
+        };
+        let bytes = stats.encode();
+        assert_eq!(bytes.len(), BrowserStats::LEN);
+        assert_eq!(parse(&bytes), Some(BrowserMessage::Stats(stats)));
+        assert_eq!(parse(&bytes[..BrowserStats::LEN - 1]), None, "truncated");
+        let mut long = bytes.clone();
+        long.push(0);
+        assert_eq!(parse(&long), None, "oversized");
+        assert_eq!(parse(&[3]), None, "empty body");
+        let mut wrong_kind = bytes;
+        wrong_kind[0] = 4;
+        assert_eq!(parse(&wrong_kind), None);
     }
 
     #[test]
