@@ -545,18 +545,31 @@ pub fn decode_welcome(session_id: u32, body: &[u8]) -> Result<WelcomePayload> {
     })
 }
 
+/// Writes the packet header and video shard header (`VIDEO_SHARD_OVERHEAD` bytes) to the start of `dst`, so a
+/// shard allocated with that much headroom becomes a datagram without being copied.
+///
+/// # Panics
+/// If `dst` is shorter than `VIDEO_SHARD_OVERHEAD`.
+pub fn write_video_shard_header(dst: &mut [u8], session_id: u32, hdr: &VideoShardHeader) {
+    let (common, shard) = dst[..crate::VIDEO_SHARD_OVERHEAD].split_at_mut(HEADER_LEN);
+    common[0..2].copy_from_slice(&MAGIC);
+    common[2] = PROTOCOL_VERSION;
+    common[3] = PacketType::VideoShard as u8;
+    common[4..8].copy_from_slice(&session_id.to_le_bytes());
+    shard[0..4].copy_from_slice(&hdr.frame_id.to_le_bytes());
+    shard[4..8].copy_from_slice(&hdr.packet_seq.to_le_bytes());
+    shard[8..12].copy_from_slice(&hdr.send_time_us.to_le_bytes());
+    shard[12..16].copy_from_slice(&hdr.frame_len.to_le_bytes());
+    shard[16..18].copy_from_slice(&hdr.shard_idx.to_le_bytes());
+    shard[18..20].copy_from_slice(&hdr.data_shards.to_le_bytes());
+    shard[20..22].copy_from_slice(&hdr.parity_shards.to_le_bytes());
+    shard[22] = hdr.flags;
+}
+
 pub fn encode_video_shard(session_id: u32, hdr: &VideoShardHeader, payload: &[u8]) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(HEADER_LEN + VideoShardHeader::LEN + payload.len());
-    write_header(&mut buf, PacketType::VideoShard, session_id);
-    buf.extend_from_slice(&hdr.frame_id.to_le_bytes());
-    buf.extend_from_slice(&hdr.packet_seq.to_le_bytes());
-    buf.extend_from_slice(&hdr.send_time_us.to_le_bytes());
-    buf.extend_from_slice(&hdr.frame_len.to_le_bytes());
-    buf.extend_from_slice(&hdr.shard_idx.to_le_bytes());
-    buf.extend_from_slice(&hdr.data_shards.to_le_bytes());
-    buf.extend_from_slice(&hdr.parity_shards.to_le_bytes());
-    buf.push(hdr.flags);
-    buf.extend_from_slice(payload);
+    let mut buf = vec![0u8; crate::VIDEO_SHARD_OVERHEAD + payload.len()];
+    write_video_shard_header(&mut buf, session_id, hdr);
+    buf[crate::VIDEO_SHARD_OVERHEAD..].copy_from_slice(payload);
     buf
 }
 

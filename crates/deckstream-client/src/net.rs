@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail};
 use deckstream_proto::{
     DEFAULT_PORT, PROTOCOL_VERSION,
     crypto::{InputCipher, handshake_tag, verify_handshake_tag},
-    fec::{FecCodecCache, is_frame_ready},
+    fec::{FecCodecCache, is_frame_ready_mask},
     packet::*,
     wifi::WifiLink,
 };
@@ -789,8 +789,13 @@ struct InFlightFrame {
     frame_len: usize,
     is_keyframe: bool,
     first_send_time_us: u32,
-    shards: Vec<Option<Vec<u8>>>,
-    /// How many of `shards` are filled; a frame needs at least `data_shards` before it can be ready.
+    /// Every shard of the frame back to back, `shard_size` bytes each, written where it belongs as it arrives;
+    /// once the data shards are complete their bytes are the frame itself.
+    slab: Vec<u8>,
+    /// Which shards of `slab` have arrived.
+    present: Vec<bool>,
+    shard_size: usize,
+    /// How many of `present` are set; a frame needs at least `data_shards` before it can be ready.
     received_shards: usize,
     /// `packet_seq` of shard 0.
     base_seq: u32,
@@ -1171,7 +1176,7 @@ pub fn run_recv_loop(
                                 f.data_shards,
                                 f.parity_shards,
                                 f.base_seq,
-                                &f.shards,
+                                &f.present,
                                 &mut f.asked,
                             );
                             if !wanted.is_empty() {
@@ -1200,9 +1205,9 @@ pub fn run_recv_loop(
                         .next()
                         .map(|f| link_now.saturating_sub(f.first_seen.max(last_delivery_link)));
                     if !link_silent && blocked_for.is_some_and(|t| t > Duration::from_millis(limit_ms as u64)) {
-                        let have = inflight.get(&next_frame).map_or((0, 0), |f| {
-                            (f.shards.iter().flatten().count(), f.data_shards)
-                        });
+                        let have = inflight
+                            .get(&next_frame)
+                            .map_or((0, 0), |f| (f.received_shards, f.data_shards));
                         log::debug!(
                             "Gave up on frame {next_frame} (key={blocked_by_key}): {} of {} shards after {limit_ms:.0} ms, rtt {rtt_ms:.1} ms, {} frames behind it",
                             have.0,
@@ -1429,6 +1434,18 @@ pub fn run_recv_loop(
                             {
                                 continue;
                             }
+                            // Every shard of a frame is the same size, so a frame's slab can be laid out from its
+                            // first packet; anything else is malformed.
+                            let shard_size = frame_len.div_ceil(k);
+                            if payload.len() != shard_size
+                                || shard_size == 0
+                                || shard_size > deckstream_proto::MAX_SHARD_PAYLOAD
+                            {
+                                continue;
+                            }
+                            let Some(slab_len) = (k + p).checked_mul(shard_size) else {
+                                continue;
+                            };
                             if !inflight.contains_key(&hdr.frame_id) && inflight.len() >= 128 {
                                 continue;
                             }
@@ -1450,7 +1467,9 @@ pub fn run_recv_loop(
                                         frame_len,
                                         is_keyframe: is_key,
                                         first_send_time_us: hdr.send_time_us,
-                                        shards: vec![None; k + p],
+                                        slab: vec![0u8; slab_len],
+                                        present: vec![false; k + p],
+                                        shard_size,
                                         received_shards: 0,
                                         base_seq: hdr.packet_seq.wrapping_sub(hdr.shard_idx as u32),
                                         asked,
@@ -1469,27 +1488,35 @@ pub fn run_recv_loop(
                             }
 
                             entry.last_shard_at = link.at(pkt_now);
-                            if let Some(slot @ None) = entry.shards.get_mut(idx) {
-                                *slot = Some(payload.to_vec());
+                            if let Some(seen @ false) = entry.present.get_mut(idx)
+                                && let Some(dst) = entry
+                                    .slab
+                                    .get_mut(idx * entry.shard_size..(idx + 1) * entry.shard_size)
+                            {
+                                dst.copy_from_slice(payload);
+                                *seen = true;
                                 entry.received_shards += 1;
                             }
+                            // Nothing new can be deliverable unless this frame now has enough shards: a complete
+                            // frame that is held back waits for an earlier one, which completes on its own shards.
+                            let may_deliver = entry.received_shards >= entry.data_shards;
 
                             // Deliver ready frames in strict contiguous frame_id order:
                             // CRITICAL FOR WI-FI: if Frame N+1 completes before Frame N arrives (due to
                             // a 5-15ms Wi-Fi retry/reordering), HOLD Frame N+1 in `inflight` until either
                             // Frame N arrives OR Frame N+1 ages out past `p_expiry_ms` — NEVER immediately
                             // declare a gap and fire a PLI keyframe bomb on a 2ms-reordered P-frame!
-                            while let Some((&first_fid, first_f)) = inflight.iter().next() {
+                            while may_deliver && let Some((&first_fid, first_f)) = inflight.iter().next() {
                                 let ready_keyframe = inflight
                                     .iter()
                                     .rev()
                                     .find(|(_, f)| {
                                         f.is_keyframe
                                             && f.received_shards >= f.data_shards
-                                            && is_frame_ready(
+                                            && is_frame_ready_mask(
                                                 f.data_shards,
                                                 f.parity_shards,
-                                                &f.shards,
+                                                &f.present,
                                             )
                                     })
                                     .map(|(&id, _)| id);
@@ -1499,10 +1526,10 @@ pub fn run_recv_loop(
                                     || first_fid == last_delivered_frame.wrapping_add(1);
                                 let ready = contiguous
                                     && first_f.received_shards >= first_f.data_shards
-                                    && is_frame_ready(
+                                    && is_frame_ready_mask(
                                         first_f.data_shards,
                                         first_f.parity_shards,
-                                        &first_f.shards,
+                                        &first_f.present,
                                     );
 
                                 let deliver_id = if let Some(kf_id) = ready_keyframe {
@@ -1540,11 +1567,12 @@ pub fn run_recv_loop(
                                 prev_frame_send_us = Some(f.first_send_time_us);
                                 prev_frame_recv_us = Some(recv_us);
 
-                                match fec.decode_frame(
+                                match fec.decode_slab(
                                     f.data_shards,
                                     f.parity_shards,
                                     f.frame_len,
-                                    &mut f.shards,
+                                    std::mem::take(&mut f.slab),
+                                    &mut f.present,
                                 ) {
                                     Ok((frame_bytes, was_recovered)) => {
                                         if was_recovered {

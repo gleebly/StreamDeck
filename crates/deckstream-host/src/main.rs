@@ -17,7 +17,7 @@ mod vram_guard;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
 use deckstream_proto::{
-    DEFAULT_PORT, MAX_SHARD_PAYLOAD,
+    DEFAULT_PORT, MAX_SHARD_PAYLOAD, VIDEO_SHARD_OVERHEAD,
     abr::AbrController,
     crypto::{InputCipher, handshake_tag, verify_handshake_tag},
     fec::{FecCodecCache, parity_for},
@@ -1256,14 +1256,18 @@ async fn main() -> Result<()> {
                                     frame.is_keyframe,
                                 );
 
-                                let (data_shards, parity_shards, shards) =
-                                    match fec.encode_frame(&frame.data, parity) {
-                                        Ok(x) => x,
-                                        Err(e) => {
-                                            log::warn!("FEC encode error: {e}");
-                                            continue;
-                                        }
-                                    };
+                                let (data_shards, parity_shards, shards) = match fec
+                                    .encode_frame_with_headroom(
+                                        &frame.data,
+                                        parity,
+                                        VIDEO_SHARD_OVERHEAD,
+                                    ) {
+                                    Ok(x) => x,
+                                    Err(e) => {
+                                        log::warn!("FEC encode error: {e}");
+                                        continue;
+                                    }
+                                };
 
                                 let total = shards.len();
                                 let plan = pacer.plan_frame(total, decision.link_class, frame.is_keyframe);
@@ -1278,7 +1282,10 @@ async fn main() -> Result<()> {
                                 let mut next_send = Instant::now();
                                 let mut sent_bytes = 0usize;
 
-                                for (batch_i, chunk) in shards.chunks(plan.batch_size).enumerate() {
+                                // Shards come with room for the headers in front: each becomes its datagram in place.
+                                let batch_size = plan.batch_size.max(1);
+                                let mut shard_iter = shards.into_iter().enumerate();
+                                for batch_i in 0..total.div_ceil(batch_size) {
                                     if stop_c.load(Ordering::Relaxed) {
                                         break;
                                     }
@@ -1290,11 +1297,10 @@ async fn main() -> Result<()> {
                                         }
                                     }
                                     let send_time_us = epoch.elapsed().as_micros() as u32;
-                                    let start_idx = batch_i * plan.batch_size;
                                     let mut batch_pkts: Vec<(u16, Arc<Vec<u8>>)> =
-                                        Vec::with_capacity(chunk.len());
-                                    for (j, shard) in chunk.iter().enumerate() {
-                                        let idx = (start_idx + j) as u16;
+                                        Vec::with_capacity(batch_size.min(total));
+                                    for (i, mut shard) in shard_iter.by_ref().take(batch_size) {
+                                        let idx = i as u16;
                                         let hdr = VideoShardHeader {
                                             frame_id,
                                             packet_seq,
@@ -1305,11 +1311,18 @@ async fn main() -> Result<()> {
                                             parity_shards,
                                             flags,
                                         };
-                                        batch_pkts.push((idx, Arc::new(encode_video_shard(session_id, &hdr, shard))));
+                                        write_video_shard_header(&mut shard, session_id, &hdr);
+                                        batch_pkts.push((idx, Arc::new(shard)));
                                         packet_seq = packet_seq.wrapping_add(1);
                                     }
-                                    let slices: Vec<&[u8]> = batch_pkts.iter().map(|(_, b)| &b[..]).collect();
-                                    sent_bytes += send_udp_batch(&sock, dst, &slices);
+                                    let mut slices: [&[u8]; 16] = [&[]; 16];
+                                    for group in batch_pkts.chunks(slices.len()) {
+                                        for (slot, (_, datagram)) in slices.iter_mut().zip(group) {
+                                            *slot = &datagram[..];
+                                        }
+                                        sent_bytes +=
+                                            send_udp_batch(&sock, dst, &slices[..group.len()]);
+                                    }
                                     // Insert IMMEDIATELY after sending each batch so early NACKs NEVER miss the cache!
                                     cache_c.lock().unwrap().insert_batch(frame_id, batch_pkts);
                                 }

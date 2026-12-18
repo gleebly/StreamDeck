@@ -88,13 +88,14 @@ impl LinkClock {
 
 /// Picks the shards without which the frame cannot be completed by what is still on its way, plus a spare.
 ///
-/// `base_seq` is the `packet_seq` of shard 0; `asked` remembers requests per shard between calls.
+/// `base_seq` is the `packet_seq` of shard 0; `present` marks the shards that arrived; `asked` remembers requests per
+/// shard between calls.
 pub fn shards_to_request(
     seen: &Evidence,
     data_shards: usize,
     parity_shards: usize,
     base_seq: u32,
-    shards: &[Option<Vec<u8>>],
+    present: &[bool],
     asked: &mut [Option<Ask>],
 ) -> Vec<u16> {
     let mut wanted = Vec::new();
@@ -107,7 +108,7 @@ pub fn shards_to_request(
                 Some(ask) => !seen.is_overdue(ask),
                 None => !seen.passed_by(base_seq.wrapping_add(i as u32)),
             };
-            if shards[i].is_some() || coming {
+            if present[i] || coming {
                 usable += 1;
             } else {
                 lost.push(i);
@@ -142,8 +143,8 @@ mod tests {
     }
 
     /// A 10+2 frame of which only `present` has arrived.
-    fn frame(present: &[usize]) -> (Vec<Option<Vec<u8>>>, Vec<Option<Ask>>) {
-        let shards = (0..12).map(|i| present.contains(&i).then(Vec::new)).collect();
+    fn frame(present: &[usize]) -> (Vec<bool>, Vec<Option<Ask>>) {
+        let shards = (0..12).map(|i| present.contains(&i)).collect();
         (shards, vec![None; 12])
     }
 

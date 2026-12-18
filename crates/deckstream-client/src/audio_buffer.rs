@@ -81,6 +81,8 @@ pub struct AudioBuffer<D> {
     base_ms: f64,
     fastest: RecentMin,
     lateness: VecDeque<f64>,
+    /// Room to pick the percentile of `lateness` in, so the sound card's thread never allocates for it.
+    scratch: Vec<f64>,
     /// Receiving what a hopeless stall held back.
     catching_up: bool,
     jitter_ms: f64,
@@ -107,6 +109,7 @@ impl<D: FrameDecoder> AudioBuffer<D> {
             base_ms: 0.0,
             fastest: RecentMin::NEW,
             lateness: VecDeque::with_capacity(HISTORY),
+            scratch: Vec::with_capacity(HISTORY),
             catching_up: false,
             jitter_ms: INITIAL_JITTER_MS,
             sent: None,
@@ -155,10 +158,7 @@ impl<D: FrameDecoder> AudioBuffer<D> {
         }
         self.note_lateness(offset - self.base_ms);
         if pkt.seq.is_multiple_of(10) && self.lateness.len() >= 50 {
-            let mut sorted: Vec<f64> = self.lateness.iter().copied().collect();
-            sorted.sort_unstable_by(f64::total_cmp);
-            self.jitter_ms = sorted[((sorted.len() - 1) as f64 * COVERED) as usize]
-                .clamp(*JITTER_MS.start(), *JITTER_MS.end());
+            self.update_jitter();
         }
 
         // After a long silence (`self.next == None`), never re-insert a pre-silence `pkt.prev`
@@ -178,6 +178,15 @@ impl<D: FrameDecoder> AudioBuffer<D> {
         if pkt.seq >= first_useful {
             self.waiting.insert(pkt.seq, pkt.cur);
         }
+    }
+
+    /// Sets the jitter to cover all but the latest `1 - COVERED` of `lateness` (which must not be empty).
+    fn update_jitter(&mut self) {
+        self.scratch.clear();
+        self.scratch.extend(self.lateness.iter().copied());
+        let idx = ((self.scratch.len() - 1) as f64 * COVERED) as usize;
+        let (_, &mut nth, _) = self.scratch.select_nth_unstable_by(idx, f64::total_cmp);
+        self.jitter_ms = nth.clamp(*JITTER_MS.start(), *JITTER_MS.end());
     }
 
     fn note_lateness(&mut self, ms: f64) {
@@ -544,6 +553,43 @@ mod tests {
         let run = play(&packets, 119_000.0);
         assert_eq!(run.concealed(100.0, 118_900.0), 0.0);
         assert!((10.0..24.0).contains(&run.delay(118_900.0)), "{}", run.delay(118_900.0));
+    }
+
+    #[test]
+    fn jitter_percentile_matches_a_full_sort_without_allocating() {
+        let mut buf = AudioBuffer::new(Tone);
+        let capacity = buf.scratch.capacity();
+        assert!(capacity >= HISTORY);
+        // Deterministic spread with ties, negatives, outliers and values on both sides of the clamp.
+        let mut state = 0x2545_f491_u32;
+        for n in [50usize, 51, 337, 999, HISTORY, HISTORY] {
+            buf.lateness.clear();
+            for _ in 0..n {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let v = match state % 7 {
+                    0 => 12.5,
+                    1 => -(f64::from(state % 900) / 100.0),
+                    2 => 30.0 + f64::from(state % 6000) / 100.0,
+                    _ => f64::from(state % 2500) / 100.0,
+                };
+                buf.lateness.push_back(v);
+            }
+            buf.update_jitter();
+
+            let mut sorted: Vec<f64> = buf.lateness.iter().copied().collect();
+            sorted.sort_unstable_by(f64::total_cmp);
+            let want = sorted[((sorted.len() - 1) as f64 * COVERED) as usize]
+                .clamp(*JITTER_MS.start(), *JITTER_MS.end());
+            assert_eq!(buf.jitter_ms.to_bits(), want.to_bits(), "n = {n}");
+            assert_eq!(buf.scratch.capacity(), capacity, "scratch grew at n = {n}");
+        }
+        // Unclamped too: a percentile inside the range comes out exactly.
+        buf.lateness = (0..HISTORY).map(|i| 20.0 + i as f64 / 100.0).collect();
+        buf.update_jitter();
+        assert_eq!(buf.jitter_ms.to_bits(), (20.0 + 997.0 / 100.0f64).to_bits());
+        assert_eq!(buf.scratch.capacity(), capacity);
     }
 
     #[test]
