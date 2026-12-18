@@ -217,8 +217,22 @@
         $('pairError').textContent = 'The PC no longer knows this screen. Pair again.';
         return;
       }
+      if (isPermanent(e)) {
+        // Trying again would fail the same way and start (and stop) a capture on the PC each time.
+        stopStream();
+        $('homeError').textContent = 'The stream could not start: ' + e.message;
+        return;
+      }
       retry('Could not connect: ' + e.message);
     }
+  }
+
+  // Errors that do not go away by waiting: the browser refused the PC's offer, or the PC refused the request.
+  // Network failures (TypeError from fetch), a stream that ended meanwhile (409) and the PC failing to start a
+  // capture (500, say while the monitor wakes up) are worth another try.
+  function isPermanent(e) {
+    if (typeof DOMException !== 'undefined' && e instanceof DOMException) return true;
+    return e.status === 400 || e.status === 403 || e.status === 404;
   }
 
   async function connect() {
@@ -255,6 +269,7 @@
     conn.onconnectionstatechange = () => {
       if (pc !== conn) return;
       if (conn.connectionState === 'connected') {
+        retryMs = FIRST_RETRY_MS;
         toast('', 0);
         showMenuButton();
         clearTimeout(disconnectTimer);
@@ -284,12 +299,17 @@
     await api('/api/session/answer', { id: sessionId, sdp: conn.localDescription.sdp });
   }
 
+  // Waits 2 s, then twice as long after each failure up to 30 s, with some jitter; a connection that works resets it.
+  const FIRST_RETRY_MS = 2000;
+  let retryMs = FIRST_RETRY_MS;
   function retry(message) {
     if (!streaming) return;
     closePeer();
-    toast(message);
+    const wait = Math.round(retryMs * (0.75 + Math.random() * 0.5));
+    retryMs = Math.min(retryMs * 2, 30000);
+    toast(message + (wait > 2500 ? ' (again in ' + Math.round(wait / 1000) + ' s)' : ''));
     clearTimeout(reconnectTimer);
-    reconnectTimer = setTimeout(() => { if (streaming) startStream(); }, 2000);
+    reconnectTimer = setTimeout(() => { if (streaming) startStream(); }, wait);
   }
 
   function stopStream() {

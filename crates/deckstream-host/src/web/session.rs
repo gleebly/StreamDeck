@@ -182,16 +182,7 @@ impl WebSession {
         *to_browser.lock().unwrap_or_else(|e| e.into_inner()) = Some(reliable.clone());
         drop(msg_tx);
 
-        for i in 0.. {
-            let Some(transceiver) =
-                webrtc.emit_by_name::<Option<gst_webrtc::WebRTCRTPTransceiver>>("get-transceiver", &[&i])
-            else {
-                break;
-            };
-            transceiver.set_property("direction", gst_webrtc::WebRTCRTPTransceiverDirection::Sendonly);
-            // Resends of lost video packets: on a LAN they arrive long before the picture is due.
-            transceiver.set_property("do-nack", true);
-        }
+        configure_transceivers(&webrtc)?;
 
         pipeline.set_state(gst::State::Playing).context("The browser pipeline did not start")?;
 
@@ -280,6 +271,21 @@ fn create_channel(
     webrtc
         .emit_by_name::<Option<gst_webrtc::WebRTCDataChannel>>("create-data-channel", &[&label, &config])
         .with_context(|| format!("webrtcbin refused data channel '{label}' (is the sctp plugin installed?)"))
+}
+
+/// Every stream goes out only (the browser sends nothing back but RTCP), and lost video packets are resent on request
+/// (NACK): on a LAN they arrive long before the picture is due. Sound gets no resends: Opus covers losses itself, and
+/// resends add a second SSRC to the audio section, which older Chromium (a TV's browser, for one) refuses outright
+/// ("Failed to add remote stream ssrc ... to {mid: audio0}").
+fn configure_transceivers(webrtc: &gst::Element) -> Result<()> {
+    for pad in webrtc.sink_pads() {
+        let transceiver = pad.property::<gst_webrtc::WebRTCRTPTransceiver>("transceiver");
+        let caps = pad.peer().map(|peer| peer.query_caps(None)).context("a webrtcbin input is not linked")?;
+        let media = caps.structure(0).and_then(|s| s.get::<&str>("media").ok()).unwrap_or_default().to_string();
+        transceiver.set_property("direction", gst_webrtc::WebRTCRTPTransceiverDirection::Sendonly);
+        transceiver.set_property("do-nack", media == "video");
+    }
+    Ok(())
 }
 
 /// The GStreamer pipeline for one browser. `audio_monitor`: the Pulse monitor to send, or no sound.
@@ -567,6 +573,67 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The offer's sections as (mid, distinct SSRCs, has a resend group).
+    fn sections(sdp: &str) -> Vec<(String, Vec<String>, bool)> {
+        let mut out: Vec<(String, Vec<String>, bool)> = Vec::new();
+        for line in sdp.lines() {
+            if line.starts_with("m=") {
+                out.push((String::new(), Vec::new(), false));
+            } else if let Some(last) = out.last_mut() {
+                if let Some(mid) = line.strip_prefix("a=mid:") {
+                    last.0 = mid.to_string();
+                } else if let Some(rest) = line.strip_prefix("a=ssrc:") {
+                    let ssrc = rest.split_whitespace().next().unwrap_or_default().to_string();
+                    if !last.1.contains(&ssrc) {
+                        last.1.push(ssrc);
+                    }
+                } else if line.starts_with("a=ssrc-group:FID") {
+                    last.2 = true;
+                }
+            }
+        }
+        out
+    }
+
+    /// Regression: the TV's browser refused offers whose audio section carried a resend SSRC. Built with CPU
+    /// encoders, so it needs no GPU; the transceivers are set up by the same function as a real browser stream's.
+    #[test]
+    fn audio_has_one_ssrc_and_video_keeps_resends() {
+        gst::init().unwrap();
+        let encoder = ["x264enc tune=zerolatency speed-preset=ultrafast bitrate=300", "openh264enc"]
+            .into_iter()
+            .find(|e| gst::ElementFactory::find(e.split(' ').next().unwrap_or_default()).is_some())
+            .expect("a CPU H.264 encoder (x264enc or openh264enc) for this test");
+        let pipeline = gst::parse::launch(&format!(
+            "webrtcbin name=web bundle-policy=max-bundle \
+             audiotestsrc is-live=true volume=0 ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! \
+             opusenc ! rtpopuspay pt=111 ! \
+             application/x-rtp,media=audio,encoding-name=OPUS,payload=111,clock-rate=48000 ! web. \
+             videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=15/1 ! {encoder} ! \
+             h264parse config-interval=-1 ! rtph264pay config-interval=-1 pt=96 ! \
+             application/x-rtp,media=video,encoding-name=H264,payload=96,clock-rate=90000 ! web."
+        ))
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let webrtc = pipeline.by_name("web").unwrap();
+        pipeline.set_state(gst::State::Ready).unwrap();
+        create_channel(&webrtc, "input", None).unwrap();
+        configure_transceivers(&webrtc).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        wait_for_caps(&pipeline, &webrtc, Duration::from_secs(5)).unwrap();
+        let sdp = create_offer(&webrtc).unwrap().sdp().as_text().unwrap();
+        pipeline.set_state(gst::State::Null).unwrap();
+
+        let sections = sections(&sdp);
+        let audio = sections.iter().find(|s| s.0.starts_with("audio")).expect("an audio section");
+        assert_eq!(audio.1.len(), 1, "audio SSRCs {:?}\n{sdp}", audio.1);
+        assert!(!audio.2, "audio resend group\n{sdp}");
+        assert!(!sdp.contains("rtx/48000"), "{sdp}");
+        let video = sections.iter().find(|s| s.0.starts_with("video")).expect("a video section");
+        assert!(video.2 && video.1.len() == 2, "video lost its resends\n{sdp}");
+    }
 
     #[test]
     fn requests_are_bounded() {
