@@ -499,6 +499,77 @@ fn send_udp_batch(sock: &UdpSocket, dst: SocketAddr, packets: &[&[u8]]) -> usize
     sent_bytes
 }
 
+/// What one look at a pipeline that restarts itself off the calling thread did.
+#[derive(Debug)]
+enum HealStep {
+    /// Nothing needed doing, or a restart is still running.
+    Idle,
+    /// A restart began on its own thread.
+    Started,
+    /// A finished restart was put in place.
+    Healed,
+    /// A restart failed, or could not begin; the next try waits for the retry interval.
+    Failed(anyhow::Error),
+}
+
+/// One watchdog step for a pipeline whose teardown and start both block for tens of milliseconds, on a thread
+/// that must not: puts a finished restart in place, and otherwise starts one on a `name` thread when `current`
+/// is missing or `needs_restart`, none is running, and the last try is at least `retry` ago. That
+/// thread drops the old pipeline first, then runs what `restart` returns. Never waits for either.
+fn heal_in_background<T, R>(
+    name: &str,
+    current: &mut Option<T>,
+    pending: &mut Option<mpsc::Receiver<Result<T>>>,
+    last_try: &mut Instant,
+    retry: Duration,
+    needs_restart: impl FnOnce(&T) -> bool,
+    restart: impl FnOnce() -> R,
+) -> HealStep
+where
+    T: Send + 'static,
+    R: FnOnce() -> Result<T> + Send + 'static,
+{
+    if let Some(rx) = pending {
+        let result = match rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return HealStep::Idle,
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Disconnected) => Err(anyhow::anyhow!("{name} thread ended without a result")),
+        };
+        *pending = None;
+        return match result {
+            Ok(healed) => {
+                *current = Some(healed);
+                HealStep::Healed
+            }
+            Err(e) => {
+                *last_try = Instant::now();
+                HealStep::Failed(e)
+            }
+        };
+    }
+    if !current.as_ref().is_none_or(needs_restart) || last_try.elapsed() < retry {
+        return HealStep::Idle;
+    }
+    *last_try = Instant::now();
+    let old = current.take();
+    let job = restart();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
+        drop(old);
+        if tx.send(job()).is_err() {
+            // The session ended meanwhile: what was built is dropped here, off the loop, too.
+            log::debug!("A pipeline restart finished after its session ended");
+        }
+    });
+    match spawned {
+        Ok(_) => {
+            *pending = Some(rx);
+            HealStep::Started
+        }
+        Err(e) => HealStep::Failed(anyhow::Error::new(e).context(format!("starting the {name} thread"))),
+    }
+}
+
 struct ActiveSession {
     session_id: u32,
     client_nonce: [u8; 16],
@@ -517,6 +588,8 @@ struct ActiveSession {
     audio: Option<audio::AudioEncoder>,
     audio_tx: Option<mpsc::SyncSender<Vec<u8>>>,
     last_audio_heal: Instant,
+    /// Result of an audio restart running on its own thread, while one is.
+    audio_heal_rx: Option<mpsc::Receiver<Result<audio::AudioEncoder>>>,
     stop_flag: Arc<AtomicBool>,
     video_thread: Option<std::thread::JoinHandle<()>>,
     audio_thread: Option<std::thread::JoinHandle<()>>,
@@ -661,6 +734,8 @@ impl ActiveSession {
 impl Drop for ActiveSession {
     fn drop(&mut self) {
         self.stop();
+        // A restart still running drops what it builds on its own thread once it finds nobody waiting.
+        self.audio_heal_rx = None;
         self.audio = None;
         self.audio_tx = None;
         if let Some(h) = self.video_thread.take() {
@@ -871,6 +946,15 @@ async fn main() -> Result<()> {
 
     log::info!("Ready for Steam Deck / Windows DeckStream connections (LAN + Remote IPv6/Tailscale/UPnP)...");
 
+    // This loop wakes for input, resend requests and pings; the default 50 µs timer slack would delay each wakeup.
+    // Threads started from here on inherit it.
+    #[cfg(target_os = "linux")]
+    // SAFETY: PR_SET_TIMERSLACK takes a plain integer and changes only the calling thread's timer slack; the
+    // unused arguments are zero, as prctl(2) asks.
+    if unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1, 0, 0, 0) } != 0 {
+        log::warn!("Could not shorten the main loop's timer slack: {}", std::io::Error::last_os_error());
+    }
+
     while !shutdown_requested() {
         // Auto-reopen KWin PipeWire screencast if the monitor went to sleep/DPMS or replugged!
         #[cfg(target_os = "linux")]
@@ -966,26 +1050,30 @@ async fn main() -> Result<()> {
             }
         }
 
-        // Self-healing audio pipeline watchdog (handles output device switch, DPMS, or PipeWire restart).
+        // Self-healing audio pipeline watchdog (handles output device switch, DPMS, or PipeWire restart). Tearing
+        // the pipeline down and starting it again (`pactl`, bus waits) blocks for 50-150 ms, which input, resend
+        // requests and pings must not wait out, so both happen on a thread of their own.
         if watchdog_due
             && let Some(ref mut s) = session
-            && s.audio.as_ref().is_none_or(|a| a.needs_restart())
-            && s.last_audio_heal.elapsed() >= Duration::from_secs(2)
             && let Some(ref audio_tx) = s.audio_tx
         {
-            s.last_audio_heal = Instant::now();
-            s.audio = None;
-            match audio::AudioEncoder::start(
-                matches!(args.source, SourceMode::Test),
-                audio_tx.clone(),
+            let test_tone = matches!(args.source, SourceMode::Test);
+            match heal_in_background(
+                "ds-audio-heal",
+                &mut s.audio,
+                &mut s.audio_heal_rx,
+                &mut s.last_audio_heal,
+                Duration::from_secs(2),
+                audio::AudioEncoder::needs_restart,
+                || {
+                    let audio_tx = audio_tx.clone();
+                    move || audio::AudioEncoder::start(test_tone, audio_tx)
+                },
             ) {
-                Ok(new_aud) => {
-                    s.audio = Some(new_aud);
-                    log::info!("Audio capture pipeline self-healed cleanly!");
-                }
-                Err(e) => {
-                    log::warn!("Audio self-heal failed (will retry in 2s): {e}");
-                }
+                HealStep::Idle => {}
+                HealStep::Started => log::debug!("Restarting the audio capture pipeline in the background"),
+                HealStep::Healed => log::info!("Audio capture pipeline self-healed cleanly!"),
+                HealStep::Failed(e) => log::warn!("Audio self-heal failed (will retry in 2s): {e:#}"),
             }
         }
 
@@ -1432,6 +1520,7 @@ async fn main() -> Result<()> {
                     audio: audio_enc,
                     audio_tx: audio_tx_opt,
                     last_audio_heal: Instant::now(),
+                    audio_heal_rx: None,
                     stop_flag,
                     video_thread: Some(video_thread),
                     audio_thread,
@@ -1628,14 +1717,147 @@ async fn main() -> Result<()> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::{
-        Every, LauncherJob, ShardRetransmitCache, bind_dual_stack_udp, fit_stream_size, queue_launcher_job,
-        spawn_launcher,
+        Every, HealStep, LauncherJob, ShardRetransmitCache, bind_dual_stack_udp, fit_stream_size,
+        heal_in_background, queue_launcher_job, spawn_launcher,
     };
     use deckstream_proto::packet::{PacketType, decode_app_list_chunk, parse_header};
     use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
     use std::os::fd::AsRawFd;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    /// A pipeline stand-in that reports which thread dropped it.
+    struct Pipeline {
+        generation: u32,
+        dropped_on: std::sync::mpsc::Sender<Option<String>>,
+    }
+
+    impl Drop for Pipeline {
+        fn drop(&mut self) {
+            let _ = self.dropped_on.send(std::thread::current().name().map(str::to_owned));
+        }
+    }
+
+    /// Steps the watchdog until the background restart is done, as the main loop would every 200 ms.
+    fn step_until_done(
+        current: &mut Option<Pipeline>,
+        pending: &mut Option<std::sync::mpsc::Receiver<anyhow::Result<Pipeline>>>,
+        last_try: &mut Instant,
+    ) -> HealStep {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let step = heal_in_background(
+                "ds-test-heal",
+                current,
+                pending,
+                last_try,
+                Duration::ZERO,
+                |_| true,
+                || -> Box<dyn FnOnce() -> anyhow::Result<Pipeline> + Send> { panic!("restarted twice") },
+            );
+            if !matches!(step, HealStep::Idle) {
+                return step;
+            }
+            assert!(Instant::now() < deadline, "the restart never finished");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn audio_heal_never_blocks_the_loop_and_runs_one_restart_at_a_time() {
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let mut current = Some(Pipeline { generation: 1, dropped_on: dropped_tx.clone() });
+        let mut pending = None;
+        let mut last_try = Instant::now() - Duration::from_secs(10);
+
+        // A healthy pipeline is left alone.
+        let step = heal_in_background(
+            "ds-test-heal",
+            &mut current,
+            &mut pending,
+            &mut last_try,
+            Duration::from_secs(2),
+            |p: &Pipeline| p.generation != 1,
+            || -> Box<dyn FnOnce() -> anyhow::Result<Pipeline> + Send> { panic!("healthy pipeline restarted") },
+        );
+        assert!(matches!(step, HealStep::Idle), "{step:?}");
+        assert!(pending.is_none());
+
+        // A stale one is restarted on its own thread, which first drops the old pipeline.
+        let restart_dropped_on = dropped_tx.clone();
+        let started_at = Instant::now();
+        let step = heal_in_background(
+            "ds-test-heal",
+            &mut current,
+            &mut pending,
+            &mut last_try,
+            Duration::from_secs(2),
+            |p: &Pipeline| p.generation == 1,
+            move || {
+                move || {
+                    // Stands for pactl and the bus waits: blocks until the test lets it go.
+                    gate.recv().unwrap();
+                    Ok(Pipeline { generation: 2, dropped_on: restart_dropped_on })
+                }
+            },
+        );
+        assert!(matches!(step, HealStep::Started), "{step:?}");
+        assert!(current.is_none());
+        assert!(pending.is_some());
+        assert_eq!(dropped_rx.recv_timeout(Duration::from_secs(5)).unwrap().as_deref(), Some("ds-test-heal"));
+
+        // While it runs, the loop is never held up, and asking again starts nothing new (the restart closure
+        // panics if called), even with no retry interval.
+        for _ in 0..20 {
+            let step = heal_in_background(
+                "ds-test-heal",
+                &mut current,
+                &mut pending,
+                &mut last_try,
+                Duration::ZERO,
+                |_| true,
+                || -> Box<dyn FnOnce() -> anyhow::Result<Pipeline> + Send> { panic!("restarted twice") },
+            );
+            assert!(matches!(step, HealStep::Idle), "{step:?}");
+            assert!(current.is_none());
+        }
+        assert!(started_at.elapsed() < Duration::from_secs(1), "the loop waited for the restart");
+
+        release.send(()).unwrap();
+        let step = step_until_done(&mut current, &mut pending, &mut last_try);
+        assert!(matches!(step, HealStep::Healed), "{step:?}");
+        assert_eq!(current.as_ref().map(|p| p.generation), Some(2));
+        assert!(pending.is_none());
+
+        // A failed restart is reported, leaves nothing in place, and the next try waits for the interval.
+        let failed_at = Instant::now();
+        let step = heal_in_background(
+            "ds-test-heal",
+            &mut current,
+            &mut pending,
+            &mut last_try,
+            Duration::ZERO,
+            |_| true,
+            || || -> anyhow::Result<Pipeline> { anyhow::bail!("no audio device") },
+        );
+        assert!(matches!(step, HealStep::Started), "{step:?}");
+        assert_eq!(dropped_rx.recv_timeout(Duration::from_secs(5)).unwrap().as_deref(), Some("ds-test-heal"));
+        let step = step_until_done(&mut current, &mut pending, &mut last_try);
+        assert!(matches!(&step, HealStep::Failed(e) if e.to_string() == "no audio device"), "{step:?}");
+        assert!(current.is_none() && pending.is_none());
+        assert!(last_try >= failed_at, "a failure restarts the retry interval");
+        let step = heal_in_background(
+            "ds-test-heal",
+            &mut current,
+            &mut pending,
+            &mut last_try,
+            Duration::from_secs(3600),
+            |_| true,
+            || -> Box<dyn FnOnce() -> anyhow::Result<Pipeline> + Send> { panic!("retried too soon") },
+        );
+        assert!(matches!(step, HealStep::Idle), "{step:?}");
+    }
 
     /// A socket on `addr` that is told the traffic class of what arrives.
     fn receiver(addr: &str) -> UdpSocket {

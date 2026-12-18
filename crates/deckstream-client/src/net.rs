@@ -453,47 +453,64 @@ fn sockaddr_to_std(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
 }
 
 /// Zero-allocation Linux `recvmmsg()` batch UDP receiver: drains up to 32 packets in ONE syscall!
+///
+/// The headers point into the buffers next to them, so every array lives in its own `Box` of fixed size: moving
+/// the receiver moves only the boxes' pointers, never what the headers point at.
 #[cfg(target_os = "linux")]
 struct BatchReceiver {
-    bufs: Vec<[u8; 2048]>,
-    addrs: Vec<libc::sockaddr_storage>,
-    iovs: Vec<libc::iovec>,
-    msgs: Vec<libc::mmsghdr>,
+    bufs: Box<[[u8; 2048]; Self::BATCH]>,
+    addrs: Box<[libc::sockaddr_storage; Self::BATCH]>,
+    /// Read only by the kernel, through `msgs`; held so the memory lives as long as the headers.
+    _iovs: Box<[libc::iovec; Self::BATCH]>,
+    msgs: Box<[libc::mmsghdr; Self::BATCH]>,
+    /// How many headers the last `recvmmsg` filled in; only those need their in/out fields set back.
+    last_count: usize,
 }
 
 #[cfg(target_os = "linux")]
 impl BatchReceiver {
     const BATCH: usize = 32;
+    const NAME_LEN: libc::socklen_t = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
 
     fn new() -> Self {
-        let bufs = vec![[0u8; 2048]; Self::BATCH];
-        let addrs = vec![unsafe { std::mem::zeroed() }; Self::BATCH];
-        let iovs = vec![unsafe { std::mem::zeroed() }; Self::BATCH];
-        let msgs = vec![unsafe { std::mem::zeroed() }; Self::BATCH];
-        Self {
-            bufs,
-            addrs,
-            iovs,
-            msgs,
+        let mut bufs = Box::new([[0u8; 2048]; Self::BATCH]);
+        // SAFETY (all three): `sockaddr_storage`, `iovec` and `mmsghdr` are plain C structs of integers and raw
+        // pointers, for which all-zero bytes are a valid value (null pointers, zero lengths).
+        let mut addrs: Box<[libc::sockaddr_storage; Self::BATCH]> = Box::new(unsafe { std::mem::zeroed() });
+        // SAFETY: as above.
+        let mut iovs: Box<[libc::iovec; Self::BATCH]> = Box::new(unsafe { std::mem::zeroed() });
+        // SAFETY: as above.
+        let mut msgs: Box<[libc::mmsghdr; Self::BATCH]> = Box::new(unsafe { std::mem::zeroed() });
+        for i in 0..Self::BATCH {
+            iovs[i].iov_base = bufs[i].as_mut_ptr().cast();
+            iovs[i].iov_len = bufs[i].len();
+            let hdr = &mut msgs[i].msg_hdr;
+            hdr.msg_name = (&raw mut addrs[i]).cast();
+            hdr.msg_namelen = Self::NAME_LEN;
+            hdr.msg_iov = &raw mut iovs[i];
+            hdr.msg_iovlen = 1;
+            hdr.msg_control = std::ptr::null_mut();
+            hdr.msg_controllen = 0;
+            hdr.msg_flags = 0;
+            msgs[i].msg_len = 0;
         }
+        Self { bufs, addrs, _iovs: iovs, msgs, last_count: 0 }
     }
 
     fn recv_batch(&mut self, sock: &UdpSocket) -> usize {
-        for i in 0..Self::BATCH {
-            self.iovs[i].iov_base = self.bufs[i].as_mut_ptr() as *mut libc::c_void;
-            self.iovs[i].iov_len = self.bufs[i].len();
-            self.msgs[i].msg_hdr.msg_name = &mut self.addrs[i] as *mut _ as *mut libc::c_void;
-            self.msgs[i].msg_hdr.msg_namelen =
-                std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-            self.msgs[i].msg_hdr.msg_iov = &mut self.iovs[i] as *mut libc::iovec;
-            self.msgs[i].msg_hdr.msg_iovlen = 1;
-            self.msgs[i].msg_hdr.msg_control = std::ptr::null_mut();
-            self.msgs[i].msg_hdr.msg_controllen = 0;
-            self.msgs[i].msg_hdr.msg_flags = 0;
-            self.msgs[i].msg_len = 0;
+        // The kernel writes `msg_namelen`, `msg_flags` and `msg_len` of the messages it fills in, and nothing in
+        // the others; the pointers and buffer lengths set up in `new` never change.
+        for m in &mut self.msgs[..self.last_count] {
+            m.msg_hdr.msg_namelen = Self::NAME_LEN;
+            m.msg_hdr.msg_flags = 0;
+            m.msg_len = 0;
         }
         // MSG_WAITFORONE: blocks up to socket SO_RCVTIMEO (2ms) for the FIRST packet, then immediately
         // drains all remaining queued packets in the kernel ring without waiting!
+        // SAFETY: `msgs` holds `BATCH` headers, each pointing at one `iovec` in `iovs` and one `sockaddr_storage`
+        // in `addrs` with `msg_namelen` set to its size, and each `iovec` at a 2048-byte buffer in `bufs`. All four
+        // arrays are boxed and owned by `self`, so they stay at the same addresses and outlive this call; nothing
+        // else reads or writes them while the kernel fills them in.
         let n = unsafe {
             libc::recvmmsg(
                 sock.as_raw_fd(),
@@ -503,11 +520,12 @@ impl BatchReceiver {
                 std::ptr::null_mut(),
             )
         };
-        if n > 0 { n as usize } else { 0 }
+        self.last_count = usize::try_from(n).unwrap_or(0).min(Self::BATCH);
+        self.last_count
     }
 
     fn packet(&self, idx: usize) -> Option<(&[u8], SocketAddr)> {
-        let len = (self.msgs[idx].msg_len as usize).min(self.bufs[idx].len());
+        let len = (self.msgs.get(idx)?.msg_len as usize).min(self.bufs[idx].len());
         let addr = sockaddr_to_std(&self.addrs[idx])?;
         Some((&self.bufs[idx][..len], addr))
     }
@@ -781,6 +799,18 @@ fn nacks_allowed(min_rtt_us: u32, link_silent: bool) -> bool {
 fn request_delay_us(rtt_us: u32, min_rtt_us: u32, downlink_queue_us: u32) -> u32 {
     let base_rtt = if min_rtt_us == u32::MAX { rtt_us } else { min_rtt_us };
     rtt_us.saturating_sub(downlink_queue_us).max(base_rtt).min(250_000)
+}
+
+/// Largest slab one frame may reserve. A slab is allocated whole from a frame's first shard header, which comes
+/// off the network; the host's frames, keyframes included, stay far below this.
+const MAX_INFLIGHT_SLAB_BYTES: usize = 4 * 1024 * 1024;
+/// Largest total of the slabs of all frames being reassembled at once.
+const MAX_TOTAL_INFLIGHT_SLAB_BYTES: usize = 24 * 1024 * 1024;
+
+/// Whether a new frame needing a `slab_len`-byte slab may start beside frames whose slabs take `inflight_bytes`.
+fn slab_fits(slab_len: usize, inflight_bytes: usize) -> bool {
+    slab_len <= MAX_INFLIGHT_SLAB_BYTES
+        && inflight_bytes.saturating_add(slab_len) <= MAX_TOTAL_INFLIGHT_SLAB_BYTES
 }
 
 struct InFlightFrame {
@@ -1446,7 +1476,10 @@ pub fn run_recv_loop(
                             let Some(slab_len) = (k + p).checked_mul(shard_size) else {
                                 continue;
                             };
-                            if !inflight.contains_key(&hdr.frame_id) && inflight.len() >= 128 {
+                            if !inflight.contains_key(&hdr.frame_id)
+                                && (inflight.len() >= 128
+                                    || !slab_fits(slab_len, inflight.values().map(|f| f.slab.len()).sum()))
+                            {
                                 continue;
                             }
 
@@ -1947,6 +1980,62 @@ pub fn spawn_cover_fetcher(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slab_budget_caps_one_frame_and_all_frames_together() {
+        assert!(slab_fits(MAX_INFLIGHT_SLAB_BYTES, 0), "a frame of exactly the per-frame budget fits");
+        assert!(!slab_fits(MAX_INFLIGHT_SLAB_BYTES + 1, 0), "one byte over the per-frame budget");
+        // The largest slab a header can ask for: 4096 data + 2048 parity shards of a full payload.
+        assert!(!slab_fits((4096 + 2048) * deckstream_proto::MAX_SHARD_PAYLOAD, 0));
+
+        let frame = MAX_INFLIGHT_SLAB_BYTES;
+        let mut in_flight = 0;
+        let mut started = 0;
+        while slab_fits(frame, in_flight) {
+            in_flight += frame;
+            started += 1;
+        }
+        assert_eq!(started, MAX_TOTAL_INFLIGHT_SLAB_BYTES / frame);
+        assert_eq!(in_flight, MAX_TOTAL_INFLIGHT_SLAB_BYTES);
+        assert!(!slab_fits(1, in_flight), "a full budget takes no new frame, however small");
+        assert!(slab_fits(1, in_flight - 1), "exactly the total budget fits");
+        assert!(!slab_fits(1, usize::MAX), "no overflow on absurd totals");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn batch_receiver_reuses_its_headers_across_batches() {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        let to = rx.local_addr().unwrap();
+        let senders = [UdpSocket::bind("127.0.0.1:0").unwrap(), UdpSocket::bind("127.0.0.1:0").unwrap()];
+        let mut batch = BatchReceiver::new();
+        let mut next = 0u32;
+        // Differing sizes, so a length left over from an earlier batch would show; 40 is more than one batch.
+        for count in [5usize, 1, 12, 0, 40, 3] {
+            let mut sent = Vec::new();
+            for _ in 0..count {
+                let from = &senders[(next as usize) % senders.len()];
+                let payload: Vec<u8> = next.to_le_bytes().repeat(1 + (next as usize * 7) % 300);
+                from.send_to(&payload, to).unwrap();
+                sent.push((payload, from.local_addr().unwrap()));
+                next += 1;
+            }
+            let mut got = Vec::new();
+            loop {
+                let n = batch.recv_batch(&rx);
+                assert!(n <= BatchReceiver::BATCH);
+                if n == 0 {
+                    break;
+                }
+                for idx in 0..n {
+                    let (bytes, from) = batch.packet(idx).expect("a received packet has an address");
+                    got.push((bytes.to_vec(), from));
+                }
+            }
+            assert_eq!(got, sent, "batch of {count}");
+        }
+    }
 
     #[cfg(unix)]
     #[test]
