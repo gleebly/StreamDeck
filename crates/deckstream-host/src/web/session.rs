@@ -191,6 +191,7 @@ impl WebSession {
         drop(msg_tx);
 
         configure_transceivers(&webrtc)?;
+        send_sender_reports(&webrtc)?;
 
         pipeline.set_state(gst::State::Playing).context("The browser pipeline did not start")?;
 
@@ -372,6 +373,19 @@ fn build_pipeline(source: &VideoSource, params: &StreamParams, audio_monitor: Op
         });
     }
     Ok(pipeline)
+}
+
+/// Makes webrtcbin send RTCP Sender Reports. By default rtpsession adds the pipeline's latency to each packet's
+/// running time and, until it hears that latency, drops the running time ("Can't determine running time for this
+/// packet without knowing configured latency"). The pipeline hands its latency out when it starts playing, before
+/// webrtcbin has created the network sink that would carry it back, so it never arrived: no Sender Report was ever
+/// sent, the browser's receiver reports came back without a timestamp to echo, and the round trip read 0. Browsers
+/// also use Sender Reports to line sound up with the picture.
+fn send_sender_reports(webrtc: &gst::Element) -> Result<()> {
+    let rtpbin =
+        webrtc.downcast_ref::<gst::Bin>().and_then(|b| b.by_name("rtpbin")).context("webrtcbin has no rtpbin")?;
+    rtpbin.set_property("rtcp-sync-send-time", false);
+    Ok(())
 }
 
 /// Runs the pipeline on the monotonic system clock. Left to choose, it may take pulsesrc's sound clock, which can
@@ -773,6 +787,100 @@ mod tests {
         // Fixed: no element may replace it when the pipeline starts.
         let fixed = pipeline.pipeline_flags().contains(gst::PipelineFlags::FIXED_CLOCK);
         assert!(fixed && pipeline.pipeline_clock().is::<gst::SystemClock>());
+    }
+
+    /// Regression: the quality line always said "rtt 0.0 ms" because no Sender Report ever left the host. A second
+    /// webrtcbin plays the browser over loopback (CPU encoder, no GPU, no Wi-Fi); its receiver reports have to come
+    /// back with a measurable round trip.
+    #[test]
+    fn sender_reports_give_a_round_trip() {
+        gst::init().unwrap();
+        if gst::ElementFactory::find("x264enc").is_none() || gst::ElementFactory::find("avdec_h264").is_none() {
+            eprintln!("skipped: needs x264enc and avdec_h264");
+            return;
+        }
+        let host = gst::parse::launch(
+            "webrtcbin name=web bundle-policy=max-bundle \
+             videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=30/1 ! \
+             x264enc tune=zerolatency speed-preset=ultrafast ! h264parse config-interval=-1 ! \
+             rtph264pay config-interval=-1 pt=96 ! \
+             application/x-rtp,media=video,encoding-name=H264,payload=96,clock-rate=90000 ! web.",
+        )
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        use_steady_clock(&host);
+        let webrtc = host.by_name("web").unwrap();
+        host.set_state(gst::State::Ready).unwrap();
+        configure_transceivers(&webrtc).unwrap();
+        send_sender_reports(&webrtc).unwrap();
+        let gather = |element: &gst::Element| {
+            let found: Arc<Mutex<Vec<(u32, String)>>> = Arc::default();
+            let into = Arc::clone(&found);
+            element.connect("on-ice-candidate", false, move |v| {
+                into.lock().unwrap().push((v[1].get().unwrap(), v[2].get().unwrap()));
+                None
+            });
+            found
+        };
+        let host_candidates = gather(&webrtc);
+        host.set_state(gst::State::Playing).unwrap();
+        wait_for_caps(&host, &webrtc, Duration::from_secs(5)).unwrap();
+        let offer = create_offer(&webrtc).unwrap();
+        wait_for_gathering(&webrtc, Duration::from_secs(3));
+        let offer = complete_description(&webrtc, offer, &host_candidates.lock().unwrap()).unwrap();
+
+        let browser = gst::Pipeline::new();
+        let peer =
+            gst::ElementFactory::make("webrtcbin").property_from_str("bundle-policy", "max-bundle").build().unwrap();
+        browser.add(&peer).unwrap();
+        let weak = browser.downgrade();
+        peer.connect_pad_added(move |_, pad| {
+            let Some(browser) = weak.upgrade() else { return };
+            let bin = gst::parse::bin_from_description("queue ! rtph264depay ! avdec_h264 ! fakesink sync=false", true)
+                .unwrap();
+            browser.add(&bin).unwrap();
+            bin.sync_state_with_parent().unwrap();
+            pad.link(&bin.static_pad("sink").unwrap()).unwrap();
+        });
+        let peer_candidates = gather(&peer);
+        browser.set_state(gst::State::Playing).unwrap();
+        let describe = |kind, sdp: &str| {
+            gst_webrtc::WebRTCSessionDescription::new(kind, gst_sdp::SDPMessage::parse_buffer(sdp.as_bytes()).unwrap())
+        };
+        let promise = gst::Promise::new();
+        peer.emit_by_name::<()>(
+            "set-remote-description",
+            &[&describe(gst_webrtc::WebRTCSDPType::Offer, &offer), &promise],
+        );
+        promise.wait();
+        let promise = gst::Promise::new();
+        peer.emit_by_name::<()>("create-answer", &[&None::<gst::Structure>, &promise]);
+        promise.wait();
+        let answer = promise.get_reply().unwrap().get::<gst_webrtc::WebRTCSessionDescription>("answer").unwrap();
+        peer.emit_by_name::<()>("set-local-description", &[&answer, &None::<gst::Promise>]);
+        wait_for_gathering(&peer, Duration::from_secs(3));
+        let answer = complete_description(&peer, answer, &peer_candidates.lock().unwrap()).unwrap();
+        let promise = gst::Promise::new();
+        webrtc.emit_by_name::<()>(
+            "set-remote-description",
+            &[&describe(gst_webrtc::WebRTCSDPType::Answer, &answer), &promise],
+        );
+        promise.wait();
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut stats = HostStats::default();
+        while Instant::now() < deadline && !stats.rtt_s.is_some_and(|rtt| rtt > 0.0) {
+            std::thread::sleep(Duration::from_millis(500));
+            let promise = gst::Promise::new();
+            webrtc.emit_by_name::<()>("get-stats", &[&None::<gst::Pad>, &promise]);
+            promise.wait();
+            stats = quality::host_stats(promise.get_reply().unwrap());
+        }
+        host.set_state(gst::State::Null).unwrap();
+        browser.set_state(gst::State::Null).unwrap();
+        assert!(stats.packets_sent > 0, "nothing was sent: {stats:?}");
+        assert!(stats.rtt_s.is_some_and(|rtt| rtt > 0.0 && rtt < 0.5), "no round trip: {stats:?}");
     }
 
     #[test]
