@@ -540,6 +540,42 @@ fn to_v6_mapped(addr: SocketAddr) -> SocketAddr {
     }
 }
 
+/// Most host endpoints worth probing at once: a few per path (LAN, IPv6, Tailscale, UPnP) and more than enough.
+const MAX_PROBED_ENDPOINTS: usize = 16;
+
+/// Whether an endpoint the host advertised in a `Pong` may be probed. The list comes off the network unsigned,
+/// so it must not point the client's pings at a broadcast or multicast group, at nothing, or at this machine
+/// itself, unless the host was configured on this machine to begin with (`allow_loopback`).
+fn is_valid_discovered_endpoint(ep: SocketAddr, allow_loopback: bool) -> bool {
+    let ip = ep.ip().to_canonical();
+    let broadcast = matches!(ip, IpAddr::V4(v4) if v4.is_broadcast());
+    ep.port() != 0
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !broadcast
+        && (allow_loopback || !ip.is_loopback())
+}
+
+/// Adds the endpoints a host advertised to `probed` and returns those that are new, within the limits above.
+fn add_discovered_endpoints(
+    probed: &mut Vec<SocketAddr>,
+    advertised: impl IntoIterator<Item = SocketAddr>,
+    allow_loopback: bool,
+) -> Vec<SocketAddr> {
+    let mut added = Vec::new();
+    for ep in advertised {
+        if probed.len() >= MAX_PROBED_ENDPOINTS {
+            break;
+        }
+        let mapped = to_v6_mapped(ep);
+        if is_valid_discovered_endpoint(mapped, allow_loopback) && !probed.contains(&mapped) {
+            probed.push(mapped);
+            added.push(mapped);
+        }
+    }
+    added
+}
+
 /// The host answered, but in another protocol version: host and client come from different builds.
 #[derive(Debug)]
 pub struct OtherBuild(pub u8);
@@ -572,6 +608,7 @@ pub fn race_endpoints(
 
     let start = Instant::now();
     let mut probed: Vec<SocketAddr> = candidates.iter().map(|&c| to_v6_mapped(c)).collect();
+    let allow_loopback = probed.iter().any(|c| c.ip().to_canonical().is_loopback());
 
     let ping0 = encode_ping(0, start.elapsed().as_micros() as u64);
     for &c in &probed {
@@ -624,10 +661,15 @@ pub fn race_endpoints(
             other_build = Some(theirs);
             continue;
         }
+        // Only answers from an address that was pinged, carrying a time that has already passed: a reply from
+        // elsewhere, or one stamped in the future (an RTT of zero), would otherwise win the race outright.
+        let elapsed_us = start.elapsed().as_micros() as u64;
         if let Ok((PacketType::Pong, 0, body)) = parse_header(&buf[..n])
+            && probed.contains(&to_v6_mapped(peer))
             && let Ok((sent_us, extra_eps)) = decode_pong_endpoints(body)
+            && sent_us <= elapsed_us
         {
-            let rtt_us = (start.elapsed().as_micros() as u64).saturating_sub(sent_us);
+            let rtt_us = elapsed_us - sent_us;
             let rtt = Duration::from_micros(rtt_us);
             let label = classify_path(peer);
             log::info!(
@@ -660,14 +702,7 @@ pub fn race_endpoints(
                 best = Some((peer, rtt));
             }
 
-            let mut newly_added = Vec::new();
-            for ep in extra_eps {
-                let mapped = to_v6_mapped(ep);
-                if !probed.contains(&mapped) {
-                    probed.push(mapped);
-                    newly_added.push(mapped);
-                }
-            }
+            let newly_added = add_discovered_endpoints(&mut probed, extra_eps, allow_loopback);
             if !newly_added.is_empty() {
                 discovered_extra_at = Some(Instant::now());
                 let ping_disc = encode_ping(0, start.elapsed().as_micros() as u64);
@@ -806,6 +841,9 @@ fn request_delay_us(rtt_us: u32, min_rtt_us: u32, downlink_queue_us: u32) -> u32
 const MAX_INFLIGHT_SLAB_BYTES: usize = 4 * 1024 * 1024;
 /// Largest total of the slabs of all frames being reassembled at once.
 const MAX_TOTAL_INFLIGHT_SLAB_BYTES: usize = 24 * 1024 * 1024;
+/// Furthest a frame id may run ahead of the last frame shown: over a minute of frames at 120 fps, while the
+/// watchdog reconnects after 5 s without video.
+const MAX_FRAME_ID_LEAP: u32 = 10_000;
 
 /// Whether a new frame needing a `slab_len`-byte slab may start beside frames whose slabs take `inflight_bytes`.
 fn slab_fits(slab_len: usize, inflight_bytes: usize) -> bool {
@@ -875,6 +913,10 @@ impl InputSender {
     }
 
     pub fn send_input(&mut self, event: InputEvent, redundant_if_wifi: bool) {
+        // Each sequence number is the nonce of its packet: once all are used, input stops rather than reuse one.
+        if self.seq == 0 {
+            return;
+        }
         let mut plain = Vec::with_capacity(20);
         event.encode(&mut plain);
         if let Ok(ct) = self.cipher.seal(self.seq, self.session_id, &plain) {
@@ -884,7 +926,10 @@ impl InputSender {
             if redundant_if_wifi && self.should_repeat_on_wifi() {
                 let _ = self.socket.send_to(&pkt, dst);
             }
-            self.seq = self.seq.wrapping_add(1);
+            self.seq = self.seq.checked_add(1).unwrap_or_else(|| {
+                log::error!("Input sequence numbers used up: no more input in this session, reconnect to go on");
+                0
+            });
         }
     }
 
@@ -942,6 +987,8 @@ pub fn run_recv_loop(
     let mut target = *peer_shared.lock().unwrap();
     let mut path_label = classify_path(target).to_string();
     let mut probe_pool: Vec<SocketAddr> = candidates.into_iter().map(to_v6_mapped).collect();
+    let allow_loopback =
+        std::iter::once(target).chain(probe_pool.iter().copied()).any(|c| c.ip().to_canonical().is_loopback());
     std::thread::Builder::new()
         .name("ds-net-rx".into())
         .spawn(move || {
@@ -1300,14 +1347,10 @@ pub fn run_recv_loop(
                             && (from_mapped == target || probe_pool.contains(&from_mapped))
                             && let Ok((sent_us, extra_eps)) = decode_pong_endpoints(body)
                         {
-                            for ep in extra_eps {
-                                let m = to_v6_mapped(ep);
-                                if !probe_pool.contains(&m) {
-                                    probe_pool.push(m);
-                                    if classify_path(m) != "TAILSCALE" {
-                                        let p = encode_ping(0, start.elapsed().as_micros() as u64);
-                                        let _ = socket.send_to(&p, m);
-                                    }
+                            for m in add_discovered_endpoints(&mut probe_pool, extra_eps, allow_loopback) {
+                                if classify_path(m) != "TAILSCALE" {
+                                    let p = encode_ping(0, start.elapsed().as_micros() as u64);
+                                    let _ = socket.send_to(&p, m);
                                 }
                             }
                             let new_label = classify_path(from_mapped);
@@ -1351,14 +1394,12 @@ pub fn run_recv_loop(
                     }
                     let rx_now = Instant::now();
                     let from_mapped = to_v6_mapped(from);
-                    last_packet_at = rx_now;
-                    link.heard(rx_now);
 
                     if from_mapped == target {
                         last_target_packet_at = rx_now;
                     } else if rx_now.saturating_duration_since(last_target_packet_at)
                         > Duration::from_millis(650)
-                        && (ptype == PacketType::Pong || probe_pool.contains(&from_mapped))
+                        && probe_pool.contains(&from_mapped)
                     {
                         // Bidirectional Failover completion: even if VideoShard/AudioFrame arrives on the
                         // backup path before Pong (or if Pong was lost), hot-swap target immediately and
@@ -1382,12 +1423,17 @@ pub fn run_recv_loop(
                             target,
                         );
                     }
+                    // The session id travels in the clear: anything not from the host's address (or one of its
+                    // own that the stream failed over to) is somebody else's, and must neither keep the
+                    // watchdogs quiet nor reach the decoders.
+                    if from_mapped != target {
+                        continue;
+                    }
+                    last_packet_at = rx_now;
+                    link.heard(rx_now);
 
                     match ptype {
                         PacketType::Pong => {
-                            if from_mapped != target {
-                                continue;
-                            }
                             stats.lock().unwrap().game_fps = decode_pong_game_fps(body);
                             if let Ok(sent_us) = decode_ping_pong(body) {
                                 let sample = (start.elapsed().as_micros() as u64)
@@ -1420,11 +1466,42 @@ pub fn run_recv_loop(
 
                         PacketType::VideoShard => {
                             let pkt_now = Instant::now();
-                            last_video_at = pkt_now;
                             let (hdr, payload) = match decode_video_shard(body) {
                                 Ok(x) => x,
                                 Err(_) => continue,
                             };
+                            // Malformed shards are dropped before they count as video for the watchdog or touch
+                            // the loss and delay figures.
+                            let k = hdr.data_shards as usize;
+                            let p = hdr.parity_shards as usize;
+                            let idx = hdr.shard_idx as usize;
+                            let frame_len = hdr.frame_len as usize;
+                            if k == 0
+                                || k > 4096
+                                || p > 2048
+                                || idx >= k + p
+                                || frame_len == 0
+                                || frame_len > k.saturating_mul(deckstream_proto::MAX_SHARD_PAYLOAD)
+                            {
+                                continue;
+                            }
+                            // Every shard of a frame is the same size, so a frame's slab can be laid out from its
+                            // first packet; anything else is malformed.
+                            let shard_size = frame_len.div_ceil(k);
+                            if payload.len() != shard_size
+                                || shard_size == 0
+                                || shard_size > deckstream_proto::MAX_SHARD_PAYLOAD
+                            {
+                                continue;
+                            }
+                            // The host numbers frames one by one, so a leap this far ahead is no frame of this
+                            // stream; taking it would leave every real frame behind it "already delivered".
+                            if last_delivered_frame > 0
+                                && hdr.frame_id.saturating_sub(last_delivered_frame) > MAX_FRAME_ID_LEAP
+                            {
+                                continue;
+                            }
+                            last_video_at = pkt_now;
                             window_bytes += n as u64;
                             loss_tracker.record(hdr.packet_seq);
                             let is_fresh_seq = !has_seq
@@ -1457,28 +1534,6 @@ pub fn run_recv_loop(
                                 continue;
                             }
 
-                            let k = hdr.data_shards as usize;
-                            let p = hdr.parity_shards as usize;
-                            let idx = hdr.shard_idx as usize;
-                            let frame_len = hdr.frame_len as usize;
-                            if k == 0
-                                || k > 4096
-                                || p > 2048
-                                || idx >= k + p
-                                || frame_len == 0
-                                || frame_len > k.saturating_mul(deckstream_proto::MAX_SHARD_PAYLOAD)
-                            {
-                                continue;
-                            }
-                            // Every shard of a frame is the same size, so a frame's slab can be laid out from its
-                            // first packet; anything else is malformed.
-                            let shard_size = frame_len.div_ceil(k);
-                            if payload.len() != shard_size
-                                || shard_size == 0
-                                || shard_size > deckstream_proto::MAX_SHARD_PAYLOAD
-                            {
-                                continue;
-                            }
                             let Some(slab_len) = (k + p).checked_mul(shard_size) else {
                                 continue;
                             };
@@ -1841,8 +1896,22 @@ fn cover_cache_path(app_id: u32) -> std::path::PathBuf {
     }
 }
 
+/// Decodes a cover the host sent, or one cached from an earlier session. The header states the size and comes off
+/// the network, so the decoder is held to what a 200x300 thumbnail could ever need before it allocates.
 fn decode_jpeg_to_rgb(app_id: u32, jpeg: &[u8]) -> Option<DecodedCover> {
-    let img = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg).ok()?;
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(jpeg), image::ImageFormat::Jpeg);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(2048);
+    limits.max_image_height = Some(2048);
+    limits.max_alloc = Some(16 * 1024 * 1024);
+    reader.limits(limits);
+    let img = match reader.decode() {
+        Ok(img) => img,
+        Err(e) => {
+            log::warn!("Ignoring cover for app_id={app_id}: {e}");
+            return None;
+        }
+    };
     let rgb = img.to_rgb8();
     let (width, height) = rgb.dimensions();
     Some(DecodedCover {
@@ -1931,7 +2000,12 @@ pub fn spawn_cover_fetcher(
                         let max_cover_bytes = total
                             .saturating_mul(LAUNCHER_CHUNK_SIZE)
                             .min(2 * 1024 * 1024);
-                        if idx >= total || total > 256 || (tlen as usize) > max_cover_bytes {
+                        if idx >= total
+                            || total > 256
+                            || tlen == 0
+                            || (tlen as usize) > max_cover_bytes
+                            || data.len() > LAUNCHER_CHUNK_SIZE
+                        {
                             continue;
                         }
                         if total_expected.is_none() {
@@ -2020,6 +2094,50 @@ mod tests {
                 assert!(body.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn input_stops_at_the_last_sequence_number_instead_of_reusing_one() {
+        const SESSION: u32 = 0x5E00_0001;
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let stats = Arc::new(Mutex::new(TelemetryStats::default()));
+        let mut sender = InputSender::new(
+            Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()),
+            Arc::new(Mutex::new(rx.local_addr().unwrap())),
+            SESSION,
+            "test-psk",
+            &[1; 16],
+            &[2; 16],
+            stats,
+        );
+        let host = InputCipher::new_with_nonces("test-psk", SESSION, Some(&[1; 16]), Some(&[2; 16]));
+        let key = InputEvent::Key { linux_keycode: 30, pressed: true };
+        let received = || {
+            let mut seqs = Vec::new();
+            let mut buf = [0u8; 256];
+            while let Ok((n, _)) = rx.recv_from(&mut buf) {
+                let (ptype, session, body) = parse_header(&buf[..n]).unwrap();
+                assert_eq!((ptype, session), (PacketType::InputEncrypted, SESSION));
+                let (seq, ct) = decode_input_encrypted(body).unwrap();
+                let plain = host.open(seq, SESSION, ct).unwrap();
+                assert_eq!(InputEvent::decode(&plain).unwrap(), key);
+                seqs.push(seq);
+            }
+            seqs
+        };
+        sender.send_input(key, false);
+        assert_eq!(received(), [1]);
+        sender.seq = u32::MAX - 1;
+        sender.send_input(key, false);
+        sender.send_input(key, false);
+        assert_eq!(received(), [u32::MAX - 1, u32::MAX], "the last number is still used");
+        // Neither 0 nor a new lap from 1: nothing goes out any more.
+        for _ in 0..3 {
+            sender.send_input(key, false);
+        }
+        assert_eq!(received(), Vec::<u32>::new());
+        assert_eq!(sender.seq, 0);
     }
 
     #[test]
@@ -2569,5 +2687,160 @@ mod tests {
             rtt >= Duration::from_millis(4),
             "stray non-zero Pong was accepted: rtt={rtt:?}"
         );
+    }
+
+    #[test]
+    fn discovered_endpoints_must_be_real_unicast_addresses() {
+        let ok = |s: &str, lo: bool| is_valid_discovered_endpoint(s.parse().unwrap(), lo);
+        assert!(ok("192.168.1.5:47998", false));
+        assert!(ok("[::ffff:192.168.1.5]:47998", false));
+        assert!(ok("[2001:db8::5]:47998", false));
+        assert!(ok("100.101.102.103:47998", false));
+        assert!(!ok("192.168.1.5:0", true), "port 0");
+        assert!(!ok("0.0.0.0:47998", true), "unspecified");
+        assert!(!ok("[::]:47998", true), "unspecified v6");
+        assert!(!ok("224.0.0.1:47998", true), "multicast");
+        assert!(!ok("[::ffff:239.1.2.3]:47998", true), "mapped multicast");
+        assert!(!ok("[ff02::1]:47998", true), "multicast v6");
+        assert!(!ok("255.255.255.255:47998", true), "broadcast");
+        assert!(!ok("[::ffff:255.255.255.255]:47998", true), "mapped broadcast");
+        // This machine only when the host was set up on it to begin with.
+        for lo in ["127.0.0.1:47998", "[::ffff:127.0.0.1]:47998", "[::1]:47998"] {
+            assert!(!ok(lo, false), "{lo}");
+            assert!(ok(lo, true), "{lo}");
+        }
+    }
+
+    #[test]
+    fn discovered_endpoints_are_added_once_and_only_up_to_the_limit() {
+        let mut probed = vec![to_v6_mapped("192.168.1.5:47998".parse().unwrap())];
+        let advertised: Vec<SocketAddr> = ["192.168.1.5:47998", "255.255.255.255:47998", "10.0.0.2:47998"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        let added = add_discovered_endpoints(&mut probed, advertised.clone(), false);
+        assert_eq!(added, vec![to_v6_mapped("10.0.0.2:47998".parse().unwrap())]);
+        assert_eq!(probed.len(), 2);
+        assert!(add_discovered_endpoints(&mut probed, advertised, false).is_empty(), "added twice");
+
+        let flood = (1..=200u16).map(|port| SocketAddr::from(([10, 0, 0, 3], port)));
+        let added = add_discovered_endpoints(&mut probed, flood, false);
+        assert_eq!(added.len(), MAX_PROBED_ENDPOINTS - 2);
+        assert_eq!(probed.len(), MAX_PROBED_ENDPOINTS);
+        let more = add_discovered_endpoints(&mut probed, ["10.0.0.4:47998".parse().unwrap()], false);
+        assert!(more.is_empty() && probed.len() == MAX_PROBED_ENDPOINTS);
+    }
+
+    /// Runs `race_endpoints` against a host that first lets `forge` answer the client's first ping its own way
+    /// (gets the socket to send from, the client and the ping's time), then answers itself 5 ms later.
+    fn race_against_forged_reply(
+        forge: impl FnOnce(&UdpSocket, SocketAddr, u64) + Send + 'static,
+    ) -> (SocketAddr, SocketAddr, Duration) {
+        let host = UdpSocket::bind("[::1]:0").unwrap();
+        host.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        let host_addr = host.local_addr().unwrap();
+        let client = create_dual_stack_client_socket().unwrap();
+        let responder = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            if let Ok((n, from)) = host.recv_from(&mut buf)
+                && let Ok((PacketType::Ping, 0, body)) = parse_header(&buf[..n])
+                && let Ok(ts) = decode_ping_pong(body)
+            {
+                forge(&host, from, ts);
+                std::thread::sleep(Duration::from_millis(5));
+                let _ = host.send_to(&encode_pong_with_endpoints(0, ts, &[]), from);
+            }
+        });
+        let (picked, rtt) = race_endpoints(&client, &[host_addr]).unwrap();
+        let _ = responder.join();
+        (picked, host_addr, rtt)
+    }
+
+    #[test]
+    fn race_endpoints_ignores_replies_from_addresses_it_did_not_ping() {
+        let (picked, host_addr, rtt) = race_against_forged_reply(|_, client, ts| {
+            let stranger = UdpSocket::bind("[::1]:0").unwrap();
+            let _ = stranger.send_to(&encode_pong_with_endpoints(0, ts, &[]), client);
+        });
+        assert_eq!(to_v6_mapped(picked), to_v6_mapped(host_addr), "an unpinged address won the race");
+        assert!(rtt >= Duration::from_millis(4), "the stranger's reply was timed: rtt={rtt:?}");
+    }
+
+    #[test]
+    fn race_endpoints_ignores_replies_stamped_in_the_future() {
+        let (picked, host_addr, rtt) = race_against_forged_reply(|host, client, _| {
+            let _ = host.send_to(&encode_pong_with_endpoints(0, u64::MAX, &[]), client);
+        });
+        assert_eq!(to_v6_mapped(picked), to_v6_mapped(host_addr));
+        assert!(rtt >= Duration::from_millis(4), "a reply from the future counted as zero RTT: rtt={rtt:?}");
+    }
+
+    fn jpeg_of(width: u32, height: u32) -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(width, height, image::Rgb([10, 120, 240]));
+        let mut out = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::Cursor::new(&mut out), 80)
+            .encode_image(&img)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn covers_decode_only_within_their_size_limits() {
+        let cover = decode_jpeg_to_rgb(7, &jpeg_of(200, 300)).expect("a real cover");
+        assert_eq!((cover.app_id, cover.width, cover.height), (7, 200, 300));
+        assert_eq!(cover.rgb.len(), 200 * 300 * 3);
+        assert!(decode_jpeg_to_rgb(7, &jpeg_of(2048, 8)).is_some(), "the widest allowed");
+        assert!(decode_jpeg_to_rgb(7, &jpeg_of(2049, 8)).is_none(), "too wide");
+        assert!(decode_jpeg_to_rgb(7, &jpeg_of(8, 2049)).is_none(), "too tall");
+
+        // A few hundred bytes whose header claims 65000x65000: 12 GB once decoded.
+        let mut bomb = jpeg_of(16, 16);
+        let sof = bomb.windows(2).position(|w| w == [0xFF, 0xC0]).expect("baseline frame header");
+        bomb[sof + 5..sof + 9].copy_from_slice(&[0xFD, 0xE8, 0xFD, 0xE8]);
+        assert!(decode_jpeg_to_rgb(7, &bomb).is_none());
+
+        assert!(decode_jpeg_to_rgb(7, b"").is_none());
+        assert!(decode_jpeg_to_rgb(7, b"not a jpeg at all").is_none());
+        let truncated = jpeg_of(64, 64);
+        assert!(decode_jpeg_to_rgb(7, &truncated[..truncated.len() / 3]).is_none());
+    }
+
+    /// One forged complete keyframe numbered far ahead used to be shown, and every real frame after it was then
+    /// "already delivered".
+    #[test]
+    fn a_frame_id_far_ahead_does_not_freeze_the_stream() {
+        let mut host = FakeHost::new();
+        let key = host.encode(true);
+        host.send(&key);
+        host.stream(5);
+        let next = host.frame;
+        host.frame = u32::MAX - 1;
+        let forged = host.encode(true);
+        host.frame = next;
+        host.send(&forged);
+        host.stream(5);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(host.delivered(), (1..host.frame).collect::<Vec<_>>());
+    }
+
+    /// Packets with the session's id from an address the client is not talking to are not the host's.
+    #[test]
+    fn media_from_another_address_is_ignored() {
+        let mut host = FakeHost::new();
+        let key = host.encode(true);
+        host.send(&key);
+        host.stream(5);
+        let next = host.frame;
+        let forged = host.encode(true);
+        let stranger = UdpSocket::bind("[::1]:0").unwrap();
+        for p in &forged {
+            stranger.send_to(p, host.client).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!host.delivered().contains(&next), "a stranger's frame was shown");
+        host.frame = next;
+        host.stream(5);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(host.delivered(), (1..host.frame).collect::<Vec<_>>());
     }
 }

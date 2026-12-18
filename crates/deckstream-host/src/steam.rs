@@ -9,6 +9,14 @@ const COVER_W: u32 = 200;
 const COVER_H: u32 = 300;
 const COVER_JPEG_QUALITY: u8 = 80;
 
+/// Steam's own files nest a few levels deep. Each level is a call of the parsers, so a file nested thousands of
+/// levels deep would overflow the stack: past this depth the rest of the file is ignored.
+const MAX_VDF_DEPTH: usize = 64;
+/// Covers kept encoded in memory, at about 14 KB each.
+const MAX_CACHED_COVERS: usize = 512;
+/// Steam's grid art is a few MB at most; anything far larger is not worth decoding.
+const MAX_COVER_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Well-known Steam runtime/redistributable AppIDs that should never clutter the game launcher.
 const IGNORED_APP_IDS: &[u32] = &[
     228980,  // Steamworks Common Redistributables
@@ -168,8 +176,13 @@ impl<'a> VdfLexer<'a> {
         ))
     }
 
-    fn parse_map(&mut self, inside_braces: bool) -> Vec<(String, VdfNode)> {
+    fn parse_map(&mut self, inside_braces: bool, depth: usize) -> Vec<(String, VdfNode)> {
         let mut entries = Vec::new();
+        if depth > MAX_VDF_DEPTH {
+            log::warn!("VDF file nested deeper than {MAX_VDF_DEPTH} levels; ignoring the rest of it");
+            self.pos = self.bytes.len();
+            return entries;
+        }
         while let Some(tok) = self.next_token() {
             let key = match tok {
                 VdfToken::CloseBrace => {
@@ -179,7 +192,7 @@ impl<'a> VdfLexer<'a> {
                     continue;
                 }
                 VdfToken::OpenBrace => {
-                    let _ = self.parse_map(true);
+                    let _ = self.parse_map(true, depth + 1);
                     continue;
                 }
                 VdfToken::Str(s) => s,
@@ -189,7 +202,7 @@ impl<'a> VdfLexer<'a> {
             };
             match val_tok {
                 VdfToken::OpenBrace => {
-                    let child = self.parse_map(true);
+                    let child = self.parse_map(true, depth + 1);
                     entries.push((key, VdfNode::Map(child)));
                 }
                 VdfToken::CloseBrace => {
@@ -208,7 +221,7 @@ impl<'a> VdfLexer<'a> {
 
 fn parse_vdf(input: &str) -> VdfNode {
     let mut lex = VdfLexer::new(input);
-    VdfNode::Map(lex.parse_map(false))
+    VdfNode::Map(lex.parse_map(false, 0))
 }
 
 fn find_steam_roots() -> Vec<PathBuf> {
@@ -455,8 +468,13 @@ impl BinVdfVal {
     }
 }
 
-fn parse_binary_vdf_map(data: &[u8], pos: &mut usize) -> Vec<(String, BinVdfVal)> {
+fn parse_binary_vdf_map(data: &[u8], pos: &mut usize, depth: usize) -> Vec<(String, BinVdfVal)> {
     let mut out = Vec::new();
+    if depth > MAX_VDF_DEPTH {
+        log::warn!("Binary VDF file nested deeper than {MAX_VDF_DEPTH} levels; ignoring the rest of it");
+        *pos = data.len();
+        return out;
+    }
     while *pos < data.len() {
         let tag = data[*pos];
         *pos += 1;
@@ -468,7 +486,7 @@ fn parse_binary_vdf_map(data: &[u8], pos: &mut usize) -> Vec<(String, BinVdfVal)
         };
         match tag {
             0x00 => {
-                let child = parse_binary_vdf_map(data, pos);
+                let child = parse_binary_vdf_map(data, pos, depth + 1);
                 out.push((key, BinVdfVal::Map(child)));
             }
             0x01 => {
@@ -517,7 +535,7 @@ fn parse_binary_vdf_map(data: &[u8], pos: &mut usize) -> Vec<(String, BinVdfVal)
 
 fn parse_shortcuts_vdf(data: &[u8], source_mtime: std::time::SystemTime) -> Vec<NonSteamShortcut> {
     let mut pos = 0usize;
-    let root = BinVdfVal::Map(parse_binary_vdf_map(data, &mut pos));
+    let root = BinVdfVal::Map(parse_binary_vdf_map(data, &mut pos, 0));
     let Some(shortcuts) = root.get_ci("shortcuts").and_then(|v| v.as_map()) else {
         return Vec::new();
     };
@@ -677,6 +695,28 @@ fn find_cover_art_file(steam_roots: &[PathBuf], app_id: u32, icon_fallback: Opti
 
     // 3. Shortcut icon image fallback if present
     icon_fallback.filter(|p| p.is_file()).map(Path::to_path_buf)
+}
+
+/// Decodes a cover image file, refusing ones too large to be real cover art before reading or allocating much.
+fn decode_cover_file(path: &Path) -> Option<image::DynamicImage> {
+    let len = std::fs::metadata(path).ok()?.len();
+    if len > MAX_COVER_FILE_BYTES {
+        log::warn!("Skipping cover {}: {len} bytes is too large", path.display());
+        return None;
+    }
+    let mut reader = image::ImageReader::open(path).ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    match reader.decode() {
+        Ok(img) => Some(img),
+        Err(e) => {
+            log::warn!("Skipping cover {}: {e}", path.display());
+            None
+        }
+    }
 }
 
 fn read_hostname() -> String {
@@ -879,12 +919,19 @@ impl SteamLibrary {
     }
 
     /// Returns a resized 200x300 JPEG thumbnail for `app_id` (cached in memory after first encode).
+    ///
+    /// Only for apps of the last scan: the id comes from the network, and an unknown one would cost a search of
+    /// the disk and a place in the cache each time.
     pub fn get_cover_jpeg(&mut self, app_id: u32) -> Option<&[u8]> {
         if self.cover_jpeg_cache.contains_key(&app_id) {
             return self
                 .cover_jpeg_cache
                 .get(&app_id)
                 .and_then(|(_, v)| v.as_deref());
+        }
+        if !self.app_names.contains_key(&app_id) && !self.cover_paths.contains_key(&app_id) {
+            log::debug!("No cover for app_id={app_id}: not in the scanned library");
+            return None;
         }
         let path = self
             .cover_paths
@@ -893,7 +940,7 @@ impl SteamLibrary {
             .or_else(|| find_cover_art_file(&self.steam_roots, app_id, None));
 
         let encoded = path.as_ref().and_then(|path| {
-            let img = image::open(path).ok()?;
+            let img = decode_cover_file(path)?;
             let resized =
                 img.resize_to_fill(COVER_W, COVER_H, image::imageops::FilterType::Triangle);
             let rgb = resized.to_rgb8();
@@ -911,6 +958,11 @@ impl SteamLibrary {
             );
             Some(jpeg_bytes)
         });
+        if self.cover_jpeg_cache.len() >= MAX_CACHED_COVERS
+            && let Some(&evict) = self.cover_jpeg_cache.keys().next()
+        {
+            self.cover_jpeg_cache.remove(&evict);
+        }
         self.cover_jpeg_cache.insert(app_id, (path, encoded));
         self.cover_jpeg_cache
             .get(&app_id)
@@ -1170,5 +1222,97 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].icon.as_deref(), Some(png.as_path()));
         assert_eq!(parsed[1].icon, None);
+    }
+
+    /// Runs `f` on a thread with a small stack, as a parser would see it deep inside the host.
+    fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(f)
+            .unwrap()
+            .join()
+            .expect("the parser overflowed its stack")
+    }
+
+    #[test]
+    fn deeply_nested_text_vdf_stops_instead_of_overflowing_the_stack() {
+        for depth in [2_000, 100_000] {
+            let parsed = on_small_stack(move || parse_vdf(&"{".repeat(depth)));
+            assert!(parsed.as_map().is_some_and(|m| m.is_empty()));
+        }
+        // Keys at every level, and what comes before the deep part still counts.
+        let text = format!("\"AppState\" {{ \"appid\" \"10\" {} }}", "\"k\" {".repeat(100_000));
+        let parsed = on_small_stack(move || parse_vdf(&text));
+        let state = parsed.get_ci("AppState").expect("AppState");
+        assert_eq!(state.get_str_ci("appid"), Some("10"));
+        // Nesting well within the limit is parsed in full.
+        let text = format!("{}\"leaf\" \"1\"{}", "\"k\" {".repeat(MAX_VDF_DEPTH - 1), "}".repeat(MAX_VDF_DEPTH - 1));
+        let mut node = parse_vdf(&text);
+        for _ in 0..MAX_VDF_DEPTH - 1 {
+            node = node.get_ci("k").expect("level").clone();
+        }
+        assert_eq!(node.get_str_ci("leaf"), Some("1"));
+    }
+
+    #[test]
+    fn deeply_nested_binary_vdf_stops_instead_of_overflowing_the_stack() {
+        for depth in [2_000, 100_000] {
+            let data: Vec<u8> = [0x00, b'k', 0].repeat(depth);
+            let shortcuts = on_small_stack(move || parse_shortcuts_vdf(&data, std::time::UNIX_EPOCH));
+            assert!(shortcuts.is_empty());
+        }
+        let mut data = vec![0x00];
+        data.extend_from_slice(b"shortcuts\0");
+        data.extend_from_slice(&[0x00, b'k', 0].repeat(100_000));
+        let mut pos = 0;
+        let parsed = on_small_stack(move || {
+            let map = parse_binary_vdf_map(&data, &mut pos, 0);
+            (map.len(), pos == data.len())
+        });
+        assert_eq!(parsed, (1, true), "the rest of the file is skipped, not parsed");
+    }
+
+    #[test]
+    fn covers_are_only_looked_up_for_apps_of_the_scan() {
+        let root = std::env::temp_dir().join(format!("deckstream-steam-covers-{}", std::process::id()));
+        let grid = root.join("userdata/1/config/grid");
+        std::fs::create_dir_all(&grid).unwrap();
+        image::RgbImage::from_pixel(40, 60, image::Rgb([200, 30, 30]))
+            .save(grid.join("4242p.png"))
+            .unwrap();
+        // Larger than any real cover; sparse, so it costs nothing to make.
+        std::fs::File::create(grid.join("4343p.jpg"))
+            .unwrap()
+            .set_len(MAX_COVER_FILE_BYTES + 1)
+            .unwrap();
+        let mut lib = SteamLibrary {
+            steam_roots: vec![root.clone()],
+            cover_paths: HashMap::new(),
+            cover_jpeg_cache: HashMap::new(),
+            app_names: HashMap::new(),
+            non_steam_ids: HashSet::new(),
+            recent_launch_nonces: Vec::new(),
+        };
+
+        // Its art is on disk, but the app is not in the library: no search, nothing cached.
+        assert!(lib.get_cover_jpeg(4242).is_none());
+        assert!(lib.get_cover_jpeg(u32::MAX).is_none());
+        assert!(lib.cover_jpeg_cache.is_empty());
+
+        lib.app_names.insert(4242, "Known".into());
+        lib.app_names.insert(4343, "Huge cover".into());
+        let jpeg = lib.get_cover_jpeg(4242).expect("cover of a known app").to_vec();
+        let thumb = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg).unwrap();
+        assert_eq!((thumb.width(), thumb.height()), (COVER_W, COVER_H));
+        assert!(lib.get_cover_jpeg(4343).is_none(), "an oversized file was decoded");
+
+        // A full cache makes room instead of growing.
+        lib.cover_jpeg_cache.clear();
+        for id in 0..MAX_CACHED_COVERS as u32 {
+            lib.cover_jpeg_cache.insert(100_000 + id, (None, None));
+        }
+        assert!(lib.get_cover_jpeg(4242).is_some());
+        assert_eq!(lib.cover_jpeg_cache.len(), MAX_CACHED_COVERS);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

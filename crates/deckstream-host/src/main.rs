@@ -229,7 +229,9 @@ fn bind_dual_stack_udp(port: u16, local_only: bool) -> Result<UdpSocket> {
         }
     };
     let std_sock: UdpSocket = sock.into();
-    std_sock.set_read_timeout(Some(Duration::from_millis(8)))?;
+    // Short, so that the rumble poll below answers a game's force feedback upload soon: the game's thread waits in
+    // ioctl(EVIOCSFF) until we have.
+    std_sock.set_read_timeout(Some(Duration::from_millis(2)))?;
     Ok(std_sock)
 }
 
@@ -629,7 +631,11 @@ struct ActiveSession {
     last_activity: Instant,
     path: ClientPath,
     last_heal_attempt: Instant,
-    last_input_seq: u32,
+    input_window: InputReplayWindow,
+    /// Sequence numbers of the newest gamepad and held-input snapshots applied: an older one arriving late would
+    /// undo a newer state.
+    last_gamepad_seq: Option<u32>,
+    last_held_seq: Option<u32>,
     last_input_at: Instant,
     /// The client keeps repeating what is held, so its silence means something.
     repeats_input: bool,
@@ -642,7 +648,9 @@ struct ActiveSession {
 struct ClientPath {
     /// Last packet of the session from the address the stream goes to.
     heard_at: Instant,
-    /// Client clock of the newest ping, from any address.
+    /// Client clock of the newest ping from the address the stream goes to, or of the ping that moved it there. A
+    /// ping from elsewhere that does not move the stream leaves it alone, so a stray one stamped far ahead cannot
+    /// keep the real client from moving later.
     newest_ping_us: u64,
 }
 
@@ -663,14 +671,133 @@ impl ClientPath {
     /// True when the stream should go there: the old address has gone quiet, and this is the newest ping rather
     /// than one held up on the way.
     fn ping(&mut self, now: Instant, sent_us: u64, elsewhere: bool) -> bool {
-        let newest = sent_us >= self.newest_ping_us;
-        self.newest_ping_us = self.newest_ping_us.max(sent_us);
-        if elsewhere && newest && now.saturating_duration_since(self.heard_at) >= Self::QUIET {
+        if !elsewhere {
+            self.newest_ping_us = self.newest_ping_us.max(sent_us);
+            return false;
+        }
+        if sent_us >= self.newest_ping_us && now.saturating_duration_since(self.heard_at) >= Self::QUIET {
+            self.newest_ping_us = sent_us;
             self.heard_at = now;
             return true;
         }
         false
     }
+}
+
+/// Nonces of the Hellos that started a session. A Hello carries no time, so a copy of an old one would otherwise
+/// end the running session and start a stream to whoever sent the copy. The oldest are forgotten first; the client
+/// draws a fresh random nonce for every handshake.
+#[derive(Debug, Default)]
+struct NonceHistory {
+    seen: VecDeque<[u8; 16]>,
+}
+
+impl NonceHistory {
+    const CAPACITY: usize = 256;
+
+    fn contains(&self, nonce: &[u8; 16]) -> bool {
+        self.seen.contains(nonce)
+    }
+
+    fn insert(&mut self, nonce: [u8; 16]) {
+        if self.contains(&nonce) {
+            return;
+        }
+        if self.seen.len() >= Self::CAPACITY {
+            self.seen.pop_front();
+        }
+        self.seen.push_back(nonce);
+    }
+}
+
+/// Which of the client's input packets have arrived, as in IPsec's anti-replay window: the newest sequence number
+/// and the 63 before it. Wi-Fi reorders packets, and a key or click overtaken by a later packet must still count;
+/// a packet seen before, or one too old to tell, must not.
+///
+/// Sequence numbers are compared without wrapping: the client starts at 1 and stops at `u32::MAX` rather than
+/// reuse a nonce, so a number below the window is old, never a new lap.
+#[derive(Debug, Default, Clone, Copy)]
+struct InputReplayWindow {
+    highest: u32,
+    /// Bit `i` set: `highest - i` has arrived.
+    seen_mask: u64,
+    initialized: bool,
+}
+
+impl InputReplayWindow {
+    const SPAN: u32 = u64::BITS;
+
+    /// Whether `seq` is new to the window. Cheap, so duplicates are turned away before decrypting.
+    fn would_accept(&self, seq: u32) -> bool {
+        if seq == 0 {
+            return false;
+        }
+        if !self.initialized || seq > self.highest {
+            return true;
+        }
+        let behind = self.highest - seq;
+        behind < Self::SPAN && self.seen_mask & (1u64 << behind) == 0
+    }
+
+    /// Records `seq` as arrived, if it is new; false otherwise. Call only once the packet has been authenticated,
+    /// so that a forged one moves nothing.
+    fn accept(&mut self, seq: u32) -> bool {
+        if !self.would_accept(seq) {
+            return false;
+        }
+        if !self.initialized {
+            *self = Self { highest: seq, seen_mask: 1, initialized: true };
+        } else if seq > self.highest {
+            let ahead = seq - self.highest;
+            self.seen_mask = if ahead < Self::SPAN { (self.seen_mask << ahead) | 1 } else { 1 };
+            self.highest = seq;
+        } else {
+            self.seen_mask |= 1u64 << (self.highest - seq);
+        }
+        true
+    }
+}
+
+/// Decrypts one input packet, unless it is a replay, too old, forged or malformed; only an authentic, decodable
+/// packet enters the window.
+fn open_input(
+    window: &mut InputReplayWindow,
+    cipher: &InputCipher,
+    session_id: u32,
+    seq: u32,
+    ct: &[u8],
+) -> Option<InputEvent> {
+    if !window.would_accept(seq) {
+        return None;
+    }
+    let plain = cipher.open(seq, session_id, ct).ok()?;
+    let ev = InputEvent::decode(&plain).ok()?;
+    window.accept(seq).then_some(ev)
+}
+
+/// Whether authentic input `ev`, packet `seq`, should be applied. Gamepad and held-input packets each carry the
+/// whole state, so one overtaken by a later one of its kind is out of date; key and mouse events are changes, and
+/// count whatever their order.
+fn input_is_current(
+    ev: &InputEvent,
+    seq: u32,
+    last_gamepad_seq: &mut Option<u32>,
+    last_held_seq: &mut Option<u32>,
+) -> bool {
+    match ev {
+        InputEvent::Gamepad(_) => newer_snapshot(last_gamepad_seq, seq),
+        InputEvent::Held(_) => newer_snapshot(last_held_seq, seq),
+        InputEvent::Key { .. } | InputEvent::Mouse { .. } => true,
+    }
+}
+
+/// True when snapshot `seq` is newer than the last one applied, which it then becomes.
+fn newer_snapshot(last: &mut Option<u32>, seq: u32) -> bool {
+    if last.is_some_and(|last| (seq.wrapping_sub(last) as i32) <= 0) {
+        return false;
+    }
+    *last = Some(seq);
+    true
 }
 
 /// What the client reported since the last line in the log.
@@ -761,6 +888,18 @@ impl ActiveSession {
         self.stop_flag.store(true, Ordering::Relaxed);
         self.encoder.lock().unwrap().stop();
     }
+
+    /// Whether a packet of this session comes from the address the stream goes to.
+    fn sent_by(&self, pkt_sid: u32, peer: SocketAddr) -> bool {
+        from_session_client(self.session_id, &self.client_addr, pkt_sid, peer)
+    }
+}
+
+/// The session id travels in the clear, so it alone does not show who sent a packet: anyone who saw one could end
+/// the session, cap its bitrate or have retransmissions sent elsewhere. Control packets must also come from the
+/// client's address; a client that moved is followed through its pings (`ClientPath`).
+fn from_session_client(session_id: u32, client_addr: &Mutex<SocketAddr>, pkt_sid: u32, peer: SocketAddr) -> bool {
+    session_id == pkt_sid && *client_addr.lock().unwrap() == peer
 }
 
 impl Drop for ActiveSession {
@@ -815,6 +954,20 @@ fn shutdown_requested() -> bool {
     }
 }
 
+/// Opens a portal screencast as a video source. `None` when a stop signal arrived while the portal was still
+/// waiting (its dialog open): the host then ends cleanly instead of with an error.
+#[cfg(target_os = "linux")]
+async fn open_portal_source(virtual_only: bool, reset_token: bool) -> Result<Option<video::VideoSource>> {
+    match portal::open_portal_screencast(virtual_only, reset_token, shutdown_requested).await {
+        Ok(cap) => Ok(Some(video::VideoSource::PipeWirePortal(Arc::new(cap)))),
+        Err(e) if shutdown_requested() => {
+            log::info!("Shutdown signal received while opening the screencast portal ({e:#})");
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(target_os = "windows")]
 #[link(name = "winmm")]
 unsafe extern "system" {
@@ -866,8 +1019,6 @@ async fn main() -> Result<()> {
 
     // Prepare capture source up front (Linux: zero-popup KWin / Portal; Windows: DXGI Desktop Duplication!)
     #[cfg(target_os = "linux")]
-    let mut _portal_guard: Option<portal::PortalCapture> = None;
-    #[cfg(target_os = "linux")]
     let mut kwin_guard: Option<kwin_capture::KwinCapture> = None;
 
     #[cfg(target_os = "windows")]
@@ -896,12 +1047,9 @@ async fn main() -> Result<()> {
             }
             Err(e) => {
                 log::warn!("Direct KWin screencast unavailable ({e}); falling back to xdg-desktop-portal");
-                let cap = portal::open_portal_screencast(false, args.reset_portal).await?;
-                let src = video::VideoSource::PipeWireFd {
-                    fd: cap.pipewire_fd.as_raw_fd(),
-                    node_id: cap.node_id,
+                let Some(src) = open_portal_source(false, args.reset_portal).await? else {
+                    return Ok(());
                 };
-                _portal_guard = Some(cap);
                 src
             }
         },
@@ -912,21 +1060,15 @@ async fn main() -> Result<()> {
             video::VideoSource::PipeWireNode(node_id)
         }
         SourceMode::Portal => {
-            let cap = portal::open_portal_screencast(false, args.reset_portal).await?;
-            let src = video::VideoSource::PipeWireFd {
-                fd: cap.pipewire_fd.as_raw_fd(),
-                node_id: cap.node_id,
+            let Some(src) = open_portal_source(false, args.reset_portal).await? else {
+                return Ok(());
             };
-            _portal_guard = Some(cap);
             src
         }
         SourceMode::Virtual => {
-            let cap = portal::open_portal_screencast(true, args.reset_portal).await?;
-            let src = video::VideoSource::PipeWireFd {
-                fd: cap.pipewire_fd.as_raw_fd(),
-                node_id: cap.node_id,
+            let Some(src) = open_portal_source(true, args.reset_portal).await? else {
+                return Ok(());
             };
-            _portal_guard = Some(cap);
             src
         }
         SourceMode::Pipewire => {
@@ -968,10 +1110,12 @@ async fn main() -> Result<()> {
     let (launcher, launcher_thread) = spawn_launcher(steam_lib, Arc::clone(&socket), psk.clone())?;
     let epoch = Instant::now();
     // Each packet wakes the loop; the checks below need far less often than that.
-    let mut rumble_poll = Every::new(Duration::from_millis(4), epoch);
+    // A game's force feedback upload waits for this poll in ioctl(EVIOCSFF), on the game's own thread.
+    let mut rumble_poll = Every::new(Duration::from_millis(2), epoch);
     let mut watchdog = Every::new(Duration::from_millis(200), epoch);
     let mut recv_buf = vec![0u8; 65536];
     let mut session: Option<ActiveSession> = None;
+    let mut seen_hello_nonces = NonceHistory::default();
     let mut told_mismatch: Option<Instant> = None;
     #[cfg(target_os = "linux")]
     let mut last_kwin_reopen: Option<Instant> = None;
@@ -1035,6 +1179,11 @@ async fn main() -> Result<()> {
                 for (low, high, dur) in rumbles {
                     let pkt = encode_rumble(s.session_id, low, high, dur);
                     let _ = socket.send_to(&pkt, dst);
+                    // A lost stop would leave the Deck shaking for the rest of the effect, up to a minute: it goes
+                    // out twice.
+                    if (low, high, dur) == (0, 0, 0) {
+                        let _ = socket.send_to(&pkt, dst);
+                    }
                 }
             }
         }
@@ -1225,16 +1374,26 @@ async fn main() -> Result<()> {
                     continue;
                 }
 
-                // Deduplicate client Hello retries with the same nonce (re-send Welcome!)
+                // A retry of the Hello that started this session gets its Welcome again, but only at the address
+                // that sent the Hello: a copy from anywhere else must not take the stream.
                 if let Some(ref mut cur) = session
                     && cur.client_nonce == hello.nonce
                 {
-                    *cur.client_addr.lock().unwrap() = peer;
-                    cur.last_activity = Instant::now();
-                    cur.path.heard(Instant::now());
-                    let _ = socket.send_to(&cur.welcome_packet, peer);
+                    if *cur.client_addr.lock().unwrap() == peer {
+                        cur.last_activity = Instant::now();
+                        cur.path.heard(Instant::now());
+                        let _ = socket.send_to(&cur.welcome_packet, peer);
+                    } else {
+                        log::warn!("Ignored a copy of the running session's Hello from {peer}");
+                    }
                     continue;
                 }
+                if seen_hello_nonces.contains(&hello.nonce) {
+                    log::warn!("Rejected a replayed Hello from {peer}: its nonce already started a session");
+                    continue;
+                }
+                // Remembered before anything is torn down, so that a copy can never end a session either.
+                seen_hello_nonces.insert(hello.nonce);
 
                 // Stop and fully join any existing session BEFORE starting the new encoder!
                 if let Some(prev) = session.take() {
@@ -1444,54 +1603,55 @@ async fn main() -> Result<()> {
                 let mut audio_thread = None;
                 let audio_enc = if !args.no_audio {
                     let (audio_tx, audio_rx) = mpsc::sync_channel::<Vec<u8>>(16);
-                    match audio::AudioEncoder::start(
+                    // The sender runs even when capture cannot start yet: the audio watchdog keeps retrying, and
+                    // the pipeline it starts sends into this same channel.
+                    let aenc = match audio::AudioEncoder::start(
                         matches!(args.source, SourceMode::Test),
                         audio_tx.clone(),
                     ) {
-                        Ok(aenc) => {
-                            audio_tx_opt = Some(audio_tx);
-                            let sock = Arc::clone(&socket);
-                            let stop_c = Arc::clone(&stop_flag);
-                            let peer_c = Arc::clone(&client_addr_shared);
-                            audio_thread = Some(
-                                std::thread::Builder::new()
-                                    .name("ds-audio-tx".into())
-                                    .spawn(move || {
-                                        let mut seq = 1u32;
-                                        let mut prev_opus: Option<Vec<u8>> = None;
-                                        while !stop_c.load(Ordering::Relaxed) {
-                                            let opus = match audio_rx
-                                                .recv_timeout(Duration::from_millis(50))
-                                            {
-                                                Ok(d) => d,
-                                                Err(mpsc::RecvTimeoutError::Timeout) => {
-                                                    prev_opus = None;
-                                                    continue;
-                                                }
-                                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                                            };
-                                            let ts = epoch.elapsed().as_micros() as u32;
-                                            let pkt = encode_audio_frame_redundant(
-                                                session_id,
-                                                seq,
-                                                ts,
-                                                &opus,
-                                                prev_opus.as_deref(),
-                                            );
-                                            let dst = *peer_c.lock().unwrap();
-                                            let _ = sock.send_to(&pkt, dst);
-                                            prev_opus = Some(opus);
-                                            seq = seq.wrapping_add(1);
-                                        }
-                                    })?,
-                            );
-                            Some(aenc)
-                        }
+                        Ok(aenc) => Some(aenc),
                         Err(e) => {
-                            log::warn!("Audio capture unavailable ({e}); continuing video-only");
+                            log::warn!("Audio capture unavailable ({e:#}); retrying in the background");
                             None
                         }
-                    }
+                    };
+                    audio_tx_opt = Some(audio_tx);
+                    let sock = Arc::clone(&socket);
+                    let stop_c = Arc::clone(&stop_flag);
+                    let peer_c = Arc::clone(&client_addr_shared);
+                    audio_thread = Some(
+                        std::thread::Builder::new()
+                            .name("ds-audio-tx".into())
+                            .spawn(move || {
+                                let mut seq = 1u32;
+                                let mut prev_opus: Option<Vec<u8>> = None;
+                                while !stop_c.load(Ordering::Relaxed) {
+                                    let opus = match audio_rx
+                                        .recv_timeout(Duration::from_millis(50))
+                                    {
+                                        Ok(d) => d,
+                                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                                            prev_opus = None;
+                                            continue;
+                                        }
+                                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                                    };
+                                    let ts = epoch.elapsed().as_micros() as u32;
+                                    let pkt = encode_audio_frame_redundant(
+                                        session_id,
+                                        seq,
+                                        ts,
+                                        &opus,
+                                        prev_opus.as_deref(),
+                                    );
+                                    let dst = *peer_c.lock().unwrap();
+                                    let _ = sock.send_to(&pkt, dst);
+                                    prev_opus = Some(opus);
+                                    seq = seq.wrapping_add(1);
+                                }
+                            })?,
+                    );
+                    aenc
                 } else {
                     None
                 };
@@ -1541,7 +1701,9 @@ async fn main() -> Result<()> {
                     last_activity: Instant::now(),
                     path: ClientPath::new(Instant::now()),
                     last_heal_attempt: Instant::now(),
-                    last_input_seq: 0,
+                    input_window: InputReplayWindow::default(),
+                    last_gamepad_seq: None,
+                    last_held_seq: None,
                     last_input_at: Instant::now(),
                     repeats_input: false,
                     report: QualityReport::new(0),
@@ -1550,7 +1712,7 @@ async fn main() -> Result<()> {
 
             PacketType::Feedback => {
                 if let Some(ref mut s) = session
-                    && s.session_id == pkt_sid
+                    && s.sent_by(pkt_sid, peer)
                     && let Ok(fb) = decode_feedback(body)
                 {
                     s.last_activity = Instant::now();
@@ -1575,7 +1737,7 @@ async fn main() -> Result<()> {
 
             PacketType::KeyframeReq => {
                 if let Some(ref mut s) = session
-                    && s.session_id == pkt_sid
+                    && s.sent_by(pkt_sid, peer)
                 {
                     s.last_activity = Instant::now();
                     // Requests in the first moments are just the client waiting for its first frame.
@@ -1587,12 +1749,14 @@ async fn main() -> Result<()> {
             }
 
             PacketType::Nack => {
+                // Only to the client's own address: a request is a few bytes, the shards it asks for up to hundreds
+                // of times as many.
                 if let Some(ref mut s) = session
-                    && s.session_id == pkt_sid
+                    && s.sent_by(pkt_sid, peer)
                     && let Ok((frame_id, missing_shards)) = decode_nack(body)
                 {
                     s.last_activity = Instant::now();
-                    let dst = *s.client_addr.lock().unwrap();
+                    let dst = peer;
                     // Only the handles under the lock: the video thread inserts into it after every batch.
                     let shards: Vec<Arc<Vec<u8>>> = {
                         let cache = s.retransmit_cache.lock().unwrap();
@@ -1612,7 +1776,7 @@ async fn main() -> Result<()> {
 
             PacketType::SetBitrateCap => {
                 if let Some(ref mut s) = session
-                    && s.session_id == pkt_sid
+                    && s.sent_by(pkt_sid, peer)
                     && let Ok(new_cap) = decode_set_bitrate_cap(body)
                 {
                     s.last_activity = Instant::now();
@@ -1677,32 +1841,25 @@ async fn main() -> Result<()> {
                 if let Some(ref mut s) = session
                     && s.session_id == pkt_sid
                     && let Ok((seq, ct)) = decode_input_encrypted(body)
+                    && let Some(ev) = open_input(&mut s.input_window, &s.cipher, s.session_id, seq, ct)
                 {
-                    // Strictly monotonic input seq check: ignore old/reordered Wi-Fi duplicates!
-                    if (seq.wrapping_sub(s.last_input_seq) as i32) > 0
-                        && let Ok(plain) = s.cipher.open(seq, s.session_id, ct)
-                        && let Ok(ev) = InputEvent::decode(&plain)
+                    let now = Instant::now();
+                    s.last_activity = now;
+                    s.last_input_at = now;
+                    s.repeats_input |= matches!(ev, InputEvent::Held(_));
+                    if input_is_current(&ev, seq, &mut s.last_gamepad_seq, &mut s.last_held_seq)
+                        && let Some(ref mut inp) = virtual_input
                     {
-                        let now = Instant::now();
-                        s.last_activity = now;
-                        s.last_input_seq = seq;
-                        s.last_input_at = now;
-                        s.repeats_input |= matches!(ev, InputEvent::Held(_));
-                        if let Some(ref mut inp) = virtual_input {
-                            let _ = inp.apply(ev);
-                        }
+                        let _ = inp.apply(ev);
                     }
                 }
             }
 
             PacketType::Disconnect => {
                 if let Some(ref s) = session
-                    && s.session_id == pkt_sid
+                    && s.sent_by(pkt_sid, peer)
                 {
-                    log::info!(
-                        "Client {} disconnected cleanly",
-                        *s.client_addr.lock().unwrap()
-                    );
+                    log::info!("Client {peer} disconnected cleanly");
                     session = None;
                     if let Some(ref mut inp) = virtual_input {
                         inp.reset_all();
@@ -1730,10 +1887,14 @@ async fn main() -> Result<()> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::{
-        Every, HealStep, LauncherJob, ShardRetransmitCache, bind_dual_stack_udp, fit_stream_size,
-        heal_in_background, queue_launcher_job, spawn_launcher,
+        Every, HealStep, InputReplayWindow, LauncherJob, NonceHistory, ShardRetransmitCache, bind_dual_stack_udp,
+        fit_stream_size, from_session_client, heal_in_background, input_is_current, open_input, queue_launcher_job,
+        spawn_launcher,
     };
-    use deckstream_proto::packet::{PacketType, decode_app_list_chunk, parse_header};
+    use deckstream_proto::crypto::InputCipher;
+    use deckstream_proto::packet::{
+        GamepadState, HeldInput, InputEvent, PacketType, decode_app_list_chunk, parse_header,
+    };
     use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
     use std::os::fd::AsRawFd;
     use std::sync::Arc;
@@ -1872,6 +2033,55 @@ mod tests {
         assert!(matches!(step, HealStep::Idle), "{step:?}");
     }
 
+    #[test]
+    fn audio_that_failed_to_start_with_the_session_is_started_by_the_watchdog() {
+        let (dropped_tx, _dropped_rx) = std::sync::mpsc::channel();
+        // The session began without audio: capture could not start at Hello.
+        let mut current: Option<Pipeline> = None;
+        let mut pending = None;
+        let mut last_try = Instant::now();
+
+        // Not before the retry interval has passed since the session started.
+        let step = heal_in_background(
+            "ds-test-heal",
+            &mut current,
+            &mut pending,
+            &mut last_try,
+            Duration::from_secs(3600),
+            |_| false,
+            || -> Box<dyn FnOnce() -> anyhow::Result<Pipeline> + Send> { panic!("started before the interval") },
+        );
+        assert!(matches!(step, HealStep::Idle), "{step:?}");
+        assert!(current.is_none() && pending.is_none());
+
+        // Then a missing pipeline is started even though nothing reports it as needing a restart.
+        let step = heal_in_background(
+            "ds-test-heal",
+            &mut current,
+            &mut pending,
+            &mut last_try,
+            Duration::ZERO,
+            |_| false,
+            move || move || Ok(Pipeline { generation: 1, dropped_on: dropped_tx }),
+        );
+        assert!(matches!(step, HealStep::Started), "{step:?}");
+        let step = step_until_done(&mut current, &mut pending, &mut last_try);
+        assert!(matches!(step, HealStep::Healed), "{step:?}");
+        assert_eq!(current.as_ref().map(|p| p.generation), Some(1));
+
+        // Once running and healthy, it is left alone.
+        let step = heal_in_background(
+            "ds-test-heal",
+            &mut current,
+            &mut pending,
+            &mut last_try,
+            Duration::ZERO,
+            |_| false,
+            || -> Box<dyn FnOnce() -> anyhow::Result<Pipeline> + Send> { panic!("healthy pipeline restarted") },
+        );
+        assert!(matches!(step, HealStep::Idle), "{step:?}");
+    }
+
     /// A socket on `addr` that is told the traffic class of what arrives.
     fn receiver(addr: &str) -> UdpSocket {
         let rx = UdpSocket::bind(addr).unwrap();
@@ -1939,6 +2149,68 @@ mod tests {
         assert!(!path.ping(ms(760), 760_000, false));
         // A ping that sat in the old path's queue for a second.
         assert!(!path.ping(ms(1_400), 300_000, true));
+    }
+
+    #[test]
+    fn a_stray_ping_stamped_far_ahead_does_not_pin_the_stream() {
+        let t0 = std::time::Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut path = super::ClientPath::new(t0);
+        path.heard(ms(100));
+        assert!(!path.ping(ms(100), 100_000, false));
+        // A forged ping from another address while the client is busy on its own.
+        assert!(!path.ping(ms(150), u64::MAX, true));
+        for n in 2..6u64 {
+            path.heard(ms(n * 60 + 100));
+            assert!(!path.ping(ms(n * 60 + 100), n * 60_000 + 100_000, false));
+        }
+        // The client really moves: once the old address is quiet, its next ping takes the stream.
+        assert!(!path.ping(ms(500), 500_000, true), "too early: the old path may only have stalled");
+        assert!(path.ping(ms(900), 900_000, true), "the forged ping kept the client from moving");
+        // And an older ping from yet another address does not take it back.
+        assert!(!path.ping(ms(1_500), 800_000, true));
+    }
+
+    #[test]
+    fn control_packets_count_only_from_the_clients_address() {
+        let client: SocketAddr = "[::ffff:192.168.1.20]:40000".parse().unwrap();
+        let addr = std::sync::Mutex::new(client);
+        assert!(from_session_client(7, &addr, 7, client));
+        // Same session id, copied by someone else on the network.
+        assert!(!from_session_client(7, &addr, 7, "[::ffff:192.168.1.66]:40000".parse().unwrap()));
+        assert!(!from_session_client(7, &addr, 7, "[::ffff:192.168.1.20]:40001".parse().unwrap()));
+        // The client's address with another session's id.
+        assert!(!from_session_client(7, &addr, 8, client));
+        // After the client moved, its new address counts and the old one no longer does.
+        let moved: SocketAddr = "[fd7a:115c:a1e0::5]:40000".parse().unwrap();
+        *addr.lock().unwrap() = moved;
+        assert!(from_session_client(7, &addr, 7, moved));
+        assert!(!from_session_client(7, &addr, 7, client));
+    }
+
+    #[test]
+    fn hello_nonces_are_remembered_and_the_oldest_forgotten_first() {
+        let nonce = |i: u32| {
+            let mut n = [0u8; 16];
+            n[..4].copy_from_slice(&i.to_le_bytes());
+            n
+        };
+        let mut history = NonceHistory::default();
+        assert!(!history.contains(&nonce(0)));
+        history.insert(nonce(0));
+        assert!(history.contains(&nonce(0)), "a replayed Hello was not recognized");
+        // Inserting it again does not use up another place.
+        history.insert(nonce(0));
+        for i in 1..NonceHistory::CAPACITY as u32 {
+            history.insert(nonce(i));
+        }
+        assert_eq!(history.seen.len(), NonceHistory::CAPACITY);
+        assert!(history.contains(&nonce(0)) && history.contains(&nonce(255)));
+        // One more pushes out the oldest, and never more than the capacity is kept.
+        history.insert(nonce(256));
+        assert_eq!(history.seen.len(), NonceHistory::CAPACITY);
+        assert!(!history.contains(&nonce(0)));
+        assert!(history.contains(&nonce(1)) && history.contains(&nonce(256)));
     }
 
     #[test]
@@ -2024,5 +2296,80 @@ mod tests {
         assert_eq!(fit_stream_size((1920, 1080), (2560, 1440)), (1920, 1080));
         assert_eq!(fit_stream_size((1920, 1080), (3440, 1440)), (1920, 804));
         assert_eq!(fit_stream_size((1920, 1200), (1280, 800)), (1280, 800));
+    }
+
+    #[test]
+    fn replay_window_takes_each_packet_once_in_any_order_within_64() {
+        let mut w = InputReplayWindow::default();
+        assert!(!w.would_accept(0) && !w.accept(0), "the client starts at 1");
+        for seq in 1..=5 {
+            assert!(w.accept(seq), "in order: {seq}");
+        }
+        assert!(!w.accept(5) && !w.accept(3), "duplicates");
+        assert!(!w.would_accept(0) && !w.accept(0), "0 never counts, after the start either");
+        // 7 overtaken by 9: all three count, each once.
+        assert!(w.accept(6) && w.accept(9) && w.accept(7) && w.accept(8));
+        assert!(!w.accept(7) && !w.accept(8) && !w.accept(9));
+        // Jump ahead: 63 behind the newest is the oldest that still counts, 64 behind is too old to tell.
+        assert!(w.accept(200));
+        assert!(!w.would_accept(136) && !w.accept(136), "64 behind");
+        assert!(w.accept(137), "63 behind");
+        assert!(!w.accept(137));
+        assert!(w.accept(199) && !w.accept(199));
+        // A jump of more than the window forgets all before it.
+        assert!(w.accept(1000));
+        assert!(!w.accept(200) && !w.accept(900));
+        assert!(w.accept(999) && w.accept(937) && !w.accept(936));
+        // The last sequence number counts once, and nothing after it starts a new lap.
+        assert!(w.accept(u32::MAX) && !w.accept(u32::MAX));
+        assert!(!w.accept(1) && !w.accept(1001));
+    }
+
+    #[test]
+    fn only_authentic_input_enters_the_replay_window() {
+        const SESSION: u32 = 0x5E55_0001;
+        let deck = InputCipher::new_with_nonces("psk", SESSION, Some(&[1; 16]), Some(&[2; 16]));
+        let host = InputCipher::new_with_nonces("psk", SESSION, Some(&[1; 16]), Some(&[2; 16]));
+        let forger = InputCipher::new_with_nonces("wrong", SESSION, Some(&[1; 16]), Some(&[2; 16]));
+        let key = InputEvent::Key { linux_keycode: 30, pressed: true };
+        let seal = |cipher: &InputCipher, seq| {
+            let mut plain = Vec::new();
+            key.encode(&mut plain);
+            cipher.seal(seq, SESSION, &plain).unwrap()
+        };
+        let mut w = InputReplayWindow::default();
+        // A forged packet far ahead neither counts nor moves the window, nor takes the number from the real one.
+        assert_eq!(open_input(&mut w, &host, SESSION, 500, &seal(&forger, 500)), None);
+        assert_eq!(open_input(&mut w, &host, SESSION, 3, &seal(&deck, 3)), Some(key));
+        assert!(w.would_accept(2), "the window still ends at 3: 2 can still arrive");
+        assert_eq!(open_input(&mut w, &host, SESSION, 500, &seal(&deck, 500)), Some(key));
+        // Garbage under a number that is free does not use it up either.
+        assert_eq!(open_input(&mut w, &host, SESSION, 499, b"not a packet at all"), None);
+        assert_eq!(open_input(&mut w, &host, SESSION, 499, &seal(&deck, 499)), Some(key));
+        // A replay of an authentic packet is turned away.
+        assert_eq!(open_input(&mut w, &host, SESSION, 499, &seal(&deck, 499)), None);
+        assert_eq!(open_input(&mut w, &host, SESSION, 0, &seal(&deck, 0)), None);
+    }
+
+    #[test]
+    fn late_snapshots_are_ignored_and_late_keys_and_clicks_are_not() {
+        let (mut pad, mut held) = (None, None);
+        let mut current = |ev: InputEvent, seq| input_is_current(&ev, seq, &mut pad, &mut held);
+        let stick = |lx| InputEvent::Gamepad(GamepadState { lx, ..Default::default() });
+        let click = InputEvent::Mouse { dx: 1, dy: 0, wheel_y: 0, buttons: 1, at: None };
+        let key = InputEvent::Key { linux_keycode: 30, pressed: true };
+        assert!(current(stick(100), 10));
+        assert!(current(InputEvent::Held(HeldInput::default()), 11));
+        // 12 and 13 arrive before 9 and 8: the newer snapshots win, the key and the click still count.
+        assert!(current(stick(200), 13));
+        assert!(current(InputEvent::Held(HeldInput::default()), 12));
+        assert!(!current(stick(50), 9), "a stale gamepad state would undo a newer one");
+        assert!(!current(InputEvent::Held(HeldInput::default()), 8), "so would a stale held state");
+        assert!(current(key, 7));
+        assert!(current(click, 6));
+        // Each kind keeps its own order: a gamepad state between two held states is still current.
+        assert!(current(stick(0), 14));
+        assert!(!current(stick(0), 14), "the same number twice");
+        assert!(current(InputEvent::Held(HeldInput::default()), 15));
     }
 }

@@ -1,7 +1,8 @@
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use zbus::Connection;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
@@ -10,12 +11,74 @@ const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const SCREENCAST_IFACE: &str = "org.freedesktop.portal.ScreenCast";
 const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
 
-/// Keeps the KDE xdg-desktop-portal ScreenCast session & PipeWire FD alive.
+/// How long a portal dialog or call may stay unanswered before a shutdown signal is noticed.
+const SHUTDOWN_POLL: Duration = Duration::from_millis(200);
+
+/// Keeps the KDE xdg-desktop-portal ScreenCast session alive, and opens PipeWire connections to its stream.
+#[derive(Debug)]
 pub struct PortalCapture {
-    pub pipewire_fd: OwnedFd,
     pub node_id: u32,
-    pub _connection: Connection,
-    pub _session_handle: OwnedObjectPath,
+    connection: Connection,
+    session_handle: OwnedObjectPath,
+    runtime: tokio::runtime::Handle,
+}
+
+impl PortalCapture {
+    /// A new PipeWire connection to this session's stream, close-on-exec, for one capture pipeline.
+    ///
+    /// Each pipeline needs its own: `pipewiresrc` closes the connection it was given when it stops, and a
+    /// second client cannot start on a socket that the first already spoke on (a `dup` shares the socket).
+    /// Blocks the calling thread for one D-Bus round trip, at most `OPEN_REMOTE_TIMEOUT`.
+    pub fn open_pipewire_fd(&self) -> Result<OwnedFd> {
+        const OPEN_REMOTE_TIMEOUT: Duration = Duration::from_secs(2);
+        let call = async {
+            let proxy =
+                zbus::Proxy::new(&self.connection, PORTAL_BUS, PORTAL_PATH, SCREENCAST_IFACE)
+                    .await?;
+            let open_opts: HashMap<&str, Value<'_>> = HashMap::new();
+            let fd: zbus::zvariant::OwnedFd = tokio::time::timeout(
+                OPEN_REMOTE_TIMEOUT,
+                proxy.call(
+                    "OpenPipeWireRemote",
+                    &(ObjectPath::from(self.session_handle.clone()), open_opts),
+                ),
+            )
+            .await
+            .context("OpenPipeWireRemote timed out")?
+            .context("OpenPipeWireRemote failed")?;
+            anyhow::Ok(OwnedFd::from(fd))
+        };
+        // The host's main loop runs inside the multi-threaded runtime's `block_on`, which may block in place;
+        // other threads are outside any runtime and may block on it directly.
+        let fd = match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+            Ok(tokio::runtime::RuntimeFlavor::MultiThread) => {
+                tokio::task::block_in_place(|| self.runtime.block_on(call))
+            }
+            Ok(_) => bail!(
+                "Cannot open a portal PipeWire connection from a single-threaded Tokio runtime"
+            ),
+            Err(_) => self.runtime.block_on(call),
+        }?;
+        set_cloexec(&fd).context("Could not mark the portal PipeWire fd close-on-exec")?;
+        Ok(fd)
+    }
+}
+
+/// Keeps `fd` from leaking into child processes (`pactl`, Steam launches).
+fn set_cloexec(fd: &OwnedFd) -> std::io::Result<()> {
+    // SAFETY: `fd` is a valid open descriptor for the duration of both calls, and F_GETFD / F_SETFD only read
+    // and write its descriptor flags.
+    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: as above.
+    if flags & libc::FD_CLOEXEC == 0
+        && unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn token_path() -> PathBuf {
@@ -62,8 +125,13 @@ fn save_restore_token(token: &str) {
 ///
 /// When `virtual_only` is true, requests a KWin Virtual Display (like Apollo on Windows);
 /// otherwise allows choosing either a physical monitor or a new virtual display.
-/// Uses `persist_mode = 2` so you only approve the portal dialog once.
-pub async fn open_portal_screencast(virtual_only: bool, reset_token: bool) -> Result<PortalCapture> {
+/// Uses `persist_mode = 2` so you only approve the portal dialog once. Gives up within `SHUTDOWN_POLL` once
+/// `shutdown` returns true, so a stop signal is not held up by an open dialog.
+pub async fn open_portal_screencast(
+    virtual_only: bool,
+    reset_token: bool,
+    shutdown: fn() -> bool,
+) -> Result<PortalCapture> {
     let conn = Connection::session()
         .await
         .context("Failed to connect to D-Bus session bus (is KDE/Wayland running?)")?;
@@ -86,7 +154,15 @@ pub async fn open_portal_screencast(virtual_only: bool, reset_token: bool) -> Re
     create_opts.insert("handle_token", Value::from(req_token.as_str()));
     create_opts.insert("session_handle_token", Value::from(session_token.as_str()));
 
-    let res = call_portal_request(&conn, &proxy, "CreateSession", &req_path, (create_opts,)).await?;
+    let res = call_portal_request(
+        &conn,
+        &proxy,
+        "CreateSession",
+        &req_path,
+        (create_opts,),
+        shutdown,
+    )
+    .await?;
     let session_handle_str: String = res
         .get("session_handle")
         .and_then(|v| String::try_from(v.clone()).ok())
@@ -118,6 +194,7 @@ pub async fn open_portal_screencast(virtual_only: bool, reset_token: bool) -> Re
         "SelectSources",
         &req_path,
         (ObjectPath::from(session_handle.clone()), select_opts),
+        shutdown,
     )
     .await?;
 
@@ -134,6 +211,7 @@ pub async fn open_portal_screencast(virtual_only: bool, reset_token: bool) -> Re
         "Start",
         &req_path,
         (ObjectPath::from(session_handle.clone()), "", start_opts),
+        shutdown,
     )
     .await?;
 
@@ -157,21 +235,12 @@ pub async fn open_portal_screencast(virtual_only: bool, reset_token: bool) -> Re
     let node_id = *node_id;
     log::info!("Portal ScreenCast active on PipeWire node_id={node_id}");
 
-    // 4. OpenPipeWireRemote
-    let open_opts: HashMap<&str, Value<'_>> = HashMap::new();
-    let fd: zbus::zvariant::OwnedFd = proxy
-        .call(
-            "OpenPipeWireRemote",
-            &(ObjectPath::from(session_handle.clone()), open_opts),
-        )
-        .await
-        .context("OpenPipeWireRemote failed")?;
-
+    // 4. OpenPipeWireRemote happens per capture pipeline (`PortalCapture::open_pipewire_fd`).
     Ok(PortalCapture {
-        pipewire_fd: fd.into(),
         node_id,
-        _connection: conn,
-        _session_handle: session_handle,
+        connection: conn,
+        session_handle,
+        runtime: tokio::runtime::Handle::current(),
     })
 }
 
@@ -181,6 +250,7 @@ async fn call_portal_request<B>(
     method: &str,
     expected_req_path: &str,
     body: B,
+    shutdown: fn() -> bool,
 ) -> Result<HashMap<String, OwnedValue>>
 where
     B: serde::Serialize + zbus::zvariant::DynamicType,
@@ -201,14 +271,25 @@ where
     }
 
     let timeout_dur = if method == "Start" {
-        std::time::Duration::from_secs(120)
+        Duration::from_secs(120)
     } else {
-        std::time::Duration::from_secs(15)
+        Duration::from_secs(15)
     };
-    let sig = tokio::time::timeout(timeout_dur, responses.next())
-        .await
-        .with_context(|| format!("Portal {method} timed out waiting for Response signal"))?
-        .with_context(|| format!("Portal {method} closed before Response signal"))?;
+    // The same `next()` future is polled across slices, so no signal can be lost between them.
+    let started = Instant::now();
+    let mut next = std::pin::pin!(responses.next());
+    let sig = loop {
+        if shutdown() {
+            bail!("Portal {method} abandoned: shutdown requested");
+        }
+        let left = timeout_dur.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            bail!("Portal {method} timed out waiting for Response signal");
+        }
+        if let Ok(sig) = tokio::time::timeout(left.min(SHUTDOWN_POLL), &mut next).await {
+            break sig.with_context(|| format!("Portal {method} closed before Response signal"))?;
+        }
+    };
     let (code, results): (u32, HashMap<String, OwnedValue>) = sig.body().deserialize()?;
     if code != 0 {
         bail!("Portal {method} cancelled or failed (response code={code})");

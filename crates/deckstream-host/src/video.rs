@@ -7,7 +7,7 @@ use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 use std::collections::VecDeque;
 #[cfg(target_os = "linux")]
-use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub enum VideoSource {
+    /// A portal screencast: every pipeline opens its own PipeWire connection through the session.
     #[cfg(target_os = "linux")]
-    PipeWireFd { fd: i32, node_id: u32 },
+    PipeWirePortal(Arc<crate::portal::PortalCapture>),
     #[cfg(target_os = "linux")]
     PipeWireNode(u32),
     #[cfg(target_os = "windows")]
@@ -31,7 +32,7 @@ pub enum VideoSource {
 impl VideoSource {
     fn is_pipewire(&self) -> bool {
         #[cfg(target_os = "linux")]
-        return matches!(self, Self::PipeWireFd { .. } | Self::PipeWireNode(_));
+        return matches!(self, Self::PipeWirePortal(_) | Self::PipeWireNode(_));
         #[cfg(not(target_os = "linux"))]
         false
     }
@@ -157,24 +158,22 @@ impl VideoEncoder {
         let initial_cpb_kb: u32 = 1_000;
 
         #[cfg(target_os = "linux")]
-        let mut owned_dup_fd: Option<OwnedFd> = None;
+        let mut owned_pw_fd: Option<OwnedFd> = None;
 
         let src_desc = match source {
             #[cfg(target_os = "linux")]
-            VideoSource::PipeWireFd { fd, node_id } => {
-                // Dup the FD because GStreamer's pipewiresrc takes ownership and closes it on stop.
-                // Hold in OwnedFd until gst::parse::launch succeeds so early errors never leak it!
-                let dup_fd = unsafe { libc::dup(*fd) };
-                if dup_fd < 0 {
-                    bail!(
-                        "Failed to dup PipeWire fd {}: {}",
-                        fd,
-                        std::io::Error::last_os_error()
-                    );
-                }
-                let raw = dup_fd;
-                owned_dup_fd = Some(unsafe { OwnedFd::from_raw_fd(dup_fd) });
-                format!("pipewiresrc fd={raw} path={node_id} do-timestamp=true keepalive-time=11")
+            VideoSource::PipeWirePortal(portal) => {
+                // pipewiresrc takes ownership of the fd and closes it on stop, so each pipeline gets a fresh
+                // connection. Held in OwnedFd until gst::parse::launch succeeds so early errors never leak it.
+                let fd = portal.open_pipewire_fd().context(
+                    "Could not open a PipeWire connection through the screencast portal",
+                )?;
+                let raw = fd.as_raw_fd();
+                owned_pw_fd = Some(fd);
+                format!(
+                    "pipewiresrc fd={raw} path={} do-timestamp=true keepalive-time=11",
+                    portal.node_id
+                )
             }
             #[cfg(target_os = "linux")]
             VideoSource::PipeWireNode(node_id) => {
@@ -326,9 +325,9 @@ impl VideoEncoder {
         crate::va_live::reset();
         let element = gst::parse::launch(&pipeline_str)
             .with_context(|| format!("Failed to construct video pipeline: {pipeline_str}"))?;
-        // pipewiresrc now owns the duplicated fd and will close it when the element is finalized.
+        // pipewiresrc now owns the fd and will close it when the element is finalized.
         #[cfg(target_os = "linux")]
-        if let Some(fd) = owned_dup_fd.take() {
+        if let Some(fd) = owned_pw_fd.take() {
             let _ = fd.into_raw_fd();
         }
         let pipeline = element
@@ -485,9 +484,11 @@ impl VideoEncoder {
                 .build(),
         );
 
-        pipeline
-            .set_state(gst::State::Playing)
-            .context("Failed to set video encoder pipeline to PLAYING")?;
+        if let Err(e) = pipeline.set_state(gst::State::Playing) {
+            // Elements that already reached PAUSED hold the capture and the VA context until set back to NULL.
+            let _ = pipeline.set_state(gst::State::Null);
+            return Err(e).context("Failed to set video encoder pipeline to PLAYING");
+        }
 
         let mut bus_thread = None;
         if let Some(bus) = pipeline.bus() {

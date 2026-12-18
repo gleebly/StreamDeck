@@ -52,6 +52,7 @@ mod linux_impl {
     use std::io::{Read, Write};
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
+    use std::time::{Duration, Instant};
 
     const EV_SYN: u16 = 0x00;
     const EV_KEY: u16 = 0x01;
@@ -147,6 +148,96 @@ mod linux_impl {
         low_freq: u16,
         high_freq: u16,
         duration_ms: u16,
+        /// Plays until stopped (a replay length of 0), where the Deck needs a duration.
+        infinite: bool,
+    }
+
+    /// The game's rumble effects and which one plays, apart from the uinput device so it can be tested. Each method
+    /// returns what to send to the Deck: low and high motor strength and a duration in ms, (0, 0, 0) to stop.
+    #[derive(Debug, Default)]
+    pub(super) struct RumbleTracker {
+        effects: HashMap<i16, StoredRumble>,
+        active_ff_id: Option<i16>,
+        /// When the Deck was last told to play the active effect.
+        active_ff_refreshed_at: Option<Instant>,
+    }
+
+    impl RumbleTracker {
+        /// What an effect without an end asks of the Deck at a time; renewed before it runs out.
+        const INFINITE_MS: u16 = 1500;
+        const KEEPALIVE: Duration = Duration::from_millis(900);
+
+        /// A game uploads (or changes) a rumble effect. Changing the one that plays, as games do to vary its
+        /// strength, takes effect at once.
+        pub(super) fn upload(
+            &mut self,
+            id: i16,
+            low_freq: u16,
+            high_freq: u16,
+            replay_length: u16,
+            now: Instant,
+        ) -> Option<(u16, u16, u16)> {
+            let infinite = replay_length == 0;
+            let duration_ms = if infinite { Self::INFINITE_MS } else { replay_length };
+            self.effects.insert(id, StoredRumble { low_freq, high_freq, duration_ms, infinite });
+            if self.active_ff_id != Some(id) {
+                return None;
+            }
+            self.active_ff_refreshed_at = Some(now);
+            Some((low_freq, high_freq, duration_ms))
+        }
+
+        pub(super) fn erase(&mut self, id: i16) -> Option<(u16, u16, u16)> {
+            self.effects.remove(&id);
+            if self.active_ff_id != Some(id) {
+                return None;
+            }
+            self.active_ff_id = None;
+            self.active_ff_refreshed_at = None;
+            Some((0, 0, 0))
+        }
+
+        /// EV_FF from the game: `value` > 0 plays the effect that many times, 0 stops it.
+        pub(super) fn play(&mut self, id: i16, value: i32, now: Instant) -> Option<(u16, u16, u16)> {
+            if value > 0 {
+                let r = *self.effects.get(&id)?;
+                let duration_ms = if r.infinite {
+                    Self::INFINITE_MS
+                } else {
+                    let repeats = u16::try_from(value).unwrap_or(u16::MAX);
+                    r.duration_ms.saturating_mul(repeats)
+                };
+                self.active_ff_id = Some(id);
+                self.active_ff_refreshed_at = Some(now);
+                Some((r.low_freq, r.high_freq, duration_ms))
+            } else if self.effects.contains_key(&id) && self.active_ff_id.is_none_or(|active| active == id) {
+                // Stopping another effect than the one playing must not silence that one.
+                self.active_ff_id = None;
+                self.active_ff_refreshed_at = None;
+                Some((0, 0, 0))
+            } else {
+                None
+            }
+        }
+
+        /// Renews an effect without an end before the Deck's copy of it runs out.
+        pub(super) fn keepalive(&mut self, now: Instant) -> Option<(u16, u16, u16)> {
+            let r = self.effects.get(&self.active_ff_id?)?;
+            let due = self
+                .active_ff_refreshed_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= Self::KEEPALIVE);
+            if !r.infinite || (r.low_freq == 0 && r.high_freq == 0) || !due {
+                return None;
+            }
+            self.active_ff_refreshed_at = Some(now);
+            Some((r.low_freq, r.high_freq, Self::INFINITE_MS))
+        }
+
+        /// The stream ended: nothing plays any more. The game's effects stay uploaded.
+        pub(super) fn reset(&mut self) {
+            self.active_ff_id = None;
+            self.active_ff_refreshed_at = None;
+        }
     }
 
     #[repr(C)]
@@ -242,8 +333,7 @@ mod linux_impl {
         /// Last values written to the absolute axes. The kernel starts them at 0.
         abs_at: [i32; 2],
         pressed_keys: HashSet<u16>,
-        ff_effects: HashMap<i16, StoredRumble>,
-        active_ff_id: Option<i16>,
+        rumble: RumbleTracker,
     }
 
     impl VirtualInput {
@@ -261,8 +351,7 @@ mod linux_impl {
                 area: super::PointerArea::default(),
                 abs_at: [0, 0],
                 pressed_keys: HashSet::new(),
-                ff_effects: HashMap::new(),
-                active_ff_id: None,
+                rumble: RumbleTracker::default(),
             })
         }
 
@@ -288,8 +377,7 @@ mod linux_impl {
                 area: super::PointerArea::default(),
                 abs_at: [0, 0],
                 pressed_keys: HashSet::new(),
-                ff_effects: HashMap::new(),
-                active_ff_id: None,
+                rumble: RumbleTracker::default(),
             };
             let mut log = File::open(&path).unwrap();
             std::fs::remove_file(&path).unwrap();
@@ -315,6 +403,7 @@ mod linux_impl {
                 return out;
             }
             let fd = self.gamepad.as_raw_fd();
+            let now = Instant::now();
 
             for _ in 0..32 {
                 match self.gamepad.read(&mut raw_buf) {
@@ -332,19 +421,13 @@ mod linux_impl {
                                             u16::from_ne_bytes([upload.effect.u[0], upload.effect.u[1]]);
                                         let high =
                                             u16::from_ne_bytes([upload.effect.u[2], upload.effect.u[3]]);
-                                        let dur = if upload.effect.replay_length == 0 {
-                                            1500
-                                        } else {
-                                            upload.effect.replay_length
-                                        };
-                                        self.ff_effects.insert(
+                                        out.extend(self.rumble.upload(
                                             upload.effect.id,
-                                            StoredRumble {
-                                                low_freq: low,
-                                                high_freq: high,
-                                                duration_ms: dur,
-                                            },
-                                        );
+                                            low,
+                                            high,
+                                            upload.effect.replay_length,
+                                            now,
+                                        ));
                                     }
                                     upload.retval = 0;
                                     unsafe {
@@ -356,39 +439,21 @@ mod linux_impl {
                                 let mut erase: UinputFfErase = unsafe { std::mem::zeroed() };
                                 erase.request_id = ev.value as u32;
                                 if unsafe { libc::ioctl(fd, UI_BEGIN_FF_ERASE, &mut erase) } == 0 {
-                                    let id = erase.effect_id as i16;
-                                    self.ff_effects.remove(&id);
-                                    if self.active_ff_id == Some(id) {
-                                        self.active_ff_id = None;
-                                        out.push((0, 0, 0));
-                                    }
+                                    out.extend(self.rumble.erase(erase.effect_id as i16));
                                     erase.retval = 0;
                                     unsafe {
                                         libc::ioctl(fd, UI_END_FF_ERASE, &mut erase);
                                     }
                                 }
                             }
-                            EV_FF => {
-                                let eff_id = ev.code as i16;
-                                if ev.value > 0 {
-                                    if let Some(r) = self.ff_effects.get(&eff_id) {
-                                        self.active_ff_id = Some(eff_id);
-                                        out.push((r.low_freq, r.high_freq, r.duration_ms));
-                                    }
-                                } else if self.ff_effects.contains_key(&eff_id)
-                                    && (self.active_ff_id.is_none()
-                                        || self.active_ff_id == Some(eff_id))
-                                {
-                                    self.active_ff_id = None;
-                                    out.push((0, 0, 0));
-                                }
-                            }
+                            EV_FF => out.extend(self.rumble.play(ev.code as i16, ev.value, now)),
                             _ => {}
                         }
                     }
                     _ => break,
                 }
             }
+            out.extend(self.rumble.keepalive(now));
             out
         }
 
@@ -552,6 +617,7 @@ mod linux_impl {
         }
 
         pub fn reset_all(&mut self) {
+            self.rumble.reset();
             let _ = self.apply_gamepad(GamepadState::default());
             let _ = self.apply_mouse(0, 0, 0, 0, None);
             if !self.pressed_keys.is_empty() {
@@ -829,9 +895,11 @@ mod windows_impl {
                 let low = (large_motor as u16) * 257;
                 let high = (small_motor as u16) * 257;
                 let dur = if low == 0 && high == 0 { 0 } else { 1500 };
-                if q.len() < 32 {
-                    q.push((low, high, dur));
+                // The newest event wins over the oldest: dropping a stop would leave the Deck shaking.
+                if q.len() >= 32 {
+                    q.remove(0);
                 }
+                q.push((low, high, dur));
             }
         }
     }
@@ -1287,6 +1355,66 @@ mod tests {
         assert_eq!(events(), [(SIDE, 0), (EXTRA, 0)]);
         input.reset_all();
         assert_eq!(events(), []);
+    }
+
+    #[test]
+    fn rumble_follows_live_changes_repeats_and_stops() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut r = linux_impl::RumbleTracker::default();
+        // Uploading alone plays nothing.
+        assert_eq!(r.upload(0, 1000, 2000, 200, t0), None);
+        assert_eq!(r.upload(1, 500, 0, 300, t0), None);
+        // Played three times: three times as long. A huge count saturates instead of wrapping.
+        assert_eq!(r.play(0, 3, t0), Some((1000, 2000, 600)));
+        assert_eq!(r.play(0, i32::MAX, t0), Some((1000, 2000, u16::MAX)));
+        // Changing the effect that plays reaches the Deck at once; changing another one does not.
+        assert_eq!(r.upload(0, 4000, 100, 200, t0), Some((4000, 100, 200)));
+        assert_eq!(r.upload(1, 9, 9, 300, t0), None);
+        // Stopping an effect that does not play leaves the one that does; stopping that one stops the Deck.
+        assert_eq!(r.play(1, 0, t0), None);
+        assert_eq!(r.play(0, 0, t0), Some((0, 0, 0)));
+        // A finite effect needs no renewal, and nothing plays after a stop.
+        assert_eq!(r.play(1, 1, t0), Some((9, 9, 300)));
+        assert_eq!(r.keepalive(t0 + Duration::from_secs(5)), None);
+        // Erasing the effect that plays stops the Deck; erasing another one, or an unknown one, does not.
+        assert_eq!(r.erase(0), None);
+        assert_eq!(r.erase(1), Some((0, 0, 0)));
+        assert_eq!(r.erase(7), None);
+        assert_eq!(r.play(1, 1, t0), None, "erased effects play no more");
+        assert_eq!(r.play(7, 1, t0), None, "nor do unknown ones");
+    }
+
+    #[test]
+    fn rumble_without_an_end_is_renewed_until_it_stops() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut r = linux_impl::RumbleTracker::default();
+        assert_eq!(r.upload(2, 3000, 6000, 0, t0), None);
+        // However often it is played, the Deck gets it in pieces of 1.5 s.
+        assert_eq!(r.play(2, 5, t0), Some((3000, 6000, 1500)));
+        assert_eq!(r.keepalive(ms(899)), None, "not due yet");
+        assert_eq!(r.keepalive(ms(900)), Some((3000, 6000, 1500)));
+        assert_eq!(r.keepalive(ms(1000)), None, "renewed only once per period");
+        assert_eq!(r.keepalive(ms(1800)), Some((3000, 6000, 1500)));
+        // A live change counts as a renewal, and the renewals carry the new strength.
+        assert_eq!(r.upload(2, 100, 200, 0, ms(2000)), Some((100, 200, 1500)));
+        assert_eq!(r.keepalive(ms(2700)), None);
+        assert_eq!(r.keepalive(ms(2900)), Some((100, 200, 1500)));
+        // Silent: nothing to renew.
+        assert_eq!(r.upload(2, 0, 0, 0, ms(3000)), Some((0, 0, 1500)));
+        assert_eq!(r.keepalive(ms(9000)), None);
+        // Stopped, or the stream ended: no renewal either.
+        assert_eq!(r.upload(2, 3000, 6000, 0, ms(9000)), Some((3000, 6000, 1500)));
+        assert_eq!(r.play(2, 0, ms(9000)), Some((0, 0, 0)));
+        assert_eq!(r.keepalive(ms(20_000)), None);
+        assert_eq!(r.play(2, 1, ms(20_000)), Some((3000, 6000, 1500)));
+        r.reset();
+        assert_eq!(r.keepalive(ms(30_000)), None);
+        assert_eq!(r.upload(2, 1, 1, 0, ms(30_000)), None, "after a reset nothing plays to change");
+        // The effect itself survives the reset: the game can play it again.
+        assert_eq!(r.play(2, 1, ms(30_000)), Some((1, 1, 1500)));
     }
 
     /// Where KWin puts a value of the absolute axes: spread over the whole desktop, measured on this PC.

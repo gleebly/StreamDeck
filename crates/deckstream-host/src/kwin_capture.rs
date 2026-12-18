@@ -166,13 +166,19 @@ struct CaptureState {
     closed: bool,
 }
 
+/// Destroys every proxy, disconnects, then frees `state`.
+///
+/// # Safety
+/// `state` comes from `Box::into_raw` and is not used again by the caller; no other reference to it is live.
 unsafe fn cleanup_wayland(
-    state: &mut CaptureState,
+    state_ptr: *mut CaptureState,
     reg: *mut WlProxy,
     stream: *mut WlProxy,
     dpy: *mut WlDisplay,
 ) {
     unsafe {
+        // No dispatch runs below, so no listener can create a second reference while this one lives.
+        let state = &mut *state_ptr;
         if !stream.is_null() {
             wl_proxy_marshal(stream, 0); // close
             wl_proxy_destroy(stream);
@@ -196,6 +202,8 @@ unsafe fn cleanup_wayland(
         }
         wl_display_flush(dpy);
         wl_display_disconnect(dpy);
+        // Every proxy that had `state` as listener data is gone, so no callback can reach it after this.
+        drop(Box::from_raw(state_ptr));
     }
 }
 
@@ -451,7 +459,10 @@ pub fn open_kwin_primary_screencast(preferred_monitor: Option<&str>) -> Result<K
                 events: ptr::null(),
             });
 
-            let mut state = Box::new(CaptureState {
+            // Listener data for every proxy below. Only ever reached through this raw pointer, never a long-lived
+            // `&`/`&mut`, so the `&mut` that each libwayland callback makes is the only reference while it runs.
+            // Freed by `cleanup_wayland`, after the proxies are destroyed.
+            let state: *mut CaptureState = Box::into_raw(Box::new(CaptureState {
                 outputs: Vec::new(),
                 ordered_names: Vec::new(),
                 sc_mgr: ptr::null_mut(),
@@ -462,8 +473,8 @@ pub fn open_kwin_primary_screencast(preferred_monitor: Option<&str>) -> Result<K
                 node_id: None,
                 error: None,
                 closed: false,
-            });
-            let state_ptr = state.as_mut() as *mut CaptureState as *mut c_void;
+            }));
+            let state_ptr = state as *mut c_void;
 
             // wl_display::get_registry (opcode 1)
             let reg = unsafe {
@@ -475,7 +486,11 @@ pub fn open_kwin_primary_screencast(preferred_monitor: Option<&str>) -> Result<K
                 )
             };
             if reg.is_null() {
-                unsafe { wl_display_disconnect(dpy) };
+                // SAFETY: no proxy was given `state`; it is freed once, here.
+                unsafe {
+                    wl_display_disconnect(dpy);
+                    drop(Box::from_raw(state));
+                }
                 let _ = tx.send(Err(anyhow::anyhow!("wl_display_get_registry failed")));
                 return;
             }
@@ -486,15 +501,17 @@ pub fn open_kwin_primary_screencast(preferred_monitor: Option<&str>) -> Result<K
             };
             if !roundtrip_ok {
                 let err = unsafe { wl_display_get_error(dpy) };
-                unsafe { cleanup_wayland(&mut state, reg, ptr::null_mut(), dpy) };
+                unsafe { cleanup_wayland(state, reg, ptr::null_mut(), dpy) };
                 let _ = tx.send(Err(anyhow::anyhow!(
                     "Wayland roundtrip failed (error {err})"
                 )));
                 return;
             }
 
-            if state.sc_mgr.is_null() {
-                unsafe { cleanup_wayland(&mut state, reg, ptr::null_mut(), dpy) };
+            // SAFETY (all reads of `(*state)` on this thread): `state` is live until `cleanup_wayland`, and no
+            // reference to it outlives the statement that makes it, so none spans a libwayland dispatch.
+            if unsafe { (*state).sc_mgr.is_null() } {
+                unsafe { cleanup_wayland(state, reg, ptr::null_mut(), dpy) };
                 let _ = tx.send(Err(anyhow::anyhow!(
                     "zkde_screencast_unstable_v1 not exposed by Wayland compositor"
                 )));
@@ -503,29 +520,39 @@ pub fn open_kwin_primary_screencast(preferred_monitor: Option<&str>) -> Result<K
 
             // Pick preferred monitor, else KWin's primary/main monitor (first in `kde_output_order_v1`)!
             let desired_name = preferred
-                .or_else(|| state.ordered_names.first().cloned())
+                .or_else(|| unsafe { (*state).ordered_names.first().cloned() })
                 .unwrap_or_default();
 
-            let chosen = state
-                .outputs
-                .iter()
-                .map(|&p| unsafe { &*p })
-                .find(|o| !desired_name.is_empty() && o.name == desired_name)
-                .or_else(|| state.outputs.first().map(|&p| unsafe { &*p }));
+            // The borrows end with this block, before the next dispatch.
+            let chosen = unsafe {
+                let outputs = &(*state).outputs;
+                outputs
+                    .iter()
+                    .map(|&p| &*p)
+                    .find(|o| !desired_name.is_empty() && o.name == desired_name)
+                    .or_else(|| outputs.first().map(|&p| &*p))
+                    .map(|out| {
+                        let mode = out.mode.map(|(w, h, mhz)| {
+                            if out.sideways {
+                                (h, w, mhz)
+                            } else {
+                                (w, h, mhz)
+                            }
+                        });
+                        (out.name.clone(), out.proxy, mode)
+                    })
+            };
 
-            let Some(out) = chosen else {
-                unsafe { cleanup_wayland(&mut state, reg, ptr::null_mut(), dpy) };
+            let Some((chosen_name, chosen_proxy, chosen_mode)) = chosen else {
+                unsafe { cleanup_wayland(state, reg, ptr::null_mut(), dpy) };
                 let _ = tx.send(Err(anyhow::anyhow!("No Wayland outputs found")));
                 return;
             };
-            let chosen_name = out.name.clone();
-            let chosen_proxy = out.proxy;
-            let chosen_mode = out.mode.map(|(w, h, mhz)| if out.sideways { (h, w, mhz) } else { (w, h, mhz) });
 
             // Request stream_output(new_id, wl_output, pointer=2 [embedded cursor])
             let stream = unsafe {
                 wl_proxy_marshal_constructor(
-                    state.sc_mgr,
+                    (*state).sc_mgr,
                     0,
                     &ZKDE_SCREENCAST_STREAM_INTERFACE,
                     ptr::null::<c_void>(),
@@ -534,7 +561,7 @@ pub fn open_kwin_primary_screencast(preferred_monitor: Option<&str>) -> Result<K
                 )
             };
             if stream.is_null() {
-                unsafe { cleanup_wayland(&mut state, reg, ptr::null_mut(), dpy) };
+                unsafe { cleanup_wayland(state, reg, ptr::null_mut(), dpy) };
                 let _ = tx.send(Err(anyhow::anyhow!(
                     "zkde_screencast stream_output returned null"
                 )));
@@ -548,8 +575,11 @@ pub fn open_kwin_primary_screencast(preferred_monitor: Option<&str>) -> Result<K
             // Wait up to 2s via poll() for KWin's async PipeWire node creation (returns in ~2-15ms normally!)
             let fd = unsafe { wl_display_get_fd(dpy) };
             let wait_start = std::time::Instant::now();
+            let settled = |st: *mut CaptureState| unsafe {
+                (*st).node_id.is_some() || (*st).error.is_some() || (*st).closed
+            };
             while wait_start.elapsed() < std::time::Duration::from_secs(2) {
-                if state.node_id.is_some() || state.error.is_some() || state.closed {
+                if settled(state) {
                     break;
                 }
                 unsafe {
@@ -557,8 +587,8 @@ pub fn open_kwin_primary_screencast(preferred_monitor: Option<&str>) -> Result<K
                     while wl_display_prepare_read(dpy) != 0 {
                         if wl_display_dispatch_pending(dpy) < 0 {
                             let err = wl_display_get_error(dpy);
-                            state.error = Some(format!("Wayland dispatch error {err}"));
-                            state.closed = true;
+                            (*state).error = Some(format!("Wayland dispatch error {err}"));
+                            (*state).closed = true;
                             prep_err = true;
                             break;
                         }
@@ -566,7 +596,7 @@ pub fn open_kwin_primary_screencast(preferred_monitor: Option<&str>) -> Result<K
                     if prep_err {
                         break;
                     }
-                    if state.node_id.is_some() || state.error.is_some() || state.closed {
+                    if settled(state) {
                         wl_display_cancel_read(dpy);
                         break;
                     }
@@ -575,8 +605,8 @@ pub fn open_kwin_primary_screencast(preferred_monitor: Option<&str>) -> Result<K
                     {
                         wl_display_cancel_read(dpy);
                         let err = wl_display_get_error(dpy);
-                        state.error = Some(format!("Wayland flush error {err}"));
-                        state.closed = true;
+                        (*state).error = Some(format!("Wayland flush error {err}"));
+                        (*state).closed = true;
                         break;
                     }
                     let mut pfd = libc::pollfd {
@@ -588,8 +618,8 @@ pub fn open_kwin_primary_screencast(preferred_monitor: Option<&str>) -> Result<K
                     if pr > 0 {
                         if wl_display_read_events(dpy) < 0 || wl_display_dispatch_pending(dpy) < 0 {
                             let err = wl_display_get_error(dpy);
-                            state.error = Some(format!("Wayland protocol error {err}"));
-                            state.closed = true;
+                            (*state).error = Some(format!("Wayland protocol error {err}"));
+                            (*state).closed = true;
                             break;
                         }
                     } else {
@@ -598,12 +628,10 @@ pub fn open_kwin_primary_screencast(preferred_monitor: Option<&str>) -> Result<K
                 }
             }
 
-            let Some(node_id) = state.node_id else {
-                let msg = state
-                    .error
-                    .clone()
+            let Some(node_id) = (unsafe { (*state).node_id }) else {
+                let msg = unsafe { (*state).error.clone() }
                     .unwrap_or_else(|| "KWin did not emit screencast PipeWire node_id".to_string());
-                unsafe { cleanup_wayland(&mut state, reg, stream, dpy) };
+                unsafe { cleanup_wayland(state, reg, stream, dpy) };
                 let _ = tx.send(Err(anyhow::anyhow!("{msg}")));
                 return;
             };
@@ -611,12 +639,12 @@ pub fn open_kwin_primary_screencast(preferred_monitor: Option<&str>) -> Result<K
             let _ = tx.send(Ok((node_id, chosen_name, chosen_mode)));
 
             // Keep the Wayland connection alive so KWin keeps the PipeWire node active!
-            while !stop_bg.load(Ordering::Relaxed) && !state.closed {
+            while !stop_bg.load(Ordering::Relaxed) && !unsafe { (*state).closed } {
                 unsafe {
                     let mut prep_err = false;
                     while wl_display_prepare_read(dpy) != 0 {
                         if wl_display_dispatch_pending(dpy) < 0 {
-                            state.closed = true;
+                            (*state).closed = true;
                             prep_err = true;
                             break;
                         }
@@ -624,7 +652,7 @@ pub fn open_kwin_primary_screencast(preferred_monitor: Option<&str>) -> Result<K
                     if prep_err {
                         break;
                     }
-                    if state.closed {
+                    if (*state).closed {
                         wl_display_cancel_read(dpy);
                         break;
                     }
@@ -632,7 +660,7 @@ pub fn open_kwin_primary_screencast(preferred_monitor: Option<&str>) -> Result<K
                         && std::io::Error::last_os_error().raw_os_error() != Some(libc::EAGAIN)
                     {
                         wl_display_cancel_read(dpy);
-                        state.closed = true;
+                        (*state).closed = true;
                         break;
                     }
                     let mut pfd = libc::pollfd {
@@ -643,7 +671,7 @@ pub fn open_kwin_primary_screencast(preferred_monitor: Option<&str>) -> Result<K
                     let pr = libc::poll(&mut pfd, 1, 100);
                     if pr > 0 {
                         if wl_display_read_events(dpy) < 0 || wl_display_dispatch_pending(dpy) < 0 {
-                            state.closed = true;
+                            (*state).closed = true;
                             break;
                         }
                     } else {
@@ -653,7 +681,7 @@ pub fn open_kwin_primary_screencast(preferred_monitor: Option<&str>) -> Result<K
             }
             closed_bg.store(true, Ordering::Relaxed);
 
-            unsafe { cleanup_wayland(&mut state, reg, stream, dpy) };
+            unsafe { cleanup_wayland(state, reg, stream, dpy) };
         })?;
 
     match rx.recv() {
@@ -842,42 +870,48 @@ pub fn desktop_layout(output_name: &str) -> Option<([i32; 4], [i32; 4])> {
         event_count: 0,
         events: ptr::null(),
     });
-    let mut state = Box::new(LayoutState {
+    // Listener data for the registry, and each `XdgRect` for its xdg_output: only ever reached through these raw
+    // pointers outside the callbacks, so the `&mut` a libwayland callback makes is the only reference while it
+    // runs. Each is freed after the proxies that carry it are destroyed.
+    let state: *mut LayoutState = Box::into_raw(Box::new(LayoutState {
         outputs: Vec::new(),
         xdg_mgr: ptr::null_mut(),
         xdg_mgr_iface: mgr_iface.as_ref(),
-    });
-    let mut rects: Vec<Box<XdgRect>> = Vec::new();
+    }));
+    let mut rects: Vec<*mut XdgRect> = Vec::new();
     let mut xdg_outputs = Vec::new();
     let mut found = None;
+    // SAFETY: `state` and every `rects` entry stay allocated until the end of this block, after the proxies that
+    // name them as listener data are destroyed and the display is disconnected. References made through them
+    // (`(*state).outputs`, the names in `placed`) end before the next dispatch.
     unsafe {
         let reg = wl_proxy_marshal_constructor(dpy as *mut WlProxy, 1, &wl_registry_interface, ptr::null::<c_void>());
         if !reg.is_null() {
-            wl_proxy_add_listener(reg, LAYOUT_REG_LISTENER.0.as_ptr(), state.as_mut() as *mut LayoutState as *mut c_void);
+            wl_proxy_add_listener(reg, LAYOUT_REG_LISTENER.0.as_ptr(), state as *mut c_void);
             // The first round trip binds the globals, the second brings the monitors' names.
-            if wl_display_roundtrip(dpy) >= 0 && wl_display_roundtrip(dpy) >= 0 && !state.xdg_mgr.is_null() {
-                for &out in &state.outputs {
-                    let mut rect = Box::<XdgRect>::default();
+            if wl_display_roundtrip(dpy) >= 0 && wl_display_roundtrip(dpy) >= 0 && !(*state).xdg_mgr.is_null() {
+                let outputs = (*state).outputs.clone();
+                for &out in &outputs {
+                    let rect = Box::into_raw(Box::<XdgRect>::default());
+                    rects.push(rect);
                     let xdg = wl_proxy_marshal_constructor(
-                        state.xdg_mgr,
+                        (*state).xdg_mgr,
                         1,
                         &ZXDG_OUTPUT_INTERFACE,
                         ptr::null::<c_void>(),
                         (*out).proxy,
                     );
                     if !xdg.is_null() {
-                        wl_proxy_add_listener(xdg, XDG_LISTENER.0.as_ptr(), rect.as_mut() as *mut XdgRect as *mut c_void);
+                        wl_proxy_add_listener(xdg, XDG_LISTENER.0.as_ptr(), rect as *mut c_void);
                         xdg_outputs.push(xdg);
                     }
-                    rects.push(rect);
                 }
                 if wl_display_roundtrip(dpy) >= 0 {
-                    let placed: Vec<(&str, [i32; 4])> = state
-                        .outputs
+                    let placed: Vec<(&str, [i32; 4])> = outputs
                         .iter()
                         .zip(&rects)
-                        .filter_map(|(&out, r)| {
-                            let ((x, y), (w, h)) = (r.pos?, r.size?);
+                        .filter_map(|(&out, &r)| {
+                            let ((x, y), (w, h)) = ((*r).pos?, (*r).size?);
                             Some(((*out).name.as_str(), [x, y, w, h]))
                         })
                         .collect();
@@ -892,19 +926,25 @@ pub fn desktop_layout(output_name: &str) -> Option<([i32; 4], [i32; 4])> {
                 wl_proxy_marshal(xdg, 0); // destroy
                 wl_proxy_destroy(xdg);
             }
-            if !state.xdg_mgr.is_null() {
-                wl_proxy_marshal(state.xdg_mgr, 0); // destroy
-                wl_proxy_destroy(state.xdg_mgr);
+            // Their xdg_outputs are destroyed: no event can be written into a rect any more.
+            for rect in rects {
+                drop(Box::from_raw(rect));
             }
-            for raw in state.outputs.drain(..) {
+            if !(*state).xdg_mgr.is_null() {
+                wl_proxy_marshal((*state).xdg_mgr, 0); // destroy
+                wl_proxy_destroy((*state).xdg_mgr);
+            }
+            for raw in (*state).outputs.drain(..) {
                 wl_proxy_destroy(Box::from_raw(raw).proxy);
             }
             wl_proxy_destroy(reg);
         }
         wl_display_flush(dpy);
         wl_display_disconnect(dpy);
+        drop(Box::from_raw(state));
     }
-    drop((rects, state, mgr_iface, mgr_msgs, mgr_types));
+    // `state` pointed into these; they go last.
+    drop((mgr_iface, mgr_msgs, mgr_types));
     found
 }
 

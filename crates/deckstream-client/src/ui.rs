@@ -989,6 +989,10 @@ fn switch_mouse_mode(app: &SdlApp, pointer: &mut Pointer, mode: MouseMode, has_f
     }
 }
 
+/// The newest rumble from the host, (low, high, duration ms), until the UI takes it. A newer one replaces it, so a
+/// stop is never lost to a full queue.
+pub type RumbleSlot = Arc<Mutex<Option<(u16, u16, u16)>>>;
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_ui_session(
     app: &mut SdlApp,
@@ -999,7 +1003,7 @@ pub fn run_ui_session(
     has_launcher: bool,
     mailbox: Arc<FrameMailbox>,
     audio_rx: Receiver<(Instant, AudioPacket)>,
-    rumble_rx: Receiver<(u16, u16, u16)>,
+    rumble: RumbleSlot,
     mut input_sender: InputSender,
     stats: Arc<Mutex<TelemetryStats>>,
 ) -> Result<UiExitReason> {
@@ -1109,12 +1113,12 @@ pub fn run_ui_session(
 
         // Forward real-time hardware Force Feedback (FF_RUMBLE) to Steam Deck HD haptics!
         // Without focus the Steam menu has the controller: drop the game's rumble rather than shake it.
-        while let Ok((low, high, dur_ms)) = rumble_rx.try_recv() {
-            if !has_focus {
-                continue;
-            }
+        let latest_rumble = rumble.lock().unwrap().take();
+        if let Some((low, high, dur_ms)) = latest_rumble
+            && has_focus
+        {
             for gc in app.controllers.values_mut() {
-                let _ = gc.set_rumble(low, high, dur_ms as u32);
+                let _ = gc.set_rumble(low, high, u32::from(dur_ms));
             }
         }
 

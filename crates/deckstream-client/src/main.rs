@@ -678,7 +678,9 @@ fn main() -> Result<()> {
 
         // 4. Zero-copy hardware VA-API video decoder + Native SDL2/Opus RFC-2198 audio + Rumble haptics
         let (audio_tx, audio_rx) = mpsc::sync_channel::<(Instant, audio_buffer::AudioPacket)>(64);
-        let (rumble_tx, rumble_rx) = mpsc::sync_channel::<(u16, u16, u16)>(16);
+        // Only the newest rumble matters, a stop above all: it replaces whatever the UI has not taken yet.
+        let rumble: ui::RumbleSlot = Arc::default();
+        let rumble_in = Arc::clone(&rumble);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let peer_shared = net::shared_peer(peer);
 
@@ -695,7 +697,7 @@ fn main() -> Result<()> {
                 let _ = audio_tx.try_send((Instant::now(), packet));
             },
             move |low, high, dur| {
-                let _ = rumble_tx.try_send((low, high, dur));
+                *rumble_in.lock().unwrap() = Some((low, high, dur));
             },
             Arc::clone(&stats),
             Arc::clone(&stop_flag),
@@ -723,7 +725,7 @@ fn main() -> Result<()> {
             !args.direct,
             Arc::clone(&mailbox),
             audio_rx,
-            rumble_rx,
+            rumble,
             input_sender,
             Arc::clone(&stats),
         )?;
