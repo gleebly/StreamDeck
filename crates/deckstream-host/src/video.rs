@@ -30,7 +30,7 @@ pub enum VideoSource {
 }
 
 impl VideoSource {
-    fn is_pipewire(&self) -> bool {
+    pub(crate) fn is_pipewire(&self) -> bool {
         #[cfg(target_os = "linux")]
         return matches!(self, Self::PipeWirePortal(_) | Self::PipeWireNode(_));
         #[cfg(not(target_os = "linux"))]

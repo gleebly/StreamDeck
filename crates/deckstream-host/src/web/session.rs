@@ -10,6 +10,7 @@ use super::protocol::{self, BrowserMessage};
 use super::quality::{self, HostStats, QualityLog};
 use crate::input::{PointerArea, VirtualInput};
 use crate::kwin_capture::{self, KwinCapture};
+use crate::rate_gate::RateGate;
 use crate::video::VideoSource;
 use anyhow::{Context, Result, bail};
 use gstreamer as gst;
@@ -18,7 +19,7 @@ use gstreamer::prelude::*;
 use gstreamer_sdp as gst_sdp;
 use gstreamer_webrtc as gst_webrtc;
 use std::os::fd::IntoRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -331,9 +332,8 @@ fn build_pipeline(source: &VideoSource, params: &StreamParams, audio_monitor: Op
     let key_int = u32::from(fps) * 10;
     let srgb = crate::video::SRGB_AS_YUV;
     let video = format!(
-        "{src} ! queue max-size-buffers=1 leaky=downstream ! vapostproc qos=false ! \
+        "{src} ! queue max-size-buffers=1 leaky=downstream ! vapostproc name=post qos=false ! \
          video/x-raw(memory:VAMemory),width={width},height={height},format=NV12,colorimetry={srgb} ! \
-         videorate drop-only=true max-rate={fps} ! \
          capssetter join=true caps=\"video/x-raw(memory:VAMemory),framerate={fps}/1\" ! \
          vah264enc name=venc rate-control=cbr bitrate={kbps} cpb-size={cpb_kb} b-frames=0 ref-frames=1 \
            key-int-max={key_int} num-slices=1 ! \
@@ -359,6 +359,8 @@ fn build_pipeline(source: &VideoSource, params: &StreamParams, audio_monitor: Op
     if let Some(fd) = owned_fd.take() {
         let _ = fd.into_raw_fd();
     }
+    use_steady_clock(&pipeline);
+    gate_frames(&pipeline, fps, source.is_pipewire())?;
     // VA encoders create their rate-control buffers in the thread that pushes the frame: this encoder keeps its own
     // rate instead of following the Deck's.
     if let Some(pad) = pipeline.by_name("venc").and_then(|e| e.static_pad("sink")) {
@@ -368,6 +370,32 @@ fn build_pipeline(source: &VideoSource, params: &StreamParams, audio_monitor: Op
         });
     }
     Ok(pipeline)
+}
+
+/// Runs the pipeline on the monotonic system clock. Left to choose, it may take pulsesrc's sound clock, which can
+/// stand still and then jump: the capture stamps each frame with the time it arrived, so frames bunch up on one
+/// timestamp, and the browser sees few pictures and much jitter. The Deck's pipeline has no sound in it.
+fn use_steady_clock(pipeline: &gst::Pipeline) {
+    pipeline.use_clock(Some(&gst::SystemClock::obtain()));
+}
+
+/// Limits the frame rate ahead of vapostproc as the Deck's pipeline does (`RateGate`): it tells the capture's
+/// repeats of an unchanged picture (every 11 ms, in the same memory) from new frames, and no caps renegotiation
+/// from KWin can trip it, unlike videorate. A frame turned away here costs no GPU work.
+fn gate_frames(pipeline: &gst::Pipeline, fps: u16, repeats_share_memory: bool) -> Result<()> {
+    let pad = pipeline.by_name("post").and_then(|p| p.static_pad("sink")).context("vapostproc missing")?;
+    let gate = Mutex::new(RateGate::new(fps));
+    let previous = AtomicUsize::new(0);
+    pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        let memory = info.buffer().filter(|b| b.n_memory() > 0).map_or(0, |b| b.peek_memory(0).as_ptr() as usize);
+        let is_repeat = previous.swap(memory, Ordering::Relaxed) == memory && memory != 0 && repeats_share_memory;
+        if gate.lock().unwrap_or_else(|e| e.into_inner()).admit(Instant::now(), is_repeat) {
+            gst::PadProbeReturn::Ok
+        } else {
+            gst::PadProbeReturn::Drop
+        }
+    });
+    Ok(())
 }
 
 /// Waits until every stream into webrtcbin has caps, failing early when the pipeline reports an error.
@@ -729,6 +757,20 @@ mod tests {
         pipeline.set_state(gst::State::Null).unwrap();
         peer_pipe.set_state(gst::State::Null).unwrap();
         assert!(!reply.as_deref().unwrap_or_default().contains("error"), "{reply:?}");
+    }
+
+    /// Regression: with pulsesrc in the pipeline, the browser got 3 to 6 frames a second of a 60 fps game.
+    #[test]
+    fn the_pipeline_runs_on_the_system_clock_even_with_sound() {
+        gst::init().unwrap();
+        let pipeline = gst::parse::launch("pulsesrc ! fakesink videotestsrc ! fakesink")
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        use_steady_clock(&pipeline);
+        // Fixed: no element may replace it when the pipeline starts.
+        let fixed = pipeline.pipeline_flags().contains(gst::PipelineFlags::FIXED_CLOCK);
+        assert!(fixed && pipeline.pipeline_clock().is::<gst::SystemClock>());
     }
 
     #[test]
