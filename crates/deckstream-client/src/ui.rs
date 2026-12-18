@@ -2,10 +2,13 @@ use crate::audio::AudioOutput;
 use crate::audio_buffer::AudioPacket;
 use crate::decoder::{DecodedFrame, FrameMailbox, FrameOutput};
 use crate::gl_video::{GlVideo, Planes};
-use crate::hud::{draw_hud_pill, draw_text, text_width};
+use crate::hud::{
+    draw_hud_pill_fitted, draw_progress_pill, draw_text, draw_text_truncated, fit_pill_text, hud_pill_size, text_width,
+    truncate_to_width,
+};
 use crate::net::{InputSender, TelemetryStats};
 use crate::pacing::Playout;
-use crate::pointer::Pointer;
+use crate::pointer::{MouseMode, Pointer, TOUCH_MOUSE_ID, mouse_button_bit, normalize_wheel_y, should_place_wheel};
 use crate::settings::Settings;
 use anyhow::{Result, anyhow};
 use deckstream_proto::packet::{GamepadState, HeldInput, InputEvent, buttons};
@@ -13,7 +16,7 @@ use deckstream_proto::wifi::WifiLink;
 use sdl2::controller::{Axis, Button, GameController};
 use sdl2::event::{Event, WindowEvent};
 use sdl2::keyboard::Scancode;
-use sdl2::mouse::MouseButton;
+use sdl2::mouse::MouseWheelDirection;
 use sdl2::pixels::{Color, PixelFormatEnum};
 use sdl2::rect::Rect;
 use sdl2::render::{Canvas, Texture, TextureCreator};
@@ -213,45 +216,227 @@ impl SdlApp {
 
     /// Renders a sleek midnight OLED splash card (used while connecting or launching a game).
     pub fn show_status_splash(&mut self, headline: &str, detail: &str, accent: Color) {
-        let (w, h) = self.canvas.output_size().unwrap_or((1280, 800));
         self.canvas.set_draw_color(Color::RGB(9, 13, 22));
         self.canvas.clear();
-
-        let card_w = (w.saturating_sub(120)).min(760);
-        let card_h = 156u32;
-        let cx = ((w.saturating_sub(card_w)) / 2) as i32;
-        let cy = ((h.saturating_sub(card_h)) / 2) as i32;
-
-        self.canvas.set_blend_mode(sdl2::render::BlendMode::Blend);
-        self.canvas.set_draw_color(Color::RGBA(16, 23, 38, 240));
-        let _ = self.canvas.fill_rect(Rect::new(cx, cy, card_w, card_h));
-        self.canvas.set_draw_color(accent);
-        let _ = self.canvas.fill_rect(Rect::new(cx, cy, card_w, 4));
-        self.canvas.set_draw_color(Color::RGBA(255, 255, 255, 36));
-        let _ = self.canvas.draw_rect(Rect::new(cx, cy, card_w, card_h));
-
-        let title_w = text_width(headline, 3);
-        draw_text(
-            &mut self.canvas,
-            cx + ((card_w as i32 - title_w) / 2).max(20),
-            cy + 40,
-            3,
-            headline,
-            Color::RGB(238, 244, 252),
-        );
-
-        let det_w = text_width(detail, 2);
-        draw_text(
-            &mut self.canvas,
-            cx + ((card_w as i32 - det_w) / 2).max(20),
-            cy + 96,
-            2,
-            detail,
-            accent,
-        );
-
+        draw_status_card(&mut self.canvas, headline, detail, None, accent);
         self.canvas.present();
         self.event_pump.pump_events();
+    }
+}
+
+/// Room between a status card's border and its text, each side.
+const CARD_PAD_X: i32 = 24;
+const CARD_H: u32 = 164;
+
+/// Where a status card and its two lines go: every line at the largest scale that fits, cut with `..` past that.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SplashLayout {
+    card: Rect,
+    inner_x: i32,
+    inner_w: i32,
+    headline_scale: i32,
+    /// Left edge, top edge and drawn width of the headline.
+    headline: (i32, i32, i32),
+    detail_scale: i32,
+    detail: (i32, i32, i32),
+    /// Top edge of the optional scale-1 cue line along the bottom.
+    cue_y: i32,
+}
+
+/// Left edge and drawn width of `text` centered in `inner_w` pixels from `inner_x`, cut as `draw_text_truncated` cuts.
+fn centered_text(inner_x: i32, inner_w: i32, text: &str, scale: i32) -> (i32, i32) {
+    let w = text_width(&truncate_to_width(text, scale, inner_w), scale);
+    (inner_x + (inner_w - w).max(0) / 2, w)
+}
+
+fn splash_card_layout(win_w: u32, win_h: u32, headline: &str, detail: &str) -> SplashLayout {
+    let card_w = win_w
+        .saturating_sub(80)
+        .clamp(280, 860)
+        .min(win_w.saturating_sub(20).max(1));
+    let x = i32::try_from(win_w.saturating_sub(card_w) / 2).unwrap_or(0);
+    let y = i32::try_from(win_h.saturating_sub(CARD_H) / 2).unwrap_or(0);
+    let card = Rect::new(x, y, card_w, CARD_H);
+    let inner_x = x + CARD_PAD_X;
+    let inner_w = (i32::try_from(card_w).unwrap_or(i32::MAX) - 2 * CARD_PAD_X).max(0);
+    let pick = |text: &str, scales: &[i32]| {
+        scales.iter().copied().find(|&s| text_width(text, s) <= inner_w).unwrap_or(1)
+    };
+    let headline_scale = pick(headline, &[3, 2, 1]);
+    let detail_scale = pick(detail, &[2, 1]);
+    // Each line is centered on its own row: the headline's at 50 px down, the detail's at 104 px.
+    let (hx, hw) = centered_text(inner_x, inner_w, headline, headline_scale);
+    let (dx, dw) = centered_text(inner_x, inner_w, detail, detail_scale);
+    SplashLayout {
+        card,
+        inner_x,
+        inner_w,
+        headline_scale,
+        headline: (hx, y + 50 - 7 * headline_scale / 2, hw),
+        detail_scale,
+        detail: (dx, y + 104 - 7 * detail_scale / 2, dw),
+        cue_y: y + 138,
+    }
+}
+
+/// A centered dark-glass card with an accent top edge, a headline, a detail line in the accent color and, if given,
+/// a muted cue along the bottom. Nothing it says ever runs past its border.
+fn draw_status_card(canvas: &mut Canvas<Window>, headline: &str, detail: &str, cue: Option<&str>, accent: Color) {
+    let (w, h) = canvas.output_size().unwrap_or((1280, 800));
+    let l = splash_card_layout(w, h, headline, detail);
+
+    canvas.set_blend_mode(sdl2::render::BlendMode::Blend);
+    canvas.set_draw_color(Color::RGBA(16, 23, 38, 240));
+    let _ = canvas.fill_rect(l.card);
+    canvas.set_draw_color(accent);
+    let _ = canvas.fill_rect(Rect::new(l.card.x(), l.card.y(), l.card.width(), 4));
+    canvas.set_draw_color(Color::RGBA(255, 255, 255, 36));
+    let _ = canvas.draw_rect(l.card);
+
+    let (hx, hy, _) = l.headline;
+    draw_text_truncated(canvas, hx, hy, l.headline_scale, headline, l.inner_w, Color::RGB(238, 244, 252));
+    let (dx, dy, _) = l.detail;
+    draw_text_truncated(canvas, dx, dy, l.detail_scale, detail, l.inner_w, accent);
+    if let Some(cue) = cue {
+        let (cx, _) = centered_text(l.inner_x, l.inner_w, cue, 1);
+        draw_text_truncated(canvas, cx, l.cue_y, 1, cue, l.inner_w, Color::RGB(150, 162, 182));
+    }
+}
+
+/// What the Shortcuts Overlay lists, per section: keys, what they do, and whether only a launcher session has it.
+const GAMEPAD_SHORTCUTS: &[(&str, &str, bool)] = &[
+    ("LB+RB + VIEW", "CYCLE HUD", false),
+    ("LB+RB + UP/DN", "BITRATE CAP", false),
+    ("LB+RB + B", "FRAME PACING", false),
+    ("LB+RB + Y", "REFRESH KEYFRAME", false),
+    ("LB+RB + R3", "MOUSE ABS/REL", false),
+    ("HOLD LB+RB + A", "LAUNCHER", true),
+    ("HOLD LB+RB + X", "RECONNECT", false),
+    ("HOLD LB+RB + VIEW+MENU", "QUIT", false),
+];
+const KEYBOARD_SHORTCUTS: &[(&str, &str, bool)] = &[
+    ("F3", "CYCLE HUD", false),
+    ("CTRL+SHIFT+M", "MOUSE ABS/REL (FPS)", false),
+    ("CTRL+SHIFT+L", "LAUNCHER", true),
+    ("CTRL+SHIFT+Q", "QUIT", false),
+];
+const HELP_TITLE: &str = "DECKSTREAM SHORTCUTS";
+const HELP_CLOSE_HINT: &str = "F1 OR LB+RB+MENU TO CLOSE";
+/// How long the Shortcuts Overlay stays up unless closed sooner.
+const HELP_OVERLAY_FOR: Duration = Duration::from_secs(6);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HelpInk {
+    Title,
+    Hint,
+    Section,
+    Keys,
+    Action,
+}
+
+/// One line of the Shortcuts Overlay: left edge, top edge, scale, text and how it is colored.
+type HelpItem = (i32, i32, i32, &'static str, HelpInk);
+
+#[derive(Debug)]
+struct HelpOverlayLayout {
+    card: Rect,
+    items: Vec<HelpItem>,
+}
+
+/// Lays the Shortcuts Overlay out at scale 2 if that fits the window with a 10 px margin, at scale 1 otherwise.
+fn help_overlay_layout(win_w: u32, win_h: u32, has_launcher: bool) -> HelpOverlayLayout {
+    let w = i32::try_from(win_w).unwrap_or(i32::MAX);
+    let h = i32::try_from(win_h).unwrap_or(i32::MAX);
+    let sections: [(&'static str, Vec<(&'static str, &'static str)>); 2] = [
+        ("GAMEPAD", GAMEPAD_SHORTCUTS.iter().filter(|r| has_launcher || !r.2).map(|r| (r.0, r.1)).collect()),
+        ("KEYBOARD / MOUSE", KEYBOARD_SHORTCUTS.iter().filter(|r| has_launcher || !r.2).map(|r| (r.0, r.1)).collect()),
+    ];
+    let mut layout = HelpOverlayLayout { card: Rect::new(0, 0, 1, 1), items: Vec::new() };
+    for scale in [2, 1] {
+        let pad = 12 * scale;
+        let line_h = 7 * scale;
+        let row_h = line_h + 5 * scale;
+        let col_gap = 16 * scale;
+        let rows = sections.iter().flat_map(|(_, rows)| rows.iter());
+        let key_w = rows.clone().map(|(k, _)| text_width(k, scale)).max().unwrap_or(0);
+        let action_w = rows.map(|(_, a)| text_width(a, scale)).max().unwrap_or(0);
+        let title_w = text_width(HELP_TITLE, scale) + 24 + text_width(HELP_CLOSE_HINT, 1);
+        let content_w = (key_w + col_gap + action_w).max(title_w);
+        let card_w = content_w + 2 * pad;
+
+        let mut items = Vec::new();
+        // Laid out from y = 0, then moved to the center once the height is known.
+        let mut y = pad;
+        items.push((pad, y, scale, HELP_TITLE, HelpInk::Title));
+        items.push((
+            pad + content_w - text_width(HELP_CLOSE_HINT, 1),
+            y + (line_h - 7) / 2,
+            1,
+            HELP_CLOSE_HINT,
+            HelpInk::Hint,
+        ));
+        y += line_h + 8 * scale;
+        for (i, (name, rows)) in sections.iter().enumerate() {
+            if i > 0 {
+                y += 6 * scale;
+            }
+            items.push((pad, y, 1, *name, HelpInk::Section));
+            y += 7 + 4 * scale;
+            for (keys, action) in rows {
+                items.push((pad, y, scale, *keys, HelpInk::Keys));
+                items.push((pad + key_w + col_gap, y, scale, *action, HelpInk::Action));
+                y += row_h;
+            }
+        }
+        let card_h = y - row_h + line_h + pad;
+        layout = HelpOverlayLayout { card: Rect::new(0, 0, card_w.max(1) as u32, card_h.max(1) as u32), items };
+        if card_w <= w - 20 && card_h <= h - 20 {
+            break;
+        }
+    }
+    let x = ((w - layout.card.width() as i32) / 2).max(0);
+    let y = ((h - layout.card.height() as i32) / 2).max(0);
+    layout.card.set_x(x);
+    layout.card.set_y(y);
+    for item in &mut layout.items {
+        item.0 += x;
+        item.1 += y;
+    }
+    layout
+}
+
+fn draw_help_overlay(canvas: &mut Canvas<Window>, has_launcher: bool) {
+    let (w, h) = canvas.output_size().unwrap_or((1280, 800));
+    let layout = help_overlay_layout(w, h, has_launcher);
+    let sky = Color::RGB(90, 195, 255);
+    canvas.set_blend_mode(sdl2::render::BlendMode::Blend);
+    // Dim the picture so the card reads clearly over any game.
+    canvas.set_draw_color(Color::RGBA(0, 0, 0, 150));
+    let _ = canvas.fill_rect(Rect::new(0, 0, w, h));
+    canvas.set_draw_color(Color::RGBA(16, 23, 38, 242));
+    let _ = canvas.fill_rect(layout.card);
+    canvas.set_draw_color(sky);
+    let _ = canvas.fill_rect(Rect::new(layout.card.x(), layout.card.y(), layout.card.width(), 4));
+    canvas.set_draw_color(Color::RGBA(255, 255, 255, 36));
+    let _ = canvas.draw_rect(layout.card);
+    for (x, y, scale, text, ink) in layout.items {
+        let color = match ink {
+            HelpInk::Title => Color::RGB(238, 244, 252),
+            HelpInk::Hint => Color::RGB(150, 162, 182),
+            HelpInk::Section => sky,
+            HelpInk::Keys => Color::RGB(255, 214, 120),
+            HelpInk::Action => Color::RGB(226, 232, 240),
+        };
+        draw_text(canvas, x, y, scale, text, color);
+    }
+}
+
+/// What the hold-to-leave progress pill says, and its color, while a shortcut that ends the stream is held.
+fn leave_hold_label(reason: UiExitReason) -> (&'static str, Color) {
+    match reason {
+        UiExitReason::UserQuit => ("KEEP HOLDING TO QUIT", Color::RGB(255, 105, 97)),
+        UiExitReason::ReturnToLauncher => ("KEEP HOLDING FOR LAUNCHER", Color::RGB(90, 195, 255)),
+        UiExitReason::ReconnectNeeded => ("KEEP HOLDING TO RECONNECT", Color::RGB(255, 195, 75)),
     }
 }
 
@@ -784,6 +969,26 @@ fn nearest_bitrate_preset_idx(max_bitrate_kbps: u32) -> usize {
         .unwrap_or(3)
 }
 
+/// Switches how the mouse reaches the PC, and says so. Relative mode holds the Deck's pointer in the window, but only
+/// while the window has focus: the Steam menu needs it free.
+fn switch_mouse_mode(app: &SdlApp, pointer: &mut Pointer, mode: MouseMode, has_focus: bool) -> (String, Instant, Duration) {
+    log::info!("Shortcut triggered: MOUSE -> {mode:?}");
+    match mode {
+        MouseMode::Relative => {
+            pointer.clear_position();
+            if has_focus {
+                app.sdl.mouse().set_relative_mouse_mode(true);
+            }
+            ("MOUSE: RELATIVE (FPS) - CTRL+SHIFT+M OR LB+RB+R3 TO EXIT".to_string(), Instant::now(), Duration::from_secs(3))
+        }
+        MouseMode::Absolute => {
+            app.sdl.mouse().set_relative_mouse_mode(false);
+            app.sdl.mouse().show_cursor(false);
+            ("MOUSE: ABSOLUTE (DESKTOP/TOUCH)".to_string(), Instant::now(), Duration::from_secs(2))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_ui_session(
     app: &mut SdlApp,
@@ -821,6 +1026,11 @@ pub fn run_ui_session(
     let mut held = HeldInput::default();
     let mut held_sent = Instant::now();
     let mut pointer = Pointer::default();
+    let mut mouse_mode = MouseMode::Absolute;
+    let mut mouse_mode_chord_armed = true;
+    // The M of Ctrl+Shift+M went to the shortcut, so its release must not reach the PC either.
+    let mut swallow_m_release = false;
+    let mut has_focus = true;
     let mut told_where_the_pointer_goes = false;
     let mut last_mouse_sent = Instant::now();
     // The PC draws its pointer into the picture. A second one on the Deck, somewhere else, only confuses.
@@ -860,6 +1070,7 @@ pub fn run_ui_session(
     let mut warned_about_wifi = false;
     let mut vsync_chord_armed = true;
     let mut help_chord_armed = true;
+    let mut help_overlay_until: Option<Instant> = None;
     let mut preset_idx: usize = nearest_bitrate_preset_idx(initial_max_bitrate_kbps);
     let mut toast: Option<(String, Instant, Duration)> = None;
     let mut last_timing_log = Instant::now();
@@ -897,7 +1108,11 @@ pub fn run_ui_session(
         };
 
         // Forward real-time hardware Force Feedback (FF_RUMBLE) to Steam Deck HD haptics!
+        // Without focus the Steam menu has the controller: drop the game's rumble rather than shake it.
         while let Ok((low, high, dur_ms)) = rumble_rx.try_recv() {
+            if !has_focus {
+                continue;
+            }
             for gc in app.controllers.values_mut() {
                 let _ = gc.set_rumble(low, high, dur_ms as u32);
             }
@@ -920,6 +1135,14 @@ pub fn run_ui_session(
                     repeat: false,
                     ..
                 } => {
+                    if sc == Scancode::F1 {
+                        help_overlay_until = match help_overlay_until {
+                            Some(_) => None,
+                            None => Some(Instant::now() + HELP_OVERLAY_FOR),
+                        };
+                        force_redraw = true;
+                        continue;
+                    }
                     if sc == Scancode::F3 {
                         hud_mode = hud_mode.next();
                         app.settings.hud = Some(hud_mode.label().to_string());
@@ -941,6 +1164,13 @@ pub fn run_ui_session(
                         input_sender.send_disconnect();
                         return Ok(UiExitReason::ReturnToLauncher);
                     }
+                    if sc == Scancode::M && ctrl_shift {
+                        mouse_mode = mouse_mode.toggle();
+                        toast = Some(switch_mouse_mode(app, &mut pointer, mouse_mode, has_focus));
+                        force_redraw = true;
+                        swallow_m_release = true;
+                        continue;
+                    }
                     if let Some(code) = scancode_to_linux_key(sc) {
                         held.set_key(code, true);
                         input_sender.send_input(
@@ -955,7 +1185,10 @@ pub fn run_ui_session(
                 Event::KeyUp {
                     scancode: Some(sc), ..
                 } => {
-                    if sc == Scancode::F3 {
+                    if sc == Scancode::F1 || sc == Scancode::F3 {
+                        continue;
+                    }
+                    if sc == Scancode::M && std::mem::take(&mut swallow_m_release) {
                         continue;
                     }
                     if let Some(code) = scancode_to_linux_key(sc) {
@@ -970,10 +1203,32 @@ pub fn run_ui_session(
                     }
                 }
                 // The Steam menu opened, say: whatever is let go from here on, we are not told.
+                // Nothing that was under way may carry on while the window is away: no hold toward leaving, no half
+                // chord, no rumble, no stick or button the game still thinks is held, and the pointer let go.
                 Event::Window { win_event: WindowEvent::FocusLost, .. } => {
+                    has_focus = false;
                     held = HeldInput::default();
                     input_sender.send_input(InputEvent::Held(held), true);
                     held_sent = Instant::now();
+                    pointer.reset();
+                    leaving = None;
+                    help_overlay_until = None;
+                    hud_chord = HudChord::Idle;
+                    app.stop_all_rumble();
+                    app.sdl.mouse().set_relative_mouse_mode(false);
+                    if last_gp != GamepadState::default() {
+                        last_gp = GamepadState::default();
+                        suppressed_until_release = 0;
+                        input_sender.send_input(InputEvent::Gamepad(last_gp), true);
+                        last_gp_sent = Instant::now();
+                    }
+                    force_redraw = true;
+                }
+                Event::Window { win_event: WindowEvent::FocusGained, .. } => {
+                    has_focus = true;
+                    app.sdl.mouse().set_relative_mouse_mode(mouse_mode == MouseMode::Relative);
+                    app.sdl.mouse().show_cursor(false);
+                    force_redraw = true;
                 }
                 Event::Window {
                     win_event:
@@ -983,35 +1238,37 @@ pub fn run_ui_session(
                     force_redraw = true;
                 }
                 // Steam turns a touch into the pointer jumping to the finger, then a click: the position carries it.
-                Event::MouseMotion { x, y, xrel, yrel, .. } => {
-                    pointer.moved(xrel, yrel);
-                    pointer.place(x, y, video_out.picture_rect(app));
+                Event::MouseMotion { which, x, y, xrel, yrel, .. } => {
+                    let is_touch = which == TOUCH_MOUSE_ID;
+                    pointer.on_motion(mouse_mode, is_touch, (x, y), (xrel, yrel), video_out.picture_rect(app));
                 }
                 Event::MouseButtonDown { mouse_btn, x, y, .. } => {
-                    match mouse_btn {
-                        MouseButton::Left => held.mouse_buttons |= 1,
-                        MouseButton::Right => held.mouse_buttons |= 2,
-                        MouseButton::Middle => held.mouse_buttons |= 4,
-                        _ => {}
+                    let Some(bit) = mouse_button_bit(mouse_btn) else { continue };
+                    held.mouse_buttons |= bit;
+                    if mouse_mode == MouseMode::Absolute {
+                        pointer.place(x, y, video_out.picture_rect(app));
                     }
-                    pointer.place(x, y, video_out.picture_rect(app));
                     input_sender.send_input(pointer.message(0, held.mouse_buttons), true);
                     last_mouse_sent = Instant::now();
                 }
                 Event::MouseButtonUp { mouse_btn, x, y, .. } => {
-                    match mouse_btn {
-                        MouseButton::Left => held.mouse_buttons &= !1,
-                        MouseButton::Right => held.mouse_buttons &= !2,
-                        MouseButton::Middle => held.mouse_buttons &= !4,
-                        _ => {}
+                    let Some(bit) = mouse_button_bit(mouse_btn) else { continue };
+                    held.mouse_buttons &= !bit;
+                    if mouse_mode == MouseMode::Absolute {
+                        pointer.place(x, y, video_out.picture_rect(app));
                     }
-                    pointer.place(x, y, video_out.picture_rect(app));
                     input_sender.send_input(pointer.message(0, held.mouse_buttons), true);
                     last_mouse_sent = Instant::now();
                 }
-                Event::MouseWheel { y, mouse_x, mouse_y, .. } => {
-                    pointer.place(mouse_x, mouse_y, video_out.picture_rect(app));
-                    input_sender.send_input(pointer.message(y.clamp(-127, 127) as i8, held.mouse_buttons), false);
+                Event::MouseWheel { y, direction, mouse_x, mouse_y, .. } => {
+                    let wheel_y = normalize_wheel_y(y, direction == MouseWheelDirection::Flipped);
+                    if wheel_y == 0 {
+                        continue;
+                    }
+                    if should_place_wheel(mouse_mode, mouse_x, mouse_y, pointer.at().is_some()) {
+                        pointer.place(mouse_x, mouse_y, video_out.picture_rect(app));
+                    }
+                    input_sender.send_input(pointer.message(wheel_y, held.mouse_buttons), true);
                     last_mouse_sent = Instant::now();
                 }
                 _ => {}
@@ -1045,7 +1302,8 @@ pub fn run_ui_session(
         }
 
         // Poll ALL merged Steam Deck controllers + intercept DeckStream chords cleanly (no leaking to game!)
-        if let Some(mut gp) = read_merged_controllers(&app.controllers) {
+        // Not while the window is away: the Steam menu is using the controller then.
+        if has_focus && let Some(mut gp) = read_merged_controllers(&app.controllers) {
             let lb_rb = buttons::LB | buttons::RB;
             let holding_lb_rb = (gp.buttons & lb_rb) == lb_rb;
             let mut suppress_mask = 0u32;
@@ -1070,14 +1328,13 @@ pub fn run_ui_session(
                         return Ok(reason);
                     }
                 }
-                (Some((reason, label)), _) => {
+                // The hold shows as its own progress pill, so whatever toast is up stays up.
+                (Some((reason, _)), _) => {
                     leaving = Some((reason, Instant::now()));
-                    toast = Some((format!("KEEP HOLDING TO {label}"), Instant::now(), LEAVE_HOLD));
                     force_redraw = true;
                 }
                 (None, Some(_)) => {
                     leaving = None;
-                    toast = None;
                     force_redraw = true;
                 }
                 (None, None) => {}
@@ -1187,21 +1444,32 @@ pub fn run_ui_session(
                 vsync_chord_armed = true;
             }
 
-            // 8. Quick On-Screen Shortcuts Guide: LB + RB + Menu (Start)
+            // 8. Shortcuts Overlay, opened and closed: LB + RB + Menu (Start), or F1
             if holding_lb_rb && (gp.buttons & buttons::START) != 0 && (gp.buttons & buttons::BACK) == 0 {
                 suppress_mask |= buttons::START;
                 if help_chord_armed {
-                    let guide = if has_launcher {
-                        "LB+RB + VIEW:HUD | UP/DN:MBPS | B:PACING | Y:FIX | HOLD A:GAMES | HOLD X:RECONN | HOLD VIEW+MENU:QUIT"
-                    } else {
-                        "LB+RB + VIEW:HUD | UP/DN:MBPS | B:PACING | Y:FIX | HOLD X:RECONN | HOLD VIEW+MENU:QUIT"
+                    help_overlay_until = match help_overlay_until {
+                        Some(_) => None,
+                        None => Some(Instant::now() + HELP_OVERLAY_FOR),
                     };
-                    toast = Some((guide.to_string(), Instant::now(), Duration::from_secs(4)));
                     force_redraw = true;
                     help_chord_armed = false;
                 }
             } else {
                 help_chord_armed = true;
+            }
+
+            // 9. Mouse Mode (Absolute <-> Relative for mouse-look games): LB + RB + R3
+            if holding_lb_rb && (gp.buttons & buttons::RSTICK) != 0 {
+                suppress_mask |= buttons::RSTICK;
+                if mouse_mode_chord_armed {
+                    mouse_mode = mouse_mode.toggle();
+                    toast = Some(switch_mouse_mode(app, &mut pointer, mouse_mode, has_focus));
+                    force_redraw = true;
+                    mouse_mode_chord_armed = false;
+                }
+            } else {
+                mouse_mode_chord_armed = true;
             }
 
             // Remember any button consumed by a shortcut chord until it is physically released,
@@ -1235,7 +1503,7 @@ pub fn run_ui_session(
                 last_gp = gp;
                 last_gp_sent = Instant::now();
             }
-        } else if had_controller {
+        } else if has_focus && had_controller {
             // Controller disconnected: send a neutral state once so sticks/buttons cannot stay stuck,
             // without spamming neutral gamepad packets forever for keyboard/mouse users!
             had_controller = false;
@@ -1275,10 +1543,19 @@ pub fn run_ui_session(
         // Always redraw when a fresh frame arrived, when a shortcut/HUD changed, or at 30Hz while idle/waiting
         let periodic_redraw = last_present.is_none_or(|t| t.elapsed() >= Duration::from_millis(33));
         let stalled = last_new_frame_at.elapsed() >= STALL_NOTICE_AFTER;
-        if force_redraw || (periodic_redraw && (!has_video || toast.is_some() || stalled)) {
+        let animating = toast.is_some() || leaving.is_some() || help_overlay_until.is_some();
+        if force_redraw || (periodic_redraw && (!has_video || animating || stalled)) {
             force_redraw = false;
             let present_started = Instant::now();
             last_present = Some(present_started);
+            let (out_w, out_h) = app.canvas.output_size().unwrap_or((1280, 800));
+            let (out_w, out_h) = (i32::try_from(out_w).unwrap_or(i32::MAX), i32::try_from(out_h).unwrap_or(i32::MAX));
+            // Pills never run past the window's right edge: 12 px margin each side.
+            let pill_max_w = out_w.saturating_sub(24);
+            // Where the next pill down the top-left corner goes; the toast sits right under the last HUD line.
+            let mut hud_bottom_y = 12;
+            // Pills along the bottom edge stack upward from here.
+            let mut bottom_y = out_h.saturating_sub(18);
 
             if has_video {
                 app.canvas.set_draw_color(Color::RGB(0, 0, 0));
@@ -1298,11 +1575,13 @@ pub fn run_ui_session(
                         Color::RGB(72, 232, 152)
                     };
                     let game = st.game_fps.map_or(String::new(), |fps| format!("GAME {fps}FPS | "));
+                    let rel = if mouse_mode == MouseMode::Relative { " | REL" } else { "" };
                     let compact_line = format!(
-                        "{game}{} {:.0}FPS | {:.1}MBPS | {:.1}MS | LOSS {:.1}% | {}",
+                        "{game}{} {:.0}FPS | {:.1}MBPS | {:.1}MS | LOSS {:.1}% | {}{rel}",
                         st.codec, st.fps, st.bitrate_mbps, st.rtt_ms, st.loss_pct, st.path_label
                     );
-                    draw_hud_pill(&mut app.canvas, 12, 12, 1, &compact_line, accent);
+                    let (_, ph) = draw_hud_pill_fitted(&mut app.canvas, 12, hud_bottom_y, 1, pill_max_w, &compact_line, accent);
+                    hud_bottom_y += ph + 6;
 
                     if hud_mode == HudMode::Detailed {
                         let cap_mbps = BITRATE_PRESETS_KBPS[preset_idx] / 1000;
@@ -1319,14 +1598,17 @@ pub fn run_ui_session(
                             cap_mbps,
                             mode_lbl
                         );
-                        draw_hud_pill(&mut app.canvas, 12, 36, 1, &detail_line, Color::RGB(130, 190, 255));
+                        let sky = Color::RGB(130, 190, 255);
+                        let (_, ph) = draw_hud_pill_fitted(&mut app.canvas, 12, hud_bottom_y, 1, pill_max_w, &detail_line, sky);
+                        hud_bottom_y += ph + 6;
                         if let Some(w) = st.wifi {
                             let line = format!(
                                 "WI-FI {} {} DBM | RX {:.0}M TX {:.0}M",
                                 w.band().to_ascii_uppercase(), w.signal_dbm, w.rx_mbps, w.tx_mbps
                             );
                             let color = if w.is_weak() { Color::RGB(255, 105, 97) } else { Color::RGB(130, 190, 255) };
-                            draw_hud_pill(&mut app.canvas, 12, 60, 1, &line, color);
+                            let (_, ph) = draw_hud_pill_fitted(&mut app.canvas, 12, hud_bottom_y, 1, pill_max_w, &line, color);
+                            hud_bottom_y += ph + 6;
                         }
                     }
                 }
@@ -1336,37 +1618,60 @@ pub fn run_ui_session(
                     None => None,
                 };
                 if let Some(notice) = notice {
-                    let (_, h) = app.canvas.output_size().unwrap_or((1280, 800));
-                    draw_hud_pill(&mut app.canvas, 12, h as i32 - 44, 2, &notice, Color::RGB(255, 195, 75));
+                    let (scale, fitted) = fit_pill_text(&notice, 2, pill_max_w);
+                    let y = bottom_y.saturating_sub(hud_pill_size(&fitted, scale).1);
+                    let (_, ph) = draw_hud_pill_fitted(&mut app.canvas, 12, y, scale, pill_max_w, &fitted, Color::RGB(255, 195, 75));
+                    if ph > 0 {
+                        bottom_y = y - 8;
+                    }
                 }
             } else {
                 app.canvas.set_draw_color(Color::RGB(10, 14, 20));
                 app.canvas.clear();
                 let st = stats.lock().unwrap().clone();
-                let status = if let Some(ref err) = st.decoder_error {
-                    format!("DECODER ERROR: {}", err.chars().take(48).collect::<String>())
-                } else {
-                    format!(
-                        "DECKSTREAM [{}] | WAITING FOR {} | RX {} DEC {} | RTT {:.1}MS",
-                        st.path_label, st.codec, st.frames_received, st.decoded_frames, st.rtt_ms
-                    )
+                let (headline, detail, accent) = match &st.decoder_error {
+                    Some(err) => ("DECODER ERROR", err.clone(), Color::RGB(255, 95, 90)),
+                    None => (
+                        "WAITING FOR VIDEO",
+                        format!(
+                            "[{}] {} | RX {} DEC {} | RTT {:.1}MS",
+                            st.path_label, st.codec, st.frames_received, st.decoded_frames, st.rtt_ms
+                        ),
+                        Color::RGB(90, 190, 255),
+                    ),
                 };
-                let accent = if st.decoder_error.is_some() {
-                    Color::RGB(255, 95, 90)
+                // Esc goes to the game here, so the cue names only what really leaves.
+                let cue = if has_launcher {
+                    "HOLD LB+RB+VIEW+MENU OR CTRL+SHIFT+Q TO QUIT | HOLD LB+RB+A FOR LAUNCHER"
                 } else {
-                    Color::RGB(90, 190, 255)
+                    "HOLD LB+RB+VIEW+MENU OR CTRL+SHIFT+Q TO QUIT"
                 };
-                draw_hud_pill(&mut app.canvas, 20, 20, 2, &status, accent);
+                draw_status_card(&mut app.canvas, headline, &detail, Some(cue), accent);
             }
 
             if let Some((ref msg, ts, dur)) = toast {
                 if ts.elapsed() < dur {
-                    let ty = if hud_mode == HudMode::Detailed { 86 } else { 42 };
-                    let tscale = if msg.len() > 36 { 1 } else { 2 };
-                    draw_hud_pill(&mut app.canvas, 12, ty, tscale, msg, Color::RGB(90, 195, 255));
+                    let tscale = if msg.chars().count() > 36 { 1 } else { 2 };
+                    draw_hud_pill_fitted(&mut app.canvas, 12, hud_bottom_y, tscale, pill_max_w, msg, Color::RGB(90, 195, 255));
                 } else {
                     toast = None;
                 }
+            }
+
+            if help_overlay_until.is_some_and(|until| Instant::now() >= until) {
+                help_overlay_until = None;
+            }
+            if help_overlay_until.is_some() {
+                draw_help_overlay(&mut app.canvas, has_launcher);
+            }
+
+            if let Some((reason, since)) = leaving {
+                let (label, accent) = leave_hold_label(reason);
+                let progress = since.elapsed().as_secs_f32() / LEAVE_HOLD.as_secs_f32();
+                let (scale, fitted) = fit_pill_text(label, 2, pill_max_w);
+                let (pw, ph) = hud_pill_size(&fitted, scale);
+                let at = ((out_w - pw).max(0) / 2, bottom_y.saturating_sub(ph));
+                draw_progress_pill(&mut app.canvas, at, scale, pill_max_w, &fitted, progress, accent);
             }
 
             app.canvas.present();
@@ -1382,7 +1687,7 @@ pub fn run_ui_session(
 
             // Post-present immediate controller flush: captures button presses that landed during GPU upload/present!
             app.event_pump.pump_events();
-            if let Some(mut gp) = read_merged_controllers(&app.controllers) {
+            if has_focus && let Some(mut gp) = read_merged_controllers(&app.controllers) {
                 let lb_rb = buttons::LB | buttons::RB;
                 suppressed_until_release &= gp.buttons;
                 gp.buttons &= !suppressed_until_release;
@@ -1401,6 +1706,7 @@ pub fn run_ui_session(
     }
     drop(video_out);
     app.stop_all_rumble();
+    app.sdl.mouse().set_relative_mouse_mode(false);
     app.sdl.mouse().show_cursor(cursor_was_showing);
     result
 }
@@ -1433,5 +1739,101 @@ mod tests {
         assert_eq!(stall_notice(secs(12), &st(40, 4.6, 5574.7)).unwrap(), "NO NEW PICTURE FOR 12 S - THE WI-FI DELAYS IT BY 5.6 S");
         assert_eq!(stall_notice(secs(2), &st(40, 82.3, 120.0)).unwrap(), "NO NEW PICTURE FOR 2 S - THE WI-FI LOSES 82% OF IT");
         assert_eq!(stall_notice(secs(2), &st(10, 0.0, 6.0)).unwrap(), "NO NEW PICTURE FOR 2 S - THE PC SENDS NO NEW PICTURE");
+    }
+
+    /// Every line a status card draws lies within the card, 24 px clear of its sides, and the card within the window.
+    fn assert_splash_fits(win: (u32, u32), headline: &str, detail: &str) {
+        let l = splash_card_layout(win.0, win.1, headline, detail);
+        let card = l.card;
+        let (left, right) = (card.x(), card.x() + card.width() as i32);
+        let (top, bottom) = (card.y(), card.y() + card.height() as i32);
+        assert!(left >= 0 && right <= win.0 as i32 && top >= 0 && bottom <= win.1 as i32, "card {card:?} in {win:?}");
+        let cue = "HOLD LB+RB+VIEW+MENU OR CTRL+SHIFT+Q TO QUIT | HOLD LB+RB+A FOR LAUNCHER";
+        let (cue_x, cue_w) = centered_text(l.inner_x, l.inner_w, cue, 1);
+        for (text, scale, (x, y, w)) in [
+            (headline, l.headline_scale, l.headline),
+            (detail, l.detail_scale, l.detail),
+            (cue, 1, (cue_x, l.cue_y, cue_w)),
+        ] {
+            // The width is what draw_text_truncated actually draws.
+            assert_eq!(w, text_width(&truncate_to_width(text, scale, l.inner_w), scale), "{text:?}");
+            assert!(x >= left + CARD_PAD_X && x + w <= right - CARD_PAD_X, "{text:?} at {scale} overflows {card:?} in {win:?}");
+            assert!(y > top + 4 && y + 7 * scale <= bottom - 8, "{text:?} at {scale} leaves {card:?} vertically");
+        }
+        assert!(l.headline.1 + 7 * l.headline_scale < l.detail.1, "headline and detail overlap in {win:?}");
+        assert!(l.detail.1 + 7 * l.detail_scale < l.cue_y, "detail and cue overlap in {win:?}");
+    }
+
+    #[test]
+    fn splash_card_keeps_long_lines_inside_the_card() {
+        let other_build = ("HOST PC RUNS ANOTHER DECKSTREAM BUILD", "REDEPLOY THIS DECK SO BOTH MATCH (ESC OR LB+RB+VIEW+MENU TO QUIT)");
+        let long_game = "LAUNCHING THE ELDER SCROLLS V: SKYRIM SPECIAL EDITION \u{2014} ANNIVERSARY UPGRADE PACK";
+        for win in [(640, 480), (800, 600), (1280, 800), (1920, 1080), (320, 240), (100, 400)] {
+            assert_splash_fits(win, other_build.0, other_build.1);
+            assert_splash_fits(win, long_game, "PLEASE WAIT FOR THE GAME TO START ON THE HOST PC");
+            assert_splash_fits(win, "DECKSTREAM", "CONNECTING TO HOST PC...");
+            assert_splash_fits(win, "", "");
+        }
+    }
+
+    #[test]
+    fn splash_card_picks_the_largest_scale_that_fits() {
+        let (headline, detail) = ("HOST PC RUNS ANOTHER DECKSTREAM BUILD", "REDEPLOY THIS DECK SO BOTH MATCH (ESC OR LB+RB+VIEW+MENU TO QUIT)");
+        // On the Deck's 1280x800 the detail is 778 px at scale 2: the old 760 px card cut it off; this one fits it whole.
+        let deck = splash_card_layout(1280, 800, headline, detail);
+        assert_eq!(deck.card.width(), 860);
+        assert_eq!((deck.headline_scale, deck.detail_scale), (3, 2));
+        assert_eq!(deck.detail.2, text_width(detail, 2));
+        // At 640x480 both drop a size rather than overflow, and neither needs cutting.
+        let small = splash_card_layout(640, 480, headline, detail);
+        assert_eq!((small.headline_scale, small.detail_scale), (2, 1));
+        assert_eq!(small.detail.2, text_width(detail, 1));
+        assert_eq!(small.headline.2, text_width(headline, 2));
+        // Short lines stay at full size and centered.
+        let short = splash_card_layout(1280, 800, "DECKSTREAM", "CONNECTING TO HOST PC...");
+        assert_eq!((short.headline_scale, short.detail_scale), (3, 2));
+        let card_mid = short.card.x() + short.card.width() as i32 / 2;
+        assert!((short.headline.0 + short.headline.2 / 2 - card_mid).abs() <= 1);
+    }
+
+    #[test]
+    fn shortcuts_overlay_fits_supported_windows() {
+        for has_launcher in [true, false] {
+            for (w, h) in [(640, 480), (800, 600), (1280, 800), (1920, 1080)] {
+                let l = help_overlay_layout(w, h, has_launcher);
+                let card = l.card;
+                let (left, right) = (card.x(), card.x() + card.width() as i32);
+                let (top, bottom) = (card.y(), card.y() + card.height() as i32);
+                assert!(left >= 10 && right <= w as i32 - 10 && top >= 10 && bottom <= h as i32 - 10, "{card:?} in {w}x{h}");
+                for &(x, y, scale, text, _) in &l.items {
+                    assert!(x >= left + 12 && x + text_width(text, scale) <= right - 12, "{text:?} overflows {card:?}");
+                    assert!(y >= top + 12 && y + 7 * scale <= bottom - 12, "{text:?} leaves {card:?} vertically");
+                }
+                // No two lines overlap.
+                for (i, a) in l.items.iter().enumerate() {
+                    for b in &l.items[i + 1..] {
+                        let apart_x = a.0 + text_width(a.3, a.2) <= b.0 || b.0 + text_width(b.3, b.2) <= a.0;
+                        let apart_y = a.1 + 7 * a.2 <= b.1 || b.1 + 7 * b.2 <= a.1;
+                        assert!(apart_x || apart_y, "{:?} overlaps {:?} in {w}x{h}", a.3, b.3);
+                    }
+                }
+                let has = |text: &str| l.items.iter().any(|i| i.3 == text);
+                assert!(has(HELP_TITLE) && has(HELP_CLOSE_HINT) && has("HOLD LB+RB + VIEW+MENU") && has("LB+RB + R3"));
+                assert!(has("CTRL+SHIFT+M") && has("MOUSE ABS/REL (FPS)") && has("F3") && has("CTRL+SHIFT+Q"));
+                assert_eq!(has("HOLD LB+RB + A"), has_launcher, "launcher row only with a launcher");
+                assert_eq!(has("CTRL+SHIFT+L"), has_launcher, "launcher key only with a launcher");
+            }
+        }
+        // The Deck gets the large text.
+        assert!(help_overlay_layout(1280, 800, true).items.iter().any(|i| i.3 == HELP_TITLE && i.2 == 2));
+    }
+
+    #[test]
+    fn each_leave_hold_has_its_own_label_and_color() {
+        let quit = leave_hold_label(UiExitReason::UserQuit);
+        let launcher = leave_hold_label(UiExitReason::ReturnToLauncher);
+        let reconnect = leave_hold_label(UiExitReason::ReconnectNeeded);
+        assert_eq!((quit.0, launcher.0, reconnect.0), ("KEEP HOLDING TO QUIT", "KEEP HOLDING FOR LAUNCHER", "KEEP HOLDING TO RECONNECT"));
+        assert!(quit.1 != launcher.1 && launcher.1 != reconnect.1 && quit.1 != reconnect.1);
     }
 }

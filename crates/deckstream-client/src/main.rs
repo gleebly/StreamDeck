@@ -568,11 +568,11 @@ fn main() -> Result<()> {
                 &format!("LOADING STEAM LIBRARY OVER {path_label}..."),
                 Color::RGB(56, 189, 248),
             );
-            let catalog = match net::fetch_app_list(&socket, peer, &args.psk) {
-                Ok(list) => list,
+            let (catalog, library_notice) = match net::fetch_app_list(&socket, peer, &args.psk) {
+                Ok(list) => (list, None),
                 Err(e) => {
                     log::warn!("Could not fetch Steam library ({e}); showing Desktop fallback");
-                    LauncherAppList {
+                    let fallback = LauncherAppList {
                         host_name: "HOST PC".to_string(),
                         running_app_id: 0,
                         apps: vec![LauncherApp {
@@ -582,7 +582,8 @@ fn main() -> Result<()> {
                             has_cover: false,
                             is_running: false,
                         }],
-                    }
+                    };
+                    (fallback, Some("COULD NOT LOAD STEAM LIBRARY - PRESS X TO RETRY"))
                 }
             };
 
@@ -595,6 +596,7 @@ fn main() -> Result<()> {
                 &catalog,
                 profile,
                 last_selected_app_id,
+                library_notice,
             )? {
                 LauncherOutcome::Quit => {
                     log::info!("DeckStream launcher exited cleanly.");

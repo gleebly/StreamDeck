@@ -72,6 +72,9 @@ mod linux_impl {
     const BTN_LEFT: u16 = 0x110;
     const BTN_RIGHT: u16 = 0x111;
     const BTN_MIDDLE: u16 = 0x112;
+    /// The mouse's side buttons, back and forward: bits 8 and 16 of the Deck's buttons.
+    const BTN_SIDE: u16 = 0x113;
+    const BTN_EXTRA: u16 = 0x114;
 
     const BTN_SOUTH: u16 = 0x130;
     const BTN_EAST: u16 = 0x131;
@@ -531,8 +534,10 @@ mod linux_impl {
             }
             // Clicks in a report of their own: within one report the desktop may see the click before the move, and
             // a tap would land where the pointer was.
-            let mut clicks = Vec::with_capacity(3);
-            for (bit, code) in [(1u8, BTN_LEFT), (2u8, BTN_RIGHT), (4u8, BTN_MIDDLE)] {
+            let mut clicks = Vec::with_capacity(5);
+            for (bit, code) in
+                [(1u8, BTN_LEFT), (2u8, BTN_RIGHT), (4u8, BTN_MIDDLE), (8u8, BTN_SIDE), (16u8, BTN_EXTRA)]
+            {
                 let now_on = (btns & bit) != 0;
                 let prev_on = (self.last_mouse_btns & bit) != 0;
                 if now_on != prev_on {
@@ -673,7 +678,7 @@ mod linux_impl {
             }
         }
 
-        for btn in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE] {
+        for btn in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE, BTN_EXTRA] {
             ioctl_int(fd, UI_SET_KEYBIT, btn as i32)?;
         }
         for key in 1..=248 {
@@ -723,6 +728,10 @@ mod windows_impl {
     const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
     const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
     const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
+    const MOUSEEVENTF_XDOWN: u32 = 0x0080;
+    const MOUSEEVENTF_XUP: u32 = 0x0100;
+    const XBUTTON1: u32 = 1;
+    const XBUTTON2: u32 = 2;
     const MOUSEEVENTF_WHEEL: u32 = 0x0800;
 
     const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
@@ -1150,21 +1159,13 @@ mod windows_impl {
             }
             self.last_mouse_btns = btns;
             if flags != 0 {
-                let inp = WinInput {
-                    type_: INPUT_MOUSE,
-                    u: InputUnion {
-                        mi: MouseInput {
-                            dx: dx as i32,
-                            dy: dy as i32,
-                            mouse_data: data,
-                            dw_flags: flags,
-                            time: 0,
-                            dw_extra_info: 0,
-                        },
-                    },
-                };
-                unsafe {
-                    SendInput(1, &inp, std::mem::size_of::<WinInput>() as c_int);
+                send_mouse(dx as i32, dy as i32, data, flags);
+            }
+            // The side buttons say which one in `mouse_data`, which the wheel uses too: one input each.
+            for (bit, xbutton) in [(8u8, XBUTTON1), (16u8, XBUTTON2)] {
+                if (btns & bit) != (prev & bit) {
+                    let flag = if (btns & bit) != 0 { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP };
+                    send_mouse(0, 0, xbutton, flag);
                 }
             }
         }
@@ -1184,6 +1185,16 @@ mod windows_impl {
     impl Drop for VirtualInput {
         fn drop(&mut self) {
             self.reset_all();
+        }
+    }
+
+    fn send_mouse(dx: i32, dy: i32, mouse_data: u32, dw_flags: u32) {
+        let inp = WinInput {
+            type_: INPUT_MOUSE,
+            u: InputUnion { mi: MouseInput { dx, dy, mouse_data, dw_flags, time: 0, dw_extra_info: 0 } },
+        };
+        unsafe {
+            SendInput(1, &inp, std::mem::size_of::<WinInput>() as c_int);
         }
     }
 }
@@ -1241,6 +1252,41 @@ mod tests {
         assert_eq!(events(), [(LEFT, 1), (30, 1)]);
         input.reset_all();
         assert_eq!(events(), [(LEFT, 0), (30, 0)]);
+    }
+
+    #[test]
+    fn the_side_buttons_press_release_and_are_never_left_down() {
+        const SIDE: u16 = 0x113;
+        const EXTRA: u16 = 0x114;
+        let (mut input, mut all_events) = VirtualInput::recording();
+        let mut events = move || -> Vec<(u16, i32)> {
+            all_events().into_iter().filter(|e| e.0 == EV_KEY).map(|(_, code, value)| (code, value)).collect()
+        };
+        let held = |mouse_buttons| {
+            let mut held = HeldInput::default();
+            held.mouse_buttons = mouse_buttons;
+            InputEvent::Held(held)
+        };
+        input.apply(click(8)).unwrap();
+        assert_eq!(events(), [(SIDE, 1)]);
+        input.apply(click(8 | 16)).unwrap();
+        assert_eq!(events(), [(EXTRA, 1)]);
+        input.apply(click(16)).unwrap();
+        assert_eq!(events(), [(SIDE, 0)]);
+        input.apply(click(0)).unwrap();
+        assert_eq!(events(), [(EXTRA, 0)]);
+        // Both held with the left button, and the releases lost: the held state lets them go.
+        input.apply(click(1 | 8 | 16)).unwrap();
+        assert_eq!(events(), [(0x110, 1), (SIDE, 1), (EXTRA, 1)]);
+        input.apply(held(1)).unwrap();
+        assert_eq!(events(), [(SIDE, 0), (EXTRA, 0)]);
+        // A lost press is made up for, and letting go of everything releases them.
+        input.apply(held(8 | 16)).unwrap();
+        assert_eq!(events(), [(0x110, 0), (SIDE, 1), (EXTRA, 1)]);
+        input.reset_all();
+        assert_eq!(events(), [(SIDE, 0), (EXTRA, 0)]);
+        input.reset_all();
+        assert_eq!(events(), []);
     }
 
     /// Where KWin puts a value of the absolute axes: spread over the whole desktop, measured on this PC.

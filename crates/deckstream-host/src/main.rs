@@ -252,6 +252,38 @@ fn fit_stream_size(requested: (u16, u16), source: (u32, u32)) -> (u16, u16) {
     (even(w * scale), even(h * scale))
 }
 
+/// Points absolute touches and mouse moves at the captured monitor's place on the desktop, as KWin lays it out now.
+/// Without a layout (no KWin capture, or KWin did not answer) touches span the whole desktop.
+#[cfg(target_os = "linux")]
+fn update_pointer_area(
+    virtual_input: &mut Option<input::VirtualInput>,
+    kwin_guard: &Option<kwin_capture::KwinCapture>,
+) {
+    let Some(inp) = virtual_input.as_mut() else {
+        return;
+    };
+    let monitor = kwin_guard.as_ref().map(|k| k.output_name.as_str());
+    let area = match monitor.and_then(|name| kwin_capture::desktop_layout(name).map(|l| (name, l))) {
+        Some((name, (monitor, desktop))) => {
+            log::info!(
+                "Touches on the Deck land on {name} at {},{} {}x{} of the {}x{} desktop",
+                monitor[0],
+                monitor[1],
+                monitor[2],
+                monitor[3],
+                desktop[2],
+                desktop[3]
+            );
+            input::PointerArea { monitor, desktop }
+        }
+        None => {
+            log::info!("Where the picture lies on the desktop is unknown: touches assume it is all of it");
+            input::PointerArea::default()
+        }
+    };
+    inp.set_pointer_area(area);
+}
+
 /// Fixed-size ring cache of recent video shards for <1ms selective NACK retransmission. Shards are shared, so a NACK
 /// takes its handles and lets go of the lock before it sends. `Arc<Vec<u8>>` rather than `Arc<[u8]>`: the encoded
 /// datagram moves in without copying its bytes.
@@ -974,6 +1006,8 @@ async fn main() -> Result<()> {
                     video_source = video::VideoSource::PipeWireNode(new_node);
                     kwin_reopened = true;
                     log::info!("Reopened KWin screencast cleanly on PipeWire node_id={new_node}");
+                    // A wake or mode change may have resized or moved the monitor: touches follow the new layout.
+                    update_pointer_area(&mut virtual_input, &kwin_guard);
                 }
                 Err(e) => {
                     log::warn!("KWin screencast reopen failed (will retry in 2s): {e}");
@@ -1283,28 +1317,7 @@ async fn main() -> Result<()> {
 
                 // Asked anew each time: monitors may have been moved around since the last session.
                 #[cfg(target_os = "linux")]
-                if let Some(ref mut inp) = virtual_input {
-                    let monitor = kwin_guard.as_ref().map(|k| k.output_name.as_str());
-                    let area = match monitor.and_then(|name| kwin_capture::desktop_layout(name).map(|l| (name, l))) {
-                        Some((name, (monitor, desktop))) => {
-                            log::info!(
-                                "Touches on the Deck land on {name} at {},{} {}x{} of the {}x{} desktop",
-                                monitor[0],
-                                monitor[1],
-                                monitor[2],
-                                monitor[3],
-                                desktop[2],
-                                desktop[3]
-                            );
-                            input::PointerArea { monitor, desktop }
-                        }
-                        None => {
-                            log::info!("Where the picture lies on the desktop is unknown: touches assume it is all of it");
-                            input::PointerArea::default()
-                        }
-                    };
-                    inp.set_pointer_area(area);
-                }
+                update_pointer_area(&mut virtual_input, &kwin_guard);
 
                 let retransmit_cache = Arc::new(Mutex::new(ShardRetransmitCache::new(RETRANSMIT_CACHE_SHARDS)));
                 let stop_flag = Arc::new(AtomicBool::new(false));

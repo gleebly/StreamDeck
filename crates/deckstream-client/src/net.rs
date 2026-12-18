@@ -881,17 +881,18 @@ impl InputSender {
             let pkt = encode_input_encrypted(self.session_id, self.seq, &ct);
             let dst = self.current_peer();
             let _ = self.socket.send_to(&pkt, dst);
-            if redundant_if_wifi {
-                let should_repeat = {
-                    let st = self.stats.lock().unwrap();
-                    st.rtt_ms > 2.0 || st.loss_pct > 0.3
-                };
-                if should_repeat {
-                    let _ = self.socket.send_to(&pkt, dst);
-                }
+            if redundant_if_wifi && self.should_repeat_on_wifi() {
+                let _ = self.socket.send_to(&pkt, dst);
             }
             self.seq = self.seq.wrapping_add(1);
         }
+    }
+
+    /// Whether the link looks like Wi-Fi (or is losing packets), so a packet that must arrive goes out twice.
+    /// The stats lock is let go before the caller touches the socket.
+    fn should_repeat_on_wifi(&self) -> bool {
+        let st = self.stats.lock().unwrap();
+        st.rtt_ms > 2.0 || st.loss_pct > 0.3
     }
 
     pub fn send_bitrate_cap(&self, max_kbps: u32) {
@@ -904,9 +905,14 @@ impl InputSender {
         let _ = self.socket.send_to(&pkt, self.current_peer());
     }
 
+    /// On Wi-Fi the goodbye goes out twice: if it is lost, the host holds the game's inputs until its timeout.
     pub fn send_disconnect(&self) {
         let pkt = encode_disconnect(self.session_id);
-        let _ = self.socket.send_to(&pkt, self.current_peer());
+        let dst = self.current_peer();
+        let _ = self.socket.send_to(&pkt, dst);
+        if self.should_repeat_on_wifi() {
+            let _ = self.socket.send_to(&pkt, dst);
+        }
     }
 }
 
@@ -1980,6 +1986,41 @@ pub fn spawn_cover_fetcher(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn disconnect_goes_out_twice_only_on_wifi_or_lossy_links() {
+        const SESSION: u32 = 0xD15C_0123;
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        // Sent per link: (rtt_ms, loss_pct) and how many goodbyes the host should see.
+        for (rtt_ms, loss_pct, expected) in [(0.5, 0.0, 1), (2.0, 0.3, 1), (5.0, 0.0, 2), (0.5, 1.0, 2)] {
+            let stats = Arc::new(Mutex::new(TelemetryStats { rtt_ms, loss_pct, ..Default::default() }));
+            let sender = InputSender::new(
+                Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()),
+                Arc::new(Mutex::new(rx.local_addr().unwrap())),
+                SESSION,
+                "test-psk",
+                &[1; 16],
+                &[2; 16],
+                stats,
+            );
+            sender.send_disconnect();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 256];
+            while let Ok((n, _)) = rx.recv_from(&mut buf) {
+                got.push(buf[..n].to_vec());
+            }
+            assert_eq!(got.len(), expected, "rtt {rtt_ms} ms, loss {loss_pct}%");
+            for pkt in &got {
+                assert_eq!(pkt, &got[0], "the repeat is the same packet");
+                let (ptype, session, body) = parse_header(pkt).unwrap();
+                assert_eq!(ptype, PacketType::Disconnect);
+                assert_eq!(session, SESSION);
+                assert!(body.is_empty());
+            }
+        }
+    }
 
     #[test]
     fn slab_budget_caps_one_frame_and_all_frames_together() {
