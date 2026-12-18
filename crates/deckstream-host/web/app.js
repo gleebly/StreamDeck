@@ -177,6 +177,20 @@
     return out;
   }
 
+  // Whether this browser decodes AV1 smoothly in hardware at the stream's size, rate and bitrate. AV1 needs about a
+  // third fewer bits than H.264 for the same picture, but decoded in software it would overwhelm a TV's processor,
+  // so the PC sends AV1 only when the answer is power-efficient (hardware).
+  async function av1InHardware(s) {
+    if (!navigator.mediaCapabilities || !navigator.mediaCapabilities.decodingInfo) return false;
+    const video = { contentType: 'video/AV1', width: s.width, height: s.height, bitrate: s.kbps * 1000, framerate: s.fps };
+    try {
+      const info = await navigator.mediaCapabilities.decodingInfo({ type: 'webrtc', video: video });
+      return !!(info.supported && info.smooth && info.powerEfficient);
+    } catch (e) {
+      return false; // older browsers know no 'webrtc' type
+    }
+  }
+
   // Browsers play Opus in mono unless the answer says stereo.
   function stereo(sdp) {
     return sdp.replace(/a=fmtp:(\d+) ([^\r\n]*)/g, (line, pt, params) => {
@@ -298,9 +312,11 @@
     };
 
     const codecs = receiverCodecs();
+    const av1 = codecs.codecs.some((c) => /^video\/av1$/i.test(c)) && await av1InHardware(current);
+    if (pc !== conn) return;
     const offer = await api('/api/session', {
       width: current.width, height: current.height, fps: current.fps, kbps: current.kbps,
-      h264_profiles: codecs.h264, codecs: codecs.codecs, audio: current.audio, input: current.input,
+      h264_profiles: codecs.h264, codecs: codecs.codecs, av1: av1, audio: current.audio, input: current.input,
     });
     if (pc !== conn) return;
     sessionId = offer.id;

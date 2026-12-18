@@ -367,6 +367,9 @@ struct SessionBody {
     /// The browser's codecs (`video/H264`, `audio/opus`, ...), for the log only.
     #[serde(default)]
     codecs: Vec<String>,
+    /// The browser decodes AV1 smoothly and in hardware at the requested size (MediaCapabilities).
+    #[serde(default)]
+    av1: bool,
     #[serde(default = "yes")]
     audio: bool,
     #[serde(default = "yes")]
@@ -556,6 +559,7 @@ async fn notify(summary: &str, body: &str) -> Result<()> {
 }
 
 async fn start_session(server: &Arc<Server>, body: SessionBody, peer: SocketAddr) -> Response {
+    let av1 = body.av1 && session::can_send_av1();
     let params = StreamParams::bounded(
         body.width,
         body.height,
@@ -564,8 +568,14 @@ async fn start_session(server: &Arc<Server>, body: SessionBody, peer: SocketAddr
         h264::choose(&body.h264_profiles),
         body.audio && server.opts.audio,
     );
+    let params = StreamParams { av1, ..params };
     let codecs = if body.codecs.is_empty() { "nothing it named".to_string() } else { body.codecs.join(" ") };
-    let codecs = format!("{codecs} (H.264 {})", body.h264_profiles.join(" "));
+    let av1_note = match (body.av1, session::can_send_av1()) {
+        (false, _) => "AV1 not in hardware",
+        (true, true) => "AV1 in hardware",
+        (true, false) => "AV1 in hardware, but this PC lacks rtpav1pay (gst-plugin-rsrtp)",
+    };
+    let codecs = format!("{codecs} (H.264 {}; {av1_note})", body.h264_profiles.join(" "));
     let input = body.input && server.opts.input;
     let server = Arc::clone(server);
     tokio::task::spawn_blocking(move || {
@@ -576,8 +586,8 @@ async fn start_session(server: &Arc<Server>, body: SessionBody, peer: SocketAddr
         log::info!("Browser stream {id} for {peer}, which decodes {codecs}");
         match WebSession::start(id, &server.opts.source, params, input) {
             Ok((session, sdp)) => {
+                let video = session.video.clone();
                 *server.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
-                let video = format!("H.264 {}", params.h264.profile.name());
                 Response::json(200, serde_json::json!({ "id": id, "sdp": sdp, "video": video }))
             }
             Err(e) => {
@@ -609,7 +619,8 @@ mod tests {
             .unwrap()
         };
         let plain = body("");
-        assert!(plain.is_valid() && plain.h264_profiles.is_empty() && plain.audio && plain.input);
+        assert!(plain.is_valid() && plain.h264_profiles.is_empty() && !plain.av1 && plain.audio && plain.input);
+        assert!(body(r#","av1":true"#).av1);
         assert!(
             body(r#","h264_profiles":["42e01f","640C1f"],"codecs":["video/H264","audio/opus","video/rtx"]"#).is_valid()
         );

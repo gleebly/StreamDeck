@@ -43,6 +43,8 @@ pub struct StreamParams {
     pub kbps: u32,
     /// The best H.264 profile the browser decodes, and how it names it.
     pub h264: H264Choice,
+    /// AV1 instead of H.264: the browser decodes it in hardware and this host can send it (`can_send_av1`).
+    pub av1: bool,
     pub audio: bool,
 }
 
@@ -56,9 +58,23 @@ impl StreamParams {
             fps: fps.clamp(24, 120) as u16,
             kbps: kbps.clamp(2_000, 100_000),
             h264,
+            av1: false,
             audio,
         }
     }
+}
+
+impl StreamParams {
+    /// The codec as the log and the page's statistics name it.
+    pub fn video_name(&self) -> String {
+        if self.av1 { "AV1".to_string() } else { format!("H.264 {}", self.h264.profile.name()) }
+    }
+}
+
+/// Whether this host can encode and send AV1: the GPU's VA encoder, and `rtpav1pay`, which ships in the optional
+/// gst-plugins-rs RTP plugin (`gst-plugin-rsrtp` on Arch and CachyOS).
+pub fn can_send_av1() -> bool {
+    ["vaav1enc", "av1parse", "rtpav1pay"].iter().all(|e| gst::ElementFactory::find(e).is_some())
 }
 
 /// The browser has this long to set up the connection after receiving the offer.
@@ -78,6 +94,8 @@ type StatsSlot = Arc<Mutex<Option<(Instant, HostStats)>>>;
 
 pub struct WebSession {
     pub id: u64,
+    /// The codec in use, as the page shows it: AV1 falls back to H.264 when it cannot start.
+    pub video: String,
     pipeline: gst::Pipeline,
     webrtc: gst::Element,
     stop: Arc<AtomicBool>,
@@ -91,6 +109,16 @@ impl WebSession {
     /// Starts capturing and encoding and returns the session with its complete SDP offer, ICE candidates included,
     /// so that one answer is all the browser has to send back. Blocks for up to a few seconds.
     pub fn start(id: u64, source: &WebSource, params: StreamParams, input_enabled: bool) -> Result<(Self, String)> {
+        match Self::start_codec(id, source, params, input_enabled) {
+            Err(e) if params.av1 => {
+                log::warn!("Browser stream {id}: AV1 did not start ({e:#}); trying H.264");
+                Self::start_codec(id, source, StreamParams { av1: false, ..params }, input_enabled)
+            }
+            started => started,
+        }
+    }
+
+    fn start_codec(id: u64, source: &WebSource, params: StreamParams, input_enabled: bool) -> Result<(Self, String)> {
         let (video_source, kwin) = match source {
             WebSource::Kwin { monitor } => {
                 let kwin = kwin_capture::open_kwin_primary_screencast(monitor.as_deref())
@@ -145,6 +173,7 @@ impl WebSession {
         // From here on, dropping `session` (an error included) tears the pipeline down again.
         let mut session = Self {
             id,
+            video: params.video_name(),
             pipeline: pipeline.clone(),
             webrtc: webrtc.clone(),
             stop: Arc::new(AtomicBool::new(false)),
@@ -204,7 +233,7 @@ impl WebSession {
         let sdp = complete_description(&webrtc, offer, &candidates.lock().unwrap_or_else(|e| e.into_inner()))?;
         // The encoder's caps name its profile as GStreamer writes it (`640028` for High, `4d0028` for Main); the
         // browser accepts only the bytes it listed itself, such as Constrained High's `640c`.
-        let sdp = h264::rewrite_offer(&sdp, params.h264);
+        let sdp = if params.av1 { sdp } else { h264::rewrite_offer(&sdp, params.h264) };
 
         let worker = Worker {
             id,
@@ -227,11 +256,11 @@ impl WebSession {
                 .context("starting the browser session thread")?,
         );
         log::info!(
-            "Browser stream {id}: {}x{}@{} H.264 {} at {} kbps{}",
+            "Browser stream {id}: {}x{}@{} {} at {} kbps{}",
             params.width,
             params.height,
             params.fps,
-            params.h264.profile.name(),
+            params.video_name(),
             params.kbps,
             if params.audio { " with sound" } else { "" }
         );
@@ -325,24 +354,41 @@ fn build_pipeline(source: &VideoSource, params: &StreamParams, audio_monitor: Op
     if gst::ElementFactory::find("vapostproc").is_none() || gst::ElementFactory::find("vah264enc").is_none() {
         bail!("The browser stream needs GStreamer's VA plugin (vapostproc, vah264enc)");
     }
-    let profile = h264.profile.encoder_profile();
-    // The Deck's H.264 settings on the same GPU: the slowest, best target usage, bitrate shared out per macroblock,
-    // trellis quantization, two reference frames. A browser stream gets a fixed bitrate, so every bit has to count.
+    if params.av1 && !can_send_av1() {
+        bail!("AV1 needs vaav1enc, av1parse and rtpav1pay");
+    }
     // About three frames of buffer: frames stay even in size without a keyframe flooding the link.
     let cpb_kb = (kbps * 3 / u32::from(fps)).max(300);
     // A keyframe every ten seconds as a last resort; lost packets are resent, and the browser asks for a keyframe
     // when that is not enough.
     let key_int = u32::from(fps) * 10;
+    let encoder = if params.av1 {
+        // The Deck's AV1 settings on the same GPU: one reference frame and no golden-frame hierarchy (nothing waits
+        // for a later frame), two tile columns, bitrate shared out per block. AV1 needs about a third fewer bits than
+        // H.264 Main for the same picture.
+        format!(
+            "vaav1enc name=venc rate-control=cbr bitrate={kbps} cpb-size={cpb_kb} key-int-max={key_int} ref-frames=1 \
+               hierarchical-level=1 gf-group-size=1 num-tile-cols=2 mbbrc=enabled target-usage=2 ! \
+             av1parse ! video/x-av1,stream-format=obu-stream,alignment=tu ! rtpav1pay mtu=1200 pt=96 ! \
+             application/x-rtp,media=video,encoding-name=AV1,payload=96,clock-rate=90000 ! web."
+        )
+    } else {
+        // The Deck's H.264 settings on the same GPU: the slowest, best target usage, bitrate shared out per
+        // macroblock, trellis quantization, two reference frames. A fixed bitrate, so every bit has to count.
+        let profile = h264.profile.encoder_profile();
+        format!(
+            "vah264enc name=venc rate-control=cbr bitrate={kbps} cpb-size={cpb_kb} b-frames=0 ref-frames=2 \
+               key-int-max={key_int} num-slices=1 target-usage=1 mbbrc=enabled trellis=true min-qp=10 max-qp=51 ! \
+             video/x-h264,profile={profile} ! h264parse config-interval=-1 ! \
+             rtph264pay config-interval=-1 aggregate-mode=zero-latency mtu=1200 pt=96 ! \
+             application/x-rtp,media=video,encoding-name=H264,payload=96,clock-rate=90000 ! web."
+        )
+    };
     let srgb = crate::video::SRGB_AS_YUV;
     let video = format!(
         "{src} ! queue max-size-buffers=1 leaky=downstream ! vapostproc name=post qos=false ! \
          video/x-raw(memory:VAMemory),width={width},height={height},format=NV12,colorimetry={srgb} ! \
-         capssetter join=true caps=\"video/x-raw(memory:VAMemory),framerate={fps}/1\" ! \
-         vah264enc name=venc rate-control=cbr bitrate={kbps} cpb-size={cpb_kb} b-frames=0 ref-frames=2 \
-           key-int-max={key_int} num-slices=1 target-usage=1 mbbrc=enabled trellis=true min-qp=10 max-qp=51 ! \
-         video/x-h264,profile={profile} ! h264parse config-interval=-1 ! \
-         rtph264pay config-interval=-1 aggregate-mode=zero-latency mtu=1200 pt=96 ! \
-         application/x-rtp,media=video,encoding-name=H264,payload=96,clock-rate=90000 ! web."
+         capssetter join=true caps=\"video/x-raw(memory:VAMemory),framerate={fps}/1\" ! {encoder}"
     );
     let audio = match audio_monitor {
         Some(device) => format!(
@@ -789,98 +835,164 @@ mod tests {
         assert!(fixed && pipeline.pipeline_clock().is::<gst::SystemClock>());
     }
 
-    /// Regression: the quality line always said "rtt 0.0 ms" because no Sender Report ever left the host. A second
-    /// webrtcbin plays the browser over loopback (CPU encoder, no GPU, no Wi-Fi); its receiver reports have to come
-    /// back with a measurable round trip.
+    /// A host pipeline (`video` ends in `! web.`) and a second webrtcbin playing the browser over loopback, which
+    /// decodes the picture with `decode` and counts the pictures. CPU elements only: no GPU, no Wi-Fi.
+    struct Loopback {
+        host: gst::Pipeline,
+        webrtc: gst::Element,
+        browser: gst::Pipeline,
+        decoded: Arc<std::sync::atomic::AtomicU32>,
+        offer: String,
+    }
+
+    impl Loopback {
+        fn connect(video: &str, decode: &str) -> Self {
+            gst::init().unwrap();
+            let host = gst::parse::launch(&format!("webrtcbin name=web bundle-policy=max-bundle {video}"))
+                .unwrap()
+                .downcast::<gst::Pipeline>()
+                .unwrap();
+            use_steady_clock(&host);
+            let webrtc = host.by_name("web").unwrap();
+            host.set_state(gst::State::Ready).unwrap();
+            configure_transceivers(&webrtc).unwrap();
+            send_sender_reports(&webrtc).unwrap();
+            let gather = |element: &gst::Element| {
+                let found: Arc<Mutex<Vec<(u32, String)>>> = Arc::default();
+                let into = Arc::clone(&found);
+                element.connect("on-ice-candidate", false, move |v| {
+                    into.lock().unwrap().push((v[1].get().unwrap(), v[2].get().unwrap()));
+                    None
+                });
+                found
+            };
+            let host_candidates = gather(&webrtc);
+            host.set_state(gst::State::Playing).unwrap();
+            wait_for_caps(&host, &webrtc, Duration::from_secs(5)).unwrap();
+            let offer = create_offer(&webrtc).unwrap();
+            wait_for_gathering(&webrtc, Duration::from_secs(3));
+            let offer = complete_description(&webrtc, offer, &host_candidates.lock().unwrap()).unwrap();
+
+            let browser = gst::Pipeline::new();
+            let peer = gst::ElementFactory::make("webrtcbin")
+                .property_from_str("bundle-policy", "max-bundle")
+                .build()
+                .unwrap();
+            browser.add(&peer).unwrap();
+            let decoded = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let counter = Arc::clone(&decoded);
+            let weak = browser.downgrade();
+            let decode = format!("queue ! {decode} ! fakesink name=out signal-handoffs=true sync=false");
+            peer.connect_pad_added(move |_, pad| {
+                let Some(browser) = weak.upgrade() else { return };
+                let bin = gst::parse::bin_from_description(&decode, true).unwrap();
+                let counter = Arc::clone(&counter);
+                bin.by_name("out").unwrap().connect("handoff", false, move |_| {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    None
+                });
+                browser.add(&bin).unwrap();
+                bin.sync_state_with_parent().unwrap();
+                pad.link(&bin.static_pad("sink").unwrap()).unwrap();
+            });
+            let peer_candidates = gather(&peer);
+            browser.set_state(gst::State::Playing).unwrap();
+            let describe = |kind, sdp: &str| {
+                gst_webrtc::WebRTCSessionDescription::new(
+                    kind,
+                    gst_sdp::SDPMessage::parse_buffer(sdp.as_bytes()).unwrap(),
+                )
+            };
+            let promise = gst::Promise::new();
+            peer.emit_by_name::<()>(
+                "set-remote-description",
+                &[&describe(gst_webrtc::WebRTCSDPType::Offer, &offer), &promise],
+            );
+            promise.wait();
+            let promise = gst::Promise::new();
+            peer.emit_by_name::<()>("create-answer", &[&None::<gst::Structure>, &promise]);
+            promise.wait();
+            let answer = promise.get_reply().unwrap().get::<gst_webrtc::WebRTCSessionDescription>("answer").unwrap();
+            peer.emit_by_name::<()>("set-local-description", &[&answer, &None::<gst::Promise>]);
+            wait_for_gathering(&peer, Duration::from_secs(3));
+            let answer = complete_description(&peer, answer, &peer_candidates.lock().unwrap()).unwrap();
+            let promise = gst::Promise::new();
+            webrtc.emit_by_name::<()>(
+                "set-remote-description",
+                &[&describe(gst_webrtc::WebRTCSDPType::Answer, &answer), &promise],
+            );
+            promise.wait();
+            Self { host, webrtc, browser, decoded, offer }
+        }
+
+        fn host_stats(&self) -> HostStats {
+            let promise = gst::Promise::new();
+            self.webrtc.emit_by_name::<()>("get-stats", &[&None::<gst::Pad>, &promise]);
+            promise.wait();
+            quality::host_stats(promise.get_reply().unwrap())
+        }
+    }
+
+    impl Drop for Loopback {
+        fn drop(&mut self) {
+            let _ = self.host.set_state(gst::State::Null);
+            let _ = self.browser.set_state(gst::State::Null);
+        }
+    }
+
+    fn have(elements: &[&str]) -> bool {
+        gst::init().unwrap();
+        let missing: Vec<_> = elements.iter().filter(|e| gst::ElementFactory::find(e).is_none()).collect();
+        if !missing.is_empty() {
+            eprintln!("skipped: needs {missing:?}");
+        }
+        missing.is_empty()
+    }
+
+    /// Regression: the quality line always said "rtt 0.0 ms" because no Sender Report ever left the host; the
+    /// browser's receiver reports have to come back with a measurable round trip.
     #[test]
     fn sender_reports_give_a_round_trip() {
-        gst::init().unwrap();
-        if gst::ElementFactory::find("x264enc").is_none() || gst::ElementFactory::find("avdec_h264").is_none() {
-            eprintln!("skipped: needs x264enc and avdec_h264");
+        if !have(&["x264enc", "avdec_h264"]) {
             return;
         }
-        let host = gst::parse::launch(
-            "webrtcbin name=web bundle-policy=max-bundle \
-             videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=30/1 ! \
+        let link = Loopback::connect(
+            "videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=30/1 ! \
              x264enc tune=zerolatency speed-preset=ultrafast ! h264parse config-interval=-1 ! \
              rtph264pay config-interval=-1 pt=96 ! \
              application/x-rtp,media=video,encoding-name=H264,payload=96,clock-rate=90000 ! web.",
-        )
-        .unwrap()
-        .downcast::<gst::Pipeline>()
-        .unwrap();
-        use_steady_clock(&host);
-        let webrtc = host.by_name("web").unwrap();
-        host.set_state(gst::State::Ready).unwrap();
-        configure_transceivers(&webrtc).unwrap();
-        send_sender_reports(&webrtc).unwrap();
-        let gather = |element: &gst::Element| {
-            let found: Arc<Mutex<Vec<(u32, String)>>> = Arc::default();
-            let into = Arc::clone(&found);
-            element.connect("on-ice-candidate", false, move |v| {
-                into.lock().unwrap().push((v[1].get().unwrap(), v[2].get().unwrap()));
-                None
-            });
-            found
-        };
-        let host_candidates = gather(&webrtc);
-        host.set_state(gst::State::Playing).unwrap();
-        wait_for_caps(&host, &webrtc, Duration::from_secs(5)).unwrap();
-        let offer = create_offer(&webrtc).unwrap();
-        wait_for_gathering(&webrtc, Duration::from_secs(3));
-        let offer = complete_description(&webrtc, offer, &host_candidates.lock().unwrap()).unwrap();
-
-        let browser = gst::Pipeline::new();
-        let peer =
-            gst::ElementFactory::make("webrtcbin").property_from_str("bundle-policy", "max-bundle").build().unwrap();
-        browser.add(&peer).unwrap();
-        let weak = browser.downgrade();
-        peer.connect_pad_added(move |_, pad| {
-            let Some(browser) = weak.upgrade() else { return };
-            let bin = gst::parse::bin_from_description("queue ! rtph264depay ! avdec_h264 ! fakesink sync=false", true)
-                .unwrap();
-            browser.add(&bin).unwrap();
-            bin.sync_state_with_parent().unwrap();
-            pad.link(&bin.static_pad("sink").unwrap()).unwrap();
-        });
-        let peer_candidates = gather(&peer);
-        browser.set_state(gst::State::Playing).unwrap();
-        let describe = |kind, sdp: &str| {
-            gst_webrtc::WebRTCSessionDescription::new(kind, gst_sdp::SDPMessage::parse_buffer(sdp.as_bytes()).unwrap())
-        };
-        let promise = gst::Promise::new();
-        peer.emit_by_name::<()>(
-            "set-remote-description",
-            &[&describe(gst_webrtc::WebRTCSDPType::Offer, &offer), &promise],
+            "rtph264depay ! h264parse ! avdec_h264",
         );
-        promise.wait();
-        let promise = gst::Promise::new();
-        peer.emit_by_name::<()>("create-answer", &[&None::<gst::Structure>, &promise]);
-        promise.wait();
-        let answer = promise.get_reply().unwrap().get::<gst_webrtc::WebRTCSessionDescription>("answer").unwrap();
-        peer.emit_by_name::<()>("set-local-description", &[&answer, &None::<gst::Promise>]);
-        wait_for_gathering(&peer, Duration::from_secs(3));
-        let answer = complete_description(&peer, answer, &peer_candidates.lock().unwrap()).unwrap();
-        let promise = gst::Promise::new();
-        webrtc.emit_by_name::<()>(
-            "set-remote-description",
-            &[&describe(gst_webrtc::WebRTCSDPType::Answer, &answer), &promise],
-        );
-        promise.wait();
-
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut stats = HostStats::default();
         while Instant::now() < deadline && !stats.rtt_s.is_some_and(|rtt| rtt > 0.0) {
             std::thread::sleep(Duration::from_millis(500));
-            let promise = gst::Promise::new();
-            webrtc.emit_by_name::<()>("get-stats", &[&None::<gst::Pad>, &promise]);
-            promise.wait();
-            stats = quality::host_stats(promise.get_reply().unwrap());
+            stats = link.host_stats();
         }
-        host.set_state(gst::State::Null).unwrap();
-        browser.set_state(gst::State::Null).unwrap();
         assert!(stats.packets_sent > 0, "nothing was sent: {stats:?}");
         assert!(stats.rtt_s.is_some_and(|rtt| rtt > 0.0 && rtt < 0.5), "no round trip: {stats:?}");
+    }
+
+    /// AV1 the way the browser stream sends it (`av1parse` to OBU stream, `rtpav1pay`), with a CPU encoder in place
+    /// of vaav1enc, reaches a WebRTC peer and decodes. Needs `rtpav1pay` and `rtpav1depay` (gst-plugin-rsrtp).
+    #[test]
+    fn av1_reaches_a_peer() {
+        if !have(&["svtav1enc", "av1parse", "rtpav1pay", "rtpav1depay", "av1dec"]) {
+            return;
+        }
+        let link = Loopback::connect(
+            "videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=30/1,format=I420 ! \
+             svtav1enc preset=12 target-bitrate=500 ! av1parse ! video/x-av1,stream-format=obu-stream,alignment=tu ! \
+             rtpav1pay mtu=1200 pt=96 ! \
+             application/x-rtp,media=video,encoding-name=AV1,payload=96,clock-rate=90000 ! web.",
+            "rtpav1depay ! av1parse ! av1dec",
+        );
+        assert!(link.offer.contains("AV1/90000"), "{}", link.offer);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while link.decoded.load(Ordering::Relaxed) < 30 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(link.decoded.load(Ordering::Relaxed) >= 30, "decoded {}", link.decoded.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -914,11 +1026,15 @@ mod tests {
             peer.connect_pad_added(move |_, pad| {
                 let Some(pipe) = pipe_weak.upgrade() else { return };
                 let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
-                let media = caps.structure(0).and_then(|s| s.get::<&str>("media").ok()).unwrap_or("").to_string();
-                let desc = if media == "video" {
-                    "queue ! rtph264depay ! h264parse ! avdec_h264 ! fakesink name=out signal-handoffs=true sync=false"
-                } else {
-                    "fakesink sync=false"
+                let field = |name: &str| caps.structure(0).and_then(|s| s.get::<&str>(name).ok()).unwrap_or("").to_string();
+                let desc = match (field("media").as_str(), field("encoding-name").as_str()) {
+                    ("video", "AV1") => {
+                        "queue ! rtpav1depay ! av1parse ! av1dec ! fakesink name=out signal-handoffs=true sync=false"
+                    }
+                    ("video", _) => {
+                        "queue ! rtph264depay ! h264parse ! avdec_h264 ! fakesink name=out signal-handoffs=true sync=false"
+                    }
+                    _ => "fakesink sync=false",
                 };
                 let bin = gst::parse::bin_from_description(desc, true).unwrap();
                 if let Some(out) = bin.by_name("out") {
@@ -980,11 +1096,16 @@ mod tests {
         let params = StreamParams::bounded(640, 360, 30, 4_000, choice, false);
         let (session, offer) =
             WebSession::start(7, &WebSource::Fixed(VideoSource::TestPattern), params, false).unwrap();
-        assert!(offer.contains("H264"), "{offer}");
-        assert!(offer.contains("a=candidate:"), "{offer}");
-        assert!(offer.contains("webrtc-datachannel"), "{offer}");
         // The browser's own profile bytes, at the encoder's level.
         assert!(offer.contains(&format!("profile-level-id={}", &listed[..4])), "{offer}");
+        assert_eq!(session.video, format!("H.264 {}", choice.profile.name()));
+        peer_decodes(session, &offer);
+    }
+
+    /// Plays the browser for `session`: answers, decodes 30 pictures, then leaves and expects the host to notice.
+    fn peer_decodes(session: WebSession, offer: &str) {
+        assert!(offer.contains("a=candidate:"), "{offer}");
+        assert!(offer.contains("webrtc-datachannel"), "{offer}");
         for line in offer.lines().filter(|l| l.starts_with("a=candidate:")) {
             // foundation component transport priority address port "typ" type
             let fields: Vec<&str> = line.split_whitespace().collect();
@@ -993,7 +1114,7 @@ mod tests {
             assert!(super::super::WEBRTC_UDP_PORTS.contains(&port), "{line}");
         }
 
-        let peer = Peer::connect(&session, &offer);
+        let peer = Peer::connect(&session, offer);
         let deadline = Instant::now() + Duration::from_secs(10);
         while peer.decoded.load(Ordering::Relaxed) < 30 && Instant::now() < deadline {
             peer.keep_alive();
@@ -1130,5 +1251,22 @@ mod tests {
     #[ignore = "needs the GPU's VA encoder"]
     fn peer_receives_constrained_baseline() {
         peer_receives_the_picture("42e01f");
+    }
+
+    #[test]
+    #[ignore = "needs the GPU's VA encoder"]
+    fn peer_receives_av1() {
+        gst::init().unwrap();
+        if !can_send_av1() || gst::ElementFactory::find("av1dec").is_none() {
+            eprintln!("skipped: needs vaav1enc, rtpav1pay (gst-plugin-rsrtp) and av1dec");
+            return;
+        }
+        let params =
+            StreamParams { av1: true, ..StreamParams::bounded(640, 360, 30, 4_000, H264Choice::default(), false) };
+        let (session, offer) =
+            WebSession::start(8, &WebSource::Fixed(VideoSource::TestPattern), params, false).unwrap();
+        assert_eq!(session.video, "AV1");
+        assert!(offer.contains("AV1/90000"), "{offer}");
+        peer_decodes(session, &offer);
     }
 }
