@@ -565,6 +565,7 @@ async fn start_session(server: &Arc<Server>, body: SessionBody, peer: SocketAddr
         body.audio && server.opts.audio,
     );
     let codecs = if body.codecs.is_empty() { "nothing it named".to_string() } else { body.codecs.join(" ") };
+    let codecs = format!("{codecs} (H.264 {})", body.h264_profiles.join(" "));
     let input = body.input && server.opts.input;
     let server = Arc::clone(server);
     tokio::task::spawn_blocking(move || {

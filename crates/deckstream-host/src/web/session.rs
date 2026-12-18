@@ -325,6 +325,8 @@ fn build_pipeline(source: &VideoSource, params: &StreamParams, audio_monitor: Op
         bail!("The browser stream needs GStreamer's VA plugin (vapostproc, vah264enc)");
     }
     let profile = h264.profile.encoder_profile();
+    // The Deck's H.264 settings on the same GPU: the slowest, best target usage, bitrate shared out per macroblock,
+    // trellis quantization, two reference frames. A browser stream gets a fixed bitrate, so every bit has to count.
     // About three frames of buffer: frames stay even in size without a keyframe flooding the link.
     let cpb_kb = (kbps * 3 / u32::from(fps)).max(300);
     // A keyframe every ten seconds as a last resort; lost packets are resent, and the browser asks for a keyframe
@@ -335,8 +337,8 @@ fn build_pipeline(source: &VideoSource, params: &StreamParams, audio_monitor: Op
         "{src} ! queue max-size-buffers=1 leaky=downstream ! vapostproc name=post qos=false ! \
          video/x-raw(memory:VAMemory),width={width},height={height},format=NV12,colorimetry={srgb} ! \
          capssetter join=true caps=\"video/x-raw(memory:VAMemory),framerate={fps}/1\" ! \
-         vah264enc name=venc rate-control=cbr bitrate={kbps} cpb-size={cpb_kb} b-frames=0 ref-frames=1 \
-           key-int-max={key_int} num-slices=1 ! \
+         vah264enc name=venc rate-control=cbr bitrate={kbps} cpb-size={cpb_kb} b-frames=0 ref-frames=2 \
+           key-int-max={key_int} num-slices=1 target-usage=1 mbbrc=enabled trellis=true min-qp=10 max-qp=51 ! \
          video/x-h264,profile={profile} ! h264parse config-interval=-1 ! \
          rtph264pay config-interval=-1 aggregate-mode=zero-latency mtu=1200 pt=96 ! \
          application/x-rtp,media=video,encoding-name=H264,payload=96,clock-rate=90000 ! web."
