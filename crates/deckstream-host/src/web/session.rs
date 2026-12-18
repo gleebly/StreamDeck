@@ -8,6 +8,7 @@
 use super::h264::{self, H264Choice};
 use super::protocol::{self, BrowserMessage};
 use super::quality::{self, HostStats, QualityLog};
+use super::rate::{BrowserRate, DeckLink};
 use crate::input::{PointerArea, VirtualInput};
 use crate::kwin_capture::{self, KwinCapture};
 use crate::rate_gate::RateGate;
@@ -88,6 +89,8 @@ const RELEASE_AFTER: Duration = Duration::from_millis(700);
 const TICK: Duration = Duration::from_millis(4);
 /// How often `host.log` gets a `quality:` line for a connected browser, like the Deck's.
 const QUALITY_EVERY: Duration = Duration::from_secs(5);
+/// How often the browser's rate follows the Deck's link and the browser's loss.
+const RATE_EVERY: Duration = Duration::from_secs(1);
 
 /// webrtcbin's newest statistics and when they came.
 type StatsSlot = Arc<Mutex<Option<(Instant, HostStats)>>>;
@@ -162,7 +165,7 @@ impl WebSession {
         pointer_area: PointerArea,
         kwin: &Arc<Option<KwinCapture>>,
     ) -> Result<(Self, String)> {
-        let pipeline = build_pipeline(video_source, params, audio_monitor)?;
+        let pipeline = build_pipeline(id, video_source, params, audio_monitor)?;
         let webrtc = pipeline.by_name("web").context("webrtcbin missing from the browser pipeline")?;
         // Fixed UDP ports, so that a firewall can let them in (`ufw allow 47991:47995/udp`); otherwise the picture
         // would leave from a random port that a default-deny firewall drops the browser's connection checks to.
@@ -247,6 +250,7 @@ impl WebSession {
             ended: Arc::clone(&session.ended),
             input_enabled,
             pointer_area,
+            max_kbps: params.kbps,
         };
         let id = session.id;
         session.worker = Some(
@@ -300,6 +304,7 @@ impl Drop for WebSession {
             let _ = worker.join();
         }
         let _ = self.pipeline.set_state(gst::State::Null);
+        crate::va_live::forget(crate::va_live::Encoder::Browser(self.id));
         log::info!("Browser stream {} closed", self.id);
     }
 }
@@ -330,7 +335,12 @@ fn configure_transceivers(webrtc: &gst::Element) -> Result<()> {
 }
 
 /// The GStreamer pipeline for one browser. `audio_monitor`: the Pulse monitor to send, or no sound.
-fn build_pipeline(source: &VideoSource, params: &StreamParams, audio_monitor: Option<&str>) -> Result<gst::Pipeline> {
+fn build_pipeline(
+    id: u64,
+    source: &VideoSource,
+    params: &StreamParams,
+    audio_monitor: Option<&str>,
+) -> Result<gst::Pipeline> {
     let StreamParams { width, height, fps, kbps, h264, .. } = *params;
     let mut owned_fd = None;
     let src = match source {
@@ -413,10 +423,11 @@ fn build_pipeline(source: &VideoSource, params: &StreamParams, audio_monitor: Op
     use_steady_clock(&pipeline);
     gate_frames(&pipeline, fps, source.is_pipewire())?;
     // VA encoders create their rate-control buffers in the thread that pushes the frame: this encoder keeps its own
-    // rate instead of following the Deck's.
+    // rate instead of following the Deck's, and `va_live` retargets it by the stream's number. Events too: a caps event
+    // can make the encoder start a new sequence, with a rate-control buffer.
     if let Some(pad) = pipeline.by_name("venc").and_then(|e| e.static_pad("sink")) {
-        pad.add_probe(gst::PadProbeType::BUFFER, |_, _| {
-            crate::va_live::set_thread_foreign(true);
+        pad.add_probe(gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM, move |_, _| {
+            crate::va_live::set_thread_encoder(crate::va_live::Encoder::Browser(id));
             gst::PadProbeReturn::Ok
         });
     }
@@ -560,6 +571,8 @@ struct Worker {
     ended: Arc<AtomicBool>,
     input_enabled: bool,
     pointer_area: PointerArea,
+    /// The rate the browser asked for: the most `BrowserRate` gives it.
+    max_kbps: u32,
 }
 
 impl Worker {
@@ -593,6 +606,11 @@ impl Worker {
         let mut browser_stats = None;
         let host_stats = StatsSlot::default();
         let mut stats_at: Option<Instant> = None;
+        let mut logged_at: Option<Instant> = None;
+        let mut newest_stats: Option<(Instant, HostStats)> = None;
+        let mut rate = BrowserRate::new(self.max_kbps);
+        let mut deck = DeckLink::new();
+        let mut gave_way = 0u32;
         loop {
             if self.stop.load(Ordering::Relaxed) {
                 return "replaced or host stopping".into();
@@ -667,13 +685,35 @@ impl Worker {
                 gst_webrtc::WebRTCPeerConnectionState::Failed => return "connection failed".into(),
                 gst_webrtc::WebRTCPeerConnectionState::Closed => return "connection closed".into(),
                 gst_webrtc::WebRTCPeerConnectionState::Connected
-                    if stats_at.is_none_or(|at| at.elapsed() >= QUALITY_EVERY) =>
+                    if stats_at.is_none_or(|at| at.elapsed() >= RATE_EVERY) =>
                 {
-                    stats_at = Some(Instant::now());
-                    // The reply to the previous request; the first only sets the baseline.
-                    let newest = host_stats.lock().unwrap_or_else(|e| e.into_inner()).take();
-                    if let Some(line) = newest.and_then(|(at, host)| quality.line(at, host, browser_stats)) {
-                        log::info!("Browser stream {} {line}", self.id);
+                    let now = Instant::now();
+                    stats_at = Some(now);
+                    // The reply to the previous request.
+                    if let Some(reply) = host_stats.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        newest_stats = Some(reply);
+                    }
+                    let loss = newest_stats.and_then(|(_, host)| host.fraction_lost);
+                    let pressure = BrowserRate::pressure(deck.congested_share(), loss);
+                    gave_way += u32::from(pressure.is_some());
+                    if let Some(kbps) = rate.update(now, pressure)
+                        && !crate::va_live::set_bitrate_of(crate::va_live::Encoder::Browser(self.id), kbps)
+                    {
+                        log::debug!("Browser stream {}: the encoder cannot change its rate live", self.id);
+                    }
+                    if logged_at.is_none_or(|at| now.saturating_duration_since(at) >= QUALITY_EVERY) {
+                        logged_at = Some(now);
+                        // The first only sets the baseline.
+                        if let Some(line) =
+                            newest_stats.and_then(|(at, host)| quality.line(at, host, browser_stats))
+                        {
+                            log::info!(
+                                "Browser stream {} {line} | rate {:.1} Mbps, gave way {gave_way} s",
+                                self.id,
+                                rate.kbps() as f32 / 1000.0
+                            );
+                        }
+                        gave_way = 0;
                     }
                     self.request_stats(&host_stats);
                 }
@@ -1147,15 +1187,21 @@ mod tests {
         assert!(session.has_ended(), "the host kept streaming to a browser that left");
     }
 
-    /// The Deck's encoder and a browser's run at once; retargeting the Deck's bitrate live must not move the browser's.
-    #[test]
-    #[ignore = "needs the GPU's VA encoder"]
-    fn deck_rate_changes_leave_the_browser_alone() {
+    /// Rates in kbps before and after a change, and whether a browser keyframe followed it within a second (the
+    /// encoder makes one every ten seconds anyway).
+    struct TwoEncoders {
+        deck: (u64, u64),
+        web: (u64, u64),
+        web_keyframe_after: bool,
+    }
+
+    /// The Deck's encoder and a browser's run at once, on noise (every bit of the target is spent, so a rate change
+    /// shows in the output); `change` retargets one of them halfway.
+    fn two_encoders(change: impl FnOnce(&mut crate::video::VideoEncoder)) -> TwoEncoders {
         use crate::video::{VideoEncoder, frame_channel};
         use deckstream_proto::{abr::AbrController, packet::VideoCodec};
         use std::sync::atomic::AtomicU64;
         gst::init().unwrap();
-        // Noise: every bit of the target is spent, so a rate change shows in the output.
         let noise = VideoSource::Custom(
             "videotestsrc is-live=true pattern=snow ! video/x-raw,width=640,height=360,framerate=30/1,format=BGRx"
                 .into(),
@@ -1191,12 +1237,16 @@ mod tests {
             }
         });
         let web_bytes = Arc::new(AtomicU64::new(0));
-        let counting = Arc::clone(&web_bytes);
+        let web_keyframes: Arc<Mutex<Vec<Instant>>> = Arc::default();
+        let (counting, keyframes) = (Arc::clone(&web_bytes), Arc::clone(&web_keyframes));
         web.pipeline.by_name("venc").unwrap().static_pad("src").unwrap().add_probe(
             gst::PadProbeType::BUFFER,
             move |_, info| {
                 if let Some(buffer) = info.buffer() {
                     counting.fetch_add(buffer.size() as u64, Ordering::Relaxed);
+                    if !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT) {
+                        keyframes.lock().unwrap().push(Instant::now());
+                    }
                 }
                 gst::PadProbeReturn::Ok
             },
@@ -1208,15 +1258,21 @@ mod tests {
         };
         std::thread::sleep(Duration::from_secs(1));
         let (deck_before, web_before) = std::thread::scope(|s| {
-            let d = s.spawn(|| kbps(&deck_bytes));
-            (d.join().unwrap(), kbps(&web_bytes))
+            let (d, w) = (s.spawn(|| kbps(&deck_bytes)), s.spawn(|| kbps(&web_bytes)));
+            (d.join().unwrap(), w.join().unwrap())
         });
-        deck.force_update_rate(2_000);
+        let changed_at = Instant::now();
+        change(&mut deck);
         std::thread::sleep(Duration::from_millis(500));
         let (deck_after, web_after) = std::thread::scope(|s| {
-            let d = s.spawn(|| kbps(&deck_bytes));
-            (d.join().unwrap(), kbps(&web_bytes))
+            let (d, w) = (s.spawn(|| kbps(&deck_bytes)), s.spawn(|| kbps(&web_bytes)));
+            (d.join().unwrap(), w.join().unwrap())
         });
+        let web_keyframe_after = web_keyframes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|&at| at >= changed_at && at - changed_at < Duration::from_secs(1));
         stop.store(true, Ordering::Relaxed);
         drain.join().unwrap();
         alive.store(false, Ordering::Relaxed);
@@ -1225,10 +1281,54 @@ mod tests {
         let _ = peer.pipe.set_state(gst::State::Null);
         drop(web);
         drop(deck);
-        eprintln!("Deck {deck_before} -> {deck_after} kbps, browser {web_before} -> {web_after} kbps");
-        assert!(deck_after * 3 < deck_before, "the Deck's encoder did not follow its new rate");
-        assert!(web_after * 3 > web_before * 2, "the browser's encoder followed the Deck's rate");
-        assert!(web_after > 4_000, "the browser's encoder lost its own rate");
+        eprintln!(
+            "Deck {deck_before} -> {deck_after} kbps, browser {web_before} -> {web_after} kbps, \
+             browser keyframe right after the change: {web_keyframe_after}"
+        );
+        TwoEncoders { deck: (deck_before, deck_after), web: (web_before, web_after), web_keyframe_after }
+    }
+
+    /// Retargeting the Deck's bitrate live must not move the browser's.
+    #[test]
+    #[ignore = "needs the GPU's VA encoder"]
+    fn deck_rate_changes_leave_the_browser_alone() {
+        let r = two_encoders(|deck| deck.force_update_rate(2_000));
+        assert!(r.deck.1 * 3 < r.deck.0, "the Deck's encoder did not follow its new rate");
+        assert!(r.web.1 * 3 > r.web.0 * 2, "the browser's encoder followed the Deck's rate");
+        assert!(r.web.1 > 4_000, "the browser's encoder lost its own rate");
+    }
+
+    /// The browser's encoder gives way live, without a keyframe, and the Deck's keeps its rate.
+    #[test]
+    #[ignore = "needs the GPU's VA encoder"]
+    fn browser_rate_changes_live_and_leave_the_deck_alone() {
+        let r = two_encoders(|_| assert!(crate::va_live::set_bitrate_of(crate::va_live::Encoder::Browser(9), 2_000)));
+        assert!(r.web.1 * 2 < r.web.0, "the browser's encoder did not follow its new rate");
+        assert!(!r.web_keyframe_after, "the change cost the browser a keyframe");
+        assert!(r.deck.1 * 3 > r.deck.0 * 2, "the Deck's encoder followed the browser's rate");
+    }
+
+    /// The whole path: the Deck's feedback shows a standing queue, and the session's worker lowers the browser's rate.
+    #[test]
+    #[ignore = "needs the GPU's VA encoder"]
+    fn browser_gives_way_to_a_backed_up_deck() {
+        let backed_up = Arc::new(AtomicBool::new(true));
+        let feeding = Arc::clone(&backed_up);
+        let mut deck = None;
+        let r = two_encoders(|_| {
+            deck = Some(std::thread::spawn(move || {
+                while feeding.load(Ordering::Relaxed) {
+                    super::super::rate::note_deck_feedback(Some(50_000));
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }));
+        });
+        // The next test must not find a backed-up Deck.
+        backed_up.store(false, Ordering::Relaxed);
+        deck.unwrap().join().unwrap();
+        // A cut a second from 8 Mbps: about 4.6 Mbps on average over the three seconds measured.
+        assert!(r.web.1 * 10 < r.web.0 * 7, "the browser did not give way");
+        assert!(!r.web_keyframe_after, "giving way cost the browser a keyframe");
     }
 
     #[test]

@@ -67,9 +67,18 @@ fn libva() -> Option<&'static Libva> {
     .as_ref()
 }
 
+/// The encoders in this process: the Deck's, and a browser stream's (by its number).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Encoder {
+    #[default]
+    Deck,
+    Browser(u64),
+}
+
 #[derive(Default)]
 struct LiveRate {
-    /// The encoder's own rate-control buffer, replayed with a new bitrate. Empty until the first frame.
+    owner: Encoder,
+    /// The encoder's own rate-control buffer, replayed with a new bitrate.
     template: Vec<u8>,
     dpy: usize,
     context: c_uint,
@@ -78,41 +87,51 @@ struct LiveRate {
     dirty: bool,
 }
 
-static LIVE: Mutex<LiveRate> = Mutex::new(LiveRate {
-    template: Vec::new(),
-    dpy: 0,
-    context: 0,
-    kbps: None,
-    dirty: false,
-});
+/// One entry per encoder that has sent a rate-control buffer: VA contexts are per encoder, so a buffer and the
+/// picture it belongs to always meet the same entry.
+static LIVE: Mutex<Vec<LiveRate>> = Mutex::new(Vec::new());
 
 thread_local! {
-    /// Set on the threads that feed an encoder other than the Deck's (the browser's): its rate stays its own.
-    static FOREIGN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The encoder fed by this thread.
+    static ENCODER: std::cell::Cell<Encoder> = const { std::cell::Cell::new(Encoder::Deck) };
 }
 
-/// Whether the encoder fed by the calling thread is left out of live retargeting (`true`: the browser's) or is the one
-/// `set_bitrate` retargets (`false`: the Deck's). GStreamer's VA encoders create their rate-control buffers in the
-/// thread that pushes the frame, so a pad probe on each encoder's sink pad sets this for every frame: streaming threads
-/// come from a pool, and a thread that fed the browser's encoder may feed the Deck's next. Without it a second encoder
-/// in the process would become the one `set_bitrate` retargets, or take the Deck's rate.
-pub fn set_thread_foreign(foreign: bool) {
-    FOREIGN.with(|f| f.set(foreign));
+fn live() -> std::sync::MutexGuard<'static, Vec<LiveRate>> {
+    LIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Forget the previous encoder. Call before starting a new one.
+/// Names the encoder fed by the calling thread. GStreamer's VA encoders create their rate-control buffers in the
+/// thread that pushes the frame, so a pad probe on each encoder's sink pad calls this for every frame: streaming
+/// threads come from a pool, and a thread that fed the browser's encoder may feed the Deck's next. Without it one
+/// encoder would take another's rate.
+pub fn set_thread_encoder(encoder: Encoder) {
+    ENCODER.with(|e| e.set(encoder));
+}
+
+/// Forget an encoder. Call before starting a new one in its place, and when it is gone.
+pub fn forget(encoder: Encoder) {
+    live().retain(|l| l.owner != encoder);
+}
+
+/// Forget the Deck's previous encoder. Call before starting a new one.
 pub fn reset() {
-    *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = LiveRate::default();
+    forget(Encoder::Deck);
 }
 
-/// Retargets the running encoder from its next frame on. Returns false if that is not possible (yet).
+/// Retargets the Deck's running encoder from its next frame on. Returns false if that is not possible (yet).
 pub fn set_bitrate(kbps: u32) -> bool {
-    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    if live.template.is_empty() {
+    set_bitrate_of(Encoder::Deck, kbps)
+}
+
+/// Retargets a running encoder from its next frame on. Returns false if that is not possible (yet): it has not
+/// encoded a frame, or interposition did not take effect.
+pub fn set_bitrate_of(encoder: Encoder, kbps: u32) -> bool {
+    let mut live = live();
+    let Some(entry) = live.iter_mut().find(|l| l.owner == encoder) else {
         return false;
-    }
-    live.dirty |= live.kbps != Some(kbps);
-    live.kbps = Some(kbps);
+    };
+    entry.dirty |= entry.kbps != Some(kbps);
+    entry.kbps = Some(kbps);
     true
 }
 
@@ -148,18 +167,22 @@ pub unsafe extern "C" fn vaCreateBuffer(
                         | DISABLE_BIT_STUFFING;
                     field.copy_from_slice(&flags.to_ne_bytes());
                 }
-                if FOREIGN.with(std::cell::Cell::get) {
-                    return unsafe {
-                        (va.create_buffer)(dpy, context, buf_type, size, num, copy.as_mut_ptr().cast(), buf_id)
-                    };
-                }
-                let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-                live.template = copy.clone();
-                live.dpy = dpy as usize;
-                live.context = context;
-                if let Some(kbps) = live.kbps {
+                let owner = ENCODER.with(std::cell::Cell::get);
+                let mut live = live();
+                let index = match live.iter().position(|l| l.owner == owner) {
+                    Some(i) => i,
+                    None => {
+                        live.push(LiveRate { owner, ..LiveRate::default() });
+                        live.len() - 1
+                    }
+                };
+                let entry = &mut live[index];
+                entry.template = copy.clone();
+                entry.dpy = dpy as usize;
+                entry.context = context;
+                if let Some(kbps) = entry.kbps {
                     patch_first_field(&mut copy, kbps.saturating_mul(1000));
-                    live.dirty = false;
+                    entry.dirty = false;
                 }
             }
             MISC_QUALITY_LEVEL if is_mesa(va, dpy) => {
@@ -180,16 +203,16 @@ pub unsafe extern "C" fn vaCreateBuffer(
 pub unsafe extern "C" fn vaEndPicture(dpy: VaDisplay, context: c_uint) -> c_int {
     let Some(va) = libva() else { return VA_STATUS_ERROR_OPERATION_FAILED };
     let pending = {
-        let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-        match live.kbps {
-            Some(kbps) if live.dirty && live.dpy == dpy as usize && live.context == context => {
-                live.dirty = false;
-                let mut buf = live.template.clone();
+        let mut live = live();
+        live.iter_mut()
+            .find(|l| l.dirty && l.dpy == dpy as usize && l.context == context)
+            .and_then(|l| {
+                l.dirty = false;
+                let kbps = l.kbps?;
+                let mut buf = l.template.clone();
                 patch_first_field(&mut buf, kbps.saturating_mul(1000));
                 Some(buf)
-            }
-            _ => None,
-        }
+            })
     };
     let mut created_id: Option<c_uint> = None;
     if let Some(mut buf) = pending {
@@ -206,11 +229,10 @@ pub unsafe extern "C" fn vaEndPicture(dpy: VaDisplay, context: c_uint) -> c_int 
                 false
             }
         };
-        if !submitted {
-            let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-            if live.dpy == dpy as usize && live.context == context {
-                live.dirty = true;
-            }
+        if !submitted
+            && let Some(l) = live().iter_mut().find(|l| l.dpy == dpy as usize && l.context == context)
+        {
+            l.dirty = true;
         }
     }
     let end_status = unsafe { (va.end_picture)(dpy, context) };

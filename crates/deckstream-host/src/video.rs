@@ -341,8 +341,8 @@ impl VideoEncoder {
         // Deck's now, so `va_live` retargets this one.
         #[cfg(target_os = "linux")]
         if let Some(pad) = encoder.static_pad("sink") {
-            pad.add_probe(gst::PadProbeType::BUFFER, |_, _| {
-                crate::va_live::set_thread_foreign(false);
+            pad.add_probe(gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM, |_, _| {
+                crate::va_live::set_thread_encoder(crate::va_live::Encoder::Deck);
                 gst::PadProbeReturn::Ok
             });
         }

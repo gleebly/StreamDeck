@@ -1756,6 +1756,7 @@ async fn main() -> Result<()> {
                     && let Ok(fb) = decode_feedback(body)
                 {
                     s.last_activity = Instant::now();
+                    web::rate::note_deck_feedback(fb.queue_min_us);
                     let decision = s.abr.lock().unwrap().on_feedback(&fb, Instant::now());
                     s.encoder
                         .lock()

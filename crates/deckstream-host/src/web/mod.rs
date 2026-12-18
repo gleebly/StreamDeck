@@ -13,6 +13,7 @@ mod auth;
 mod h264;
 mod protocol;
 mod quality;
+pub mod rate;
 mod session;
 mod tls;
 
