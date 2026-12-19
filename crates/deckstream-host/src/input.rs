@@ -46,7 +46,7 @@ impl PointerArea {
 #[cfg(target_os = "linux")]
 mod linux_impl {
     use anyhow::{Context, Result};
-    use deckstream_proto::packet::{GamepadState, InputEvent, buttons};
+    use deckstream_proto::packet::{GamepadState, HeldInput, InputEvent, buttons};
     use std::collections::{HashMap, HashSet};
     use std::fs::{File, OpenOptions};
     use std::io::{Read, Write};
@@ -113,6 +113,68 @@ mod linux_impl {
     const UI_END_FF_UPLOAD: libc::c_ulong = 0x406855c9;
     const UI_BEGIN_FF_ERASE: libc::c_ulong = 0xc00c55ca;
     const UI_END_FF_ERASE: libc::c_ulong = 0x400c55cb;
+
+    // Keyboard keys by their value in linux/input-event-codes.h.
+    const KEY_LEFTALT: u16 = 56;
+    const KEY_SYSRQ: u16 = 99;
+    const KEY_RIGHTALT: u16 = 100;
+    /// The keyboard keys the virtual keyboard has: the classic ones, up to KEY_MICMUTE. The Deck and the browser send
+    /// fewer; nothing beyond is registered.
+    const KEYBOARD_KEYS: std::ops::RangeInclusive<u16> = 1..=248;
+    /// Keys that act on the PC itself rather than on the game or the desktop, refused whoever sends them (a client's
+    /// key map, a bug, or someone with the pairing key): the PC runs with `kernel.sysrq=1`, and these work past the
+    /// lock screen. systemd-logind and Plasma act on the power keys of any keyboard, and the kernel's rfkill-input
+    /// (`CONFIG_RFKILL_INPUT=y` here) switches the radios off, the PC's Wi-Fi with them, which ends the stream. Locking
+    /// the screen (KEY_SCREENLOCK) stays: it can be undone with the password. Higher codes are never registered.
+    const MACHINE_KEYS: [u16; 10] = [
+        116, // KEY_POWER
+        142, // KEY_SLEEP
+        143, // KEY_WAKEUP
+        205, // KEY_SUSPEND: hibernation for logind
+        236, // KEY_BATTERY
+        237, // KEY_BLUETOOTH
+        238, // KEY_WLAN
+        239, // KEY_UWB
+        246, // KEY_WIMAX
+        247, // KEY_RFKILL
+    ];
+
+    /// Whether the virtual keyboard may send this key change, given the keys it holds down now. Both the Deck and the
+    /// browser come through here.
+    ///
+    /// PrintScreen is KEY_SYSRQ, and screenshots need it, so it goes only while no Alt is down: the kernel's SysRq
+    /// handler acts on KEY_SYSRQ pressed while an Alt key of the same keyboard is down, then on the next key (B
+    /// reboots, C crashes, I kills every process). It keeps that state per input device, so Alt on another keyboard of
+    /// the PC does not count, and an Alt pressed after PrintScreen does not start it. A release goes only when the
+    /// press went.
+    pub(super) fn key_allowed(code: u16, pressed: bool, down: &HashSet<u16>) -> bool {
+        if !KEYBOARD_KEYS.contains(&code) || MACHINE_KEYS.contains(&code) {
+            return false;
+        }
+        if code == KEY_SYSRQ {
+            let alt_down = down.contains(&KEY_LEFTALT) || down.contains(&KEY_RIGHTALT);
+            return if pressed { !alt_down } else { down.contains(&code) };
+        }
+        true
+    }
+
+    /// The key changes that bring the keyboard to what the Deck says is held, without those [`key_allowed`] refuses.
+    /// Each change is judged after the ones before it, as they will be sent. Leaving the refused ones out here keeps a
+    /// snapshot from counting as a correction ten times a second while one is held.
+    pub(super) fn allowed_corrections(down: &HashSet<u16>, held: &HeldInput) -> Vec<(u16, bool)> {
+        let mut down = down.clone();
+        let mut keys = super::key_corrections(&down, held);
+        keys.retain(|&(code, pressed)| {
+            let allowed = key_allowed(code, pressed, &down);
+            if allowed && pressed {
+                down.insert(code);
+            } else if allowed {
+                down.remove(&code);
+            }
+            allowed
+        });
+        keys
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -471,7 +533,7 @@ mod linux_impl {
                     linux_keycode,
                     pressed,
                 } => {
-                    if !(1..=248).contains(&linux_keycode) {
+                    if !key_allowed(linux_keycode, pressed, &self.pressed_keys) {
                         return Ok(());
                     }
                     write_events(
@@ -486,10 +548,7 @@ mod linux_impl {
                     Ok(())
                 }
                 InputEvent::Held(held) => {
-                    let keys: Vec<(u16, bool)> = super::key_corrections(&self.pressed_keys, &held)
-                        .into_iter()
-                        .filter(|&(code, _)| (1..=248).contains(&code))
-                        .collect();
+                    let keys = allowed_corrections(&self.pressed_keys, &held);
                     if held.mouse_buttons != self.last_mouse_btns || !keys.is_empty() {
                         log::info!("Corrected mouse buttons or keys after a lost message");
                     }
@@ -747,8 +806,10 @@ mod linux_impl {
         for btn in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE, BTN_EXTRA] {
             ioctl_int(fd, UI_SET_KEYBIT, btn as i32)?;
         }
-        for key in 1..=248 {
-            ioctl_int(fd, UI_SET_KEYBIT, key)?;
+        // Without the bit the kernel drops the key even if a write gets past `key_allowed`, and logind finds no power
+        // key on this keyboard to watch. KEY_SYSRQ stays: it is PrintScreen.
+        for key in KEYBOARD_KEYS.filter(|key| !MACHINE_KEYS.contains(key)) {
+            ioctl_int(fd, UI_SET_KEYBIT, i32::from(key))?;
         }
 
         let mut name = [0u8; 80];
@@ -1355,6 +1416,85 @@ mod tests {
         assert_eq!(events(), [(SIDE, 0), (EXTRA, 0)]);
         input.reset_all();
         assert_eq!(events(), []);
+    }
+
+    #[test]
+    fn keys_that_act_on_the_pc_itself_never_reach_it() {
+        const POWER: u16 = 116;
+        const RFKILL: u16 = 247;
+        let (mut input, mut all_events) = VirtualInput::recording();
+        let mut events = move || -> Vec<(u16, i32)> {
+            all_events().into_iter().filter(|e| e.0 == EV_KEY).map(|(_, code, value)| (code, value)).collect()
+        };
+        for code in [POWER, 142, 143, 205, 236, 237, 238, 239, 246, RFKILL, 0, 249, 0x164] {
+            input.apply(InputEvent::Key { linux_keycode: code, pressed: true }).unwrap();
+            input.apply(InputEvent::Key { linux_keycode: code, pressed: false }).unwrap();
+            assert_eq!(events(), [], "key {code}");
+        }
+        // Ctrl+Alt+Del and the rest of the desktop's shortcuts, the screen lock among them, go through.
+        for code in [29, 56, 111, 152] {
+            input.apply(InputEvent::Key { linux_keycode: code, pressed: true }).unwrap();
+        }
+        assert_eq!(events(), [(29, 1), (56, 1), (111, 1), (152, 1)]);
+        // A snapshot with a refused key among the held ones corrects only the others, and does so once.
+        let mut held = HeldInput::default();
+        for code in [29, 56, 111, 152, POWER, 30] {
+            held.set_key(code, true);
+        }
+        input.apply(InputEvent::Held(held)).unwrap();
+        assert_eq!(events(), [(30, 1)]);
+        assert_eq!(linux_impl::allowed_corrections(&HashSet::from([29, 56, 111, 152, 30]), &held), []);
+        input.reset_all();
+        let mut released = events();
+        released.sort_unstable();
+        assert_eq!(released, [(29, 0), (30, 0), (56, 0), (111, 0), (152, 0)]);
+    }
+
+    #[test]
+    fn print_screen_goes_only_without_alt() {
+        const SYSRQ: u16 = 99;
+        let (mut input, mut all_events) = VirtualInput::recording();
+        let mut events = move || -> Vec<(u16, i32)> {
+            all_events().into_iter().filter(|e| e.0 == EV_KEY).map(|(_, code, value)| (code, value)).collect()
+        };
+        let key = |linux_keycode, pressed| InputEvent::Key { linux_keycode, pressed };
+        // On its own it is a screenshot.
+        input.apply(key(SYSRQ, true)).unwrap();
+        input.apply(key(SYSRQ, false)).unwrap();
+        assert_eq!(events(), [(SYSRQ, 1), (SYSRQ, 0)]);
+        // Under either Alt it would be the kernel's SysRq: neither the press nor its release goes, nor the B after it.
+        for alt in [56, 100] {
+            input.apply(key(alt, true)).unwrap();
+            input.apply(key(SYSRQ, true)).unwrap();
+            input.apply(key(48, true)).unwrap();
+            input.apply(key(48, false)).unwrap();
+            input.apply(key(SYSRQ, false)).unwrap();
+            input.apply(key(alt, false)).unwrap();
+            assert_eq!(events(), [(alt, 1), (48, 1), (48, 0), (alt, 0)], "alt {alt}");
+        }
+        // Alt pressed while PrintScreen is down does not start SysRq, so both go and both are let go.
+        input.apply(key(SYSRQ, true)).unwrap();
+        input.apply(key(56, true)).unwrap();
+        input.apply(key(SYSRQ, false)).unwrap();
+        input.apply(key(56, false)).unwrap();
+        assert_eq!(events(), [(SYSRQ, 1), (56, 1), (SYSRQ, 0), (56, 0)]);
+        // A snapshot holding Alt and PrintScreen in that order presses only Alt, and then stays quiet.
+        let mut held = HeldInput::default();
+        held.set_key(56, true);
+        held.set_key(SYSRQ, true);
+        input.apply(InputEvent::Held(held)).unwrap();
+        assert_eq!(events(), [(56, 1)]);
+        assert_eq!(linux_impl::allowed_corrections(&HashSet::from([56]), &held), []);
+        input.apply(InputEvent::Held(HeldInput::default())).unwrap();
+        assert_eq!(events(), [(56, 0)]);
+        // In the other order PrintScreen comes first, which is safe as above.
+        let mut held = HeldInput::default();
+        held.set_key(SYSRQ, true);
+        held.set_key(56, true);
+        input.apply(InputEvent::Held(held)).unwrap();
+        assert_eq!(events(), [(SYSRQ, 1), (56, 1)]);
+        input.apply(InputEvent::Held(HeldInput::default())).unwrap();
+        assert_eq!(events(), [(SYSRQ, 0), (56, 0)]);
     }
 
     #[test]

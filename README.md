@@ -85,7 +85,7 @@ The three that leave the game need to be held for most of a second, so that they
 7. **Video memory:** A game that wants more than the card has freezes while the driver moves textures to system memory, and the stream faithfully shows it. Lower texture settings, or close browsers and launchers on the PC. The encoder itself is kept in video memory where the kernel's `dmem` controller is available to user services (`vram_guard.rs`; CachyOS sets that up).
 
 ## If the PC's own mouse stops responding
-The host drives a virtual mouse and keyboard. The Deck repeats what is held ten times a second, and the host lets go of everything after 0.7 s without input, so neither can stay pressed after a lost message (versions before 10 December 2026 could leave a button down until the stream was closed). To rule DeckStream out, quit the stream on the Deck or stop the host.
+The host drives a virtual mouse and keyboard. The Deck repeats what is held ten times a second, and the host lets go of everything after 0.7 s without input, so neither can stay pressed after a lost message (versions before 10 December 2026 could leave a button down until the stream was closed). To rule DeckStream out, quit the stream on the Deck or stop the host. Keys that act on the PC itself never get through: power, sleep, suspend and wake, the radio switches (Wi-Fi, Bluetooth, airplane mode), and PrintScreen while Alt is down, which would be the kernel's SysRq (Alt+SysRq+B reboots at once).
 
 ## When it stutters
 Both sides write a `quality:` line every five seconds: the host to `~/.local/state/deckstream/host.log`, the Deck to `~/Applications/deckstream/client.log`. Times are UTC.
