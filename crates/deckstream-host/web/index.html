@@ -6,127 +6,209 @@
 <meta name="color-scheme" content="dark">
 <title>DeckStream</title>
 <style>
+  /* Made for a TV seen from the couch: everything is sized in rem, and on a landscape screen 1rem is 2.5% of its
+     height (27 px on a 1080p page), so the page looks the same on any TV whatever size its browser reports. Nothing
+     sits within 5% of an edge, where TVs may cut the picture (overscan). Old TV browsers (Chromium 68 and up) must
+     read it too: no inset, clamp(), min(), flex gap or :focus-visible. */
   :root {
-    --bg: #0b0d12; --panel: #161a23; --line: #2a3140; --text: #e9edf5; --dim: #9aa4b6;
-    --accent: #4ea1ff; --bad: #ff6b6b; --focus: #ffd166;
+    --bg: #0b0d12; --panel: #161a23; --raised: #1f2533; --line: #3a4356; --text: #f2f5fa; --dim: #b9c3d5;
+    --accent: #5aa9ff; --on: #8fe3a3; --bad: #ff8a80; --focus: #ffd166;
   }
   * { box-sizing: border-box; }
-  html, body { margin: 0; height: 100%; background: #000; color: var(--text);
-    font: 20px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
-  video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000;
-    outline: none; touch-action: none; }
+  html { font-size: 18px; }
+  @media (min-aspect-ratio: 4/3) and (min-height: 480px) { html { font-size: 2.5vh; } }
+  @media (min-aspect-ratio: 4/3) and (min-height: 1760px) { html { font-size: 44px; } }
+  html, body { margin: 0; height: 100%; background: #000; color: var(--text); overflow: hidden; }
+  body { font: 1rem/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  video { position: fixed; top: 0; right: 0; bottom: 0; left: 0; width: 100%; height: 100%; object-fit: contain;
+    background: #000; outline: none; touch-action: none; }
   body.idle video { cursor: none; }
-  .screen { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
-    background: var(--bg); padding: 4vh 4vw; }
-  .card { width: min(720px, 100%); background: var(--panel); border: 1px solid var(--line); border-radius: 16px;
-    padding: 32px 36px; box-shadow: 0 20px 60px rgba(0,0,0,.5); max-height: 92vh; overflow: auto; }
-  h1 { margin: 0 0 4px; font-size: 32px; letter-spacing: .2px; }
-  h2 { margin: 0 0 16px; font-size: 24px; }
-  p { margin: 8px 0; color: var(--dim); }
-  .host { color: var(--accent); }
-  .row { display: grid; grid-template-columns: 1fr 1.2fr; gap: 12px; align-items: center; margin: 14px 0; }
-  label { color: var(--text); }
-  select, input[type=text], button { font: inherit; color: var(--text); background: #0f1219; border: 2px solid var(--line);
-    border-radius: 10px; padding: 10px 14px; min-height: 52px; }
-  select, input[type=text] { width: 100%; }
-  input[type=checkbox] { width: 28px; height: 28px; accent-color: var(--accent); vertical-align: middle; }
-  .check { display: flex; gap: 14px; align-items: center; margin: 14px 0; }
-  .check span { display: block; }
-  .check small { display: block; color: var(--dim); font-size: 16px; }
-  button { cursor: pointer; padding: 10px 22px; }
-  button.primary { background: var(--accent); border-color: var(--accent); color: #031021; font-weight: 600; }
-  :focus-visible, select:focus, input:focus, button:focus { outline: 3px solid var(--focus); outline-offset: 2px; }
-  .actions { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 22px; }
-  .code { font-size: 40px; letter-spacing: 10px; text-align: center; font-variant-numeric: tabular-nums; }
-  .error { color: var(--bad); min-height: 1.45em; }
-  .note { font-size: 16px; color: var(--dim); border-top: 1px solid var(--line); margin-top: 22px; padding-top: 14px; }
-  #toast { position: fixed; left: 50%; bottom: 6vh; transform: translateX(-50%); background: rgba(10,12,18,.88);
-    border: 1px solid var(--line); border-radius: 12px; padding: 12px 20px; max-width: 80vw; text-align: center;
+
+  .screen { position: fixed; top: 0; right: 0; bottom: 0; left: 0; display: flex; align-items: center;
+    justify-content: center; background: var(--bg); padding: 5vh 5vw; }
+  .card { width: 100%; max-width: 40rem; background: var(--panel); border: 0.08rem solid var(--line);
+    border-radius: 1rem; padding: 1.6rem 2rem; box-shadow: 0 1rem 3rem rgba(0,0,0,.5); max-height: 90vh; overflow: auto; }
+  .card.wide { max-width: 72rem; }
+  .cols { display: grid; grid-template-columns: 1.1fr 1fr; grid-gap: 2.5rem; gap: 2.5rem; align-items: start; }
+  @media (max-aspect-ratio: 1/1) { .cols { display: block; } .cols > * + * { margin-top: 1.5rem; } }
+  h1 { margin: 0 0 0.4rem; font-size: 2.1rem; line-height: 1.2; }
+  h2 { margin: 0 0 0.8rem; font-size: 1.5rem; }
+  p, ol { margin: 0.5rem 0; color: var(--dim); }
+  ol { padding-left: 1.4rem; }
+  li { margin: 0.3rem 0; }
+  b { color: var(--text); }
+  .lead { color: var(--text); font-size: 1.15rem; }
+  .host { color: var(--accent); font-weight: 600; }
+  .status { min-height: 1.45em; color: var(--text); font-weight: 600; }
+  .status.error { color: var(--bad); }
+  .note { font-size: 0.8rem; color: var(--dim); border-top: 0.06rem solid var(--line); margin-top: 1.2rem; padding-top: 0.8rem; }
+  .note + .note { border-top: 0; margin-top: 0.4rem; padding-top: 0; }
+  code { font-size: 0.9em; color: var(--text); }
+
+  button { font: inherit; color: var(--text); background: var(--raised); border: 0.12rem solid var(--line);
+    border-radius: 0.6rem; padding: 0.45rem 1rem; min-height: 2.7rem; cursor: pointer; text-align: left; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #031021; font-weight: 700; }
+  button.big { width: 100%; min-height: 3.4rem; font-size: 1.3rem; text-align: center; margin-bottom: 1rem; }
+  button[disabled] { opacity: 0.45; cursor: default; }
+  /* The focus ring is the remote's cursor: thick, yellow and with a halo, on every focusable thing. */
+  button:focus, video:focus { outline: none; }
+  button:focus { border-color: var(--focus); box-shadow: 0 0 0 0.22rem var(--focus), 0 0 1.2rem 0.3rem rgba(255,209,102,.45);
+    background: #2d3750; color: #fff; }
+  button.primary:focus { background: #9ccbff; color: #031021; }
+
+  .list > button { display: block; width: 100%; margin: 0 0 0.55rem; }
+  .list > button.big { margin-bottom: 1rem; }
+  .setting { display: flex !important; align-items: center; justify-content: space-between; }
+  .setting .name small { display: block; font-size: 0.75rem; color: var(--dim); line-height: 1.3; }
+  .setting:focus .name small { color: #e3e8f2; }
+  .setting .value { display: flex; align-items: center; margin-left: 1rem; font-weight: 700; color: var(--accent);
+    white-space: nowrap; }
+  .setting[aria-pressed="true"] .value { color: var(--on); }
+  .setting:focus .value { color: var(--focus); }
+  .arrow { display: inline-block; padding: 0 0.45rem; font-size: 1.2em; color: var(--dim); }
+  .setting:focus .arrow { color: var(--focus); }
+  .arrow.end { visibility: hidden; }
+
+  .boxes { display: flex; justify-content: space-between; margin: 0 0 1rem; }
+  .boxes span { display: block; width: 15%; height: 3.6rem; line-height: 3.4rem; text-align: center; font-size: 2.2rem;
+    font-weight: 700; font-variant-numeric: tabular-nums; border: 0.12rem solid var(--line); border-radius: 0.6rem;
+    background: #0f1219; }
+  .boxes span.next { border-color: var(--accent); }
+  .keypad { display: grid; grid-template-columns: 1fr 1fr 1fr; grid-gap: 0.55rem; gap: 0.55rem; }
+  .keypad button { text-align: center; font-size: 1.6rem; font-weight: 700; min-height: 3.2rem; padding: 0.2rem; }
+  .keypad button.word { font-size: 1.05rem; }
+
+  #toast { position: fixed; left: 10vw; right: 10vw; bottom: 9vh; margin: 0 auto; width: -webkit-fit-content;
+    width: fit-content; max-width: 80vw; background: rgba(10,12,18,.9); border: 0.08rem solid var(--line);
+    border-radius: 0.8rem; padding: 0.7rem 1.3rem; text-align: center; white-space: pre-line; font-size: 1.15rem;
     pointer-events: none; }
-  #stats { position: fixed; top: 12px; left: 12px; background: rgba(0,0,0,.6); padding: 8px 12px; border-radius: 8px;
-    font: 15px/1.4 ui-monospace, "SF Mono", Menlo, Consolas, monospace; white-space: pre; pointer-events: none; }
-  #menuButton { position: fixed; top: 14px; right: 14px; opacity: .85; min-height: 44px; padding: 6px 16px; }
+  body.waiting #toast { bottom: auto; top: 42vh; font-size: 1.35rem; }
+  #stats { position: fixed; top: 5vh; left: 5vw; background: rgba(0,0,0,.72); padding: 0.5rem 0.8rem;
+    border-radius: 0.5rem; font: 0.85rem/1.4 ui-monospace, "SF Mono", Menlo, Consolas, monospace; white-space: pre;
+    pointer-events: none; }
+  #menuButton { position: fixed; top: 5vh; right: 5vw; opacity: .85; text-align: center; }
   body.idle #menuButton { opacity: 0; pointer-events: none; }
-  #menu { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,.55); }
-  #menu .card { width: min(560px, 100%); }
-  #menu .actions { flex-direction: column; }
-  #menu button { width: 100%; text-align: left; }
+  #menu { position: fixed; top: 0; right: 0; bottom: 0; left: 0; display: flex; align-items: center;
+    justify-content: center; background: rgba(0,0,0,.55); padding: 5vh 5vw; }
+  #menu .card { max-width: 30rem; padding: 1.2rem 1.4rem; }
+  #menu .list > button { min-height: 2.5rem; margin-bottom: 0.45rem; }
+  #menu h2 { margin-bottom: 0.6rem; }
+  #menu .note { margin-top: 0.6rem; }
   [hidden] { display: none !important; }
 </style>
 </head>
 <body>
 <video id="video" playsinline autoplay muted tabindex="-1"></video>
 
-<section id="loading" class="screen"><div class="card"><h1>DeckStream</h1><p>Looking for the PC…</p></div></section>
-
-<section id="pair" class="screen" hidden>
+<section id="loading" class="screen">
   <div class="card">
     <h1>DeckStream</h1>
-    <p>Pair this screen with <span class="host"></span> once. The PC shows a six-digit code.</p>
-    <div class="actions"><button id="askCode" class="primary">Show a code on the PC</button></div>
-    <div class="row">
-      <label for="code">Code</label>
-      <input id="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" class="code" placeholder="000000">
-    </div>
-    <p class="error" id="pairError" role="alert"></p>
-    <div class="actions"><button id="pairButton" class="primary">Pair</button></div>
-    <p class="note">The code appears as a notification on the PC (and in the Deck's picture, if it is streaming).
-      It is also in <code>$XDG_RUNTIME_DIR/deckstream-web-code</code> on the PC.</p>
+    <p class="status" id="loadingText" role="status">Looking for the PC…</p>
+    <div class="list"><button id="retryNow" type="button" hidden>Try again now</button></div>
   </div>
+</section>
+
+<section id="pair" class="screen" hidden>
+  <div class="card wide"><div class="cols">
+    <div>
+      <h1>DeckStream</h1>
+      <p class="lead">Pair this screen with <span class="host"></span>. This is needed only once.</p>
+      <ol>
+        <li>Choose <b>Show a code on the PC</b>.</li>
+        <li>Enter its six digits with the remote's number keys, or with the keypad here (arrows and OK).</li>
+      </ol>
+      <div class="list"><button id="askCode" class="primary big" type="button">Show a code on the PC</button></div>
+      <p class="status" id="pairStatus" role="status"></p>
+      <p class="note">The code appears as a notification on the PC (and in the Steam Deck's picture, while it
+        streams). It is also in <code>$XDG_RUNTIME_DIR/deckstream-web-code</code> on the PC.</p>
+    </div>
+    <div>
+      <div class="boxes" id="codeBoxes" aria-label="Code">
+        <span></span><span></span><span></span><span></span><span></span><span></span>
+      </div>
+      <div class="keypad">
+        <button type="button" data-digit="1" id="pad1">1</button>
+        <button type="button" data-digit="2">2</button>
+        <button type="button" data-digit="3">3</button>
+        <button type="button" data-digit="4">4</button>
+        <button type="button" data-digit="5">5</button>
+        <button type="button" data-digit="6">6</button>
+        <button type="button" data-digit="7">7</button>
+        <button type="button" data-digit="8">8</button>
+        <button type="button" data-digit="9">9</button>
+        <button type="button" id="erase" class="word" aria-label="Delete a digit">Delete</button>
+        <button type="button" data-digit="0">0</button>
+        <button type="button" id="pairButton" class="primary word">Pair</button>
+      </div>
+    </div>
+  </div></div>
 </section>
 
 <section id="home" class="screen" hidden>
-  <div class="card">
-    <h1>DeckStream</h1>
-    <p>Play <span class="host"></span> on this screen.</p>
-    <div class="row"><label for="resolution">Picture</label>
-      <select id="resolution">
-        <option value="1280x720">720p</option>
-        <option value="1920x1080" selected>1080p</option>
-        <option value="2560x1440">1440p</option>
-        <option value="3840x2160">4K</option>
-      </select></div>
-    <div class="row"><label for="fps">Frames per second</label>
-      <select id="fps">
-        <option value="30">30</option>
-        <option value="60" selected>60</option>
-        <option value="90">90</option>
-        <option value="120">120</option>
-      </select></div>
-    <div class="row"><label for="kbps">Bitrate</label>
-      <select id="kbps">
-        <option value="10000">10 Mbps</option>
-        <option value="20000" selected>20 Mbps</option>
-        <option value="35000">35 Mbps</option>
-        <option value="50000">50 Mbps</option>
-        <option value="80000">80 Mbps</option>
-      </select></div>
-    <label class="check"><input id="audio" type="checkbox" checked>
-      <span>Sound on this screen</span></label>
-    <label class="check"><input id="input" type="checkbox" checked>
-      <span>Controls on this screen<small>Controllers, keyboard and mouse here reach the PC. Turn off to only
-        watch, for example while the Steam Deck is the controller.</small></span></label>
-    <p class="error" id="homeError" role="alert"></p>
-    <div class="actions"><button id="start" class="primary">Start</button></div>
-    <p class="note" id="gamepadNote"></p>
-  </div>
+  <div class="card wide"><div class="cols">
+    <div>
+      <h1>DeckStream</h1>
+      <p class="lead">Play <span class="host"></span> on this screen.</p>
+      <p class="status" id="homeStatus" role="status"></p>
+      <p class="note">With a TV remote: up and down choose, left and right change a setting, OK starts.
+        While playing, Back (or OK) opens the menu.</p>
+      <p class="note" id="gamepadNote"></p>
+    </div>
+    <div class="list">
+      <button id="start" class="primary big" type="button">Play</button>
+      <button type="button" class="setting" data-setting="resolution"><span class="name">Picture</span>
+        <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span></button>
+      <button type="button" class="setting" data-setting="fps"><span class="name">Frames per second</span>
+        <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span></button>
+      <button type="button" class="setting" data-setting="kbps"><span class="name">Bitrate<small>Lower it if the TV is on Wi-Fi</small></span>
+        <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span></button>
+      <button type="button" class="setting" data-setting="audio"><span class="name">Sound on this screen</span>
+        <span class="value"><span class="text"></span></span></button>
+      <button type="button" class="setting" data-setting="input"><span class="name">Controls on this screen<small>Off to only
+        watch, for example while the Steam Deck is the controller</small></span>
+        <span class="value"><span class="text"></span></span></button>
+      <button type="button" class="setting" data-setting="keyboard"><span class="name">Keyboard and mouse<small>On sends
+        their keys to the PC. Off for a TV remote</small></span>
+        <span class="value"><span class="text"></span></span></button>
+    </div>
+  </div></div>
 </section>
 
 <div id="stats" hidden></div>
-<button id="menuButton" hidden>Menu</button>
-<div id="toast" hidden></div>
+<button id="menuButton" type="button" tabindex="-1" hidden>Menu</button>
+<div id="toast" role="status" hidden></div>
 
-<section id="menu" hidden>
+<section id="menu" role="dialog" aria-modal="true" aria-label="DeckStream menu" hidden>
   <div class="card">
-    <h2>DeckStream</h2>
-    <div class="actions">
-      <button id="resume" class="primary">Back to the game</button>
-      <button id="fullscreen">Full screen</button>
-      <button id="lockMouse">Capture the mouse (for games that turn the camera with it)</button>
-      <button id="toggleStats">Show statistics</button>
-      <button id="stop">Stop streaming</button>
+    <div class="list" id="menuMain">
+      <h2>DeckStream</h2>
+      <button id="resume" class="primary" type="button">Back to the game</button>
+      <button id="sound" class="setting" type="button"><span class="name">Sound</span>
+        <span class="value"><span class="text"></span></span></button>
+      <button id="toggleStats" class="setting" type="button"><span class="name">Statistics</span>
+        <span class="value"><span class="text"></span></span></button>
+      <button id="quality" class="setting" type="button"><span class="name">Quality</span>
+        <span class="value"><span class="text"></span><span class="arrow">›</span></span></button>
+      <button type="button" class="setting" data-setting="keyboard" id="menuKeyboard"><span class="name">Keyboard and mouse</span>
+        <span class="value"><span class="text"></span></span></button>
+      <button id="lockMouse" type="button">Capture the mouse<small class="sub"> (for games that turn the camera with it)</small></button>
+      <button id="fullscreen" class="setting" type="button"><span class="name">Full screen</span>
+        <span class="value"><span class="text"></span></span></button>
+      <button id="stop" type="button">Disconnect</button>
+      <p class="note">Back returns to the game. Also opens this menu: hold LB + RB + View on a controller, or Ctrl + Shift + M.</p>
     </div>
-    <p class="note">Open this menu: hold LB + RB + View on a controller, press Back on a remote, or Ctrl + Shift + M.</p>
+    <div class="list" id="menuQuality" hidden>
+      <h2>Quality</h2>
+      <button type="button" class="setting" data-setting="resolution"><span class="name">Picture</span>
+        <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span></button>
+      <button type="button" class="setting" data-setting="fps"><span class="name">Frames per second</span>
+        <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span></button>
+      <button type="button" class="setting" data-setting="kbps"><span class="name">Bitrate</span>
+        <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span></button>
+      <button id="applyQuality" class="primary" type="button">Apply (reconnects)</button>
+      <button id="qualityBack" type="button">Back</button>
+      <p class="note">Left and right change a setting.</p>
+    </div>
   </div>
 </section>
 
