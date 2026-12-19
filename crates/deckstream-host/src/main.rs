@@ -1022,6 +1022,20 @@ fn kwin_main_output() -> Option<String> {
     kwin_capture::list_outputs().and_then(|list| list.order.into_iter().next())
 }
 
+/// `kscreen-doctor` on a short-lived thread of its own, which logs how it went: the main loop does not wait for it.
+#[cfg(target_os = "linux")]
+fn make_primary_in_background(output: &str) -> Result<()> {
+    let output = output.to_owned();
+    std::thread::Builder::new()
+        .name("ds-primary".into())
+        .spawn(move || match display::kscreen_make_primary(&output) {
+            Ok(()) => log::info!("{output} is now the main display"),
+            Err(e) => log::warn!("Could not make {output} the main display: {e:#}"),
+        })
+        .context("could not start a thread for kscreen-doctor")?;
+    Ok(())
+}
+
 /// The Deck's KWin capture at start: the monitor, or the virtual display when KWin has no monitor at all and
 /// monitors-off streaming is on.
 #[cfg(target_os = "linux")]
@@ -1032,8 +1046,133 @@ fn open_deck_capture(args: &Args, config: &config::HostConfig) -> Result<kwin_ca
         kwin_capture::open_kwin_screencast,
         || kwin_capture::list_outputs().map(|list| list.names),
         kwin_main_output,
-        display::kscreen_make_primary,
+        make_primary_in_background,
     )
+}
+
+/// Monitors-off streaming in the main loop (see `display`).
+#[cfg(target_os = "linux")]
+struct MonitorsOff {
+    fallback: display::Fallback,
+    /// Which outputs KWin has, asked on a thread of its own. Without it the host reopens a closed capture as before.
+    watch: Option<display::OutputWatch>,
+    check: Every,
+    /// The capture was closed at the last check: a new close asks the watch for a fresh list.
+    was_closed: bool,
+    /// The output browsers capture: the Deck's.
+    web_monitor: Arc<Mutex<Option<String>>>,
+    /// A virtual output that was let go, and when: touches are fitted again once KWin no longer lists it.
+    leaving: Option<(String, Instant)>,
+}
+
+#[cfg(target_os = "linux")]
+impl MonitorsOff {
+    fn new(args: &Args, kwin_source: bool, kwin_guard: Option<&kwin_capture::KwinCapture>) -> Self {
+        let watch = if kwin_source {
+            display::OutputWatch::start(|| kwin_capture::list_outputs().map(|list| list.names))
+                .inspect_err(|e| log::warn!("Monitors-off streaming unavailable: {e:#}"))
+                .ok()
+        } else {
+            None
+        };
+        MonitorsOff {
+            fallback: display::Fallback::default(),
+            watch,
+            check: Every::new(Duration::from_millis(100), Instant::now()),
+            was_closed: false,
+            web_monitor: Arc::new(Mutex::new(web_monitor_for(args, kwin_guard))),
+            leaving: None,
+        }
+    }
+
+    /// The virtual output that was let go is off KWin's list (or 3 s have passed): the desktop has its new layout.
+    fn layout_settled(&mut self) -> bool {
+        let Some((name, since)) = &self.leaving else { return false };
+        let latest = self.watch.as_ref().and_then(|w| w.latest());
+        let gone = latest.is_some_and(|(at, names)| at > *since && !names.contains(name));
+        if gone || since.elapsed() >= Duration::from_secs(3) {
+            self.leaving = None;
+            return true;
+        }
+        false
+    }
+}
+
+/// One look at the Deck's capture and KWin's outputs, and what follows from it (`display::Fallback`). True when the
+/// capture was replaced: the Deck's encoder needs restarting on it, and touches the new layout.
+#[cfg(target_os = "linux")]
+fn follow_outputs(
+    m: &mut MonitorsOff,
+    args: &Args,
+    config: &config::HostConfig,
+    streaming: bool,
+    kwin_guard: &mut Option<kwin_capture::KwinCapture>,
+    video_source: &mut video::VideoSource,
+) -> bool {
+    let now = Instant::now();
+    let showing = match kwin_guard.as_ref() {
+        Some(k) if k.virtual_output => display::Showing::Virtual { name: &k.output_name, closed: k.is_closed() },
+        Some(k) => display::Showing::Monitor { name: &k.output_name, closed: k.is_closed() },
+        None => display::Showing::Nothing,
+    };
+    // A list taken after the close tells standby from a monitor switched off: ask for one now.
+    if showing.closed() && !m.was_closed {
+        log::warn!("KWin screencast stream closed (display sleep, mode change or monitor off)");
+        if let Some(watch) = m.watch.as_ref() {
+            watch.refresh();
+        }
+    }
+    m.was_closed = showing.closed();
+    let latest = m.watch.as_ref().and_then(|w| w.latest());
+    let view = display::View {
+        outputs: latest.as_ref().map(|(at, names)| (*at, names.as_slice())),
+        showing,
+        fallback_on: config.virtual_display,
+        streaming,
+    };
+    let action = m.fallback.step(now, &view);
+    let leaving = kwin_guard.as_ref().filter(|k| k.virtual_output).map(|k| k.output_name.clone());
+    let result = display::carry_out(
+        action,
+        kwin_guard.as_ref(),
+        args.monitor.as_deref(),
+        config.virtual_size,
+        kwin_capture::open_kwin_screencast,
+        kwin_main_output,
+        make_primary_in_background,
+    );
+    m.fallback.done(action, result.is_ok(), now);
+    match result {
+        Ok(Some(display::Change::Replace(new_kwin))) => {
+            log::info!(
+                "{action:?}: the Deck now sees {} '{}' (PipeWire node_id={})",
+                if new_kwin.virtual_output { "the virtual display" } else { "monitor" },
+                new_kwin.output_name,
+                new_kwin.node_id
+            );
+            *video_source = video::VideoSource::PipeWireNode(new_kwin.node_id);
+            *m.web_monitor.lock().unwrap_or_else(|p| p.into_inner()) = web_monitor_for(args, Some(&new_kwin));
+            if !new_kwin.virtual_output
+                && let Some(name) = leaving
+            {
+                m.leaving = Some((name, now));
+            }
+            // Dropping the old capture closes it, and a virtual output with it: KWin moves the windows back.
+            *kwin_guard = Some(new_kwin);
+            true
+        }
+        Ok(Some(display::Change::Drop)) => {
+            log::info!("Monitors-off streaming: the virtual display goes, with no monitor to show instead");
+            *kwin_guard = None;
+            *m.web_monitor.lock().unwrap_or_else(|p| p.into_inner()) = args.monitor.clone();
+            false
+        }
+        Ok(None) => false,
+        Err(e) => {
+            log::warn!("{action:?} failed (tries again later): {e:#}");
+            false
+        }
+    }
 }
 
 /// Starts the browser server with this run's options.
@@ -1254,24 +1393,8 @@ async fn main() -> Result<()> {
     // This run captures through KWin itself, so monitors-off streaming can act.
     #[cfg(target_os = "linux")]
     let kwin_source = kwin_guard.is_some();
-    // The output browsers capture: changed when the Deck moves to or from the virtual display.
     #[cfg(target_os = "linux")]
-    let web_monitor = Arc::new(Mutex::new(web_monitor_for(&args, kwin_guard.as_ref())));
-    // Which outputs KWin has, asked on a thread of its own. Without it the host reopens a closed capture as before.
-    #[cfg(target_os = "linux")]
-    let output_watch = if kwin_source {
-        display::OutputWatch::start(|| kwin_capture::list_outputs().map(|list| list.names))
-            .inspect_err(|e| log::warn!("Monitors-off streaming unavailable: {e:#}"))
-            .ok()
-    } else {
-        None
-    };
-    #[cfg(target_os = "linux")]
-    let mut fallback = display::Fallback::default();
-    #[cfg(target_os = "linux")]
-    let mut fallback_check = Every::new(Duration::from_millis(100), Instant::now());
-    #[cfg(target_os = "linux")]
-    let mut kwin_was_closed = false;
+    let mut monitors_off = MonitorsOff::new(&args, kwin_source, kwin_guard.as_ref());
     #[cfg(target_os = "linux")]
     let mut web_server = if args.no_web || !host_config.web_enabled {
         if !args.no_web {
@@ -1279,7 +1402,7 @@ async fn main() -> Result<()> {
         }
         None
     } else {
-        start_web_server(&args, web_source(kwin_source, &web_monitor, &video_source)).ok()
+        start_web_server(&args, web_source(kwin_source, &monitors_off.web_monitor, &video_source)).ok()
     };
     // A browser server being stopped on a thread of its own, so the main loop does not wait on it.
     #[cfg(target_os = "linux")]
@@ -1345,7 +1468,7 @@ async fn main() -> Result<()> {
         #[cfg(target_os = "linux")]
         if let Some(ref rx) = control_rx {
             while let Ok((command, reply)) = rx.try_recv() {
-                let web_source = web_source(kwin_source, &web_monitor, &video_source);
+                let web_source = web_source(kwin_source, &monitors_off.web_monitor, &video_source);
                 let status = match kwin_guard.as_ref() {
                     _ if !kwin_source => display::Status::Unavailable,
                     Some(k) if k.virtual_output => display::Status::Active,
@@ -1367,65 +1490,16 @@ async fn main() -> Result<()> {
         // Reopen the KWin capture after standby or a mode change; move the Deck to the virtual display when the
         // monitors are switched off, and back when one returns (`display::Fallback`).
         #[cfg(target_os = "linux")]
-        if kwin_source && fallback_check.due(Instant::now()) {
-            let now = Instant::now();
-            let showing = match kwin_guard.as_ref() {
-                Some(k) if k.virtual_output => {
-                    display::Showing::Virtual { name: &k.output_name, closed: k.is_closed() }
-                }
-                Some(k) => display::Showing::Monitor { name: &k.output_name, closed: k.is_closed() },
-                None => display::Showing::Nothing,
-            };
-            // A list taken after the close tells standby from a monitor switched off: ask for one now.
-            if showing.closed() && !kwin_was_closed {
-                log::warn!("KWin screencast stream closed (display sleep, mode change or monitor off)");
-                if let Some(watch) = output_watch.as_ref() {
-                    watch.refresh();
-                }
+        if kwin_source && monitors_off.check.due(Instant::now()) {
+            let streaming = session.is_some() || web_server.as_ref().is_some_and(|w| w.is_streaming());
+            if follow_outputs(&mut monitors_off, &args, &host_config, streaming, &mut kwin_guard, &mut video_source) {
+                kwin_reopened = true;
+                // The new output may lie elsewhere on the desktop: touches follow it.
+                update_pointer_area(&mut virtual_input, &kwin_guard);
             }
-            kwin_was_closed = showing.closed();
-            let latest = output_watch.as_ref().and_then(|w| w.latest());
-            let view = display::View {
-                outputs: latest.as_ref().map(|(at, names)| (*at, names.as_slice())),
-                showing,
-                fallback_on: host_config.virtual_display,
-                pinned: args.monitor.as_deref(),
-            };
-            let action = fallback.step(now, &view);
-            let result = display::carry_out(
-                action,
-                kwin_guard.as_ref(),
-                args.monitor.as_deref(),
-                host_config.virtual_size,
-                kwin_capture::open_kwin_screencast,
-                kwin_main_output,
-                display::kscreen_make_primary,
-            );
-            fallback.done(action, result.is_ok(), now);
-            match result {
-                Ok(Some(display::Change::Replace(new_kwin))) => {
-                    log::info!(
-                        "{action:?}: the Deck now sees {} '{}' (PipeWire node_id={})",
-                        if new_kwin.virtual_output { "the virtual display" } else { "monitor" },
-                        new_kwin.output_name,
-                        new_kwin.node_id
-                    );
-                    video_source = video::VideoSource::PipeWireNode(new_kwin.node_id);
-                    let next = web_monitor_for(&args, Some(&new_kwin));
-                    *web_monitor.lock().unwrap_or_else(|p| p.into_inner()) = next;
-                    // Dropping the old capture closes it, and a virtual output with it: KWin moves the windows back.
-                    kwin_guard = Some(new_kwin);
-                    kwin_reopened = true;
-                    // The new output may lie elsewhere on the desktop: touches follow it.
-                    update_pointer_area(&mut virtual_input, &kwin_guard);
-                }
-                Ok(Some(display::Change::Drop)) => {
-                    log::info!("Monitors-off streaming turned off with no monitor: the virtual display goes");
-                    kwin_guard = None;
-                    *web_monitor.lock().unwrap_or_else(|p| p.into_inner()) = args.monitor.clone();
-                }
-                Ok(None) => {}
-                Err(e) => log::warn!("{action:?} failed (tries again later): {e:#}"),
+            // Back on a monitor: the layout changes again once the virtual output has gone.
+            if monitors_off.layout_settled() {
+                update_pointer_area(&mut virtual_input, &kwin_guard);
             }
         }
         #[cfg(target_os = "linux")]
@@ -1671,6 +1745,11 @@ async fn main() -> Result<()> {
                     if let Some(ref mut inp) = virtual_input {
                         inp.reset_all();
                     }
+                }
+                // With every monitor off, the virtual display is made now, so the encoder starts at its size.
+                #[cfg(target_os = "linux")]
+                if kwin_source {
+                    follow_outputs(&mut monitors_off, &args, &host_config, true, &mut kwin_guard, &mut video_source);
                 }
 
                 let width = hello.width.clamp(640, 2560);

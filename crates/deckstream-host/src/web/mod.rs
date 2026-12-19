@@ -86,6 +86,13 @@ pub struct WebServer {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+impl WebServer {
+    /// A browser stream is running (one whose browser left is not counted).
+    pub fn is_streaming(&self) -> bool {
+        self.server.session.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| !s.has_ended())
+    }
+}
+
 impl Drop for WebServer {
     fn drop(&mut self) {
         let take_session = |server: &Server| server.session.lock().unwrap_or_else(|e| e.into_inner()).take();

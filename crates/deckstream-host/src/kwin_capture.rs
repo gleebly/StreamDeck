@@ -372,11 +372,15 @@ unsafe extern "C" fn reg_global(
             };
             if !proxy.is_null() {
                 // SAFETY: `ordered_names` lives in the boxed state, which outlives this proxy (`cleanup_wayland`
-                // destroys it first), and is only touched between dispatches otherwise.
+                // destroys it first), and is only touched between dispatches otherwise. The pointer comes from `data`,
+                // the state's own raw pointer, not from this callback's short-lived `&mut`.
+                // `st` is not used again, so nothing invalidates that pointer.
                 unsafe {
-                    wl_proxy_add_listener(proxy, ORDER_LISTENER.0.as_ptr(), &raw mut st.ordered_names as *mut c_void);
+                    let state = data as *mut CaptureState;
+                    let names = &raw mut (*state).ordered_names;
+                    wl_proxy_add_listener(proxy, ORDER_LISTENER.0.as_ptr(), names as *mut c_void);
+                    (*state).order_mgr = proxy;
                 }
-                st.order_mgr = proxy;
             }
         }
         _ => {}
@@ -617,19 +621,17 @@ pub fn open_kwin_screencast(target: &CaptureTarget) -> Result<KwinCapture> {
             let mut outputs_before = 0;
             let requested: Result<(*mut WlProxy, Option<NamedOutput>)> = match &target {
                 CaptureTarget::Monitor { name, except } => {
-                    // Pick preferred monitor, else KWin's primary/main monitor (first in `kde_output_order_v1`)!
+                    // The preferred monitor if it is there, else KWin's primary/main monitor (first in
+                    // `kde_output_order_v1`), else any but `except`.
                     let allowed = |n: &str| except.as_deref() != Some(n);
-                    let desired_name = name
-                        .clone()
-                        .or_else(|| unsafe { (*state).ordered_names.iter().find(|n| allowed(n)).cloned() })
-                        .unwrap_or_default();
+                    let main_name = unsafe { (*state).ordered_names.iter().find(|n| allowed(n)).cloned() };
 
                     // The borrows end with this block, before the next dispatch.
                     let chosen = unsafe {
                         let outputs: Vec<&OutputEntry> = (*state).outputs.iter().map(|&p| &*p).collect();
-                        outputs
-                            .iter()
-                            .find(|o| !desired_name.is_empty() && o.name == desired_name)
+                        let named = |want: Option<&str>| want.and_then(|w| outputs.iter().find(|o| o.name == w));
+                        named(name.as_deref())
+                            .or_else(|| named(main_name.as_deref()))
                             .or_else(|| outputs.iter().find(|o| allowed(&o.name)))
                             .map(|out| (out.name.clone(), out.proxy, oriented_mode(out)))
                     };
@@ -1148,7 +1150,8 @@ unsafe extern "C" fn list_global(data: *mut c_void, reg: *mut WlProxy, name: u32
             }
         }
         b"kde_output_order_v1" if st.order_mgr.is_null() => {
-            // SAFETY: as for wl_output; `order` lives in the boxed state, which outlives the proxy.
+            // SAFETY: as for wl_output; `order` lives in the boxed state, which outlives the proxy. Its pointer comes
+            // from `data`, the state's own raw pointer.
             unsafe {
                 let proxy = wl_proxy_marshal_constructor_versioned(
                     reg,
@@ -1160,9 +1163,12 @@ unsafe extern "C" fn list_global(data: *mut c_void, reg: *mut WlProxy, name: u32
                     1u32,
                     ptr::null::<c_void>(),
                 );
+                // `st` is not used again, so nothing invalidates that pointer.
                 if !proxy.is_null() {
-                    wl_proxy_add_listener(proxy, ORDER_LISTENER.0.as_ptr(), &raw mut st.order as *mut c_void);
-                    st.order_mgr = proxy;
+                    let state = data as *mut ListState;
+                    let order = &raw mut (*state).order;
+                    wl_proxy_add_listener(proxy, ORDER_LISTENER.0.as_ptr(), order as *mut c_void);
+                    (*state).order_mgr = proxy;
                 }
             }
         }
@@ -1191,11 +1197,13 @@ pub fn list_outputs() -> Option<OutputList> {
         let reg = wl_proxy_marshal_constructor(dpy as *mut WlProxy, 1, &wl_registry_interface, ptr::null::<c_void>());
         if !reg.is_null() {
             wl_proxy_add_listener(reg, LIST_REG_LISTENER.0.as_ptr(), state as *mut c_void);
-            // The first round trip binds the globals, the second brings the names and the order.
+            // The first round trip binds the globals, the second brings the names and the order. An output whose name
+            // has not come (yet) makes the whole list unknown: a shorter list would look like a monitor switched off.
             if wl_display_roundtrip(dpy) >= 0 && wl_display_roundtrip(dpy) >= 0 {
-                let names =
-                    (*state).outputs.iter().map(|&o| (*o).name.clone()).filter(|n| !n.is_empty()).collect();
-                found = Some(OutputList { names, order: (*state).order.clone() });
+                let names: Vec<String> = (*state).outputs.iter().map(|&o| (*o).name.clone()).collect();
+                if names.iter().all(|n| !n.is_empty()) {
+                    found = Some(OutputList { names, order: (*state).order.clone() });
+                }
             }
             if !(*state).order_mgr.is_null() {
                 wl_proxy_marshal((*state).order_mgr, 0); // destroy
