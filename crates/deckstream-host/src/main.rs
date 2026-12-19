@@ -11,6 +11,8 @@ mod network;
 #[cfg(target_os = "linux")]
 mod portal;
 mod rate_gate;
+#[cfg(target_os = "linux")]
+mod remote_settings;
 mod steam;
 #[cfg(target_os = "linux")]
 mod va_live;
@@ -1255,6 +1257,8 @@ async fn main() -> Result<()> {
     let mut recv_buf = vec![0u8; 65536];
     let mut session: Option<ActiveSession> = None;
     let mut seen_hello_nonces = NonceHistory::default();
+    #[cfg(target_os = "linux")]
+    let mut settings_gate = remote_settings::RemoteSettings::new(Instant::now());
     let mut told_mismatch: Option<Instant> = None;
     #[cfg(target_os = "linux")]
     let mut last_kwin_reopen: Option<Instant> = None;
@@ -1990,6 +1994,48 @@ async fn main() -> Result<()> {
                     }
                     queue_launcher_job(&launcher, LauncherJob::Launch { peer, app_id, nonce }, peer);
                 }
+            }
+
+            // Host settings from the launcher take the control socket's path through `handle_control`.
+            #[cfg(target_os = "linux")]
+            PacketType::SettingsReq => {
+                let req = match decode_settings_req(&psk, body) {
+                    Ok(req) => req,
+                    Err(e) => {
+                        log::warn!("Rejected a settings request from {peer}: {e}");
+                        continue;
+                    }
+                };
+                let now = Instant::now();
+                let answer = match settings_gate.check(&req, now) {
+                    remote_settings::Verdict::Drop(why) => {
+                        log::warn!("Dropped a settings request from {peer}: {why}");
+                        continue;
+                    }
+                    remote_settings::Verdict::Stale => None,
+                    remote_settings::Verdict::Run(command) => {
+                        let answer = handle_control(
+                            command,
+                            &mut host_config,
+                            &mut web_server,
+                            &mut web_stopping,
+                            || start_web_server(&args, kwin_guard.is_some(), &video_source),
+                        );
+                        if command != control::ControlCommand::Status {
+                            log::info!("{peer} changed a host setting from the launcher ({command:?}): {answer}");
+                        }
+                        Some(answer)
+                    }
+                };
+                let challenge = settings_gate.challenge(now);
+                let reply = remote_settings::reply(
+                    req.nonce,
+                    challenge,
+                    answer.as_deref(),
+                    web_server.is_some(),
+                    host_config.virtual_display,
+                );
+                let _ = socket.send_to(&encode_settings_reply(&psk, &reply), peer);
             }
 
             PacketType::InputEncrypted => {

@@ -1,10 +1,10 @@
 use crate::decoder;
-use crate::hud::{draw_hud_pill, draw_text, draw_text_truncated, text_width};
-use crate::net::{self, DecodedCover};
+use crate::hud::{draw_hud_pill, draw_text, draw_text_truncated, fit_pill_text, hud_pill_size, text_width};
+use crate::net::{self, DecodedCover, SettingsEvent};
 use crate::pointer::normalize_wheel_y;
 use crate::ui::{SdlApp, read_merged_controllers};
 use anyhow::Result;
-use deckstream_proto::packet::{LauncherApp, LauncherAppList, VideoCodec, buttons};
+use deckstream_proto::packet::{LauncherApp, LauncherAppList, SettingsAction, VideoCodec, buttons};
 use sdl2::event::{Event, WindowEvent};
 use sdl2::keyboard::Scancode;
 use sdl2::mouse::{MouseButton, MouseWheelDirection};
@@ -288,9 +288,10 @@ const FOOTER_MARGIN_R: i32 = 28;
 const FOOTER_CLEARANCE: i32 = 24;
 /// The footer drops to shorter hints rather than squeeze the selected game's title below this width.
 const FOOTER_TITLE_MIN_W: i32 = 240;
-const FOOTER_HINTS: [&str; 3] = [
-    "[A] LAUNCH  [Y] QUALITY  [RB] CODEC  [X] REFRESH  [B] QUIT",
-    "[A] PLAY [Y] QUALITY [RB] CODEC [X] REFRESH [B] QUIT",
+const FOOTER_HINTS: [&str; 4] = [
+    "[A] LAUNCH  [Y] QUALITY  [RB] CODEC  [X] REFRESH  [VIEW] BROWSER  [MENU] MONITORS-OFF STREAMING  [B] QUIT",
+    "[A] PLAY [Y] QUALITY [RB] CODEC [X] REFRESH [VIEW] BROWSER [MENU] MONITORS OFF [B] QUIT",
+    "[A] PLAY [X] REFRESH [VIEW] WEB [MENU] M-OFF [B] QUIT",
     "[A] PLAY [X] REFRESH [B] QUIT",
 ];
 
@@ -313,6 +314,144 @@ enum HeaderAction {
     Quality,
     Codec,
     Refresh,
+    Host(HostSetting),
+}
+
+/// The host settings the launcher can switch: the PC's browser client, and monitors-off streaming (the host's
+/// `virtual` setting: with the PC's monitors switched off it streams a virtual output, and the monitor again once
+/// it is back).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostSetting {
+    Browser,
+    MonitorsOff,
+}
+
+impl HostSetting {
+    fn action(self, on: bool) -> SettingsAction {
+        match self {
+            Self::Browser => SettingsAction::Web(on),
+            Self::MonitorsOff => SettingsAction::Virtual(on),
+        }
+    }
+
+    fn of(action: SettingsAction) -> Option<(Self, bool)> {
+        match action {
+            SettingsAction::Get => None,
+            SettingsAction::Web(on) => Some((Self::Browser, on)),
+            SettingsAction::Virtual(on) => Some((Self::MonitorsOff, on)),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Browser => "BROWSER CLIENT",
+            Self::MonitorsOff => "MONITORS-OFF STREAMING",
+        }
+    }
+
+    /// The header pill's text; `short` for narrow windows. `?` until the host has said (or for a host too old to).
+    fn label(self, state: Option<bool>, short: bool) -> &'static str {
+        match (self, short, state) {
+            (Self::Browser, false, Some(true)) => "BROWSER: ON",
+            (Self::Browser, false, Some(false)) => "BROWSER: OFF",
+            (Self::Browser, false, None) => "BROWSER: ?",
+            (Self::Browser, true, Some(true)) => "WEB: ON",
+            (Self::Browser, true, Some(false)) => "WEB: OFF",
+            (Self::Browser, true, None) => "WEB: ?",
+            (Self::MonitorsOff, false, Some(true)) => "MONITORS OFF: ON",
+            (Self::MonitorsOff, false, Some(false)) => "MONITORS OFF: OFF",
+            (Self::MonitorsOff, false, None) => "MONITORS OFF: ?",
+            (Self::MonitorsOff, true, Some(true)) => "M-OFF: ON",
+            (Self::MonitorsOff, true, Some(false)) => "M-OFF: OFF",
+            (Self::MonitorsOff, true, None) => "M-OFF: ?",
+        }
+    }
+}
+
+/// What the launcher knows of the host's settings: `None` until a reply says.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct HostSettings {
+    web: Option<bool>,
+    virtual_display: Option<bool>,
+    /// A change sent and not yet answered; further presses wait for it.
+    pending: Option<HostSetting>,
+}
+
+/// A notice for the launcher's toast: text, and whether it is a warning.
+type Notice = (String, bool);
+
+impl HostSettings {
+    fn get(&self, setting: HostSetting) -> Option<bool> {
+        match setting {
+            HostSetting::Browser => self.web,
+            HostSetting::MonitorsOff => self.virtual_display,
+        }
+    }
+
+    /// The request a press on `setting` makes, and what to say about it: the opposite of what the host has, a read
+    /// while that is unknown, nothing while a change is under way.
+    fn press(&mut self, setting: HostSetting) -> (Option<SettingsAction>, Notice) {
+        if self.pending.is_some() {
+            return (None, ("STILL WAITING FOR THE PC".into(), false));
+        }
+        let Some(on) = self.get(setting) else {
+            return (Some(SettingsAction::Get), ("ASKING THE PC FOR ITS SETTINGS...".into(), false));
+        };
+        self.pending = Some(setting);
+        let verb = if on { "OFF" } else { "ON" };
+        (Some(setting.action(!on)), (format!("TURNING {} {verb}...", setting.name()), false))
+    }
+
+    /// Takes in what the settings link reports; returns a notice for the toast, if the event deserves one.
+    fn apply(&mut self, event: &SettingsEvent) -> Option<Notice> {
+        let on_off = |on: bool| if on { "ON" } else { "OFF" };
+        match event {
+            SettingsEvent::State { web, virtual_display } => {
+                self.web = Some(*web);
+                self.virtual_display = Some(*virtual_display);
+                None
+            }
+            SettingsEvent::Applied(action) => {
+                self.pending = None;
+                let (setting, on) = HostSetting::of(*action)?;
+                Some((format!("{} {}", setting.name(), on_off(on)), false))
+            }
+            SettingsEvent::Failed(action, reason) => {
+                self.pending = None;
+                let (setting, _) = HostSetting::of(*action)?;
+                let reason = if reason.trim().is_empty() { "NO REASON GIVEN" } else { reason.trim() };
+                Some((format!("{} NOT CHANGED: {}", setting.name(), reason.to_uppercase()), true))
+            }
+            SettingsEvent::NoAnswer(action) => {
+                self.pending = None;
+                let (setting, _) = HostSetting::of(*action)?;
+                Some((format!("{} NOT CHANGED: NO ANSWER (OLDER DECKSTREAM ON THE PC?)", setting.name()), true))
+            }
+        }
+    }
+}
+
+/// A press of one button with none of `others` held at any time during it, reported on release. The quit chord
+/// (LB + RB + Menu + View) can be pressed in any order, and a plain press of View or Menu on its way would otherwise
+/// switch a host setting.
+#[derive(Debug, Default, Clone, Copy)]
+struct CleanTap {
+    down: bool,
+    spoiled: bool,
+}
+
+impl CleanTap {
+    fn update(&mut self, held: u32, button: u32, others: u32) -> bool {
+        let mixed = held & others != 0;
+        if held & button != 0 {
+            self.spoiled = if self.down { self.spoiled || mixed } else { mixed };
+            self.down = true;
+            return false;
+        }
+        let tapped = self.down && !self.spoiled;
+        *self = Self::default();
+        tapped
+    }
 }
 
 /// Where the header and footer chrome goes, chosen so no two pieces of text overlap at any window width.
@@ -328,10 +467,28 @@ struct ChromeLayout {
     refresh_rect: Rect,
     codec_rect: Rect,
     quality_rect: Rect,
+    monitors_rect: Rect,
+    browser_rect: Rect,
+    monitors_label: &'static str,
+    browser_label: &'static str,
     hints_text: &'static str,
     hints_x: i32,
     footer_title_max_w: i32,
     footer_h: u32,
+}
+
+/// One candidate header arrangement of `compute_chrome_layout`.
+struct HeaderPlan {
+    brand_scale: i32,
+    brand_right: i32,
+    conn_rect: Option<Rect>,
+    refresh_rect: Rect,
+    codec_rect: Rect,
+    quality_rect: Rect,
+    monitors_rect: Rect,
+    browser_rect: Rect,
+    monitors_label: &'static str,
+    browser_label: &'static str,
 }
 
 /// Width of a scale-1 `draw_hud_pill`, from the same geometry `hud::draw_hud_pill` draws with.
@@ -343,6 +500,7 @@ fn pill_rect(x: i32, width: i32) -> Rect {
     Rect::new(x, PILL_Y, width.max(1) as u32, PILL_H as u32)
 }
 
+/// `host` is what the launcher knows of the host's browser client and monitors-off streaming (`None`: not yet).
 fn compute_chrome_layout(
     win_w: u32,
     win_h: u32,
@@ -350,6 +508,7 @@ fn compute_chrome_layout(
     quality_label: &str,
     codec_label: &str,
     conn_label: &str,
+    host: HostSettings,
 ) -> ChromeLayout {
     let w = i32::try_from(win_w).unwrap_or(i32::MAX);
     let h = i32::try_from(win_h).unwrap_or(i32::MAX);
@@ -358,42 +517,74 @@ fn compute_chrome_layout(
     let codec_w = pill_width(codec_label);
     let quality_w = pill_width(quality_label);
 
-    // Pills are packed from the right edge. Wide windows get the large brand and every pill; narrower ones shrink the
-    // brand, then drop the connection pill (the only one that is not a control) before anything could overlap.
-    let tiers = [(3, true), (2, true), (2, false)];
+    // Pills are packed from the right edge: connection, refresh, codec, quality, then the host's settings. Wide
+    // windows get the large brand and every pill; narrower ones shrink the brand, then drop the connection pill (the
+    // only one that is not a control), then shorten the host settings' labels before anything could overlap.
+    let tiers = [(3, true, false), (2, true, false), (2, false, false), (2, false, true)];
     let mut header = None;
-    for (brand_scale, show_conn) in tiers {
+    for (brand_scale, show_conn, short) in tiers {
+        let browser_label = HostSetting::Browser.label(host.web, short);
+        let monitors_label = HostSetting::MonitorsOff.label(host.virtual_display, short);
         let mut right = w.saturating_sub(HEADER_MARGIN_R);
         let conn_rect = show_conn.then(|| {
             let x = right.saturating_sub(conn_w);
             right = x.saturating_sub(PILL_GAP);
             pill_rect(x, conn_w)
         });
-        let refresh_x = right.saturating_sub(refresh_w);
-        right = refresh_x.saturating_sub(PILL_GAP);
-        let codec_x = right.saturating_sub(codec_w);
-        right = codec_x.saturating_sub(PILL_GAP);
-        let quality_x = right.saturating_sub(quality_w);
+        let mut next = |width: i32| {
+            let x = right.saturating_sub(width);
+            right = x.saturating_sub(PILL_GAP);
+            pill_rect(x, width)
+        };
+        let refresh_rect = next(refresh_w);
+        let codec_rect = next(codec_w);
+        let quality_rect = next(quality_w);
+        let monitors_rect = next(pill_width(monitors_label));
+        let browser_rect = next(pill_width(browser_label));
         let brand_right = BRAND_X + text_width(BRAND_TEXT, brand_scale);
-        let candidate = (
+        let fits = browser_rect.x().saturating_sub(HEADER_CLEARANCE) >= brand_right;
+        header = Some(HeaderPlan {
             brand_scale,
             brand_right,
             conn_rect,
-            pill_rect(refresh_x, refresh_w),
-            pill_rect(codec_x, codec_w),
-            pill_rect(quality_x, quality_w),
-        );
-        let fits = quality_x.saturating_sub(HEADER_CLEARANCE) >= brand_right;
-        header = Some(candidate);
+            refresh_rect,
+            codec_rect,
+            quality_rect,
+            monitors_rect,
+            browser_rect,
+            monitors_label,
+            browser_label,
+        });
         if fits {
             break;
         }
     }
-    let (brand_scale, brand_right, conn_rect, refresh_rect, codec_rect, quality_rect) =
-        header.unwrap_or((2, BRAND_X, None, pill_rect(w, 1), pill_rect(w, 1), pill_rect(w, 1)));
+    let HeaderPlan {
+        brand_scale,
+        brand_right,
+        conn_rect,
+        refresh_rect,
+        codec_rect,
+        quality_rect,
+        monitors_rect,
+        browser_rect,
+        monitors_label,
+        browser_label,
+    } = header.unwrap_or(HeaderPlan {
+        brand_scale: 2,
+        brand_right: BRAND_X,
+        conn_rect: None,
+        refresh_rect: pill_rect(w, 1),
+        codec_rect: pill_rect(w, 1),
+        quality_rect: pill_rect(w, 1),
+        monitors_rect: pill_rect(w, 1),
+        browser_rect: pill_rect(w, 1),
+        monitors_label: "",
+        browser_label: "",
+    });
 
     let host_badge_x = brand_right + 16;
-    let badge_room = quality_rect
+    let badge_room = browser_rect
         .x()
         .saturating_sub(HEADER_CLEARANCE)
         .saturating_sub(host_badge_x);
@@ -424,6 +615,10 @@ fn compute_chrome_layout(
         refresh_rect,
         codec_rect,
         quality_rect,
+        monitors_rect,
+        browser_rect,
+        monitors_label,
+        browser_label,
         hints_text,
         hints_x,
         footer_title_max_w: title_max_w.max(0),
@@ -448,6 +643,10 @@ fn header_action_at(chrome: &ChromeLayout, x: i32, y: i32, codec_clickable: bool
         Some(HeaderAction::Codec)
     } else if hit(chrome.refresh_rect) {
         Some(HeaderAction::Refresh)
+    } else if hit(chrome.browser_rect) {
+        Some(HeaderAction::Host(HostSetting::Browser))
+    } else if hit(chrome.monitors_rect) {
+        Some(HeaderAction::Host(HostSetting::MonitorsOff))
     } else {
         None
     }
@@ -544,6 +743,23 @@ enum DragState {
     },
 }
 
+/// A toast for the host settings: warnings in amber and up longer.
+fn settings_toast(text: String, warning: bool) -> (String, Instant, Duration, Color) {
+    if warning {
+        (text, Instant::now(), LIBRARY_NOTICE_TOAST, Color::RGB(251, 191, 36))
+    } else {
+        (text, Instant::now(), Duration::from_secs(2), Color::RGB(56, 189, 248))
+    }
+}
+
+fn setting_accent(state: Option<bool>) -> Color {
+    match state {
+        Some(true) => Color::RGB(72, 232, 152),
+        Some(false) => Color::RGB(148, 163, 184),
+        None => Color::RGB(251, 191, 36),
+    }
+}
+
 fn quality_label(profile: &StreamProfile) -> String {
     format!("{}P@{}HZ", profile.height, profile.fps)
 }
@@ -582,6 +798,9 @@ pub fn run_launcher(
         .map(|a| a.app_id)
         .collect();
     let cover_rx = net::spawn_cover_fetcher(peer, psk.to_string(), cover_ids, Arc::clone(&cover_stop));
+    // The host's settings, read at once on a thread of their own; `?` until the host answers (an older one never does).
+    let settings_link = net::spawn_settings_link(peer, psk.to_string());
+    let mut host = HostSettings::default();
 
     let texture_creator = app.canvas.texture_creator();
     let mut cover_textures: HashMap<u32, Texture<'_>> = HashMap::new();
@@ -656,6 +875,8 @@ pub fn run_launcher(
     let mut x_armed = !wait_release;
     let mut y_armed = !wait_release;
     let mut codec_armed = !wait_release;
+    let mut view_tap = CleanTap::default();
+    let mut menu_tap = CleanTap::default();
     let mut last_click: Option<(usize, Instant)> = None;
     let mut last_gp_buttons: u32 = 0;
 
@@ -681,6 +902,12 @@ pub fn run_launcher(
                 Err(_) => break,
             }
         }
+        while let Ok(event) = settings_link.events.try_recv() {
+            needs_redraw = true;
+            if let Some((text, warning)) = host.apply(&event) {
+                toast = Some(settings_toast(text, warning));
+            }
+        }
 
         let (win_w, win_h) = app.canvas.output_size().unwrap_or((1280, 800));
         let logical_size = app.canvas.window().size();
@@ -694,6 +921,7 @@ pub fn run_launcher(
             &quality_text,
             profile.codec.name(),
             &conn_text,
+            host,
         );
 
         // After a resize the grid reflows: keep the selected card in view.
@@ -717,6 +945,7 @@ pub fn run_launcher(
         let mut trigger_cycle_quality = false;
         let mut trigger_cycle_codec = false;
         let mut trigger_quit = false;
+        let mut trigger_host: Option<HostSetting> = None;
         let in_viewport = |y: i32| (layout.viewport_top..=layout.viewport_bottom).contains(&y);
         let on_scrollbar = |x: i32, y: i32| {
             max_scroll > 1.0 && in_viewport(y) && x >= (win_w as i32).saturating_sub(SCROLLBAR_HIT_W)
@@ -774,6 +1003,8 @@ pub fn run_launcher(
                     Scancode::C => {
                         trigger_cycle_codec = true;
                     }
+                    Scancode::B => trigger_host = Some(HostSetting::Browser),
+                    Scancode::V => trigger_host = Some(HostSetting::MonitorsOff),
                     Scancode::Escape => {
                         trigger_quit = true;
                     }
@@ -837,6 +1068,7 @@ pub fn run_launcher(
                             Some(HeaderAction::Quality) => trigger_cycle_quality = true,
                             Some(HeaderAction::Codec) => trigger_cycle_codec = true,
                             Some(HeaderAction::Refresh) => trigger_refresh = true,
+                            Some(HeaderAction::Host(setting)) => trigger_host = Some(setting),
                             None => {}
                         }
                     } else if on_scrollbar(x, y) {
@@ -1029,6 +1261,15 @@ pub fn run_launcher(
                 } else {
                     codec_armed = true;
                 }
+
+                // View = browser client, Menu = monitors-off streaming: on release, and only pressed on their own.
+                let chord = buttons::LB | buttons::RB | buttons::START | buttons::BACK;
+                if view_tap.update(gp.buttons, buttons::BACK, chord & !buttons::BACK) {
+                    trigger_host = Some(HostSetting::Browser);
+                }
+                if menu_tap.update(gp.buttons, buttons::START, chord & !buttons::START) {
+                    trigger_host = Some(HostSetting::MonitorsOff);
+                }
             }
         }
 
@@ -1037,6 +1278,13 @@ pub fn run_launcher(
         }
         if trigger_refresh {
             break LauncherOutcome::Refresh;
+        }
+        if let Some(setting) = trigger_host {
+            let (request, (text, warning)) = host.press(setting);
+            if let Some(action) = request {
+                settings_link.request(action);
+            }
+            toast = Some(settings_toast(text, warning));
         }
         if trigger_cycle_codec && codec_clickable {
             let cur_i = supported_codecs
@@ -1114,6 +1362,7 @@ pub fn run_launcher(
                 &quality_text,
                 profile.codec.name(),
                 &conn_text,
+                host,
             );
         }
 
@@ -1384,7 +1633,8 @@ pub fn run_launcher(
             );
         }
 
-        // Right header pills: Quality, Codec and Refresh are controls; the Live Path/RTT pill is status.
+        // Right header pills: the host's settings, Quality, Codec and Refresh are controls; the Live Path/RTT pill is
+        // status. A host setting is green when on, grey when off, and amber while the host has not said.
         if let Some(r) = chrome.conn_rect {
             draw_hud_pill(&mut app.canvas, r.x(), r.y(), 1, &conn_text, conn_accent);
         }
@@ -1406,6 +1656,18 @@ pub fn run_launcher(
                 chrome.refresh_rect,
                 REFRESH_LABEL,
                 Color::RGB(148, 163, 184),
+            ),
+            (
+                HeaderAction::Host(HostSetting::Browser),
+                chrome.browser_rect,
+                chrome.browser_label,
+                setting_accent(host.web),
+            ),
+            (
+                HeaderAction::Host(HostSetting::MonitorsOff),
+                chrome.monitors_rect,
+                chrome.monitors_label,
+                setting_accent(host.virtual_display),
             ),
         ];
         for (action, r, label, accent) in pills {
@@ -1477,22 +1739,19 @@ pub fn run_launcher(
             Color::RGB(186, 202, 224),
         );
 
-        // Optional toast pill (e.g. quality preset switch, library notice); smaller text if it would not fit.
+        // Optional toast pill (e.g. quality preset switch, library notice); smaller text if it would not fit, cut
+        // with `..` if even that does not (a host's reason can be long).
         if let Some((ref msg, _, _, accent)) = toast {
-            let chars = i32::try_from(msg.chars().count()).unwrap_or(i32::MAX / 16);
-            let scale = if chars.saturating_mul(12).saturating_add(34) > win_w as i32 - 40 {
-                1
-            } else {
-                2
-            };
-            let tw = chars.saturating_mul(6 * scale).saturating_add(34);
+            let room = (win_w as i32).saturating_sub(40);
+            let (scale, fitted) = fit_pill_text(msg, 2, room);
+            let tw = hud_pill_size(&fitted, scale).0;
             let tx = ((win_w as i32 - tw) / 2).max(20);
             draw_hud_pill(
                 &mut app.canvas,
                 tx,
                 layout.viewport_top + 14,
                 scale,
-                msg,
+                &fitted,
                 accent,
             );
         }
@@ -1554,10 +1813,32 @@ mod tests {
         assert_eq!(window_to_canvas(10, 20, (0, 0), (0, 0)), (10, 20));
     }
 
+    /// What the host can have said: nothing yet, and every mix of on and off (the widest labels are both off).
+    const HOST_STATES: [HostSettings; 5] = [
+        HostSettings { web: None, virtual_display: None, pending: None },
+        HostSettings { web: Some(false), virtual_display: Some(false), pending: None },
+        HostSettings { web: Some(true), virtual_display: Some(false), pending: None },
+        HostSettings { web: Some(false), virtual_display: Some(true), pending: None },
+        HostSettings { web: Some(true), virtual_display: Some(true), pending: None },
+    ];
+
+    fn known(web: bool, virtual_display: bool) -> HostSettings {
+        HostSettings { web: Some(web), virtual_display: Some(virtual_display), pending: None }
+    }
+
     fn assert_chrome_does_not_overlap(w: u32, h: u32, host: &str, conn: &str) {
+        for state in HOST_STATES {
+            assert_chrome_does_not_overlap_with(w, h, host, conn, state);
+        }
+    }
+
+    fn assert_chrome_does_not_overlap_with(w: u32, h: u32, host: &str, conn: &str, state: HostSettings) {
         let layout = compute_grid_layout(w, h);
-        let c = compute_chrome_layout(w, h, &layout, "1080P@90HZ", "HEVC10", conn);
-        let ctx = format!("{w}x{h} conn={conn:?}");
+        let c = compute_chrome_layout(w, h, &layout, "1080P@90HZ", "HEVC10", conn, state);
+        let ctx = format!("{w}x{h} conn={conn:?} host={state:?}");
+        // Each host pill is as wide as the label it shows.
+        assert_eq!(c.browser_rect.width() as i32, pill_width(c.browser_label), "{ctx}");
+        assert_eq!(c.monitors_rect.width() as i32, pill_width(c.monitors_label), "{ctx}");
 
         // The brand ends before the badge starts; the badge (when shown) ends before the leftmost pill.
         let brand = (BRAND_X, c.brand_right);
@@ -1567,7 +1848,13 @@ mod tests {
         let badge = (c.host_badge_x, c.host_badge_x + badge_text_w);
         assert!(c.host_badge_max_w == 0 || c.host_badge_max_w >= HOST_BADGE_MIN_W, "{ctx}");
 
-        let mut pills = vec![span(c.refresh_rect), span(c.codec_rect), span(c.quality_rect)];
+        let mut pills = vec![
+            span(c.refresh_rect),
+            span(c.codec_rect),
+            span(c.quality_rect),
+            span(c.monitors_rect),
+            span(c.browser_rect),
+        ];
         if let Some(r) = c.conn_rect {
             pills.push(span(r));
         }
@@ -1613,15 +1900,26 @@ mod tests {
 
     #[test]
     fn chrome_uses_the_roomy_tier_on_wide_windows_and_compacts_on_narrow_ones() {
-        let wide = compute_chrome_layout(1920, 1080, &compute_grid_layout(1920, 1080), "1080P@90HZ", "HEVC10", "LAN 1.2MS");
+        let off = known(false, false);
+        let wide =
+            compute_chrome_layout(1920, 1080, &compute_grid_layout(1920, 1080), "1080P@90HZ", "HEVC10", "LAN 1.2MS", off);
         assert_eq!(wide.brand_scale, 3);
+        assert_eq!((wide.browser_label, wide.monitors_label), ("BROWSER: OFF", "MONITORS OFF: OFF"));
         assert!(wide.conn_rect.is_some());
         assert_eq!(wide.hints_text, FOOTER_HINTS[0]);
         assert!(wide.host_badge_max_w > 300);
 
-        let narrow =
-            compute_chrome_layout(640, 480, &compute_grid_layout(640, 480), "1080P@90HZ", "HEVC10", "TAILSCALE 9999.9MS");
+        let narrow = compute_chrome_layout(
+            640,
+            480,
+            &compute_grid_layout(640, 480),
+            "1080P@90HZ",
+            "HEVC10",
+            "TAILSCALE 9999.9MS",
+            off,
+        );
         assert_eq!(narrow.brand_scale, 2);
+        assert_eq!((narrow.browser_label, narrow.monitors_label), ("WEB: OFF", "M-OFF: OFF"));
         assert_ne!(narrow.hints_text, FOOTER_HINTS[0]);
         // Too little room for a readable badge: hidden, not overlapping.
         assert_eq!(narrow.host_badge_max_w, 0);
@@ -1630,7 +1928,7 @@ mod tests {
     #[test]
     fn header_hit_test_finds_each_control_and_respects_codec_lock() {
         let layout = compute_grid_layout(1280, 800);
-        let c = compute_chrome_layout(1280, 800, &layout, "1080P@90HZ", "HEVC10", "LAN 1.2MS");
+        let c = compute_chrome_layout(1280, 800, &layout, "1080P@90HZ", "HEVC10", "LAN 1.2MS", known(true, false));
         let centre = |r: Rect| (r.x() + r.width() as i32 / 2, r.y() + r.height() as i32 / 2);
 
         let (qx, qy) = centre(c.quality_rect);
@@ -1647,6 +1945,86 @@ mod tests {
         let conn = c.conn_rect.expect("1280 px has room for the connection pill");
         let (nx, ny) = centre(conn);
         assert_eq!(header_action_at(&c, nx, ny, true), None);
+    }
+
+    #[test]
+    fn header_hit_test_finds_the_host_settings_at_every_width_and_state() {
+        let centre = |r: Rect| (r.x() + r.width() as i32 / 2, r.y() + r.height() as i32 / 2);
+        for w in (640..=3840).step_by(64) {
+            for state in HOST_STATES {
+                let c = compute_chrome_layout(w, 800, &compute_grid_layout(w, 800), "1080P@90HZ", "HEVC10", "LAN 1.2MS", state);
+                let browser = Some(HeaderAction::Host(HostSetting::Browser));
+                let monitors = Some(HeaderAction::Host(HostSetting::MonitorsOff));
+                let (bx, by) = centre(c.browser_rect);
+                assert_eq!(header_action_at(&c, bx, by, true), browser, "{w} {state:?}");
+                let (mx, my) = centre(c.monitors_rect);
+                assert_eq!(header_action_at(&c, mx, my, true), monitors, "{w} {state:?}");
+                // Both edges and the touch slop hit; the gap between the two pills does not.
+                let r = c.browser_rect;
+                assert_eq!(header_action_at(&c, r.x(), r.y() - PILL_HIT_SLOP_Y, true), browser);
+                assert_eq!(header_action_at(&c, r.x() + r.width() as i32 - 1, r.bottom() + PILL_HIT_SLOP_Y - 1, true), browser);
+                assert_eq!(header_action_at(&c, r.x() + r.width() as i32 + PILL_GAP / 2, by, true), None);
+                assert_eq!(header_action_at(&c, bx, r.bottom() + PILL_HIT_SLOP_Y, true), None);
+            }
+        }
+    }
+
+    #[test]
+    fn host_setting_labels_say_on_off_or_not_yet_known() {
+        for short in [false, true] {
+            for setting in [HostSetting::Browser, HostSetting::MonitorsOff] {
+                assert!(setting.label(Some(true), short).ends_with(": ON"));
+                assert!(setting.label(Some(false), short).ends_with(": OFF"));
+                assert!(setting.label(None, short).ends_with(": ?"));
+                assert!(pill_width(setting.label(Some(false), true)) < pill_width(setting.label(Some(false), false)));
+            }
+        }
+        assert_eq!(HostSetting::MonitorsOff.name(), "MONITORS-OFF STREAMING");
+    }
+
+    #[test]
+    fn a_press_switches_what_the_host_has_and_waits_for_its_answer() {
+        let mut host = HostSettings::default();
+        // Unknown (an older host, or no reply yet): a press asks again and changes nothing.
+        assert_eq!(host.press(HostSetting::Browser).0, Some(SettingsAction::Get));
+        assert_eq!(host.pending, None);
+
+        assert_eq!(host.apply(&SettingsEvent::State { web: true, virtual_display: false }), None);
+        let (request, (text, warning)) = host.press(HostSetting::Browser);
+        assert_eq!(request, Some(SettingsAction::Web(false)));
+        assert_eq!((text.as_str(), warning), ("TURNING BROWSER CLIENT OFF...", false));
+        // A second press while that is under way sends nothing.
+        assert_eq!(host.press(HostSetting::MonitorsOff).0, None);
+        let done = host.apply(&SettingsEvent::Applied(SettingsAction::Web(false)));
+        assert_eq!(done, Some(("BROWSER CLIENT OFF".to_string(), false)));
+        assert_eq!(host.press(HostSetting::MonitorsOff).0, Some(SettingsAction::Virtual(true)));
+
+        let failed = host.apply(&SettingsEvent::Failed(SettingsAction::Virtual(true), "no virtual output".into()));
+        assert_eq!(failed, Some(("MONITORS-OFF STREAMING NOT CHANGED: NO VIRTUAL OUTPUT".to_string(), true)));
+        assert_eq!(host.pending, None);
+        host.press(HostSetting::MonitorsOff);
+        let (text, warning) = host.apply(&SettingsEvent::NoAnswer(SettingsAction::Virtual(true))).unwrap();
+        assert!(warning && text.contains("NO ANSWER"), "{text}");
+        assert_eq!(host.pending, None);
+    }
+
+    #[test]
+    fn view_and_menu_switch_only_when_pressed_on_their_own() {
+        let chord = buttons::LB | buttons::RB | buttons::START | buttons::BACK;
+        let others = chord & !buttons::BACK;
+        let run = |frames: &[u32]| {
+            let mut tap = CleanTap::default();
+            frames.iter().filter(|&&held| tap.update(held, buttons::BACK, others)).count()
+        };
+        // A plain press fires once, on release.
+        assert_eq!(run(&[buttons::BACK, buttons::BACK, 0, 0]), 1);
+        assert_eq!(run(&[buttons::BACK, buttons::BACK]), 0);
+        // Face buttons and the D-Pad do not spoil it.
+        assert_eq!(run(&[buttons::BACK | buttons::A, buttons::BACK | buttons::DPAD_UP, 0]), 1);
+        // The quit chord, in any order, never does.
+        assert_eq!(run(&[buttons::BACK, buttons::BACK | buttons::START, chord, 0]), 0);
+        assert_eq!(run(&[buttons::LB, buttons::LB | buttons::BACK, buttons::BACK, 0]), 0);
+        assert_eq!(run(&[buttons::BACK, buttons::BACK | buttons::RB, buttons::BACK, 0, buttons::BACK, 0]), 1);
     }
 
     #[test]

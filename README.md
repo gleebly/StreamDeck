@@ -72,6 +72,13 @@ With a firewall, allow TCP 47990 (the page) and UDP 47991–47995 (the stream), 
 To turn the browser client on or off while the host runs, and keep that choice across restarts, use `./scripts/deckstream-ctl.sh web on|off|toggle` (`./scripts/deckstream-ctl.sh` alone shows the settings). Turning it off ends a browser stream that is playing and frees port 47990 at once. The choice is saved in `~/.config/deckstream/host.conf` (`web=on|off`). When the host is not running, the script changes that file and the host reads it at its next start. The script talks to the host over `$XDG_RUNTIME_DIR/deckstream-host.sock`, which only your user can open.
 
 ### Controls & Shortcuts
+In the launcher (the game grid):
+* **Browser client on/off:** press `View` on its own, `B` on a keyboard, or tap the `BROWSER:` pill in the header. Turning it off ends a browser stream that is playing.
+* **Monitors-off streaming on/off:** press `Menu` on its own, `V` on a keyboard, or tap the `MONITORS OFF:` pill (`M-OFF:` in narrow windows). With it on, the host keeps streaming on a virtual output while the PC's monitors are switched off, and goes back to the monitor when it returns (the host's `virtual` setting).
+* Both pills show what the PC has right now (`ON` green, `OFF` grey), read when the launcher opens and every 20 s. `?` means the PC has not answered: a host from before December 20, 2026 never does, and everything else works as before. A change that fails shows the PC's reason at the top. These are the same settings as `./scripts/deckstream-ctl.sh web|virtual` and `~/.config/deckstream/host.conf`, and are remembered there. `View` and `Menu` act when released, and not at all as part of `LB + RB + Menu + View`.
+* **Quality / codec / refresh / quit:** `Y`, `LB` or `RB`, `X`, `B` (or tap their pills).
+
+While streaming:
 * **Touchscreen and trackpads:** the PC's pointer goes exactly where the Deck's is in the picture, on the streamed monitor only. A touch puts it under your finger, and with Steam's default touchscreen setting a tap is a left click and dragging drags. The Deck hides its own pointer; the one you see is the PC's. Games that hold on to the mouse still get its motion. Positions need host and Deck from December 13, 2026 on; a Windows host still moves the pointer by motion only.
 * **Toggle Live Telemetry HUD:** `LB + RB + View (Back)` on Steam Deck, or `F3` on keyboard. `GAME nFPS` is what the game itself produces; the stream cannot look smoother than that.
 * **Frame pacing:** `LB + RB + B` cycles Adaptive Smooth (default), VSync and Ultra Low-Lag.

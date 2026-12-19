@@ -2057,6 +2057,205 @@ pub fn spawn_cover_fetcher(
     rx
 }
 
+/// What the settings link tells the launcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsEvent {
+    /// The host's settings as they are now; comes with every reply.
+    State { web: bool, virtual_display: bool },
+    /// A change the launcher asked for went through.
+    Applied(SettingsAction),
+    /// A change did not go through, with the host's reason.
+    Failed(SettingsAction, String),
+    /// Nothing answered a change: the host is unreachable, or older than settings.
+    NoAnswer(SettingsAction),
+}
+
+/// A request is sent again after this long without its reply, each time with a fresh nonce.
+const SETTINGS_ATTEMPT_GAP: Duration = Duration::from_millis(650);
+const SETTINGS_ATTEMPTS: usize = 4;
+/// The launcher reads the settings again this often: a change made on the PC shows, and the challenge a change needs
+/// stays well inside the host's 30 s.
+const SETTINGS_READ_EVERY: Duration = Duration::from_secs(20);
+
+#[derive(Debug)]
+struct SettingsInflight {
+    action: SettingsAction,
+    /// Nonces of the attempts so far; a reply to any of them answers the request.
+    nonces: Vec<[u8; 16]>,
+    /// `None`: send the next attempt at once.
+    sent_at: Option<Instant>,
+    retried_stale: bool,
+}
+
+/// The launcher's side of `SettingsReq` and `SettingsReply`, apart from the socket. One request at a time; a change
+/// waits for the read that brings its challenge. Against a host that never answers, reads are tried every
+/// `SETTINGS_READ_EVERY` and changes end in `NoAnswer`.
+#[derive(Debug)]
+struct SettingsExchange {
+    challenge: Option<[u8; 16]>,
+    inflight: Option<SettingsInflight>,
+    /// The newest change asked for and not yet sent.
+    queued: Option<SettingsAction>,
+    next_read: Instant,
+}
+
+impl SettingsExchange {
+    fn new(now: Instant) -> Self {
+        Self { challenge: None, inflight: None, queued: None, next_read: now }
+    }
+
+    fn want(&mut self, action: SettingsAction, now: Instant) {
+        match action {
+            SettingsAction::Get => self.next_read = self.next_read.min(now),
+            change => self.queued = Some(change),
+        }
+    }
+
+    /// The request to send now, if any, and the event for a request given up.
+    fn poll(&mut self, now: Instant) -> (Option<SettingsRequest>, Option<SettingsEvent>) {
+        let challenge = self.challenge;
+        let request = |action| SettingsRequest {
+            action,
+            challenge: if action == SettingsAction::Get { [0; 16] } else { challenge.unwrap_or_default() },
+            nonce: rand::random(),
+        };
+        if let Some(inflight) = &mut self.inflight {
+            if inflight.sent_at.is_some_and(|at| now.saturating_duration_since(at) < SETTINGS_ATTEMPT_GAP) {
+                return (None, None);
+            }
+            if inflight.nonces.len() < SETTINGS_ATTEMPTS {
+                let req = request(inflight.action);
+                inflight.nonces.push(req.nonce);
+                inflight.sent_at = Some(now);
+                return (Some(req), None);
+            }
+            let given_up = self.inflight.take().map(|i| i.action);
+            self.next_read = now + SETTINGS_READ_EVERY;
+            let event = match given_up {
+                // The read a change waited for: the change cannot go out either.
+                Some(SettingsAction::Get) => self.queued.take().map(SettingsEvent::NoAnswer),
+                change => change.map(SettingsEvent::NoAnswer),
+            };
+            return (None, event);
+        }
+        let action = match self.queued {
+            Some(change) if self.challenge.is_some() => {
+                self.queued = None;
+                change
+            }
+            // A change carries a challenge from a reply, so the first one waits for a read.
+            Some(_) => SettingsAction::Get,
+            None if now >= self.next_read => SettingsAction::Get,
+            None => return (None, None),
+        };
+        let req = request(action);
+        self.inflight = Some(SettingsInflight { action, nonces: vec![req.nonce], sent_at: Some(now), retried_stale: false });
+        (Some(req), None)
+    }
+
+    /// Events for an authenticated reply; none when it answers no request in flight (late, or not ours).
+    fn on_reply(&mut self, reply: &SettingsReply, now: Instant) -> Vec<SettingsEvent> {
+        let Some(inflight) = &mut self.inflight else { return Vec::new() };
+        if !inflight.nonces.contains(&reply.nonce) {
+            return Vec::new();
+        }
+        self.challenge = Some(reply.challenge);
+        self.next_read = now + SETTINGS_READ_EVERY;
+        let mut events = vec![SettingsEvent::State { web: reply.web, virtual_display: reply.virtual_display }];
+        let action = inflight.action;
+        if action != SettingsAction::Get && reply.stale && !inflight.retried_stale {
+            // The challenge had expired; the reply brought a fresh one, so ask again with it at once, once.
+            inflight.retried_stale = true;
+            inflight.nonces.clear();
+            inflight.sent_at = None;
+            return events;
+        }
+        self.inflight = None;
+        match action {
+            SettingsAction::Get => {}
+            change if reply.failed => events.push(SettingsEvent::Failed(change, reply.reason.clone())),
+            change => events.push(SettingsEvent::Applied(change)),
+        }
+        events
+    }
+}
+
+/// The launcher's link to the host's settings, on a thread and socket of its own so the launcher never waits on it.
+/// It reads the settings at once and then every `SETTINGS_READ_EVERY`. Dropping it stops the thread.
+pub struct SettingsLink {
+    pub events: std::sync::mpsc::Receiver<SettingsEvent>,
+    wants: std::sync::mpsc::Sender<SettingsAction>,
+    stop: Arc<AtomicBool>,
+}
+
+impl SettingsLink {
+    pub fn request(&self, action: SettingsAction) {
+        // A link whose thread is gone shows `?` and changes nothing; the launcher says so when nothing answers.
+        let _ = self.wants.send(action);
+    }
+}
+
+impl Drop for SettingsLink {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+pub fn spawn_settings_link(peer: SocketAddr, psk: String) -> SettingsLink {
+    let (event_tx, events) = std::sync::mpsc::channel::<SettingsEvent>();
+    let (wants, want_rx) = std::sync::mpsc::channel::<SettingsAction>();
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let target = to_v6_mapped(peer);
+    let spawned = std::thread::Builder::new().name("ds-settings".into()).spawn(move || {
+        let sock = match create_dual_stack_client_socket() {
+            Ok(sock) => sock,
+            Err(e) => {
+                log::warn!("No socket for the host's settings: {e}");
+                return;
+            }
+        };
+        let _ = sock.set_read_timeout(Some(Duration::from_millis(25)));
+        let mut exchange = SettingsExchange::new(Instant::now());
+        let mut buf = [0u8; 512];
+        while !thread_stop.load(Ordering::Relaxed) {
+            while let Ok(action) = want_rx.try_recv() {
+                exchange.want(action, Instant::now());
+            }
+            let (req, given_up) = exchange.poll(Instant::now());
+            if let Some(event) = given_up
+                && event_tx.send(event).is_err()
+            {
+                return;
+            }
+            if let Some(req) = req
+                && let Err(e) = sock.send_to(&encode_settings_req(&psk, &req), target)
+            {
+                log::debug!("Settings request to {target} not sent: {e}");
+            }
+            if let Ok((n, from)) = sock.recv_from(&mut buf)
+                && to_v6_mapped(from) == target
+                && let Ok((PacketType::SettingsReply, _, body)) = parse_header(&buf[..n])
+            {
+                match decode_settings_reply(&psk, body) {
+                    Ok(reply) => {
+                        for event in exchange.on_reply(&reply, Instant::now()) {
+                            if event_tx.send(event).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Err(e) => log::warn!("Ignoring a settings reply from {from}: {e}"),
+                }
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        log::warn!("Could not start the host settings thread: {e}");
+    }
+    SettingsLink { events, wants, stop }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2842,5 +3041,149 @@ mod tests {
         host.stream(5);
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(host.delivered(), (1..host.frame).collect::<Vec<_>>());
+    }
+
+    fn settings_reply(nonce: [u8; 16], web: bool, virtual_display: bool, challenge: u8) -> SettingsReply {
+        SettingsReply {
+            nonce,
+            web,
+            virtual_display,
+            failed: false,
+            stale: false,
+            challenge: [challenge; 16],
+            reason: String::new(),
+        }
+    }
+
+    #[test]
+    fn settings_are_read_at_once_and_a_silent_host_breaks_nothing() {
+        let t0 = Instant::now();
+        let mut ex = SettingsExchange::new(t0);
+        let (first, none) = ex.poll(t0);
+        let first = first.expect("a read goes out at once");
+        assert_eq!((first.action, first.challenge, none), (SettingsAction::Get, [0; 16], None));
+        assert_eq!(ex.poll(t0 + Duration::from_millis(100)), (None, None));
+        // Retries, each with a fresh nonce, then silence: no event, so the launcher keeps showing `?`.
+        let mut nonces = vec![first.nonce];
+        let mut t = t0;
+        for _ in 1..SETTINGS_ATTEMPTS {
+            t += SETTINGS_ATTEMPT_GAP;
+            let (retry, event) = ex.poll(t);
+            let retry = retry.expect("an attempt");
+            assert!(event.is_none() && !nonces.contains(&retry.nonce));
+            nonces.push(retry.nonce);
+        }
+        t += SETTINGS_ATTEMPT_GAP;
+        assert_eq!(ex.poll(t), (None, None));
+        assert_eq!(ex.poll(t + SETTINGS_READ_EVERY - Duration::from_millis(1)), (None, None));
+        assert_eq!(ex.poll(t + SETTINGS_READ_EVERY).0.map(|r| r.action), Some(SettingsAction::Get));
+    }
+
+    #[test]
+    fn a_change_waits_for_the_challenge_of_a_read() {
+        let t0 = Instant::now();
+        let mut ex = SettingsExchange::new(t0);
+        ex.want(SettingsAction::Web(false), t0);
+        let read = ex.poll(t0).0.unwrap();
+        assert_eq!(read.action, SettingsAction::Get);
+        // A late reply to the first attempt still counts; one with a nonce never sent does not.
+        let t1 = t0 + SETTINGS_ATTEMPT_GAP;
+        assert!(ex.poll(t1).0.is_some());
+        assert!(ex.on_reply(&settings_reply([0xAB; 16], false, false, 1), t1).is_empty());
+        let events = ex.on_reply(&settings_reply(read.nonce, true, false, 7), t1);
+        assert_eq!(events, vec![SettingsEvent::State { web: true, virtual_display: false }]);
+        let change = ex.poll(t1).0.unwrap();
+        assert_eq!((change.action, change.challenge), (SettingsAction::Web(false), [7; 16]));
+        let applied = ex.on_reply(&settings_reply(change.nonce, false, false, 8), t1);
+        assert_eq!(applied.last(), Some(&SettingsEvent::Applied(SettingsAction::Web(false))));
+        // Nothing more until the next periodic read.
+        assert_eq!(ex.poll(t1 + Duration::from_secs(1)), (None, None));
+        assert!(ex.on_reply(&settings_reply(change.nonce, true, true, 9), t1).is_empty(), "answered twice");
+    }
+
+    #[test]
+    fn a_failed_change_carries_the_reason_and_a_stale_one_is_asked_again_once() {
+        let t0 = Instant::now();
+        let mut ex = SettingsExchange::new(t0);
+        let read = ex.poll(t0).0.unwrap();
+        ex.on_reply(&settings_reply(read.nonce, false, false, 1), t0);
+
+        ex.want(SettingsAction::Web(true), t0);
+        let change = ex.poll(t0).0.unwrap();
+        let failed = SettingsReply { failed: true, reason: "port taken".into(), ..settings_reply(change.nonce, false, false, 2) };
+        assert_eq!(
+            ex.on_reply(&failed, t0),
+            vec![
+                SettingsEvent::State { web: false, virtual_display: false },
+                SettingsEvent::Failed(SettingsAction::Web(true), "port taken".into())
+            ]
+        );
+
+        ex.want(SettingsAction::Virtual(true), t0);
+        let change = ex.poll(t0).0.unwrap();
+        let stale = |nonce, challenge| SettingsReply {
+            failed: true,
+            stale: true,
+            reason: "expired".into(),
+            ..settings_reply(nonce, false, false, challenge)
+        };
+        assert_eq!(ex.on_reply(&stale(change.nonce, 3), t0).len(), 1, "only the state, no failure yet");
+        let again = ex.poll(t0).0.expect("asked again at once");
+        assert_eq!((again.action, again.challenge), (SettingsAction::Virtual(true), [3; 16]));
+        assert_ne!(again.nonce, change.nonce);
+        // Stale a second time: given up with the reason.
+        let events = ex.on_reply(&stale(again.nonce, 4), t0);
+        assert_eq!(events.last(), Some(&SettingsEvent::Failed(SettingsAction::Virtual(true), "expired".into())));
+    }
+
+    #[test]
+    fn a_change_nobody_answers_ends_in_no_answer() {
+        let t0 = Instant::now();
+        let mut ex = SettingsExchange::new(t0);
+        // Before any reply: the read it waits for is never answered either.
+        ex.want(SettingsAction::Virtual(false), t0);
+        let mut t = t0;
+        let mut sent = 0;
+        let mut event = None;
+        while event.is_none() && t < t0 + Duration::from_secs(10) {
+            let (req, e) = ex.poll(t);
+            sent += usize::from(req.is_some());
+            event = e;
+            t += Duration::from_millis(50);
+        }
+        assert_eq!(event, Some(SettingsEvent::NoAnswer(SettingsAction::Virtual(false))));
+        assert_eq!(sent, SETTINGS_ATTEMPTS);
+    }
+
+    /// The thread and its socket against a host on loopback: one that answers, and one that never does.
+    #[test]
+    fn the_settings_link_talks_to_a_host_and_survives_a_silent_one() {
+        const PSK: &str = "link key";
+        let host = UdpSocket::bind("[::1]:0").unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let link = spawn_settings_link(host.local_addr().unwrap(), PSK.into());
+        let mut buf = [0u8; 512];
+        let (n, from) = host.recv_from(&mut buf).expect("the link reads the settings at once");
+        let (pt, _, body) = parse_header(&buf[..n]).unwrap();
+        assert_eq!(pt, PacketType::SettingsReq);
+        let req = decode_settings_req(PSK, body).unwrap();
+        assert_eq!(req.action, SettingsAction::Get);
+        // A reply under another key is ignored, the real one shown.
+        let forged = encode_settings_reply("another key", &settings_reply(req.nonce, false, false, 1));
+        host.send_to(&forged, from).unwrap();
+        host.send_to(&encode_settings_reply(PSK, &settings_reply(req.nonce, true, false, 1)), from).unwrap();
+        let event = link.events.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(event, SettingsEvent::State { web: true, virtual_display: false });
+        drop(link);
+
+        // A host that never answers (older than settings): asked a few times, no event, no wait for the launcher.
+        let silent = UdpSocket::bind("[::1]:0").unwrap();
+        silent.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let link = spawn_settings_link(silent.local_addr().unwrap(), PSK.into());
+        let asked = Instant::now();
+        link.request(SettingsAction::Web(false));
+        assert!(asked.elapsed() < Duration::from_millis(50));
+        assert!(silent.recv_from(&mut buf).is_ok());
+        assert!(link.events.recv_timeout(Duration::from_millis(300)).is_err());
     }
 }

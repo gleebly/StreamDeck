@@ -1,6 +1,6 @@
 use crate::PROTOCOL_VERSION;
-use crate::crypto::ensure_len;
-use anyhow::{Result, bail};
+use crate::crypto::{ensure_len, handshake_tag, verify_handshake_tag};
+use anyhow::{Context, Result, bail};
 
 pub const MAGIC: [u8; 2] = *b"DS";
 pub const HEADER_LEN: usize = 8; // magic(2) + ver(1) + type(1) + session_id(4)
@@ -67,6 +67,10 @@ pub enum PacketType {
     LaunchApp = 19,
     /// Host -> Client acknowledgement for `LaunchApp`.
     LaunchAppAck = 20,
+    /// Client -> Host authenticated request to read or change a host setting (browser client, virtual display).
+    SettingsReq = 21,
+    /// Host -> Client authenticated answer to `SettingsReq`: the settings as they are now.
+    SettingsReply = 22,
 }
 
 impl PacketType {
@@ -92,6 +96,8 @@ impl PacketType {
             18 => Ok(Self::CoverArtChunk),
             19 => Ok(Self::LaunchApp),
             20 => Ok(Self::LaunchAppAck),
+            21 => Ok(Self::SettingsReq),
+            22 => Ok(Self::SettingsReply),
             _ => bail!("unknown packet type: {v}"),
         }
     }
@@ -992,6 +998,183 @@ pub fn decode_launch_app_ack(body: &[u8]) -> Result<LaunchAppAck> {
     Ok((app_id, ok, nonce, auth_tag, msg))
 }
 
+// ============================================================================
+// Host settings from the launcher (browser client, virtual display)
+// ============================================================================
+//
+// Changing a setting can end a browser stream, so a request is tagged with the PSK and bound to a challenge the
+// host handed out in a recent reply; the host also turns away any nonce it has already seen and limits the rate.
+// Hosts before these types ignore both packets, and launchers before them never send one.
+//
+// Request body, exactly `SETTINGS_REQ_LEN` bytes:
+//   action u8 (0 read, 1 browser client, 2 virtual display) | value u8 (0 off, 1 on; 0 for a read)
+//   | challenge [16] (from the host's last reply; zeros for a read) | nonce [16] | tag [16]
+//   tag = handshake_tag(psk, "SETTINGS", nonce, action | value | challenge)
+// Reply body, exactly `SETTINGS_REPLY_MIN_LEN` + reason bytes:
+//   nonce [16] (the request's) | flags u8 | challenge [16] (for the next change) | reason_len u8 | reason | tag [16]
+//   tag = handshake_tag(psk, "SETTINGS_REPLY", nonce, flags | challenge | reason_len | reason)
+
+pub const SETTINGS_REQ_LEN: usize = 2 + 16 + 16 + 16;
+pub const SETTINGS_REPLY_MIN_LEN: usize = 16 + 1 + 16 + 1 + 16;
+/// Longest reason a reply carries, in bytes of UTF-8: one line on the Deck's screen.
+pub const MAX_SETTINGS_REASON: usize = 96;
+
+pub const SETTINGS_FLAG_WEB: u8 = 1 << 0;
+pub const SETTINGS_FLAG_VIRTUAL: u8 = 1 << 1;
+/// The change asked for did not happen (or not completely); the reason says why.
+pub const SETTINGS_FLAG_FAILED: u8 = 1 << 2;
+/// The request's challenge had expired, so nothing changed; the reply's challenge is fresh, ask again with it.
+pub const SETTINGS_FLAG_STALE: u8 = 1 << 3;
+// Bits 4 to 7 are spare and ignored by this build, so a later host can add state (for example whether the
+// monitors-off fallback is streaming the virtual output right now) without breaking older launchers.
+
+const SETTINGS_REQ_DOMAIN: &str = "SETTINGS";
+const SETTINGS_REPLY_DOMAIN: &str = "SETTINGS_REPLY";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsAction {
+    /// Only read the settings.
+    Get,
+    /// Turn the browser client on (`true`) or off.
+    Web(bool),
+    /// Turn the virtual display on (`true`) or off.
+    Virtual(bool),
+}
+
+impl SettingsAction {
+    fn to_wire(self) -> [u8; 2] {
+        match self {
+            Self::Get => [0, 0],
+            Self::Web(on) => [1, u8::from(on)],
+            Self::Virtual(on) => [2, u8::from(on)],
+        }
+    }
+
+    fn from_wire(action: u8, value: u8) -> Result<Self> {
+        let on = match value {
+            0 => false,
+            1 => true,
+            _ => bail!("settings value {value} is neither 0 nor 1"),
+        };
+        match (action, on) {
+            (0, false) => Ok(Self::Get),
+            (0, true) => bail!("a settings read carries no value"),
+            (1, on) => Ok(Self::Web(on)),
+            (2, on) => Ok(Self::Virtual(on)),
+            _ => bail!("unknown settings action {action}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingsRequest {
+    pub action: SettingsAction,
+    /// The challenge from the host's most recent reply; zeros when there is none yet (a read needs none).
+    pub challenge: [u8; 16],
+    /// Fresh and random for every request, retries included.
+    pub nonce: [u8; 16],
+}
+
+pub fn encode_settings_req(psk: &str, req: &SettingsRequest) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_LEN + SETTINGS_REQ_LEN);
+    write_header(&mut buf, PacketType::SettingsReq, 0);
+    let signed_from = buf.len();
+    buf.extend_from_slice(&req.action.to_wire());
+    buf.extend_from_slice(&req.challenge);
+    let tag = handshake_tag(psk, SETTINGS_REQ_DOMAIN, &req.nonce, &buf[signed_from..]);
+    buf.extend_from_slice(&req.nonce);
+    buf.extend_from_slice(&tag);
+    buf
+}
+
+/// The request in `body`, if it is exactly one well-formed request tagged with `psk`. The tag is checked before any
+/// field is interpreted. Whether its nonce is new and its challenge current is for the host to decide.
+pub fn decode_settings_req(psk: &str, body: &[u8]) -> Result<SettingsRequest> {
+    if body.len() != SETTINGS_REQ_LEN {
+        bail!("settings request of {} bytes, expected {SETTINGS_REQ_LEN}", body.len());
+    }
+    let (signed, rest) = body.split_at(2 + 16);
+    let nonce: [u8; 16] = rest[..16].try_into()?;
+    let tag: [u8; 16] = rest[16..].try_into()?;
+    if !verify_handshake_tag(psk, SETTINGS_REQ_DOMAIN, &nonce, signed, &tag) {
+        bail!("settings request with a bad tag (another PSK?)");
+    }
+    Ok(SettingsRequest {
+        action: SettingsAction::from_wire(signed[0], signed[1])?,
+        challenge: signed[2..].try_into()?,
+        nonce,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsReply {
+    /// The nonce of the request this answers.
+    pub nonce: [u8; 16],
+    pub web: bool,
+    pub virtual_display: bool,
+    pub failed: bool,
+    pub stale: bool,
+    /// What the next change has to carry.
+    pub challenge: [u8; 16],
+    /// Why it failed; cut to `MAX_SETTINGS_REASON` bytes on a character boundary when sent.
+    pub reason: String,
+}
+
+pub fn encode_settings_reply(psk: &str, reply: &SettingsReply) -> Vec<u8> {
+    let reason = &reply.reason[..reply.reason.floor_char_boundary(MAX_SETTINGS_REASON)];
+    let flags = [
+        (reply.web, SETTINGS_FLAG_WEB),
+        (reply.virtual_display, SETTINGS_FLAG_VIRTUAL),
+        (reply.failed, SETTINGS_FLAG_FAILED),
+        (reply.stale, SETTINGS_FLAG_STALE),
+    ]
+    .iter()
+    .filter(|(set, _)| *set)
+    .fold(0u8, |acc, (_, bit)| acc | bit);
+    let mut buf = Vec::with_capacity(HEADER_LEN + SETTINGS_REPLY_MIN_LEN + reason.len());
+    write_header(&mut buf, PacketType::SettingsReply, 0);
+    buf.extend_from_slice(&reply.nonce);
+    let signed_from = buf.len();
+    buf.push(flags);
+    buf.extend_from_slice(&reply.challenge);
+    // At most MAX_SETTINGS_REASON (96) bytes, so it fits in a byte.
+    buf.push(reason.len() as u8);
+    buf.extend_from_slice(reason.as_bytes());
+    let tag = handshake_tag(psk, SETTINGS_REPLY_DOMAIN, &reply.nonce, &buf[signed_from..]);
+    buf.extend_from_slice(&tag);
+    buf
+}
+
+/// The reply in `body`, if it is exactly one well-formed reply tagged with `psk`. Flags this build does not know are
+/// ignored, so a later host can add some. The caller checks that `nonce` is one it asked with.
+pub fn decode_settings_reply(psk: &str, body: &[u8]) -> Result<SettingsReply> {
+    ensure_len(body, SETTINGS_REPLY_MIN_LEN)?;
+    let reason_len = body[16 + 1 + 16] as usize;
+    if reason_len > MAX_SETTINGS_REASON {
+        bail!("settings reply reason of {reason_len} bytes, at most {MAX_SETTINGS_REASON}");
+    }
+    if body.len() != SETTINGS_REPLY_MIN_LEN + reason_len {
+        bail!("settings reply of {} bytes, expected {}", body.len(), SETTINGS_REPLY_MIN_LEN + reason_len);
+    }
+    let nonce: [u8; 16] = body[..16].try_into()?;
+    let (signed, tag) = body[16..].split_at(body.len() - 16 - 16);
+    let tag: [u8; 16] = tag.try_into()?;
+    if !verify_handshake_tag(psk, SETTINGS_REPLY_DOMAIN, &nonce, signed, &tag) {
+        bail!("settings reply with a bad tag (another PSK?)");
+    }
+    let flags = signed[0];
+    let reason = std::str::from_utf8(&signed[1 + 16 + 1..]).context("settings reply reason is not UTF-8")?;
+    Ok(SettingsReply {
+        nonce,
+        web: flags & SETTINGS_FLAG_WEB != 0,
+        virtual_display: flags & SETTINGS_FLAG_VIRTUAL != 0,
+        failed: flags & SETTINGS_FLAG_FAILED != 0,
+        stale: flags & SETTINGS_FLAG_STALE != 0,
+        challenge: signed[1..1 + 16].try_into()?,
+        reason: reason.to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1207,5 +1390,192 @@ mod tests {
 
         let partial_fb = vec![0u8; FeedbackPayload::BASE_LEN + 2];
         assert!(decode_feedback(&partial_fb).is_err());
+    }
+
+    const PSK: &str = "correct horse";
+
+    fn settings_body(pkt: &[u8], expected: PacketType) -> &[u8] {
+        let (pt, sid, body) = parse_header(pkt).unwrap();
+        assert_eq!((pt, sid), (expected, 0));
+        body
+    }
+
+    /// A request body with `action` and `value` as given, tagged correctly, as a client with the key could build.
+    fn tagged_req_body(action: u8, value: u8) -> Vec<u8> {
+        let mut signed = vec![action, value];
+        signed.extend_from_slice(&[3; 16]);
+        let nonce = [4u8; 16];
+        let tag = handshake_tag(PSK, "SETTINGS", &nonce, &signed);
+        [signed, nonce.to_vec(), tag.to_vec()].concat()
+    }
+
+    /// A reply body with the reason bytes and their stated length as given, tagged correctly.
+    fn tagged_reply_body(flags: u8, reason_len: u8, reason: &[u8]) -> Vec<u8> {
+        let nonce = [5u8; 16];
+        let mut signed = vec![flags];
+        signed.extend_from_slice(&[6; 16]);
+        signed.push(reason_len);
+        signed.extend_from_slice(reason);
+        let tag = handshake_tag(PSK, "SETTINGS_REPLY", &nonce, &signed);
+        [nonce.to_vec(), signed, tag.to_vec()].concat()
+    }
+
+    #[test]
+    fn settings_request_roundtrip_for_every_action() {
+        for action in [
+            SettingsAction::Get,
+            SettingsAction::Web(true),
+            SettingsAction::Web(false),
+            SettingsAction::Virtual(true),
+            SettingsAction::Virtual(false),
+        ] {
+            let req = SettingsRequest { action, challenge: [9; 16], nonce: [1; 16] };
+            let pkt = encode_settings_req(PSK, &req);
+            assert_eq!(pkt.len(), HEADER_LEN + SETTINGS_REQ_LEN);
+            assert_eq!(decode_settings_req(PSK, settings_body(&pkt, PacketType::SettingsReq)).unwrap(), req);
+        }
+    }
+
+    #[test]
+    fn settings_reply_roundtrip_with_and_without_a_reason() {
+        for (web, virtual_display, failed, stale, reason) in [
+            (true, false, false, false, ""),
+            (false, true, true, false, "the browser server did not start: port 47990 is taken"),
+            (true, true, false, true, "expired"),
+        ] {
+            let reply = SettingsReply {
+                nonce: [2; 16],
+                web,
+                virtual_display,
+                failed,
+                stale,
+                challenge: [8; 16],
+                reason: reason.to_string(),
+            };
+            let pkt = encode_settings_reply(PSK, &reply);
+            assert_eq!(decode_settings_reply(PSK, settings_body(&pkt, PacketType::SettingsReply)).unwrap(), reply);
+        }
+    }
+
+    #[test]
+    fn settings_reply_cuts_a_long_reason_on_a_character_boundary() {
+        let reply = SettingsReply {
+            nonce: [2; 16],
+            web: false,
+            virtual_display: false,
+            failed: true,
+            stale: false,
+            challenge: [0; 16],
+            reason: "é".repeat(100), // 200 bytes, two each
+        };
+        let pkt = encode_settings_reply(PSK, &reply);
+        let back = decode_settings_reply(PSK, settings_body(&pkt, PacketType::SettingsReply)).unwrap();
+        assert_eq!(back.reason, "é".repeat(MAX_SETTINGS_REASON / 2));
+        let odd = SettingsReply { reason: format!("x{}", "é".repeat(100)), ..reply };
+        let pkt = encode_settings_reply(PSK, &odd);
+        let back = decode_settings_reply(PSK, settings_body(&pkt, PacketType::SettingsReply)).unwrap();
+        assert_eq!(back.reason, format!("x{}", "é".repeat(MAX_SETTINGS_REASON / 2 - 1)));
+    }
+
+    #[test]
+    fn settings_packets_refuse_another_key_and_any_changed_byte() {
+        let req = SettingsRequest { action: SettingsAction::Web(false), challenge: [9; 16], nonce: [1; 16] };
+        let pkt = encode_settings_req(PSK, &req);
+        let body = settings_body(&pkt, PacketType::SettingsReq);
+        assert!(decode_settings_req("another key", body).is_err());
+        for i in 0..body.len() {
+            let mut bent = body.to_vec();
+            bent[i] ^= 0x01;
+            assert!(decode_settings_req(PSK, &bent).is_err(), "request byte {i} changed and still accepted");
+        }
+
+        let reply = SettingsReply {
+            nonce: [2; 16],
+            web: true,
+            virtual_display: false,
+            failed: false,
+            stale: false,
+            challenge: [8; 16],
+            reason: "ok".into(),
+        };
+        let pkt = encode_settings_reply(PSK, &reply);
+        let body = settings_body(&pkt, PacketType::SettingsReply);
+        assert!(decode_settings_reply("another key", body).is_err());
+        for i in 0..body.len() {
+            let mut bent = body.to_vec();
+            bent[i] ^= 0x01;
+            assert!(decode_settings_reply(PSK, &bent).is_err(), "reply byte {i} changed and still accepted");
+        }
+    }
+
+    #[test]
+    fn settings_tags_do_not_cross_domains() {
+        // A launch request's tag over the same bytes does not make a settings request, and a request is no reply.
+        let mut body = tagged_req_body(1, 1);
+        let launch_tag = handshake_tag(PSK, "LAUNCH", &[4; 16], &body[..18]);
+        body[34..].copy_from_slice(&launch_tag);
+        assert!(decode_settings_req(PSK, &body).is_err());
+        let req = encode_settings_req(PSK, &SettingsRequest {
+            action: SettingsAction::Get,
+            challenge: [0; 16],
+            nonce: [1; 16],
+        });
+        assert!(decode_settings_reply(PSK, &req[HEADER_LEN..]).is_err());
+    }
+
+    #[test]
+    fn settings_packets_refuse_truncated_and_oversized_bodies() {
+        let req = encode_settings_req(PSK, &SettingsRequest {
+            action: SettingsAction::Virtual(true),
+            challenge: [9; 16],
+            nonce: [1; 16],
+        });
+        let body = settings_body(&req, PacketType::SettingsReq);
+        for len in 0..body.len() {
+            assert!(decode_settings_req(PSK, &body[..len]).is_err(), "request cut to {len} bytes accepted");
+        }
+        assert!(decode_settings_req(PSK, &[body, &[0]].concat()).is_err());
+
+        let reply = encode_settings_reply(PSK, &SettingsReply {
+            nonce: [2; 16],
+            web: true,
+            virtual_display: true,
+            failed: true,
+            stale: false,
+            challenge: [8; 16],
+            reason: "no".into(),
+        });
+        let body = settings_body(&reply, PacketType::SettingsReply);
+        for len in 0..body.len() {
+            assert!(decode_settings_reply(PSK, &body[..len]).is_err(), "reply cut to {len} bytes accepted");
+        }
+        assert!(decode_settings_reply(PSK, &[body, &[0]].concat()).is_err());
+        // A stated reason past the limit is refused even when the bytes and a valid tag are there.
+        let long = vec![b'a'; MAX_SETTINGS_REASON + 1];
+        assert!(decode_settings_reply(PSK, &tagged_reply_body(0, long.len() as u8, &long)).is_err());
+        let longest = vec![b'a'; MAX_SETTINGS_REASON];
+        assert!(decode_settings_reply(PSK, &tagged_reply_body(0, longest.len() as u8, &longest)).is_ok());
+    }
+
+    #[test]
+    fn settings_packets_refuse_malformed_fields_even_when_tagged() {
+        assert_eq!(decode_settings_req(PSK, &tagged_req_body(2, 0)).unwrap().action, SettingsAction::Virtual(false));
+        // Unknown action, a value other than 0 and 1, and a read that carries a value.
+        for (action, value) in [(3, 0), (255, 1), (1, 2), (2, 255), (0, 1)] {
+            assert!(decode_settings_req(PSK, &tagged_req_body(action, value)).is_err(), "{action}/{value}");
+        }
+        // A reason that is not UTF-8.
+        assert!(decode_settings_reply(PSK, &tagged_reply_body(0, 2, &[0xC3, 0x28])).is_err());
+        // Flags a later host may add are ignored, the known ones still read.
+        let reply = decode_settings_reply(PSK, &tagged_reply_body(0xF0 | SETTINGS_FLAG_VIRTUAL, 0, &[])).unwrap();
+        assert!(reply.virtual_display && !reply.web && !reply.failed && !reply.stale);
+    }
+
+    #[test]
+    fn settings_types_are_new_numbers_and_older_types_keep_theirs() {
+        assert_eq!(PacketType::from_u8(20).unwrap(), PacketType::LaunchAppAck);
+        assert_eq!(PacketType::from_u8(21).unwrap(), PacketType::SettingsReq);
+        assert_eq!(PacketType::from_u8(22).unwrap(), PacketType::SettingsReply);
+        assert!(PacketType::from_u8(23).is_err());
     }
 }
