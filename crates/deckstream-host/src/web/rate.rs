@@ -6,6 +6,7 @@
 //! The browser stream had no congestion control at all before: a fixed rate that, on a link that weakened, took
 //! airtime from the Deck until the Deck held back a fifth of its frames.
 
+use super::quality::HostStats;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -14,8 +15,13 @@ use std::time::{Duration, Instant};
 const STANDING_QUEUE_US: u32 = 20_000;
 /// Share of the Deck's windows with a standing queue that makes the browser give way.
 const DECK_CONGESTED: f32 = 0.1;
-/// Loss the browser reports (receiver reports' fraction lost) that makes it give way.
+/// Loss the browser reports (the share of the picture's packets its receiver reports count as lost since the previous
+/// statistics) that makes it give way.
 const LOSS: f64 = 0.02;
+/// Statistics come once a second; older ones say nothing about the link now.
+const STATS_STALE: Duration = Duration::from_millis(2_500);
+/// A `bitrate` property change costs a keyframe on VA encoders: at most one per this.
+const PROPERTY_EVERY: Duration = Duration::from_secs(5);
 /// Each cut keeps this share of the rate; no more than one per `CUT_EVERY`, so that a cut is seen before the next.
 const CUT: f32 = 0.7;
 const CUT_EVERY: Duration = Duration::from_secs(1);
@@ -61,6 +67,54 @@ impl DeckLink {
 
     fn share(windows: u64, queued: u64) -> Option<f32> {
         (windows > 0).then(|| queued as f32 / windows as f32)
+    }
+}
+
+/// The browser's loss for each rate tick, from the counters of two consecutive webrtcbin replies.
+#[derive(Default)]
+pub struct BrowserLoss {
+    previous: Option<(Instant, HostStats)>,
+}
+
+impl BrowserLoss {
+    /// `reply` is the statistics reply that arrived since the last call, if any, with when it came. `None` (no
+    /// signal) without a new reply, for a stale one, or for one that follows the previous after a long gap.
+    pub fn take(&mut self, now: Instant, reply: Option<(Instant, HostStats)>) -> Option<f64> {
+        let (at, host) = reply?;
+        let (then, before) = self.previous.replace((at, host))?;
+        if now.saturating_duration_since(at) > STATS_STALE || at.saturating_duration_since(then) > STATS_STALE {
+            return None;
+        }
+        host.loss_since(&before)
+    }
+}
+
+/// For encoders that `va_live` cannot retarget: their `bitrate` property, which costs a keyframe, changes at most once
+/// per `PROPERTY_EVERY`, to the newest target.
+#[derive(Default)]
+pub struct PropertyRate {
+    target: Option<u32>,
+    set_at: Option<Instant>,
+}
+
+impl PropertyRate {
+    pub fn want(&mut self, kbps: u32) {
+        self.target = Some(kbps);
+    }
+
+    /// The live path took over: nothing is left to set.
+    pub fn cancel(&mut self) {
+        self.target = None;
+    }
+
+    /// The rate to set now, if one is waiting and the last change is long enough ago.
+    pub fn due(&mut self, now: Instant) -> Option<u32> {
+        if self.set_at.is_some_and(|at| now.saturating_duration_since(at) < PROPERTY_EVERY) {
+            return None;
+        }
+        let kbps = self.target.take()?;
+        self.set_at = Some(now);
+        Some(kbps)
     }
 }
 
@@ -185,6 +239,49 @@ mod tests {
         note_deck_feedback(None);
         assert_eq!(deck.congested_share(), Some(0.5));
         assert_eq!(deck.congested_share(), None);
+    }
+
+    fn reply(packets: u64, lost: i64) -> HostStats {
+        HostStats { media_ssrc: Some(1), media_packets_sent: packets, packets_lost: Some(lost), ..HostStats::default() }
+    }
+
+    #[test]
+    fn loss_counts_each_receiver_report_once_and_goes_quiet_without_replies() {
+        let t0 = Instant::now();
+        let mut loss = BrowserLoss::default();
+        assert_eq!(loss.take(t0, Some((t0, reply(1_000, 10)))), None, "the first reply only sets the baseline");
+        assert_eq!(loss.take(secs(t0, 1.0), Some((secs(t0, 1.0), reply(2_000, 40)))), Some(0.03));
+        // The next reply carries the same receiver report: no second cut from it.
+        assert_eq!(loss.take(secs(t0, 2.0), Some((secs(t0, 2.0), reply(3_000, 40)))), Some(0.0));
+        // No reply this tick, then none for long: no signal, rather than the old loss forever.
+        assert_eq!(loss.take(secs(t0, 3.0), None), None);
+        assert_eq!(loss.take(secs(t0, 9.0), None), None);
+        // A reply after the gap starts over; one that waited too long before it was read says nothing either.
+        assert_eq!(loss.take(secs(t0, 10.0), Some((secs(t0, 10.0), reply(9_000, 400)))), None);
+        assert_eq!(loss.take(secs(t0, 11.0), Some((secs(t0, 11.0), reply(10_000, 420)))), Some(0.02));
+        assert_eq!(loss.take(secs(t0, 15.0), Some((secs(t0, 12.0), reply(11_000, 500)))), None);
+        // webrtcbin starting its counters over: no signal, not a huge negative or positive share.
+        assert_eq!(loss.take(secs(t0, 13.0), Some((secs(t0, 13.0), reply(12_000, 500)))), Some(0.0));
+        assert_eq!(loss.take(secs(t0, 14.0), Some((secs(t0, 14.0), reply(50, 0)))), None);
+        assert_eq!(loss.take(secs(t0, 15.0), Some((secs(t0, 15.0), reply(1_050, 30)))), Some(0.03));
+    }
+
+    #[test]
+    fn property_changes_wait_five_seconds_and_take_the_newest_target() {
+        let t0 = Instant::now();
+        let mut property = PropertyRate::default();
+        assert_eq!(property.due(t0), None, "nothing wanted");
+        property.want(14_000);
+        assert_eq!(property.due(t0), Some(14_000), "the first change goes at once");
+        assert_eq!(property.due(t0), None);
+        property.want(9_800);
+        assert_eq!(property.due(secs(t0, 1.0)), None);
+        property.want(6_860);
+        assert_eq!(property.due(secs(t0, 4.9)), None);
+        assert_eq!(property.due(secs(t0, 5.0)), Some(6_860));
+        property.want(5_000);
+        property.cancel();
+        assert_eq!(property.due(secs(t0, 20.0)), None, "the live path took over");
     }
 
     #[test]

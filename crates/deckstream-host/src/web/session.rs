@@ -8,7 +8,7 @@
 use super::h264::{self, H264Choice};
 use super::protocol::{self, BrowserMessage};
 use super::quality::{self, HostStats, QualityLog};
-use super::rate::{BrowserRate, DeckLink};
+use super::rate::{BrowserLoss, BrowserRate, DeckLink, PropertyRate};
 use crate::input::{PointerArea, VirtualInput};
 use crate::kwin_capture::{self, KwinCapture};
 use crate::rate_gate::RateGate;
@@ -558,6 +558,67 @@ fn complete_description(
     sdp.as_text().context("SDP to text")
 }
 
+/// Puts the controller's rate into the browser's encoder: live through `va_live` where it can, without a keyframe.
+/// Where it cannot (interposition not in effect, or an encoder that never sent a rate-control buffer), a cut would
+/// otherwise be lost while the controller and the log claimed it, so the encoder's `bitrate` property (kbit/s for
+/// vah264enc, vaav1enc and x264enc alike) takes it instead: VA encoders start a new sequence for that, with an IDR,
+/// so no more often than `PropertyRate` allows.
+struct EncoderRate {
+    id: u64,
+    /// The encoder, if its `bitrate` property can be set.
+    venc: Option<gst::Element>,
+    applied_kbps: u32,
+    property: PropertyRate,
+    warned: bool,
+}
+
+impl EncoderRate {
+    fn new(id: u64, venc: Option<gst::Element>, kbps: u32) -> Self {
+        let venc = venc.filter(|e| e.find_property("bitrate").is_some_and(|p| p.value_type() == u32::static_type()));
+        Self { id, venc, applied_kbps: kbps, property: PropertyRate::default(), warned: false }
+    }
+
+    /// `target` is the controller's new rate, if it changed. Returns the rate the encoder has now.
+    fn apply(&mut self, now: Instant, target: Option<u32>) -> u32 {
+        if let Some(kbps) = target {
+            if crate::va_live::set_bitrate_of(crate::va_live::Encoder::Browser(self.id), kbps) {
+                self.applied_kbps = kbps;
+                self.property.cancel();
+            } else {
+                if !self.warned {
+                    self.warned = true;
+                    match self.venc {
+                        Some(_) => log::warn!(
+                            "Browser stream {}: the encoder cannot change its rate live; its bitrate property \
+                             changes instead, at a keyframe each and at most once every five seconds",
+                            self.id
+                        ),
+                        None => log::warn!(
+                            "Browser stream {}: the encoder can change its rate neither live nor by a bitrate \
+                             property; it stays at {} kbps",
+                            self.id,
+                            self.applied_kbps
+                        ),
+                    }
+                }
+                // Back where the encoder already is: nothing to set, and no keyframe spent on it.
+                if kbps == self.applied_kbps {
+                    self.property.cancel();
+                } else {
+                    self.property.want(kbps);
+                }
+            }
+        }
+        if let Some(venc) = &self.venc
+            && let Some(kbps) = self.property.due(now)
+        {
+            venc.set_property("bitrate", kbps);
+            self.applied_kbps = kbps;
+        }
+        self.applied_kbps
+    }
+}
+
 /// Everything that happens while the session runs, on its own thread.
 struct Worker {
     id: u64,
@@ -608,7 +669,9 @@ impl Worker {
         let mut stats_at: Option<Instant> = None;
         let mut logged_at: Option<Instant> = None;
         let mut newest_stats: Option<(Instant, HostStats)> = None;
+        let mut loss = BrowserLoss::default();
         let mut rate = BrowserRate::new(self.max_kbps);
+        let mut encoder = EncoderRate::new(self.id, self.pipeline.by_name("venc"), self.max_kbps);
         let mut deck = DeckLink::new();
         let mut gave_way = 0u32;
         loop {
@@ -689,28 +752,28 @@ impl Worker {
                 {
                     let now = Instant::now();
                     stats_at = Some(now);
-                    // The reply to the previous request.
-                    if let Some(reply) = host_stats.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                        newest_stats = Some(reply);
-                    }
-                    let loss = newest_stats.and_then(|(_, host)| host.fraction_lost);
-                    let pressure = BrowserRate::pressure(deck.congested_share(), loss);
+                    // The reply to the previous request, read once.
+                    let reply = host_stats.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    newest_stats = reply.or(newest_stats);
+                    let pressure = BrowserRate::pressure(deck.congested_share(), loss.take(now, reply));
                     gave_way += u32::from(pressure.is_some());
-                    if let Some(kbps) = rate.update(now, pressure)
-                        && !crate::va_live::set_bitrate_of(crate::va_live::Encoder::Browser(self.id), kbps)
-                    {
-                        log::debug!("Browser stream {}: the encoder cannot change its rate live", self.id);
-                    }
+                    let applied = encoder.apply(now, rate.update(now, pressure));
                     if logged_at.is_none_or(|at| now.saturating_duration_since(at) >= QUALITY_EVERY) {
                         logged_at = Some(now);
                         // The first only sets the baseline.
                         if let Some(line) =
                             newest_stats.and_then(|(at, host)| quality.line(at, host, browser_stats))
                         {
+                            // The rate the encoder has, and the controller's when the encoder has yet to follow.
+                            let target = if applied == rate.kbps() {
+                                String::new()
+                            } else {
+                                format!(" (target {:.1} Mbps)", rate.kbps() as f32 / 1000.0)
+                            };
                             log::info!(
-                                "Browser stream {} {line} | rate {:.1} Mbps, gave way {gave_way} s",
+                                "Browser stream {} {line} | rate {:.1} Mbps{target}, gave way {gave_way} s",
                                 self.id,
-                                rate.kbps() as f32 / 1000.0
+                                applied as f32 / 1000.0
                             );
                         }
                         gave_way = 0;
@@ -921,6 +984,10 @@ mod tests {
                 .build()
                 .unwrap();
             browser.add(&peer).unwrap();
+            peer.connect("on-new-transceiver", false, |v| {
+                v[1].get::<gst_webrtc::WebRTCRTPTransceiver>().unwrap().set_property("do-nack", true);
+                None
+            });
             let decoded = Arc::new(std::sync::atomic::AtomicU32::new(0));
             let counter = Arc::clone(&decoded);
             let weak = browser.downgrade();
@@ -982,6 +1049,36 @@ mod tests {
         }
     }
 
+    /// Drops every `every`th packet of the picture (payload type 96) on its way out of the host, after webrtcbin kept
+    /// it for resends: the peer sees loss in its receiver reports and asks for the packets again.
+    fn drop_video_packets(webrtc: &gst::Element, every: u32) {
+        let bin = webrtc.clone().downcast::<gst::Bin>().unwrap();
+        let sink = bin
+            .iterate_recurse()
+            .into_iter()
+            .flatten()
+            .find(|e| e.factory().is_some_and(|f| f.name() == "nicesink"))
+            .unwrap();
+        let seen = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let pad = sink.static_pad("sink").unwrap();
+        pad.add_probe(gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST, move |_, info| {
+            // SRTP leaves the RTP header readable: version 2, then the payload type (RTCP's types are 200 and up).
+            let drop = |b: &gst::BufferRef| {
+                let m = b.map_readable().unwrap();
+                let video = m.len() > 12 && m[0] >> 6 == 2 && m[1] & 0x7f == 96;
+                video && seen.fetch_add(1, Ordering::Relaxed).is_multiple_of(every)
+            };
+            match info.data.as_mut() {
+                Some(gst::PadProbeData::Buffer(b)) if drop(b) => return gst::PadProbeReturn::Drop,
+                Some(gst::PadProbeData::BufferList(list)) => {
+                    list.make_mut().foreach_mut(|b, _| std::ops::ControlFlow::Continue((!drop(&b)).then_some(b)));
+                }
+                _ => {}
+            }
+            gst::PadProbeReturn::Ok
+        });
+    }
+
     fn have(elements: &[&str]) -> bool {
         gst::init().unwrap();
         let missing: Vec<_> = elements.iter().filter(|e| gst::ElementFactory::find(e).is_none()).collect();
@@ -1013,6 +1110,112 @@ mod tests {
         }
         assert!(stats.packets_sent > 0, "nothing was sent: {stats:?}");
         assert!(stats.rtt_s.is_some_and(|rtt| rtt > 0.0 && rtt < 0.5), "no round trip: {stats:?}");
+    }
+
+    /// On webrtcbin's own reports: the picture's stream is found (not its resends', which the offer pairs with it),
+    /// and a lost twenty-fifth of its packets reads as 4%, counted once per receiver report although every reply
+    /// carries the newest one and the peer reports only every five seconds or so.
+    #[test]
+    fn real_reports_give_the_pictures_loss_once_per_receiver_report() {
+        if !have(&["x264enc", "avdec_h264"]) {
+            return;
+        }
+        let link = Loopback::connect(
+            "videotestsrc is-live=true ! video/x-raw,width=320,height=240,framerate=30/1 ! \
+             x264enc tune=zerolatency speed-preset=ultrafast ! h264parse config-interval=-1 ! \
+             rtph264pay config-interval=-1 pt=96 ! \
+             application/x-rtp,media=video,encoding-name=H264,payload=96,clock-rate=90000 ! web.",
+            "rtph264depay ! h264parse ! avdec_h264",
+        );
+        let fid: Vec<u32> = link
+            .offer
+            .lines()
+            .find_map(|l| l.strip_prefix("a=ssrc-group:FID "))
+            .map(|l| l.split_whitespace().map(|n| n.parse().unwrap()).collect())
+            .unwrap_or_default();
+        assert_eq!(fid.len(), 2, "the picture and its resends: {}", link.offer);
+        drop_video_packets(&link.webrtc, 25);
+
+        let mut loss = BrowserLoss::default();
+        let (mut first, mut previous): (Option<HostStats>, Option<HostStats>) = (None, None);
+        let mut reports = 0;
+        // The peer's first report comes after about seven seconds, then one every five or so (randomised).
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while reports < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_secs(1));
+            let stats = link.host_stats();
+            assert_eq!(stats.media_ssrc, Some(fid[0]), "not the picture's stream: {stats:?}");
+            let tick = loss.take(Instant::now(), Some((Instant::now(), stats)));
+            if stats.packets_lost.is_none() {
+                continue;
+            }
+            assert!(stats.highest_seq.is_some(), "no sequence number in the report: {stats:?}");
+            if let Some(before) = previous {
+                if stats.highest_seq == before.highest_seq {
+                    assert_eq!(tick, Some(0.0), "the same report read again: {stats:?}");
+                } else {
+                    reports += 1;
+                    assert!(tick.is_some_and(|l| (0.025..0.06).contains(&l)), "{tick:?}: {stats:?} {before:?}");
+                }
+            }
+            first.get_or_insert(stats);
+            previous = Some(stats);
+        }
+        assert!(reports >= 2, "too few receiver reports");
+        let window = previous.unwrap().loss_since(&first.unwrap());
+        assert!(window.is_some_and(|l| (0.02..0.06).contains(&l)), "{window:?}");
+    }
+
+    /// x264enc, like a VA encoder that `va_live` cannot reach, has no live path: its `bitrate` property (kbit/s)
+    /// takes the cut at once, then no more than once every five seconds.
+    #[test]
+    fn an_encoder_without_a_live_path_takes_its_bitrate_property() {
+        if !have(&["x264enc"]) {
+            return;
+        }
+        let pipeline = gst::parse::launch(
+            "videotestsrc is-live=true pattern=snow ! video/x-raw,width=320,height=240,framerate=30/1 ! \
+             x264enc name=venc tune=zerolatency speed-preset=ultrafast bitrate=2000 ! fakesink",
+        )
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let venc = pipeline.by_name("venc").unwrap();
+        let bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counting = Arc::clone(&bytes);
+        venc.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            if let Some(buffer) = info.buffer() {
+                counting.fetch_add(buffer.size() as u64, Ordering::Relaxed);
+            }
+            gst::PadProbeReturn::Ok
+        });
+        let kbps = || {
+            let before = bytes.load(Ordering::Relaxed);
+            std::thread::sleep(Duration::from_secs(2));
+            (bytes.load(Ordering::Relaxed) - before) * 8 / 2 / 1000
+        };
+        pipeline.set_state(gst::State::Playing).unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        let before = kbps();
+        // A stream number no VA encoder has: the live path refuses it.
+        let mut encoder = EncoderRate::new(4_242, Some(venc.clone()), 2_000);
+        let t0 = Instant::now();
+        assert_eq!(encoder.apply(t0, Some(500)), 500);
+        assert_eq!(venc.property::<u32>("bitrate"), 500);
+        assert_eq!(encoder.apply(t0 + Duration::from_secs(1), Some(300)), 500, "too soon after the last change");
+        assert_eq!(encoder.apply(t0 + Duration::from_secs(4), None), 500);
+        assert_eq!(venc.property::<u32>("bitrate"), 500);
+        std::thread::sleep(Duration::from_millis(500));
+        let after = kbps();
+        assert_eq!(encoder.apply(t0 + Duration::from_secs(5), None), 300, "the newest target, five seconds on");
+        assert_eq!(venc.property::<u32>("bitrate"), 300);
+        assert_eq!(encoder.apply(t0 + Duration::from_secs(6), Some(400)), 300);
+        assert_eq!(encoder.apply(t0 + Duration::from_secs(7), Some(300)), 300, "back where it is: nothing to set");
+        assert_eq!(encoder.apply(t0 + Duration::from_secs(10), None), 300);
+        assert_eq!(venc.property::<u32>("bitrate"), 300);
+        pipeline.set_state(gst::State::Null).unwrap();
+        eprintln!("x264enc {before} -> {after} kbps");
+        assert!(after * 2 < before, "x264enc did not follow its new bitrate: {before} -> {after} kbps");
     }
 
     /// AV1 the way the browser stream sends it (`av1parse` to OBU stream, `rtpav1pay`), with a CPU encoder in place

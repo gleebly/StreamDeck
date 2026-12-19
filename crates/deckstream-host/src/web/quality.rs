@@ -16,38 +16,94 @@ pub struct HostStats {
     pub nacks: u64,
     /// PLI and FIR packets: the browser could not repair a picture and asked for a keyframe.
     pub keyframe_asks: u64,
-    /// From the newest receiver report.
+    /// The picture's own stream (not its resends'), which the browser's receiver reports are about.
+    pub media_ssrc: Option<u32>,
+    pub media_packets_sent: u64,
+    /// From the newest receiver report about the picture's stream. `packets_lost` counts since the stream began, and
+    /// goes down again when duplicates arrive; `highest_seq` is the report's extended highest sequence number, so
+    /// that the packets a report covers are known (webrtcbin has it only in its own `gst-rtpsource-stats`).
     pub rtt_s: Option<f64>,
-    pub fraction_lost: Option<f64>,
+    pub packets_lost: Option<i64>,
+    pub highest_seq: Option<u32>,
     pub jitter_s: Option<f64>,
 }
 
-/// The video part of a webrtcbin `get-stats` report: the `outbound-rtp` entries summed (the picture's and its
-/// resends'), and the first `remote-inbound-rtp` entry that has a round trip.
+impl HostStats {
+    /// Share of the picture's packets lost between `before` and these statistics, from the counters: the browser's
+    /// `fraction-lost` belongs to its newest receiver report, which two replies can share and which stays after the
+    /// reports stop. The packets the reports in between cover come from their highest sequence numbers: reports come
+    /// every second or so from a browser (every five from webrtcbin), not with each reply, and the packets sent
+    /// between two replies would put a long report's loss onto one second. Without those numbers, the packets sent
+    /// stand in. The same report in both gives no loss. `None` without a report at both ends or when webrtcbin started
+    /// over (a new stream, fewer packets sent than before, a lower sequence number).
+    pub fn loss_since(&self, before: &HostStats) -> Option<f64> {
+        let (lost, lost_before) = (self.packets_lost?, before.packets_lost?);
+        if self.media_ssrc.is_none() || self.media_ssrc != before.media_ssrc {
+            return None;
+        }
+        let sent = self.media_packets_sent.checked_sub(before.media_packets_sent)?;
+        let covered = match (self.highest_seq, before.highest_seq) {
+            (Some(now), Some(then)) => u64::from(now.checked_sub(then)?),
+            _ => sent,
+        };
+        if covered == 0 {
+            return (lost == lost_before).then_some(0.0);
+        }
+        // Fewer lost than before: duplicates arrived, or the browser started its count over. Neither is loss.
+        let lost = (lost - lost_before).max(0) as f64;
+        Some((lost / covered as f64).min(1.0))
+    }
+}
+
+/// The video part of a webrtcbin `get-stats` report: the `outbound-rtp` entries summed (the picture's and, should
+/// webrtcbin list them, its resends'), and the `remote-inbound-rtp` entry about the picture's own stream.
+///
+/// The picture's stream is the outbound entry with the SSRC of the codec it names (webrtcbin's codec entry carries
+/// the picture's SSRC, not the resends'), or else the one that sent the most. Its receiver report names it in
+/// `local-id`, or else has its SSRC.
 pub fn host_stats(report: &gst::StructureRef) -> HostStats {
+    use gst_webrtc::WebRTCStatsType as T;
     let count = |s: &gst::StructureRef, name: &str| {
         s.get::<u64>(name).ok().or_else(|| s.get::<u32>(name).ok().map(u64::from)).unwrap_or(0)
     };
+    let entries: Vec<gst::Structure> =
+        report.iter().filter_map(|(_, value)| value.get::<gst::Structure>().ok()).collect();
+    let of_type = |t: T| entries.iter().filter(move |e| e.get::<T>("type").ok() == Some(t));
+    let video = |t: T| of_type(t).filter(|e| e.get::<&str>("kind").ok() == Some("video"));
+    let codec_ssrc = |outbound: &gst::Structure| {
+        let codec = outbound.get::<&str>("codec-id").ok()?;
+        of_type(T::Codec).find(|c| c.get::<&str>("id").ok() == Some(codec))?.get::<u32>("ssrc").ok()
+    };
+
     let mut out = HostStats::default();
-    for (_, value) in report.iter() {
-        let Ok(entry) = value.get::<gst::Structure>() else { continue };
-        if entry.get::<&str>("kind").ok() != Some("video") {
-            continue;
-        }
-        match entry.get::<gst_webrtc::WebRTCStatsType>("type") {
-            Ok(gst_webrtc::WebRTCStatsType::OutboundRtp) => {
-                out.bytes_sent += count(&entry, "bytes-sent");
-                out.packets_sent += count(&entry, "packets-sent");
-                out.nacks += count(&entry, "nack-count");
-                out.keyframe_asks += count(&entry, "pli-count") + count(&entry, "fir-count");
-            }
-            Ok(gst_webrtc::WebRTCStatsType::RemoteInboundRtp) if out.rtt_s.is_none() => {
-                out.rtt_s = entry.get::<f64>("round-trip-time").ok();
-                out.fraction_lost = entry.get::<f64>("fraction-lost").ok();
-                out.jitter_s = entry.get::<f64>("jitter").ok();
-            }
-            _ => {}
-        }
+    for entry in video(T::OutboundRtp) {
+        out.bytes_sent += count(entry, "bytes-sent");
+        out.packets_sent += count(entry, "packets-sent");
+        out.nacks += count(entry, "nack-count");
+        out.keyframe_asks += count(entry, "pli-count") + count(entry, "fir-count");
+    }
+    let media = video(T::OutboundRtp)
+        .find(|e| e.get::<u32>("ssrc").ok().is_some_and(|ssrc| codec_ssrc(e) == Some(ssrc)))
+        .or_else(|| video(T::OutboundRtp).max_by_key(|e| count(e, "packets-sent")));
+    let Some(media) = media else { return out };
+    out.media_ssrc = media.get::<u32>("ssrc").ok();
+    out.media_packets_sent = count(media, "packets-sent");
+    let id = media.get::<&str>("id").ok();
+    let ssrc = out.media_ssrc;
+    let remote = video(T::RemoteInboundRtp)
+        .find(|e| id.is_some() && e.get::<&str>("local-id").ok() == id)
+        .or_else(|| video(T::RemoteInboundRtp).find(|e| ssrc.is_some() && e.get::<u32>("ssrc").ok() == ssrc));
+    if let Some(remote) = remote {
+        out.rtt_s = remote.get::<f64>("round-trip-time").ok();
+        // gint64 in GStreamer 1.28; a gint is taken too.
+        out.packets_lost =
+            remote.get::<i64>("packets-lost").ok().or_else(|| remote.get::<i32>("packets-lost").ok().map(i64::from));
+        out.jitter_s = remote.get::<f64>("jitter").ok();
+        out.highest_seq = remote
+            .get::<gst::Structure>("gst-rtpsource-stats")
+            .ok()
+            .filter(|s| s.get::<bool>("have-rb").unwrap_or(false))
+            .and_then(|s| s.get::<u32>("rb-exthighestseq").ok());
     }
     out
 }
@@ -79,7 +135,7 @@ impl QualityLog {
         if let Some(rtt) = host.rtt_s {
             line.push_str(&format!(", rtt {:.1} ms", rtt * 1000.0));
         }
-        if let Some(lost) = host.fraction_lost {
+        if let Some(lost) = host.loss_since(&before) {
             line.push_str(&format!(", loss {:.1}%", lost * 100.0));
         }
         if let Some(jitter) = host.jitter_s {
@@ -123,10 +179,17 @@ mod tests {
             packets_sent: packets,
             nacks,
             keyframe_asks: asks,
+            media_ssrc: Some(7),
+            media_packets_sent: packets,
             rtt_s: Some(0.0041),
-            fraction_lost: Some(0.004),
+            packets_lost: Some(0),
+            highest_seq: None,
             jitter_s: Some(0.0012),
         }
+    }
+
+    fn lost(packets: u64, lost: i64) -> HostStats {
+        HostStats { packets_lost: Some(lost), ..host(0, packets, 0, 0) }
     }
 
     fn browser(decoded: u32, dropped: u32, freezes: u32, freeze_ms: u32, decode_ms: u32, lost: u32) -> BrowserStats {
@@ -137,10 +200,18 @@ mod tests {
     fn reads_the_video_entries_of_a_webrtcbin_report() {
         use gst_webrtc::WebRTCStatsType as T;
         gst::init().unwrap();
-        let outbound = |kind: &str, bytes: u64| {
+        // Shaped like webrtcbin's own (GStreamer 1.28), with a resend stream listed first. webrtcbin lists none so far,
+        // but should it, the resends' receiver report must not stand for the picture's.
+        let entry = |t: T, id: &str, kind: &str, ssrc: u32| {
             gst::Structure::builder("application/x-webrtc-stats")
-                .field("type", T::OutboundRtp)
+                .field("type", t)
+                .field("id", id)
                 .field("kind", kind)
+                .field("ssrc", ssrc)
+                .field("codec-id", if kind == "video" { "codec-stats-sink_0" } else { "codec-stats-sink_1" })
+        };
+        let outbound = |id: &str, kind: &str, ssrc: u32, bytes: u64| {
+            entry(T::OutboundRtp, id, kind, ssrc)
                 .field("bytes-sent", bytes)
                 .field("packets-sent", bytes / 1000)
                 .field("nack-count", 3u32)
@@ -148,22 +219,42 @@ mod tests {
                 .field("fir-count", 1u32)
                 .build()
         };
-        let remote = |kind: &str, rtt: f64| {
-            gst::Structure::builder("application/x-webrtc-stats")
-                .field("type", T::RemoteInboundRtp)
-                .field("kind", kind)
+        let remote = |local: &str, kind: &str, ssrc: u32, rtt: f64, lost: i64| {
+            entry(T::RemoteInboundRtp, &format!("rtp-remote-inbound-stream-stats_{ssrc}"), kind, ssrc)
+                .field("local-id", local)
                 .field("round-trip-time", rtt)
-                .field("fraction-lost", 0.01f64)
+                .field("fraction-lost", 0.5f64)
                 .field("jitter", 0.002f64)
-                .field("packets-lost", 4i64)
+                .field("packets-lost", lost)
+                .field(
+                    "gst-rtpsource-stats",
+                    gst::Structure::builder("application/x-rtp-source-stats")
+                        .field("have-rb", true)
+                        .field("rb-ssrc", ssrc)
+                        .field("rb-exthighestseq", 20_000 + ssrc)
+                        .build(),
+                )
                 .build()
         };
+        let codec = |id: &str, ssrc: u32| {
+            gst::Structure::builder("application/x-webrtc-stats")
+                .field("type", T::Codec)
+                .field("id", id)
+                .field("ssrc", ssrc)
+                .field("payload-type", 96u32)
+                .field("mime-type", "video/H264")
+                .build()
+        };
+        let out = |ssrc: u32| format!("rtp-outbound-stream-stats_{ssrc}");
         let report = gst::Structure::builder("application/x-webrtc-stats")
-            .field("video-picture", outbound("video", 50_000))
-            .field("video-resends", outbound("video", 2_000))
-            .field("sound", outbound("audio", 9_000_000))
-            .field("video-report", remote("video", 0.004))
-            .field("sound-report", remote("audio", 0.5))
+            .field("codec-stats-sink_0", codec("codec-stats-sink_0", 111))
+            .field("codec-stats-sink_1", codec("codec-stats-sink_1", 333))
+            .field(out(222), outbound(&out(222), "video", 222, 2_000))
+            .field("rtp-remote-inbound-stream-stats_222", remote(&out(222), "video", 222, 0.9, -1))
+            .field(out(111), outbound(&out(111), "video", 111, 50_000))
+            .field("rtp-remote-inbound-stream-stats_111", remote(&out(111), "video", 111, 0.004, 4))
+            .field(out(333), outbound(&out(333), "audio", 333, 9_000_000))
+            .field("rtp-remote-inbound-stream-stats_333", remote(&out(333), "audio", 333, 0.5, 99))
             .field("transport", gst::Structure::builder("x").field("type", T::Transport).build())
             .field("not-an-entry", 7u32)
             .build();
@@ -175,11 +266,84 @@ mod tests {
                 packets_sent: 52,
                 nacks: 6,
                 keyframe_asks: 4,
+                media_ssrc: Some(111),
+                media_packets_sent: 50,
                 rtt_s: Some(0.004),
-                fraction_lost: Some(0.01),
+                packets_lost: Some(4),
+                highest_seq: Some(20_111),
                 jitter_s: Some(0.002),
             }
         );
+    }
+
+    /// Without `local-id` links or codec SSRCs, the stream that sent the most is the picture, and its report the one
+    /// with its SSRC.
+    #[test]
+    fn finds_the_pictures_report_by_ssrc_when_nothing_links_them() {
+        use gst_webrtc::WebRTCStatsType as T;
+        gst::init().unwrap();
+        let entry = |t: T, ssrc: u32, packets: u64, lost: i32| {
+            gst::Structure::builder("application/x-webrtc-stats")
+                .field("type", t)
+                .field("kind", "video")
+                .field("ssrc", ssrc)
+                .field("packets-sent", packets)
+                .field("packets-lost", lost)
+                .field("round-trip-time", 0.001 * f64::from(ssrc))
+                .build()
+        };
+        let report = gst::Structure::builder("application/x-webrtc-stats")
+            .field("a", entry(T::OutboundRtp, 2, 30, 0))
+            .field("b", entry(T::RemoteInboundRtp, 2, 0, 0))
+            .field("c", entry(T::OutboundRtp, 1, 900, 0))
+            .field("d", entry(T::RemoteInboundRtp, 1, 0, 12))
+            .build();
+        let stats = host_stats(&report);
+        assert_eq!((stats.media_ssrc, stats.media_packets_sent, stats.packets_sent), (Some(1), 900, 930));
+        assert_eq!((stats.packets_lost, stats.rtt_s, stats.highest_seq), (Some(12), Some(0.001), None));
+        let empty = gst::Structure::builder("application/x-webrtc-stats").build();
+        assert_eq!(host_stats(&empty), HostStats::default());
+    }
+
+    fn report(packets: u64, lost: i64, highest_seq: u32) -> HostStats {
+        HostStats { highest_seq: Some(highest_seq), ..self::lost(packets, lost) }
+    }
+
+    #[test]
+    fn loss_is_the_share_of_the_packets_the_new_receiver_reports_cover() {
+        // A report every five seconds, replies every second: the report's loss is over its five seconds of packets.
+        assert_eq!(report(2_000, 100, 6_000).loss_since(&report(1_000, 50, 4_750)), Some(0.04));
+        // No new report since the previous reply: no loss, however much was sent.
+        assert_eq!(report(2_000, 50, 4_750).loss_since(&report(1_000, 50, 4_750)), Some(0.0));
+        assert_eq!(report(2_000, 90, 4_750).loss_since(&report(1_000, 50, 4_750)), None, "not one report");
+        // Duplicates, or a browser that starts its count over, are no loss; a lower sequence number starts over.
+        assert_eq!(report(2_000, 40, 5_000).loss_since(&report(1_000, 50, 4_750)), Some(0.0));
+        assert_eq!(report(2_000, 0, 4_000).loss_since(&report(1_000, 50, 4_750)), None);
+        // Fewer packets sent than before: webrtcbin started over.
+        assert_eq!(report(10, 60, 5_000).loss_since(&report(1_000, 50, 4_750)), None);
+        // Without sequence numbers at both ends the packets sent stand in.
+        assert_eq!(lost(1_200, 30).loss_since(&report(200, 10, 4_750)), Some(0.02));
+    }
+
+    /// Without sequence numbers: the packets sent between the replies.
+    #[test]
+    fn loss_is_the_share_of_packets_lost_between_two_replies() {
+        assert_eq!(lost(1_200, 30).loss_since(&lost(200, 10)), Some(0.02));
+        // The same receiver report read twice: nothing new was lost.
+        assert_eq!(lost(1_200, 30).loss_since(&lost(1_000, 30)), Some(0.0));
+        // Duplicates make the count go down; a browser that starts its count over too. Neither is loss.
+        assert_eq!(lost(1_200, 28).loss_since(&lost(1_000, 30)), Some(0.0));
+        assert_eq!(lost(1_200, 0).loss_since(&lost(1_000, 90_000)), Some(0.0));
+        // A report that covers packets sent before the previous reply cannot make it more than all.
+        assert_eq!(lost(1_010, 40).loss_since(&lost(1_000, 0)), Some(1.0));
+        // No signal: losses with nothing sent in between, webrtcbin started over, a new stream, no report yet at
+        // either end.
+        assert_eq!(lost(1_000, 35).loss_since(&lost(1_000, 30)), None);
+        assert_eq!(lost(10, 35).loss_since(&lost(1_000, 30)), None);
+        assert_eq!(HostStats { media_ssrc: Some(8), ..lost(1_200, 40) }.loss_since(&lost(1_000, 30)), None);
+        assert_eq!(HostStats { media_ssrc: None, ..lost(1_200, 40) }.loss_since(&lost(1_000, 30)), None);
+        assert_eq!(HostStats { packets_lost: None, ..lost(1_200, 40) }.loss_since(&lost(1_000, 30)), None);
+        assert_eq!(lost(1_200, 40).loss_since(&HostStats { packets_lost: None, ..lost(1_000, 30) }), None);
     }
 
     #[test]
@@ -188,7 +352,11 @@ mod tests {
         let mut log = QualityLog::default();
         assert_eq!(log.line(t0, host(0, 0, 0, 0), Some(browser(0, 0, 0, 0, 0, 0))), None, "first sample: baseline");
         let line = log
-            .line(t0 + Duration::from_secs(5), host(12_500_000, 9_000, 12, 1), Some(browser(445, 2, 1, 120, 890, 7)))
+            .line(
+                t0 + Duration::from_secs(5),
+                HostStats { packets_lost: Some(36), ..host(12_500_000, 9_000, 12, 1) },
+                Some(browser(445, 2, 1, 120, 890, 7)),
+            )
             .unwrap();
         assert_eq!(
             line,
@@ -203,7 +371,7 @@ mod tests {
         let mut log = QualityLog::default();
         log.line(t0, host(9_000_000, 500, 40, 3), Some(browser(900, 5, 2, 300, 1_000, 9)));
         let line = log.line(t0 + Duration::from_secs(5), host(10, 1, 0, 0), Some(browser(1, 0, 0, 0, 0, 0))).unwrap();
-        assert!(line.starts_with("quality: sent 0.0 Mbps (0 packets/s)"), "{line}");
+        assert!(line.starts_with("quality: sent 0.0 Mbps (0 packets/s), rtt 4.1 ms, jitter"), "no loss: {line}");
         assert!(line.contains("0 resend asks, 0 keyframe asks"), "{line}");
         assert!(line.contains("0 dropped, 0 freezes (0 ms), decode 0.0 ms"), "{line}");
     }
