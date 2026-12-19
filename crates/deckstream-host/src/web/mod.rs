@@ -691,7 +691,7 @@ async fn start_session(server: &Arc<Server>, body: SessionBody, peer: SocketAddr
         h264::choose(&body.h264_profiles),
         body.audio && server.opts.audio,
     );
-    let params = StreamParams { av1, red: red::listed(&body.codecs), ..params };
+    let params = StreamParams { av1, red: red::OFFER && red::listed(&body.codecs), ..params };
     let codecs = if body.codecs.is_empty() { "nothing it named".to_string() } else { body.codecs.join(" ") };
     let av1_note = match (body.av1, session::can_send_av1()) {
         (false, _) => "AV1 not in hardware",

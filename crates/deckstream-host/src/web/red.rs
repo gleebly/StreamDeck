@@ -33,6 +33,11 @@ pub fn listed(codecs: &[String]) -> bool {
 /// `a=rtpmap:<red> red/48000/2` and `a=fmtp:<red> 111/111` after Opus's own lines. None when the offer is not the
 /// expected one (no audio section with Opus at `OPUS_PT`, or `RED_PT` already in use): the sound then goes out
 /// without RED.
+/// Off: measured in real Chrome 159, RED made the browser hold about 114 ms of sound against 39 ms without it,
+/// which put the sound about 75 ms behind the picture. Opus's in-band FEC (on in the encoder) recovers a single
+/// lost packet without that wait.
+pub const OFFER: bool = false;
+
 pub fn rewrite_offer(sdp: &str) -> Option<String> {
     let lines: Vec<&str> = sdp.split_inclusive('\n').collect();
     if lines.iter().any(|l| payload_attribute(l).is_some_and(|(_, pt)| pt == RED_PT)) {
