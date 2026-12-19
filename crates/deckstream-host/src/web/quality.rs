@@ -2,7 +2,7 @@
 //! the browser's receiver reports, then the browser's own account of what it decoded and showed. Like the Deck's
 //! line, it tells a weak link (loss, resend asks, keyframe asks) from a slow browser (dropped pictures, long decode).
 
-use super::protocol::BrowserStats;
+use super::protocol::{BrowserStats, SoundStats};
 use gstreamer as gst;
 use gstreamer_webrtc as gst_webrtc;
 use std::time::Instant;
@@ -160,12 +160,30 @@ impl QualityLog {
                     b.buffer_ms,
                     b.lost.saturating_sub(p.lost)
                 ));
+                if let (Some(now), Some(then)) = (b.sound, p.sound) {
+                    line.push_str(&sound_part(now, then));
+                }
             }
             (Some(b), None) => line.push_str(&format!(" | browser {} fps (first report)", b.fps)),
             _ => line.push_str(" | browser sent no report"),
         }
         Some(line)
     }
+}
+
+/// The sound's share that the browser made up or stretched since the previous report: a few tenths of a percent is
+/// inaudible, whole percents are heard as clicks and warble.
+fn sound_part(now: SoundStats, then: SoundStats) -> String {
+    let received = now.received.saturating_sub(then.received);
+    let share = |n: u32| if received > 0 { f64::from(n) / f64::from(received) * 100.0 } else { 0.0 };
+    format!(
+        " | sound {:.1}% concealed ({} times), {:.1}% stretched, buffer {} ms, {} lost",
+        share(now.concealed.saturating_sub(then.concealed)),
+        now.concealments.saturating_sub(then.concealments),
+        share(now.stretched.saturating_sub(then.stretched)),
+        now.buffer_ms,
+        now.lost.saturating_sub(then.lost)
+    )
 }
 
 #[cfg(test)]
@@ -193,7 +211,7 @@ mod tests {
     }
 
     fn browser(decoded: u32, dropped: u32, freezes: u32, freeze_ms: u32, decode_ms: u32, lost: u32) -> BrowserStats {
-        BrowserStats { fps: 89, decoded, dropped, freezes, freeze_ms, decode_ms, buffer_ms: 31, lost }
+        BrowserStats { fps: 89, decoded, dropped, freezes, freeze_ms, decode_ms, buffer_ms: 31, lost, sound: None }
     }
 
     #[test]
@@ -363,6 +381,36 @@ mod tests {
             "quality: sent 20.0 Mbps (1800 packets/s), rtt 4.1 ms, loss 0.4%, jitter 1.2 ms, 12 resend asks, \
              1 keyframe asks | browser 89 fps, 2 dropped, 1 freezes (120 ms), decode 2.0 ms, buffer 31 ms, 7 lost"
         );
+    }
+
+    #[test]
+    fn reports_the_sound_the_browser_made_up_or_stretched() {
+        let t0 = Instant::now();
+        let mut log = QualityLog::default();
+        let sound = |received, concealed, concealments, stretched, lost| SoundStats {
+            received,
+            concealed,
+            concealments,
+            stretched,
+            buffer_ms: 40,
+            lost,
+        };
+        let with = |b: BrowserStats, s| BrowserStats { sound: Some(s), ..b };
+        log.line(t0, host(0, 0, 0, 0), Some(with(browser(0, 0, 0, 0, 0, 0), sound(1_000, 0, 0, 0, 0))));
+        let line = log
+            .line(
+                t0 + Duration::from_secs(5),
+                host(1, 1, 0, 0),
+                Some(with(browser(445, 2, 1, 120, 890, 7), sound(481_000, 9_600, 14, 2_400, 3))),
+            )
+            .unwrap();
+        assert!(
+            line.ends_with("7 lost | sound 2.0% concealed (14 times), 0.5% stretched, buffer 40 ms, 3 lost"),
+            "{line}"
+        );
+        // A page from before the sound's part: the line has none.
+        let line = log.line(t0 + Duration::from_secs(10), host(2, 2, 0, 0), Some(browser(890, 2, 1, 120, 999, 7)));
+        assert!(!line.unwrap().contains("sound"));
     }
 
     #[test]

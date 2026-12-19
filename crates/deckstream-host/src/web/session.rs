@@ -237,6 +237,7 @@ impl WebSession {
         // The encoder's caps name its profile as GStreamer writes it (`640028` for High, `4d0028` for Main); the
         // browser accepts only the bytes it listed itself, such as Constrained High's `640c`.
         let sdp = if params.av1 { sdp } else { h264::rewrite_offer(&sdp, params.h264) };
+        let sdp = sound_apart(&sdp);
 
         let worker = Worker {
             id,
@@ -402,15 +403,7 @@ fn build_pipeline(
          video/x-raw(memory:VAMemory),width={width},height={height},format=NV12,colorimetry={srgb} ! \
          capssetter join=true caps=\"video/x-raw(memory:VAMemory),framerate={fps}/1\" ! {encoder}"
     );
-    let audio = match audio_monitor {
-        Some(device) => format!(
-            "pulsesrc device=\"{device}\" do-timestamp=true buffer-time=20000 latency-time=10000 ! \
-             audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! \
-             opusenc bitrate=128000 frame-size=10 audio-type=restricted-lowdelay inband-fec=true ! \
-             rtpopuspay pt=111 ! application/x-rtp,media=audio,encoding-name=OPUS,payload=111,clock-rate=48000 ! web. "
-        ),
-        None => String::new(),
-    };
+    let audio = audio_monitor.map_or(String::new(), |device| format!("{} ! web. ", sound_branch(device)));
     let desc = format!("webrtcbin name=web bundle-policy=max-bundle {audio}{video}");
     let pipeline = gst::parse::launch(&desc)
         .with_context(|| format!("Failed to build the browser pipeline: {desc}"))?
@@ -445,6 +438,49 @@ fn send_sender_reports(webrtc: &gst::Element) -> Result<()> {
         webrtc.downcast_ref::<gst::Bin>().and_then(|b| b.by_name("rtpbin")).context("webrtcbin has no rtpbin")?;
     rtpbin.set_property("rtcp-sync-send-time", false);
     Ok(())
+}
+
+/// Puts the sound in a stream of its own (`msid`), so that the browser plays it as soon as it can instead of lining it
+/// up with the picture. Lined up, the browser follows every change in the picture's delay (Wi-Fi, decoding, a new
+/// rate) by stretching and squeezing the sound, which is heard as warble; and the TV's sound fell further behind the
+/// Deck's, which plays the same sound. Apart, the sound leads the picture by a few tens of milliseconds at most.
+fn sound_apart(sdp: &str) -> String {
+    let mut out = String::with_capacity(sdp.len() + 32);
+    let mut in_audio = false;
+    for line in sdp.split_inclusive('\n') {
+        if line.starts_with("m=") {
+            in_audio = line.starts_with("m=audio");
+        }
+        // `a=msid:<stream> <track>` or, as webrtcbin writes it, `a=ssrc:<ssrc> msid:<stream> <track>`.
+        let stream_at = if !in_audio {
+            None
+        } else if let Some(rest) = line.strip_prefix("a=msid:") {
+            Some(line.len() - rest.len())
+        } else if line.starts_with("a=ssrc:") {
+            line.find(" msid:").map(|at| at + " msid:".len())
+        } else {
+            None
+        };
+        match stream_at.and_then(|at| line[at..].find([' ', '\r', '\n']).map(|len| (at, at + len))) {
+            Some((start, end)) if end > start => {
+                out.push_str(&line[..end]);
+                out.push_str("-sound");
+                out.push_str(&line[end..]);
+            }
+            _ => out.push_str(line),
+        }
+    }
+    out
+}
+
+/// The sound, from the monitor of the PC's output to RTP.
+fn sound_branch(device: &str) -> String {
+    format!(
+        "pulsesrc device=\"{device}\" do-timestamp=true buffer-time=20000 latency-time=10000 ! \
+         audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! \
+         opusenc bitrate=128000 frame-size=10 audio-type=restricted-lowdelay inband-fec=true ! \
+         rtpopuspay name=apay pt=111 ! application/x-rtp,media=audio,encoding-name=OPUS,payload=111,clock-rate=48000"
+    )
 }
 
 /// Runs the pipeline on the monotonic system clock. Left to choose, it may take pulsesrc's sound clock, which can
@@ -834,6 +870,18 @@ mod tests {
     /// Regression: the TV's browser refused offers whose audio section carried a resend SSRC. Built with CPU
     /// encoders, so it needs no GPU; the transceivers are set up by the same function as a real browser stream's.
     #[test]
+    fn only_the_sounds_stream_is_renamed() {
+        let sdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=ssrc:1 msid:s t0\r\na=ssrc:1 cname:c\r\na=msid:s t0\r\n\
+                   m=video 0 UDP/TLS/RTP/SAVPF 96\r\na=ssrc:2 msid:s t1\r\na=msid:s t1\r\n";
+        assert_eq!(
+            sound_apart(sdp),
+            "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=ssrc:1 msid:s-sound t0\r\na=ssrc:1 cname:c\r\n\
+             a=msid:s-sound t0\r\nm=video 0 UDP/TLS/RTP/SAVPF 96\r\na=ssrc:2 msid:s t1\r\na=msid:s t1\r\n"
+        );
+        assert_eq!(sound_apart("m=audio 9 x\na=msid:\n"), "m=audio 9 x\na=msid:\n", "nothing to rename");
+    }
+
+    #[test]
     fn audio_has_one_ssrc_and_video_keeps_resends() {
         gst::init().unwrap();
         let encoder = ["x264enc tune=zerolatency speed-preset=ultrafast bitrate=300", "openh264enc"]
@@ -860,6 +908,17 @@ mod tests {
         wait_for_caps(&pipeline, &webrtc, Duration::from_secs(5)).unwrap();
         let sdp = create_offer(&webrtc).unwrap().sdp().as_text().unwrap();
         pipeline.set_state(gst::State::Null).unwrap();
+
+        let apart = sound_apart(&sdp);
+        let stream_of = |sdp: &str, kind: &str| {
+            let section = sdp.split("\r\nm=").find(|s| s.starts_with(kind)).unwrap_or_default().to_string();
+            section.split(" msid:").nth(1).and_then(|r| r.split(' ').next()).map(str::to_string)
+        };
+        let (audio_stream, video_stream) = (stream_of(&apart, "audio"), stream_of(&apart, "video"));
+        assert!(audio_stream.is_some() && video_stream.is_some(), "{apart}");
+        assert_ne!(audio_stream, video_stream, "sound and picture still in one stream\n{apart}");
+        assert_eq!(video_stream, stream_of(&sdp, "video"), "the picture's stream changed");
+        assert_eq!(apart.len(), sdp.len() + "-sound".len() * apart.matches("-sound").count());
 
         let sections = sections(&sdp);
         let audio = sections.iter().find(|s| s.0.starts_with("audio")).expect("an audio section");
@@ -1530,6 +1589,45 @@ mod tests {
         });
         assert!(r.web.1 * 2 < r.web.0, "the AV1 encoder did not follow its new rate");
         assert!(!r.web_keyframe_after, "the change cost the browser a keyframe");
+    }
+
+    /// Every packet of sound carries 10 ms, so every RTP timestamp must be 480 (48 kHz) after the one before. Any other
+    /// step is a gap or an overlap to the browser, which it conceals or stretches: clicks and warble.
+    #[test]
+    #[ignore = "records the PC's sound monitor for ten seconds"]
+    fn browser_sound_timestamps_are_steady() {
+        gst::init().unwrap();
+        let device = crate::audio::linux_monitor_candidates(crate::audio::detect_default_monitor())
+            .into_iter()
+            .next()
+            .expect("no sound monitor");
+        let pipeline = gst::parse::launch(&format!("{} ! fakesink sync=false", sound_branch(&device)))
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        use_steady_clock(&pipeline);
+        let stamps: Arc<Mutex<Vec<u32>>> = Arc::default();
+        let recording = Arc::clone(&stamps);
+        pipeline.by_name("apay").unwrap().static_pad("src").unwrap().add_probe(
+            gst::PadProbeType::BUFFER,
+            move |_, info| {
+                if let Some(map) = info.buffer().and_then(|b| b.map_readable().ok())
+                    && let Some(ts) = map.get(4..8)
+                {
+                    recording.lock().unwrap().push(u32::from_be_bytes(ts.try_into().unwrap()));
+                }
+                gst::PadProbeReturn::Ok
+            },
+        );
+        pipeline.set_state(gst::State::Playing).unwrap();
+        std::thread::sleep(Duration::from_secs(10));
+        let _ = pipeline.set_state(gst::State::Null);
+        let stamps = stamps.lock().unwrap();
+        let steps: Vec<i32> = stamps.windows(2).map(|w| w[1].wrapping_sub(w[0]) as i32).collect();
+        let off: Vec<i32> = steps.iter().copied().filter(|&d| d != 480).collect();
+        eprintln!("{device}: {} packets, {} steps not 480: {:?}", stamps.len(), off.len(), &off[..off.len().min(40)]);
+        assert!(stamps.len() > 900, "only {} packets in 10 s", stamps.len());
+        assert!(off.len() * 200 <= steps.len(), "{} of {} steps were not 10 ms", off.len(), steps.len());
     }
 
     /// The whole path: the Deck's feedback shows a standing queue, and the session's worker lowers the browser's rate.

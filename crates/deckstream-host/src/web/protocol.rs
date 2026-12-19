@@ -6,7 +6,7 @@
 //!   the unreliable channel, so it may arrive late or not at all; a newer one replaces it.
 //! - `[2, InputEvent]`: a key or mouse change, on the reliable ordered channel.
 //! - `[3, BrowserStats]`: what the browser received and showed, once a second on the reliable channel (exactly
-//!   `BrowserStats::LEN` bytes; see there).
+//!   `BrowserStats::LEN` bytes, or `BrowserStats::WITH_SOUND_LEN` with the sound's part; see there).
 //!
 //! Host to browser: `[1, low: u16 LE, high: u16 LE, duration ms: u16 LE]`, rumble; `(0, 0, 0)` stops it.
 //!
@@ -24,7 +24,9 @@ pub enum BrowserMessage {
 
 /// The browser's own view of the picture (its `inbound-rtp` statistics). Counters run from the start of the stream;
 /// the host logs their change over each five seconds. All little-endian, after the kind byte:
-/// `fps: u16, decoded: u32, dropped: u32, freezes: u32, freeze_ms: u32, decode_ms: u32, buffer_ms: u16, lost: u32`.
+/// `fps: u16, decoded: u32, dropped: u32, freezes: u32, freeze_ms: u32, decode_ms: u32, buffer_ms: u16, lost: u32`,
+/// then optionally the sound's (`SoundStats`): `received: u32, concealed: u32, concealments: u32, stretched: u32,
+/// buffer_ms: u16, lost: u32`. Pages from before the sound's part send the picture's alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BrowserStats {
     /// Pictures decoded per second, now.
@@ -41,14 +43,31 @@ pub struct BrowserStats {
     pub buffer_ms: u16,
     /// RTP packets that never arrived, not even resent.
     pub lost: u32,
+    pub sound: Option<SoundStats>,
+}
+
+/// The browser's own view of the sound (its audio `inbound-rtp`). Counters run from the start of the stream, in samples
+/// as the browser counts them, so only their ratios are used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SoundStats {
+    pub received: u32,
+    /// Made up by the decoder because the real sound was missing or late: heard as clicks, warble or gaps.
+    pub concealed: u32,
+    pub concealments: u32,
+    /// Added or taken out to grow or shrink the jitter buffer: heard as warble when it is a lot.
+    pub stretched: u32,
+    /// How long sound waited in the jitter buffer lately, on average.
+    pub buffer_ms: u16,
+    pub lost: u32,
 }
 
 impl BrowserStats {
     pub const LEN: usize = 29;
+    pub const WITH_SOUND_LEN: usize = Self::LEN + 22;
 
-    /// Parses the part after the kind byte; it has to be exactly that long.
+    /// Parses the part after the kind byte; it has to be exactly one of the two lengths.
     fn decode(body: &[u8]) -> Option<Self> {
-        if body.len() != Self::LEN - 1 {
+        if body.len() != Self::LEN - 1 && body.len() != Self::WITH_SOUND_LEN - 1 {
             return None;
         }
         let u16_at = |i: usize| Some(u16::from_le_bytes(body.get(i..i + 2)?.try_into().ok()?));
@@ -62,6 +81,17 @@ impl BrowserStats {
             decode_ms: u32_at(18)?,
             buffer_ms: u16_at(22)?,
             lost: u32_at(24)?,
+            sound: match body.len() {
+                n if n == Self::WITH_SOUND_LEN - 1 => Some(SoundStats {
+                    received: u32_at(28)?,
+                    concealed: u32_at(32)?,
+                    concealments: u32_at(36)?,
+                    stretched: u32_at(40)?,
+                    buffer_ms: u16_at(44)?,
+                    lost: u32_at(46)?,
+                }),
+                _ => None,
+            },
         })
     }
 
@@ -74,6 +104,13 @@ impl BrowserStats {
         }
         out.extend_from_slice(&self.buffer_ms.to_le_bytes());
         out.extend_from_slice(&self.lost.to_le_bytes());
+        if let Some(sound) = self.sound {
+            for v in [sound.received, sound.concealed, sound.concealments, sound.stretched] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out.extend_from_slice(&sound.buffer_ms.to_le_bytes());
+            out.extend_from_slice(&sound.lost.to_le_bytes());
+        }
         out
     }
 }
@@ -201,8 +238,34 @@ mod tests {
                 freeze_ms: 120,
                 decode_ms: 890,
                 buffer_ms: 31,
-                lost: 7
+                lost: 7,
+                sound: None,
             }))
+        );
+    }
+
+    /// The same report with sound (481000 samples received, 9600 concealed in 14 events, 2000 + 400 stretched, 40 ms
+    /// buffered, 3 lost), as app.js's `sendStats` wrote it under node.
+    #[test]
+    fn reads_the_sound_stats_app_js_sends() {
+        let hex = concat!(
+            "035a00bd0100000200000001000000780000007a0300001f0007000000",
+            "e8560700802500000e00000060090000280003000000"
+        );
+        let byte = |i: usize| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16);
+        let bytes: Vec<u8> = (0..hex.len() / 2).map(byte).collect::<Result<_, _>>().unwrap();
+        let Some(BrowserMessage::Stats(stats)) = parse(&bytes) else { panic!("not parsed") };
+        assert_eq!((stats.fps, stats.decoded, stats.lost), (90, 445, 7));
+        assert_eq!(
+            stats.sound,
+            Some(SoundStats {
+                received: 481_000,
+                concealed: 9_600,
+                concealments: 14,
+                stretched: 2_400,
+                buffer_ms: 40,
+                lost: 3
+            })
         );
     }
 
@@ -217,6 +280,7 @@ mod tests {
             decode_ms: u32::MAX,
             buffer_ms: 31,
             lost: 17,
+            sound: None,
         };
         let bytes = stats.encode();
         assert_eq!(bytes.len(), BrowserStats::LEN);
@@ -229,6 +293,20 @@ mod tests {
         let mut wrong_kind = bytes;
         wrong_kind[0] = 4;
         assert_eq!(parse(&wrong_kind), None);
+
+        let sound = SoundStats {
+            received: 4_800_000,
+            concealed: 9_600,
+            concealments: 12,
+            stretched: 480,
+            buffer_ms: 42,
+            lost: 3,
+        };
+        let stats = BrowserStats { sound: Some(sound), ..stats };
+        let bytes = stats.encode();
+        assert_eq!(bytes.len(), BrowserStats::WITH_SOUND_LEN);
+        assert_eq!(parse(&bytes), Some(BrowserMessage::Stats(stats)));
+        assert_eq!(parse(&bytes[..BrowserStats::WITH_SOUND_LEN - 1]), None, "truncated sound part");
     }
 
     #[test]

@@ -217,6 +217,7 @@
     pc = null;
     channels = { input: null, pad: null };
     lastStats = null;
+    lastSound = null;
     video.srcObject = null;
   }
 
@@ -799,26 +800,38 @@
 
   // --------------------------------------------------------------------------------------------------- stats
   let lastStats = null;
+  let lastSound = null;
   let videoName = '';
 
   // [3, fps u16, decoded, dropped, freezes, freeze ms, decode ms (u32 each), buffer ms u16, lost u32], little-endian:
   // the PC writes it into its quality line, beside what it sent, so a weak link tells from a slow screen.
-  function sendStats(v, last) {
+  // The jitter buffer's wait over the last second, in ms; its totals would average the whole stream.
+  function bufferMs(s, last) {
+    const emitted = (s.jitterBufferEmittedCount || 0) - (last ? last.jitterBufferEmittedCount || 0 : 0);
+    return emitted > 0 ? ((s.jitterBufferDelay || 0) - (last ? last.jitterBufferDelay || 0 : 0)) / emitted * 1000 : 0;
+  }
+
+  // The picture's counters, then (when there is sound) the sound's: see BrowserStats in the host's protocol.rs.
+  function sendStats(v, last, a, lastA) {
     const ch = channels.input;
     if (!ch || ch.readyState !== 'open' || ch.bufferedAmount > 65536) return;
     const u32 = (x) => Math.min(Math.max(Math.round(x || 0), 0), 0xffffffff);
     const u16 = (x) => Math.min(Math.max(Math.round(x || 0), 0), 0xffff);
-    // The jitter buffer's wait over the last second; its totals would average the whole stream.
-    let buffer = 0;
-    const emitted = (v.jitterBufferEmittedCount || 0) - (last ? last.jitterBufferEmittedCount || 0 : 0);
-    if (emitted > 0) buffer = ((v.jitterBufferDelay || 0) - (last ? last.jitterBufferDelay || 0 : 0)) / emitted * 1000;
-    const out = new DataView(new ArrayBuffer(29));
+    const buffer = bufferMs(v, last);
+    const out = new DataView(new ArrayBuffer(a ? 51 : 29));
     out.setUint8(0, 3);
     out.setUint16(1, u16(v.framesPerSecond), true);
     [v.framesDecoded, v.framesDropped, v.freezeCount, (v.totalFreezesDuration || 0) * 1000, (v.totalDecodeTime || 0) * 1000]
       .forEach((x, i) => out.setUint32(3 + i * 4, u32(x), true));
     out.setUint16(23, u16(buffer), true);
     out.setUint32(25, u32(v.packetsLost), true);
+    if (a) {
+      const stretched = (a.insertedSamplesForDeceleration || 0) + (a.removedSamplesForAcceleration || 0);
+      [a.totalSamplesReceived, a.concealedSamples, a.concealmentEvents, stretched]
+        .forEach((x, i) => out.setUint32(29 + i * 4, u32(x), true));
+      out.setUint16(45, u16(bufferMs(a, lastA)), true);
+      out.setUint32(47, u32(a.packetsLost), true);
+    }
     ch.send(out.buffer);
   }
 
@@ -829,17 +842,21 @@
     try { report = await conn.getStats(); } catch (e) { return; }
     if (pc !== conn) return;
     let v = null;
+    let a = null;
     let rtt = null;
     report.forEach((s) => {
       if (s.type === 'inbound-rtp' && s.kind === 'video') v = s;
+      if (s.type === 'inbound-rtp' && s.kind === 'audio') a = s;
       if (s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded' && s.currentRoundTripTime !== undefined) {
         rtt = s.currentRoundTripTime;
       }
     });
     if (!v) return;
     const last = lastStats && lastStats.id === v.id ? lastStats : null;
-    sendStats(v, last);
+    const lastA = a && lastSound && lastSound.id === a.id ? lastSound : null;
+    sendStats(v, last, a, lastA);
     lastStats = v;
+    lastSound = a;
     if ($('stats').hidden) return;
     const lines = [];
     lines.push((v.frameWidth || 0) + 'x' + (v.frameHeight || 0) + ' ' + Math.round(v.framesPerSecond || 0) + ' fps ' + videoName);
