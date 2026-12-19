@@ -8,6 +8,7 @@
 use super::h264::{self, H264Choice};
 use super::protocol::{self, BrowserMessage};
 use super::quality::{self, HostStats, QualityLog};
+use super::red;
 use super::rate::{BrowserLoss, BrowserRate, DeckLink, PropertyRate};
 use crate::input::{PointerArea, VirtualInput};
 use crate::kwin_capture::{self, KwinCapture};
@@ -47,6 +48,8 @@ pub struct StreamParams {
     /// AV1 instead of H.264: the browser decodes it in hardware and this host can send it (`can_send_av1`).
     pub av1: bool,
     pub audio: bool,
+    /// The browser decodes RED: the offer has it for the sound (`red`).
+    pub red: bool,
 }
 
 impl StreamParams {
@@ -61,6 +64,7 @@ impl StreamParams {
             h264,
             av1: false,
             audio,
+            red: false,
         }
     }
 }
@@ -106,6 +110,8 @@ pub struct WebSession {
     worker: Option<std::thread::JoinHandle<()>>,
     /// Keeps the session's own KWin screencast open.
     _kwin: Arc<Option<KwinCapture>>,
+    /// The offer names RED for the sound.
+    red_offered: bool,
 }
 
 impl WebSession {
@@ -183,6 +189,7 @@ impl WebSession {
             ended: Arc::new(AtomicBool::new(false)),
             worker: None,
             _kwin: Arc::clone(kwin),
+            red_offered: false,
         };
 
         let candidates: Arc<Mutex<Vec<(u32, String)>>> = Arc::default();
@@ -238,6 +245,20 @@ impl WebSession {
         // browser accepts only the bytes it listed itself, such as Constrained High's `640c`.
         let sdp = if params.av1 { sdp } else { h264::rewrite_offer(&sdp, params.h264) };
         let sdp = sound_apart(&sdp);
+        let sdp = if params.audio && params.red {
+            match red::rewrite_offer(&sdp) {
+                Some(with_red) => {
+                    session.red_offered = true;
+                    with_red
+                }
+                None => {
+                    log::warn!("Browser stream {id}: the offer has no place for RED; the sound goes without it");
+                    sdp
+                }
+            }
+        } else {
+            sdp
+        };
 
         let worker = Worker {
             id,
@@ -267,13 +288,18 @@ impl WebSession {
             params.fps,
             params.video_name(),
             params.kbps,
-            if params.audio { " with sound" } else { "" }
+            match (params.audio, session.red_offered) {
+                (true, true) => " with sound, offering RED",
+                (true, false) => " with sound",
+                _ => "",
+            }
         );
         Ok((session, sdp))
     }
 
     /// The browser's answer to the offer.
     pub fn accept_answer(&self, sdp: &str) -> Result<()> {
+        let red_answered = self.red_offered && red::answered(sdp);
         let sdp = gst_sdp::SDPMessage::parse_buffer(sdp.as_bytes()).context("The answer is not SDP")?;
         let answer = gst_webrtc::WebRTCSessionDescription::new(gst_webrtc::WebRTCSDPType::Answer, sdp);
         let (tx, rx) = mpsc::sync_channel(1);
@@ -286,10 +312,20 @@ impl WebSession {
         });
         self.webrtc.emit_by_name::<()>("set-remote-description", &[&answer, &promise]);
         match rx.recv_timeout(Duration::from_secs(3)) {
-            Ok(Ok(())) => Ok(()),
+            Ok(Ok(())) => {}
             Ok(Err(e)) => bail!("The browser's answer was refused: {e}"),
             Err(_) => bail!("The browser's answer was not taken in time"),
         }
+        if red_answered {
+            if carry_earlier_sound(&self.webrtc) {
+                log::info!("Browser stream {}: each packet of sound carries the one before (RED)", self.id);
+            } else {
+                log::warn!("Browser stream {}: webrtcbin has no RED encoder; the sound goes without RED", self.id);
+            }
+        } else if self.red_offered {
+            log::info!("Browser stream {}: the browser did not take RED; the sound goes without it", self.id);
+        }
+        Ok(())
     }
 
     /// The browser left, the connection failed or the pipeline broke.
@@ -321,9 +357,9 @@ fn create_channel(
 }
 
 /// Every stream goes out only (the browser sends nothing back but RTCP), and lost video packets are resent on request
-/// (NACK): on a LAN they arrive long before the picture is due. Sound gets no resends: Opus covers losses itself, and
-/// resends add a second SSRC to the audio section, which older Chromium (a TV's browser, for one) refuses outright
-/// ("Failed to add remote stream ssrc ... to {mid: audio0}").
+/// (NACK): on a LAN they arrive long before the picture is due. Sound gets no resends (each packet carries the one
+/// before instead, where the browser takes RED: see `red`): resends add a second SSRC to the audio section, which
+/// older Chromium (a TV's browser, for one) refuses outright ("Failed to add remote stream ssrc ... to {mid: audio0}").
 fn configure_transceivers(webrtc: &gst::Element) -> Result<()> {
     for pad in webrtc.sink_pads() {
         let transceiver = pad.property::<gst_webrtc::WebRTCRTPTransceiver>("transceiver");
@@ -477,10 +513,40 @@ fn sound_apart(sdp: &str) -> String {
 fn sound_branch(device: &str) -> String {
     format!(
         "pulsesrc device=\"{device}\" do-timestamp=true buffer-time=20000 latency-time=10000 ! \
-         audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! \
-         opusenc bitrate=128000 frame-size=10 audio-type=restricted-lowdelay inband-fec=true ! \
-         rtpopuspay name=apay pt=111 ! application/x-rtp,media=audio,encoding-name=OPUS,payload=111,clock-rate=48000"
+         audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! {}",
+        opus_rtp()
     )
+}
+
+/// 48 kHz stereo to Opus RTP: 10 ms a packet, CELT only.
+fn opus_rtp() -> String {
+    let opus = red::OPUS_PT;
+    format!(
+        "opusenc bitrate=128000 frame-size=10 audio-type=restricted-lowdelay inband-fec=true ! \
+         rtpopuspay name=apay pt={opus} ! \
+         application/x-rtp,media=audio,encoding-name=OPUS,payload={opus},clock-rate=48000"
+    )
+}
+
+/// Makes each packet of sound carry the one before it, once the browser's answer took RED. webrtcbin wraps a stream
+/// in RED by itself when the negotiated description has RED for it: every transceiver gets an `rtpredenc`, which
+/// webrtcbin sets to the negotiated RED payload type (and to pass packets through where there is none). But it never
+/// sets the encoder's `distance`, and at 0 every packet is wrapped in RED with nothing earlier in it. Returns whether
+/// the sound's RED encoder was there.
+fn carry_earlier_sound(webrtc: &gst::Element) -> bool {
+    let Some(bin) = webrtc.downcast_ref::<gst::Bin>() else { return false };
+    let encoders: Vec<gst::Element> = bin
+        .iterate_recurse()
+        .into_iter()
+        .flatten()
+        .filter(|e| e.factory().is_some_and(|f| f.name() == "rtpredenc"))
+        // The picture's passes its packets through, with payload type 0.
+        .filter(|e| e.property::<i32>("pt") == i32::from(red::RED_PT))
+        .collect();
+    for encoder in &encoders {
+        encoder.set_property("distance", red::DISTANCE);
+    }
+    !encoders.is_empty()
 }
 
 /// Runs the pipeline on the monotonic system clock. Left to choose, it may take pulsesrc's sound clock, which can
@@ -927,6 +993,11 @@ mod tests {
         assert!(!sdp.contains("rtx/48000"), "{sdp}");
         let video = sections.iter().find(|s| s.0.starts_with("video")).expect("a video section");
         assert!(video.2 && video.1.len() == 2, "video lost its resends\n{sdp}");
+
+        // RED rides in the sound's one stream.
+        let with_red = red::rewrite_offer(&apart).expect("RED fits into webrtcbin's offer");
+        assert_eq!(self::sections(&with_red), self::sections(&apart), "{with_red}");
+        assert!(with_red.contains("SAVPF 111 63\r\n") && with_red.contains("a=fmtp:63 111/111\r\n"), "{with_red}");
     }
 
     /// The host's webrtcbin takes an answer for the profile bytes the browser listed (`640c`, Constrained High),
@@ -1011,6 +1082,17 @@ mod tests {
 
     impl Loopback {
         fn connect(video: &str, decode: &str) -> Self {
+            Self::connect_with(video, decode, str::to_string, str::to_string)
+        }
+
+        /// The browser gets `edit_offer(offer)`, and the host `edit_answer(answer)`, as the session's offer is
+        /// rewritten and a browser answers in its own words.
+        fn connect_with(
+            video: &str,
+            decode: &str,
+            edit_offer: impl Fn(&str) -> String,
+            edit_answer: impl Fn(&str) -> String,
+        ) -> Self {
             gst::init().unwrap();
             let host = gst::parse::launch(&format!("webrtcbin name=web bundle-policy=max-bundle {video}"))
                 .unwrap()
@@ -1035,7 +1117,7 @@ mod tests {
             wait_for_caps(&host, &webrtc, Duration::from_secs(5)).unwrap();
             let offer = create_offer(&webrtc).unwrap();
             wait_for_gathering(&webrtc, Duration::from_secs(3));
-            let offer = complete_description(&webrtc, offer, &host_candidates.lock().unwrap()).unwrap();
+            let offer = edit_offer(&complete_description(&webrtc, offer, &host_candidates.lock().unwrap()).unwrap());
 
             let browser = gst::Pipeline::new();
             let peer = gst::ElementFactory::make("webrtcbin")
@@ -1081,6 +1163,7 @@ mod tests {
             peer.emit_by_name::<()>("create-answer", &[&None::<gst::Structure>, &promise]);
             promise.wait();
             let answer = promise.get_reply().unwrap().get::<gst_webrtc::WebRTCSessionDescription>("answer").unwrap();
+            let answer = describe(gst_webrtc::WebRTCSDPType::Answer, &edit_answer(&answer.sdp().as_text().unwrap()));
             peer.emit_by_name::<()>("set-local-description", &[&answer, &None::<gst::Promise>]);
             wait_for_gathering(&peer, Duration::from_secs(3));
             let answer = complete_description(&peer, answer, &peer_candidates.lock().unwrap()).unwrap();
@@ -1090,6 +1173,8 @@ mod tests {
                 &[&describe(gst_webrtc::WebRTCSDPType::Answer, &answer), &promise],
             );
             promise.wait();
+            let reply = promise.get_reply().map(|r| r.to_string());
+            assert!(!reply.as_deref().unwrap_or_default().contains("error"), "the host refused the answer: {reply:?}");
             Self { host, webrtc, browser, decoded, offer }
         }
 
@@ -1111,6 +1196,12 @@ mod tests {
     /// Drops every `every`th packet of the picture (payload type 96) on its way out of the host, after webrtcbin kept
     /// it for resends: the peer sees loss in its receiver reports and asks for the packets again.
     fn drop_video_packets(webrtc: &gst::Element, every: u32) {
+        drop_packets(webrtc, 96, every);
+    }
+
+    /// Drops every `every`th packet of payload type `pt` on its way out of the host, the last stop before the network,
+    /// and gives the RTP timestamps of those it dropped.
+    fn drop_packets(webrtc: &gst::Element, pt: u8, every: u32) -> Arc<Mutex<Vec<u32>>> {
         let bin = webrtc.clone().downcast::<gst::Bin>().unwrap();
         let sink = bin
             .iterate_recurse()
@@ -1119,13 +1210,19 @@ mod tests {
             .find(|e| e.factory().is_some_and(|f| f.name() == "nicesink"))
             .unwrap();
         let seen = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let dropped: Arc<Mutex<Vec<u32>>> = Arc::default();
+        let dropping = Arc::clone(&dropped);
         let pad = sink.static_pad("sink").unwrap();
         pad.add_probe(gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST, move |_, info| {
             // SRTP leaves the RTP header readable: version 2, then the payload type (RTCP's types are 200 and up).
             let drop = |b: &gst::BufferRef| {
                 let m = b.map_readable().unwrap();
-                let video = m.len() > 12 && m[0] >> 6 == 2 && m[1] & 0x7f == 96;
-                video && seen.fetch_add(1, Ordering::Relaxed).is_multiple_of(every)
+                let ours = m.len() > 12 && m[0] >> 6 == 2 && m[1] & 0x7f == pt;
+                let drop = ours && seen.fetch_add(1, Ordering::Relaxed).is_multiple_of(every);
+                if drop {
+                    dropping.lock().unwrap().push(rtp_timestamp(&m));
+                }
+                drop
             };
             match info.data.as_mut() {
                 Some(gst::PadProbeData::Buffer(b)) if drop(b) => return gst::PadProbeReturn::Drop,
@@ -1136,6 +1233,11 @@ mod tests {
             }
             gst::PadProbeReturn::Ok
         });
+        dropped
+    }
+
+    fn rtp_timestamp(packet: &[u8]) -> u32 {
+        u32::from_be_bytes(packet[4..8].try_into().unwrap())
     }
 
     fn have(elements: &[&str]) -> bool {
@@ -1223,6 +1325,132 @@ mod tests {
         assert!(reports >= 2, "too few receiver reports");
         let window = previous.unwrap().loss_since(&first.unwrap());
         assert!(window.is_some_and(|l| (0.02..0.06).contains(&l)), "{window:?}");
+    }
+
+    /// `answer` with its audio codecs in the words of Chrome's answer to an offer with RED (`CHROME_ANSWER_AUDIO`).
+    fn chrome_answer(answer: &str) -> String {
+        let chrome: Vec<&str> = red::tests::CHROME_ANSWER_AUDIO.split_inclusive('\n').collect();
+        let codec_line = |l: &str| ["a=rtpmap:", "a=rtcp-fb:", "a=fmtp:"].iter().any(|p| l.starts_with(p));
+        let mut out = String::new();
+        let (mut in_audio, mut placed) = (false, false);
+        for line in answer.split_inclusive('\n') {
+            if line.starts_with("m=") {
+                in_audio = line.starts_with("m=audio ");
+                if in_audio {
+                    out.push_str(chrome[0]);
+                    continue;
+                }
+            }
+            if in_audio && codec_line(line) {
+                if !placed {
+                    chrome.iter().filter(|l| codec_line(l)).for_each(|l| out.push_str(l));
+                    placed = true;
+                }
+                continue;
+            }
+            out.push_str(line);
+        }
+        out
+    }
+
+    /// The browser stream's Opus over a test tone (10 ms packets that each differ) and a peer that decodes it, with
+    /// RED in the offer as the session makes it, and `answer` editing the peer's answer. Returns the link and the RTP
+    /// timestamps of the Opus packets (not RED) that reach the peer's depayloader, behind its RED decoder.
+    fn sound_link(answer: impl Fn(&str) -> String) -> (Loopback, Arc<Mutex<Vec<u32>>>) {
+        let link = Loopback::connect_with(
+            &format!(
+                "audiotestsrc is-live=true wave=ticks ! audioconvert ! audioresample ! \
+                 audio/x-raw,rate=48000,channels=2 ! {} ! web.",
+                opus_rtp()
+            ),
+            "rtpopusdepay name=depay ! opusdec",
+            |offer| red::rewrite_offer(offer).expect("RED fits into webrtcbin's offer"),
+            answer,
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let depay = loop {
+            match link.browser.by_name("depay") {
+                Some(depay) => break depay,
+                None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                None => panic!("no sound reached the peer"),
+            }
+        };
+        // GStreamer's receiver keeps the copies a RED decoder takes out in `rtpstorage` and lets one out only when the
+        // jitter buffer gives its packet up for lost, through `rtpulpfecdec`, which webrtcbin leaves passing packets
+        // through unless ULPFEC was negotiated too. Chrome's NetEq puts the copy into its buffer at once.
+        for fec in link.browser.iterate_recurse().into_iter().flatten() {
+            if fec.factory().is_some_and(|f| f.name() == "rtpulpfecdec") {
+                fec.set_property("passthrough", false);
+            }
+        }
+        let arrived: Arc<Mutex<Vec<u32>>> = Arc::default();
+        let into = Arc::clone(&arrived);
+        depay.static_pad("sink").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            if let Some(m) = info.buffer().and_then(|b| b.map_readable().ok())
+                && m[1] & 0x7f == red::OPUS_PT
+            {
+                into.lock().unwrap().push(rtp_timestamp(&m));
+            }
+            gst::PadProbeReturn::Ok
+        });
+        (link, arrived)
+    }
+
+    /// Each packet carries the one before (RED): with every seventh packet of sound lost on its way out of the host,
+    /// the peer still gets every one of them, out of the next packet. With webrtcbin's RED encoder as it leaves it
+    /// (distance 0), none came back. The host takes the answer in Chrome's words (`CHROME_ANSWER_AUDIO`).
+    #[test]
+    fn lost_sound_comes_back_from_red() {
+        if !have(&["opusenc", "opusdec", "rtpredenc", "rtpreddec"]) {
+            return;
+        }
+        let (link, arrived) = sound_link(chrome_answer);
+        let dropped = drop_packets(&link.webrtc, red::RED_PT, 7);
+        // Losses up to now, and what arrived a second later: the peer's jitter buffer gives a packet up for lost (and
+        // so lets the copy out, see `sound_link`) once it has stopped asking for it, within its 200 ms latency.
+        let lost_and_arrived = |for_: Duration| {
+            std::thread::sleep(for_);
+            let dropped: Vec<u32> = std::mem::take(&mut *dropped.lock().unwrap());
+            std::thread::sleep(Duration::from_secs(1));
+            let arrived: Vec<u32> = std::mem::take(&mut *arrived.lock().unwrap());
+            let back = dropped.iter().filter(|ts| arrived.contains(ts)).count();
+            (dropped.len(), back, arrived.len())
+        };
+        let (lost, back, _) = lost_and_arrived(Duration::from_secs(2));
+        assert!(lost >= 20, "only {lost} packets dropped");
+        assert_eq!(back, 0, "lost packets came back without redundancy");
+
+        assert!(carry_earlier_sound(&link.webrtc), "no RED encoder in webrtcbin");
+        // Losses from before, which nothing carries.
+        std::thread::sleep(Duration::from_millis(100));
+        dropped.lock().unwrap().clear();
+        let (lost, back, arrived) = lost_and_arrived(Duration::from_secs(3));
+        eprintln!("{back} of {lost} lost packets came back; {arrived} packets reached the peer in all");
+        assert!(lost >= 30, "only {lost} packets dropped");
+        assert_eq!(back, lost, "lost packets did not come back from the next one");
+        assert!(arrived >= 250, "only {arrived} packets of sound in about 3 s");
+        assert!(link.decoded.load(Ordering::Relaxed) >= 300, "decoded {}", link.decoded.load(Ordering::Relaxed));
+    }
+
+    /// A browser that lists RED but answers without it gets plain Opus: webrtcbin's RED encoder passes the packets
+    /// through, and there is none at RED's payload type to give redundancy to. Every packet at RED's payload type is
+    /// dropped on its way out, and the sound still arrives.
+    #[test]
+    fn a_browser_that_answers_without_red_gets_plain_opus() {
+        if !have(&["opusenc", "opusdec"]) {
+            return;
+        }
+        // webrtcbin answers with the first codec only: Opus.
+        let (link, arrived) = sound_link(|answer| {
+            assert!(!red::answered(answer), "{answer}");
+            answer.to_string()
+        });
+        assert!(!carry_earlier_sound(&link.webrtc));
+        let dropped = drop_packets(&link.webrtc, red::RED_PT, 1);
+        std::thread::sleep(Duration::from_secs(1));
+        let arrived = arrived.lock().unwrap().len();
+        assert!(arrived >= 50, "only {arrived} packets of sound in a second");
+        assert!(dropped.lock().unwrap().is_empty(), "the sound went out as RED");
     }
 
     /// x264enc, like a VA encoder that `va_live` cannot reach, has no live path: its `bitrate` property (kbit/s)

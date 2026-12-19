@@ -13,6 +13,7 @@ mod auth;
 mod h264;
 mod protocol;
 mod quality;
+mod red;
 pub mod rate;
 mod session;
 mod tls;
@@ -465,7 +466,7 @@ struct SessionBody {
     /// Every H.264 `profile-level-id` the browser decodes, from `RTCRtpReceiver.getCapabilities`.
     #[serde(default)]
     h264_profiles: Vec<String>,
-    /// The browser's codecs (`video/H264`, `audio/opus`, ...), for the log only.
+    /// The browser's codecs (`video/H264`, `audio/opus`, ...): for the log, and whether it takes RED for the sound.
     #[serde(default)]
     codecs: Vec<String>,
     /// The browser decodes AV1 smoothly and in hardware at the requested size (MediaCapabilities).
@@ -690,7 +691,7 @@ async fn start_session(server: &Arc<Server>, body: SessionBody, peer: SocketAddr
         h264::choose(&body.h264_profiles),
         body.audio && server.opts.audio,
     );
-    let params = StreamParams { av1, ..params };
+    let params = StreamParams { av1, red: red::listed(&body.codecs), ..params };
     let codecs = if body.codecs.is_empty() { "nothing it named".to_string() } else { body.codecs.join(" ") };
     let av1_note = match (body.av1, session::can_send_av1()) {
         (false, _) => "AV1 not in hardware",
