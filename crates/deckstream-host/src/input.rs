@@ -1494,7 +1494,10 @@ mod tests {
         input.apply(InputEvent::Held(held)).unwrap();
         assert_eq!(events(), [(SYSRQ, 1), (56, 1)]);
         input.apply(InputEvent::Held(HeldInput::default())).unwrap();
-        assert_eq!(events(), [(SYSRQ, 0), (56, 0)]);
+        // Releases come in the order of a set: either order is safe.
+        let mut released = events();
+        released.sort();
+        assert_eq!(released, [(56, 0), (SYSRQ, 0)]);
     }
 
     #[test]

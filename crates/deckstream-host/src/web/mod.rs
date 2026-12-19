@@ -43,9 +43,10 @@ const MAX_HEAD: usize = 16 * 1024;
 /// An SDP answer is a few kilobytes.
 const MAX_BODY: usize = 64 * 1024;
 /// Connections open at once, in all and from one address. Each costs a file descriptor, and the process has 1024 for
-/// everything, the Deck's stream included; a page needs two or three at a time.
+/// everything, the Deck's stream included. A browser opens up to six to one host at once, and every request here has
+/// its own connection: twice that leaves room for connections that are still closing.
 const MAX_CONNECTIONS: usize = 32;
-const MAX_CONNECTIONS_PER_PEER: usize = 6;
+const MAX_CONNECTIONS_PER_PEER: usize = 12;
 /// How long a browser has for the TLS handshake and its whole request. Every request is a single short one (there is
 /// no streaming or long polling), so a connection still sending after this is holding a slot, not using it.
 const CLIENT_DEADLINE: Duration = Duration::from_secs(15);

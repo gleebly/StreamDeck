@@ -1400,7 +1400,7 @@ mod tests {
 
     /// The Deck's encoder and a browser's run at once, on noise (every bit of the target is spent, so a rate change
     /// shows in the output); `change` retargets one of them halfway.
-    fn two_encoders(change: impl FnOnce(&mut crate::video::VideoEncoder)) -> TwoEncoders {
+    fn two_encoders(av1: bool, change: impl FnOnce(&mut crate::video::VideoEncoder)) -> TwoEncoders {
         use crate::video::{VideoEncoder, frame_channel};
         use deckstream_proto::{abr::AbrController, packet::VideoCodec};
         use std::sync::atomic::AtomicU64;
@@ -1425,7 +1425,10 @@ mod tests {
             }
         });
 
-        let params = StreamParams::bounded(640, 360, 30, 8_000, h264::classify("640c1f").unwrap(), false);
+        let params = StreamParams {
+            av1,
+            ..StreamParams::bounded(640, 360, 30, 8_000, h264::classify("640c1f").unwrap(), false)
+        };
         let (web, offer) = WebSession::start(9, &WebSource::Fixed(noise), params, false).unwrap();
         // Without a connected browser webrtcbin holds the encoder back.
         let peer = Peer::connect(&web, &offer);
@@ -1495,7 +1498,7 @@ mod tests {
     #[test]
     #[ignore = "needs the GPU's VA encoder"]
     fn deck_rate_changes_leave_the_browser_alone() {
-        let r = two_encoders(|deck| deck.force_update_rate(2_000));
+        let r = two_encoders(false, |deck| deck.force_update_rate(2_000));
         assert!(r.deck.1 * 3 < r.deck.0, "the Deck's encoder did not follow its new rate");
         assert!(r.web.1 * 3 > r.web.0 * 2, "the browser's encoder followed the Deck's rate");
         assert!(r.web.1 > 4_000, "the browser's encoder lost its own rate");
@@ -1505,10 +1508,28 @@ mod tests {
     #[test]
     #[ignore = "needs the GPU's VA encoder"]
     fn browser_rate_changes_live_and_leave_the_deck_alone() {
-        let r = two_encoders(|_| assert!(crate::va_live::set_bitrate_of(crate::va_live::Encoder::Browser(9), 2_000)));
+        let r = two_encoders(false, |_| {
+            assert!(crate::va_live::set_bitrate_of(crate::va_live::Encoder::Browser(9), 2_000))
+        });
         assert!(r.web.1 * 2 < r.web.0, "the browser's encoder did not follow its new rate");
         assert!(!r.web_keyframe_after, "the change cost the browser a keyframe");
         assert!(r.deck.1 * 3 > r.deck.0 * 2, "the Deck's encoder followed the browser's rate");
+    }
+
+    /// AV1 takes its rate the same way, without a keyframe.
+    #[test]
+    #[ignore = "needs the GPU's VA encoder"]
+    fn browser_av1_rate_changes_live() {
+        gst::init().unwrap();
+        if !can_send_av1() {
+            eprintln!("skipped: needs vaav1enc and rtpav1pay (gst-plugin-rsrtp)");
+            return;
+        }
+        let r = two_encoders(true, |_| {
+            assert!(crate::va_live::set_bitrate_of(crate::va_live::Encoder::Browser(9), 2_000), "no live AV1 rate")
+        });
+        assert!(r.web.1 * 2 < r.web.0, "the AV1 encoder did not follow its new rate");
+        assert!(!r.web_keyframe_after, "the change cost the browser a keyframe");
     }
 
     /// The whole path: the Deck's feedback shows a standing queue, and the session's worker lowers the browser's rate.
@@ -1518,7 +1539,7 @@ mod tests {
         let backed_up = Arc::new(AtomicBool::new(true));
         let feeding = Arc::clone(&backed_up);
         let mut deck = None;
-        let r = two_encoders(|_| {
+        let r = two_encoders(false, |_| {
             deck = Some(std::thread::spawn(move || {
                 while feeding.load(Ordering::Relaxed) {
                     super::super::rate::note_deck_feedback(Some(50_000));
