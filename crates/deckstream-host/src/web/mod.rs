@@ -75,16 +75,33 @@ struct Server {
     opts: WebOptions,
 }
 
-/// The running browser server. Dropping it ends the browser stream, if one runs; the server itself lives as long as
-/// the process.
+/// How long stopping the server waits for work already handed to blocking threads (a stream starting).
+const STOP_DEADLINE: Duration = Duration::from_secs(5);
+
+/// The running browser server. Dropping it ends the browser stream, if one runs, stops serving and frees the port
+/// before it returns, so that a new server can bind it at once.
 pub struct WebServer {
     server: Arc<Server>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for WebServer {
     fn drop(&mut self) {
-        let session = self.server.session.lock().unwrap_or_else(|e| e.into_inner()).take();
-        drop(session);
+        let take_session = |server: &Server| server.session.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // The stream first, so that its capture and encoder stop while the server winds down.
+        drop(take_session(&self.server));
+        // A send fails only when the serving thread has already ended, which is what is wanted anyway.
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            log::error!("Browser server thread panicked");
+        }
+        // A request answered while the server was stopping may have started a stream after the first take.
+        drop(take_session(&self.server));
     }
 }
 
@@ -104,8 +121,12 @@ fn config_dir() -> PathBuf {
 
 /// Binds the port and serves browsers from a thread of its own.
 pub fn start(opts: WebOptions) -> Result<WebServer> {
-    let dir = config_dir();
-    let tls = tls::acceptor(&dir)?;
+    start_in(opts, &config_dir())
+}
+
+/// `start`, with the certificate and the paired browsers kept in `dir`.
+fn start_in(opts: WebOptions, dir: &std::path::Path) -> Result<WebServer> {
+    let tls = tls::acceptor(dir)?;
     let listener = bind(opts.port, opts.local_only)?;
     let server = Arc::new(Server {
         tls,
@@ -117,7 +138,8 @@ pub fn start(opts: WebOptions) -> Result<WebServer> {
         opts,
     });
     let serving = Arc::clone(&server);
-    std::thread::Builder::new()
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let thread = std::thread::Builder::new()
         .name("ds-web".into())
         .spawn(move || {
             let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
@@ -127,10 +149,12 @@ pub fn start(opts: WebOptions) -> Result<WebServer> {
                     return;
                 }
             };
-            runtime.block_on(serve(serving, listener));
+            runtime.block_on(serve(serving, listener, stop_rx));
+            // Ends the connections still open; a stream still starting on a blocking thread gets a little time.
+            runtime.shutdown_timeout(STOP_DEADLINE);
         })
         .context("starting the browser server thread")?;
-    Ok(WebServer { server })
+    Ok(WebServer { server, stop: Some(stop_tx), thread: Some(thread) })
 }
 
 fn bind(port: u16, local_only: bool) -> Result<std::net::TcpListener> {
@@ -151,7 +175,8 @@ fn bind(port: u16, local_only: bool) -> Result<std::net::TcpListener> {
     Ok(socket.into())
 }
 
-async fn serve(server: Arc<Server>, listener: std::net::TcpListener) {
+/// Serves until `stop` fires (or its sender is dropped), then lets go of the listening socket.
+async fn serve(server: Arc<Server>, listener: std::net::TcpListener, mut stop: tokio::sync::oneshot::Receiver<()>) {
     let listener = match tokio::net::TcpListener::from_std(listener) {
         Ok(l) => l,
         Err(e) => {
@@ -161,7 +186,7 @@ async fn serve(server: Arc<Server>, listener: std::net::TcpListener) {
     };
     // A session whose browser left is cleaned up within a second, so that its capture and encoder stop.
     let reaping = Arc::clone(&server);
-    tokio::spawn(async move {
+    let reaper = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         loop {
             tick.tick().await;
@@ -175,7 +200,11 @@ async fn serve(server: Arc<Server>, listener: std::net::TcpListener) {
         }
     });
     loop {
-        let (stream, peer) = match listener.accept().await {
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            _ = &mut stop => break,
+        };
+        let (stream, peer) = match accepted {
             Ok(conn) => conn,
             Err(e) => {
                 log::warn!("Browser server: accept failed: {e}");
@@ -198,6 +227,9 @@ async fn serve(server: Arc<Server>, listener: std::net::TcpListener) {
             drop(permit);
         });
     }
+    reaper.abort();
+    drop(listener);
+    log::info!("Browser server stopped");
 }
 
 /// Caps connections open at once, in all and per address, so that a flood of them cannot use up the file descriptors
@@ -879,5 +911,39 @@ mod tests {
         let raw = format!("POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n", MAX_BODY + 1);
         let mut reader: &[u8] = raw.as_bytes();
         assert!(read_request(&mut reader).await.is_err());
+    }
+
+    #[test]
+    fn start_stop_and_restart_releases_the_port() {
+        let dir = std::env::temp_dir().join(format!("deckstream-web-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
+        let opts = || WebOptions {
+            port,
+            local_only: true,
+            source: WebSource::Fixed(crate::video::VideoSource::TestPattern),
+            audio: false,
+            input: false,
+        };
+        let first = start_in(opts(), &dir).unwrap();
+        // It is serving: plain HTTP is sent on to HTTPS.
+        let mut conn = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        std::io::Write::write_all(&mut conn, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let mut reply = [0u8; 12];
+        std::io::Read::read_exact(&mut conn, &mut reply).unwrap();
+        assert!(reply.starts_with(b"HTTP/1.1 30"), "{:?}", String::from_utf8_lossy(&reply));
+
+        let stopping = Instant::now();
+        drop(first);
+        assert!(stopping.elapsed() < STOP_DEADLINE, "stopping took {:?}", stopping.elapsed());
+        // The port is free the moment the drop returns: nobody listens there any more ...
+        assert!(std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+        // ... and a second server takes it at once.
+        let second = start_in(opts(), &dir).unwrap();
+        assert!(std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok());
+        drop(second);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

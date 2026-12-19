@@ -1,4 +1,8 @@
 mod audio;
+#[cfg(target_os = "linux")]
+mod config;
+#[cfg(target_os = "linux")]
+mod control;
 mod input;
 #[cfg(target_os = "linux")]
 mod kwin_capture;
@@ -986,6 +990,97 @@ unsafe extern "system" {
     fn timeBeginPeriod(u_period: u32) -> u32;
 }
 
+/// Starts the browser server with this run's options. Browsers get a capture of their own, so a KWin capture is opened
+/// afresh for each; other sources are shared.
+#[cfg(target_os = "linux")]
+fn start_web_server(args: &Args, kwin: bool, video_source: &video::VideoSource) -> Result<web::WebServer> {
+    let source = if kwin {
+        web::WebSource::Kwin { monitor: args.monitor.clone() }
+    } else {
+        web::WebSource::Fixed(video_source.clone())
+    };
+    match web::start(web::WebOptions {
+        port: args.web_port,
+        local_only: args.local_only,
+        source,
+        audio: !args.no_audio,
+        input: !args.no_input,
+    }) {
+        Ok(server) => {
+            log::info!("Browser client     : https://<this PC>:{} (TCP)", args.web_port);
+            Ok(server)
+        }
+        Err(e) => {
+            log::warn!("Browser client unavailable: {e:#}");
+            Err(e)
+        }
+    }
+}
+
+/// Carries out one control socket command and gives its one-line answer. A browser server that is turned off stops
+/// on a thread of its own (ending a stream can take a moment); one turned on again waits for that stop first, so the
+/// port is free.
+#[cfg(target_os = "linux")]
+fn handle_control(
+    command: control::ControlCommand,
+    config: &mut config::HostConfig,
+    web_server: &mut Option<web::WebServer>,
+    web_stopping: &mut Option<std::thread::JoinHandle<()>>,
+    start_web: impl FnOnce() -> Result<web::WebServer>,
+) -> String {
+    use control::ControlCommand;
+    let finish_stopping = |stopping: &mut Option<std::thread::JoinHandle<()>>| {
+        if let Some(thread) = stopping.take()
+            && thread.join().is_err()
+        {
+            log::error!("Browser server stop thread panicked");
+        }
+    };
+    // What runs, not what is saved: --no-web or a port that was taken can leave the two apart.
+    let status = |config: &config::HostConfig, web_server: &Option<web::WebServer>| {
+        let on_off = |on: bool| if on { "on" } else { "off" };
+        format!("web={} virtual={}", on_off(web_server.is_some()), on_off(config.virtual_display))
+    };
+    match command {
+        ControlCommand::Status => return format!("ok {}", status(config, web_server)),
+        ControlCommand::Web(switch) => {
+            let want = switch.apply(web_server.is_some());
+            if want && web_server.is_none() {
+                finish_stopping(web_stopping);
+                match start_web() {
+                    Ok(server) => *web_server = Some(server),
+                    Err(e) => return format!("err the browser server did not start: {e:#}"),
+                }
+                log::info!("Browser client turned on from the control socket");
+            } else if !want && let Some(server) = web_server.take() {
+                finish_stopping(web_stopping);
+                let stopping = std::thread::Builder::new().name("ds-web-stop".into()).spawn(move || drop(server));
+                match stopping {
+                    Ok(thread) => *web_stopping = Some(thread),
+                    // A failed spawn drops the closure, and the server in it, right here on the main loop.
+                    Err(e) => log::warn!("Stopped the browser server on the main loop ({e})"),
+                }
+                log::info!("Browser client turned off from the control socket");
+            }
+            config.web_enabled = want;
+        }
+        ControlCommand::Virtual(switch) => {
+            config.virtual_display = switch.apply(config.virtual_display);
+            log::info!(
+                "Virtual display set {} from the control socket",
+                if config.virtual_display { "on" } else { "off" }
+            );
+        }
+    }
+    match config.save() {
+        Ok(()) => format!("ok {}", status(config, web_server)),
+        Err(e) => {
+            log::warn!("{e:#}");
+            format!("err applied but not saved ({e:#}); now {}", status(config, web_server))
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -1012,7 +1107,7 @@ async fn main() -> Result<()> {
         log::info!("The kernel will keep the encoder in video memory when a game fills the card");
     }
 
-    let psk = load_or_create_psk(args.psk)?;
+    let psk = load_or_create_psk(args.psk.clone())?;
 
     log::info!("=== DeckStream Host ===");
     log::info!(
@@ -1107,30 +1202,34 @@ async fn main() -> Result<()> {
         }
     };
 
-    // Browsers get a capture of their own, so a KWin capture is opened afresh for each; other sources are shared.
     #[cfg(target_os = "linux")]
-    let _web = if args.no_web {
+    let mut host_config = config::HostConfig::load();
+    #[cfg(target_os = "linux")]
+    let mut web_server = if args.no_web || !host_config.web_enabled {
+        if !args.no_web {
+            log::info!("Browser client     : off (host.conf web=off)");
+        }
         None
     } else {
-        let source = if kwin_guard.is_some() {
-            web::WebSource::Kwin { monitor: args.monitor.clone() }
-        } else {
-            web::WebSource::Fixed(video_source.clone())
-        };
-        match web::start(web::WebOptions {
-            port: args.web_port,
-            local_only: args.local_only,
-            source,
-            audio: !args.no_audio,
-            input: !args.no_input,
-        }) {
+        start_web_server(&args, kwin_guard.is_some(), &video_source).ok()
+    };
+    // A browser server being stopped on a thread of its own, so the main loop does not wait on it.
+    #[cfg(target_os = "linux")]
+    let mut web_stopping: Option<std::thread::JoinHandle<()>> = None;
+    // Benchmarks and tests (--local-only) leave the user's runtime socket alone.
+    #[cfg(target_os = "linux")]
+    let (control_server, control_rx) = if args.local_only {
+        (None, None)
+    } else {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<control::ControlRequest>(control::QUEUE);
+        match control::ControlServer::start(control::default_socket_path(), tx) {
             Ok(server) => {
-                log::info!("Browser client     : https://<this PC>:{} (TCP)", args.web_port);
-                Some(server)
+                log::info!("Control socket     : {}", server.path().display());
+                (Some(server), Some(rx))
             }
             Err(e) => {
-                log::warn!("Browser client unavailable: {e:#}");
-                None
+                log::warn!("Control socket unavailable: {e:#}");
+                (None, None)
             }
         }
     };
@@ -1172,6 +1271,21 @@ async fn main() -> Result<()> {
     }
 
     while !shutdown_requested() {
+        #[cfg(target_os = "linux")]
+        if let Some(ref rx) = control_rx {
+            while let Ok((command, reply)) = rx.try_recv() {
+                let answer = handle_control(
+                    command,
+                    &mut host_config,
+                    &mut web_server,
+                    &mut web_stopping,
+                    || start_web_server(&args, kwin_guard.is_some(), &video_source),
+                );
+                // The client may have given up waiting; nothing more to do then.
+                let _ = reply.try_send(answer);
+            }
+        }
+
         // Auto-reopen KWin PipeWire screencast if the monitor went to sleep/DPMS or replugged!
         #[cfg(target_os = "linux")]
         let mut kwin_reopened = false;
@@ -1914,6 +2028,16 @@ async fn main() -> Result<()> {
 
     log::info!("Shutdown signal received — releasing virtual input and capture cleanly");
     drop(session);
+    #[cfg(target_os = "linux")]
+    {
+        drop(control_server);
+        drop(web_server);
+        if let Some(stopping) = web_stopping
+            && stopping.join().is_err()
+        {
+            log::error!("Browser server stop thread panicked");
+        }
+    }
     if let Some(ref mut inp) = virtual_input {
         inp.reset_all();
     }
@@ -1932,6 +2056,7 @@ mod tests {
         fit_stream_size, from_session_client, heal_in_background, input_is_current, open_input, queue_launcher_job,
         spawn_launcher,
     };
+    use super::{config, control, handle_control};
     use deckstream_proto::crypto::InputCipher;
     use deckstream_proto::packet::{
         GamepadState, HeldInput, InputEvent, PacketType, decode_app_list_chunk, parse_header,
@@ -2412,5 +2537,37 @@ mod tests {
         assert!(current(stick(0), 14));
         assert!(!current(stick(0), 14), "the same number twice");
         assert!(current(InputEvent::Held(HeldInput::default()), 15));
+    }
+
+    #[test]
+    fn control_commands_change_and_save_settings_but_not_a_failed_start() {
+        use control::{ControlCommand, Switch};
+        let dir = std::env::temp_dir().join(format!("deckstream-handle-control-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("host.conf");
+        let mut config = config::HostConfig::load_from(file.clone());
+        let mut web = None;
+        let mut stopping = None;
+        let never = || -> anyhow::Result<crate::web::WebServer> { panic!("nothing asked for a browser server") };
+
+        assert_eq!(handle_control(ControlCommand::Status, &mut config, &mut web, &mut stopping, never), "ok web=off virtual=off");
+        assert!(!file.exists(), "a status leaves the file alone");
+
+        let answer = handle_control(ControlCommand::Virtual(Switch::Toggle), &mut config, &mut web, &mut stopping, never);
+        assert_eq!(answer, "ok web=off virtual=on");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "web=on\nvirtual_display=on\n");
+
+        // web off while nothing runs is saved as off.
+        let answer = handle_control(ControlCommand::Web(Switch::Off), &mut config, &mut web, &mut stopping, never);
+        assert_eq!(answer, "ok web=off virtual=on");
+        assert!(!config.web_enabled);
+
+        // A start that fails answers with the error and saves nothing.
+        let fails = || Err(anyhow::anyhow!("TCP port 47990 for the browser stream is taken"));
+        let answer = handle_control(ControlCommand::Web(Switch::Toggle), &mut config, &mut web, &mut stopping, fails);
+        assert!(answer.starts_with("err the browser server did not start: TCP port 47990"), "{answer}");
+        assert!(web.is_none() && !config.web_enabled);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "web=off\nvirtual_display=on\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
