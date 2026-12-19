@@ -25,6 +25,11 @@ pub const BACK_AFTER: Duration = Duration::from_secs(2);
 /// Between two moves from one monitor to another that is preferred (`Action::ToPreferred`), at least this long: a
 /// main monitor that keeps coming and going does not drag the Deck along each time.
 pub const MONITOR_SWITCH_GAP: Duration = Duration::from_secs(5);
+/// After moves to the preferred monitor that failed (it is listed but does not open, or KWin opened another), the
+/// next one waits this long: 5, 10, 30, then every 60 s, until the output list changes. Each try holds the main loop
+/// up and restarts the Deck's encoder.
+pub const PREFERRED_BACKOFF: [Duration; 4] =
+    [Duration::from_secs(5), Duration::from_secs(10), Duration::from_secs(30), Duration::from_secs(60)];
 /// After KWin could not make a virtual output, the next try waits this long.
 pub const VIRTUAL_RETRY: Duration = Duration::from_secs(10);
 /// A closed capture waits this long for an output list taken after it closed, to tell standby (still listed) from a
@@ -83,7 +88,7 @@ pub struct View<'a> {
 }
 
 /// What to do about the Deck's capture.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Stay,
     /// Open the monitor again (`--monitor`, or the main one): after standby, or onto another monitor that is left.
@@ -95,8 +100,8 @@ pub enum Action {
     /// The fallback was turned off with no monitor to go back to: let the virtual output go.
     DropVirtual,
     /// The Deck shows a monitor, but not the one it should (`--monitor` if listed, else KWin's main one), which has
-    /// been listed for `BACK_AFTER`: show that one, then let the other capture go. Opened like `ReopenMonitor`.
-    ToPreferred,
+    /// been listed for `BACK_AFTER`: show that one, by its name, then let the other capture go.
+    ToPreferred(String),
 }
 
 /// The decisions, with their clocks. Time comes in from the caller, so tests choose it.
@@ -116,6 +121,10 @@ pub struct Fallback {
     preferred_since: Option<(String, Instant)>,
     /// The last move to a preferred monitor.
     last_switch: Option<Instant>,
+    /// Moves to the preferred monitor that failed in a row, since the output list last changed.
+    preferred_failures: usize,
+    /// The last fresh output list (names, then order), to tell when it changes.
+    seen_list: Option<(Vec<String>, Vec<String>)>,
 }
 
 impl Fallback {
@@ -138,6 +147,8 @@ impl Fallback {
         // The monitors KWin lists: everything but virtual outputs of ours. `None`: unknown.
         let physical: Option<Vec<&str>> = match view.outputs {
             Some((at, _)) if self.closed_since.is_some_and(|c| at < c && elapsed(c) < FRESH_WAIT) => {
+                // Closed: no monitor is shown, so none is waiting to be preferred either.
+                self.preferred_since = None;
                 return Action::Stay;
             }
             Some((at, names)) if elapsed(at) < STALE => {
@@ -145,6 +156,14 @@ impl Fallback {
             }
             _ => None,
         };
+        if let Some((at, names)) = view.outputs
+            && elapsed(at) < STALE
+            && self.seen_list.as_ref().is_none_or(|(n, o)| n != names || o != view.order)
+        {
+            // Another list: a preferred monitor that would not open may now.
+            self.seen_list = Some((names.to_vec(), view.order.to_vec()));
+            self.preferred_failures = 0;
+        }
         // Any monitor at all, pinned or not: while there is one, the virtual output stays away.
         let any_monitor = physical.as_ref().map(|names| !names.is_empty());
         // Monitors are tried every `REOPEN_EVERY`; the virtual output on its own clock, so a Deck that connects with
@@ -185,10 +204,17 @@ impl Fallback {
                 }
                 if !gone {
                     // Shown, but another is preferred (the main monitor back after a wake): once that has been so
-                    // for `BACK_AFTER`, and not sooner than `MONITOR_SWITCH_GAP` after the last such move.
-                    let settled = self.preferred_since.as_ref().is_some_and(|(_, since)| elapsed(*since) >= BACK_AFTER);
-                    let gap = self.last_switch.is_none_or(|t| elapsed(t) >= MONITOR_SWITCH_GAP);
-                    return if settled && gap { Action::ToPreferred } else { Action::Stay };
+                    // for `BACK_AFTER`, and not sooner than `MONITOR_SWITCH_GAP` after the last such move (longer
+                    // after moves that failed).
+                    let wait = match self.preferred_failures {
+                        0 => MONITOR_SWITCH_GAP,
+                        n => PREFERRED_BACKOFF[(n - 1).min(PREFERRED_BACKOFF.len() - 1)],
+                    };
+                    let gap = self.last_switch.is_none_or(|t| elapsed(t) >= wait);
+                    return match &self.preferred_since {
+                        Some((p, since)) if elapsed(*since) >= BACK_AFTER && gap => Action::ToPreferred(p.clone()),
+                        _ => Action::Stay,
+                    };
                 }
                 if any_monitor == Some(true) || closed {
                     // Another monitor (the pinned one if listed, else the main one), or retries as before.
@@ -241,7 +267,7 @@ impl Fallback {
     }
 
     /// The caller carried `action` out (`ok`) or failed to.
-    pub fn done(&mut self, action: Action, ok: bool, now: Instant) {
+    pub fn done(&mut self, action: &Action, ok: bool, now: Instant) {
         match action {
             Action::Stay | Action::DropVirtual => return,
             Action::GoVirtual if ok => (self.virtual_failed, self.virtual_made) = (None, Some(now)),
@@ -249,7 +275,10 @@ impl Fallback {
             // A failure waits for the monitor to be back for another `BACK_AFTER`.
             Action::BackToMonitor => self.back_since = None,
             Action::ReopenMonitor => {}
-            Action::ToPreferred => (self.preferred_since, self.last_switch) = (None, Some(now)),
+            Action::ToPreferred(_) => {
+                (self.preferred_since, self.last_switch) = (None, Some(now));
+                self.preferred_failures = if ok { 0 } else { self.preferred_failures + 1 };
+            }
         }
         self.last_open = Some(now);
     }
@@ -283,7 +312,7 @@ pub enum Change<C> {
 /// Carries out `action`. The new capture is open before the caller drops the old one, so a failure leaves streaming
 /// as it was. `main_output` gives KWin's main output now; the virtual output is made main only when KWin did not.
 pub fn carry_out<C: DeckCapture>(
-    action: Action,
+    action: &Action,
     current: Option<&C>,
     pinned: Option<&str>,
     virtual_size: (u32, u32),
@@ -294,11 +323,22 @@ pub fn carry_out<C: DeckCapture>(
     match action {
         Action::Stay => Ok(None),
         Action::DropVirtual => Ok(Some(Change::Drop)),
-        Action::ReopenMonitor | Action::BackToMonitor | Action::ToPreferred => {
+        Action::ReopenMonitor | Action::BackToMonitor => {
             // Our virtual output may still be KWin's main one until it closes: never pick it.
             let leaving = current.filter(|c| c.is_virtual()).map(|c| c.output_name().to_owned());
             let target = CaptureTarget::Monitor { name: pinned.map(str::to_owned), except: leaving };
             Ok(Some(Change::Replace(open(&target).context("the monitor capture did not open")?)))
+        }
+        Action::ToPreferred(preferred) => {
+            // By its name: KWin's main output, or a virtual output of ours still listed, is never taken instead.
+            let leaving = current.filter(|c| c.is_virtual()).map(|c| c.output_name().to_owned());
+            let target = CaptureTarget::Monitor { name: Some(preferred.clone()), except: leaving };
+            let capture = open(&target).with_context(|| format!("{preferred} did not open"))?;
+            if capture.output_name() != preferred {
+                // Dropped here, so the old capture stays.
+                bail!("KWin opened {} instead of {preferred}", capture.output_name());
+            }
+            Ok(Some(Change::Replace(capture)))
         }
         Action::GoVirtual => {
             let (width, height) = virtual_size;
@@ -513,7 +553,7 @@ mod tests {
             self.fallback.step(now, &view)
         }
         fn done(&mut self, action: Action, ok: bool) {
-            self.fallback.done(action, ok, self.t0 + self.now);
+            self.fallback.done(&action, ok, self.t0 + self.now);
         }
     }
 
@@ -688,6 +728,8 @@ mod tests {
             let mut fallback = Fallback::default();
             let mut ms = 0;
             let mut last_move: Option<u64> = None;
+            // The monitor the Deck should show instead of the shown one, and since when (ms), worked out here.
+            let mut preferred_since: Option<(String, u64)> = None;
             for _ in 0..100 {
                 ms += next(3000);
                 let now = t0 + Duration::from_millis(ms);
@@ -711,8 +753,25 @@ mod tests {
                     fallback_on: next(4) != 0,
                     streaming: next(4) != 0,
                 };
+                // The pinned monitor if listed, else the first listed in KWin's order, from a list under 5 s old,
+                // while another monitor is shown and open.
+                let fresh = has_list && now.duration_since(listed_at) < Duration::from_secs(5);
+                let monitors: Vec<&str> = listed.iter().map(String::as_str).filter(|n| !is_ours(n)).collect();
+                let preferred = view
+                    .pinned
+                    .filter(|p| monitors.contains(p))
+                    .or_else(|| order.iter().map(String::as_str).find(|n| monitors.contains(n)));
+                let other = match view.showing {
+                    Showing::Monitor { name, closed: false } if fresh => preferred.filter(|&p| p != name),
+                    _ => None,
+                };
+                preferred_since = match (other, preferred_since.take()) {
+                    (Some(p), Some((q, since))) if p == q => Some((q, since)),
+                    (Some(p), _) => Some((p.to_owned(), ms)),
+                    (None, _) => None,
+                };
                 let action = fallback.step(now, &view);
-                if action == Action::ToPreferred {
+                if let Action::ToPreferred(target) = &action {
                     moved += 1;
                     // Only away from a monitor that is shown and still listed, and at most once per gap.
                     let Showing::Monitor { name, closed: false } = view.showing else { panic!("{view:?}") };
@@ -721,6 +780,12 @@ mod tests {
                     let since = last_move.map(|t| ms - t);
                     assert!(since.is_none_or(|since| since >= gap), "moved again after {since:?} ms");
                     last_move = Some(ms);
+                    // To the preferred monitor, which is another one, listed, and has been preferred for 2 s.
+                    let tracked = preferred_since.take();
+                    let (p, since) = tracked.unwrap_or_else(|| panic!("{target} not preferred: {view:?}"));
+                    assert_eq!(target, &p, "{view:?}");
+                    assert!(target != name && listed.contains(target), "{view:?}");
+                    assert!(ms - since >= BACK_AFTER.as_millis() as u64, "preferred for {} ms: {view:?}", ms - since);
                 }
                 if action == Action::GoVirtual {
                     went_virtual += 1;
@@ -728,7 +793,7 @@ mod tests {
                     assert!(listed.iter().all(|n| is_ours(n)), "virtual with a monitor listed: {view:?}");
                     assert!(view.fallback_on && view.streaming, "{view:?}");
                 }
-                fallback.done(action, next(2) == 0, now);
+                fallback.done(&action, next(2) == 0, now);
             }
         }
         assert!(went_virtual > 0, "the made-up situations never called for a virtual output");
@@ -748,8 +813,9 @@ mod tests {
         // DP-2 is back as the main monitor: after 2 s the Deck shows it again.
         assert_eq!(sim.at(36_000, &["DP-2", "HDMI-A-1"]).step(monitor("HDMI-A-1", false)), Action::Stay);
         assert_eq!(sim.at(37_999, &["DP-2", "HDMI-A-1"]).step(monitor("HDMI-A-1", false)), Action::Stay);
-        assert_eq!(sim.at(38_000, &["DP-2", "HDMI-A-1"]).step(monitor("HDMI-A-1", false)), Action::ToPreferred);
-        sim.done(Action::ToPreferred, true);
+        let to_dp2 = Action::ToPreferred("DP-2".into());
+        assert_eq!(sim.at(38_000, &["DP-2", "HDMI-A-1"]).step(monitor("HDMI-A-1", false)), to_dp2);
+        sim.done(Action::ToPreferred("DP-2".into()), true);
         assert_eq!(sim.at(39_000, &["DP-2", "HDMI-A-1"]).step(monitor("DP-2", false)), Action::Stay);
         assert_eq!(sim.at(90_000, &["DP-2", "HDMI-A-1"]).step(monitor("DP-2", false)), Action::Stay);
     }
@@ -763,14 +829,14 @@ mod tests {
             let outputs: &[&str] = if back { &["DP-2", "HDMI-A-1"] } else { &["HDMI-A-1"] };
             assert_eq!(sim.at(ms, outputs).step(on_hdmi), Action::Stay, "at {ms} ms");
         }
-        assert_eq!(sim.at(8000, &["DP-2", "HDMI-A-1"]).step(on_hdmi), Action::ToPreferred);
-        sim.done(Action::ToPreferred, true);
+        assert_eq!(sim.at(8000, &["DP-2", "HDMI-A-1"]).step(on_hdmi), Action::ToPreferred("DP-2".into()));
+        sim.done(Action::ToPreferred("DP-2".into()), true);
         // DP-2 goes again: the Deck follows to what is left, but the next move back waits for the 5 s gap.
         assert_eq!(sim.at(10_000, &["HDMI-A-1"]).step(monitor("DP-2", false)), Action::ReopenMonitor);
         sim.done(Action::ReopenMonitor, true);
         assert_eq!(sim.at(10_500, &["DP-2", "HDMI-A-1"]).step(on_hdmi), Action::Stay);
         assert_eq!(sim.at(12_500, &["DP-2", "HDMI-A-1"]).step(on_hdmi), Action::Stay, "2 s back, but within 5 s");
-        assert_eq!(sim.at(13_000, &["DP-2", "HDMI-A-1"]).step(on_hdmi), Action::ToPreferred);
+        assert_eq!(sim.at(13_000, &["DP-2", "HDMI-A-1"]).step(on_hdmi), Action::ToPreferred("DP-2".into()));
     }
 
     #[test]
@@ -784,12 +850,55 @@ mod tests {
         assert_eq!(sim.at(10_000, &["DP-2"]).step(monitor("HDMI-A-1", true)), Action::ReopenMonitor);
         sim.done(Action::ReopenMonitor, true);
         assert_eq!(sim.at(11_000, &["DP-2", "HDMI-A-1"]).step(monitor("DP-2", false)), Action::Stay);
-        assert_eq!(sim.at(13_000, &["DP-2", "HDMI-A-1"]).step(monitor("DP-2", false)), Action::ToPreferred);
+        let to_hdmi = Action::ToPreferred("HDMI-A-1".into());
+        assert_eq!(sim.at(13_000, &["DP-2", "HDMI-A-1"]).step(monitor("DP-2", false)), to_hdmi);
         // A pinned monitor that is not listed leaves the Deck on the main one.
         let mut sim = Sim::new(&["DP-2"]);
         sim.pinned = Some("HDMI-A-1");
         assert_eq!(sim.at(0, &["DP-2"]).step(monitor("DP-2", false)), Action::Stay);
         assert_eq!(sim.at(9000, &["DP-2"]).step(monitor("DP-2", false)), Action::Stay);
+    }
+
+    /// The main monitor is listed but will not open (still link-training): the tries thin out, and start over
+    /// once the output list changes.
+    #[test]
+    fn a_preferred_monitor_that_will_not_open_is_tried_less_and_less() {
+        let mut sim = Sim::new(&["DP-2", "HDMI-A-1"]);
+        let on_hdmi = monitor("HDMI-A-1", false);
+        let to_dp2 = Action::ToPreferred("DP-2".into());
+        let both: &[&str] = &["DP-2", "HDMI-A-1"];
+        assert_eq!(sim.at(0, both).step(on_hdmi), Action::Stay);
+        let mut at = 2000;
+        assert_eq!(sim.at(at, both).step(on_hdmi), to_dp2);
+        sim.done(to_dp2.clone(), false);
+        for wait in [5000, 10_000, 30_000, 60_000, 60_000] {
+            // Stepped every 100 ms in the host; here once in a while, so that the 2 s it is preferred is over.
+            assert_eq!(sim.at(at + 100, both).step(on_hdmi), Action::Stay);
+            assert_eq!(sim.at(at + wait - 1, both).step(on_hdmi), Action::Stay, "{wait} ms after {at}");
+            assert_eq!(sim.at(at + wait, both).step(on_hdmi), to_dp2, "{wait} ms after {at}");
+            sim.done(to_dp2.clone(), false);
+            at += wait;
+        }
+        // DP-2 drops and comes back: another list, so the count starts over: 5 s after the last try (and once
+        // preferred for 2 s), then 5 s, then 10 s.
+        assert_eq!(sim.at(at + 1000, &["HDMI-A-1"]).step(on_hdmi), Action::Stay);
+        assert_eq!(sim.at(at + 3000, both).step(on_hdmi), Action::Stay);
+        assert_eq!(sim.at(at + 5000, both).step(on_hdmi), to_dp2);
+        sim.done(to_dp2.clone(), false);
+        assert_eq!(sim.at(at + 5100, both).step(on_hdmi), Action::Stay);
+        assert_eq!(sim.at(at + 9999, both).step(on_hdmi), Action::Stay);
+        assert_eq!(sim.at(at + 10_000, both).step(on_hdmi), to_dp2);
+        sim.done(to_dp2.clone(), false);
+        assert_eq!(sim.at(at + 10_100, both).step(on_hdmi), Action::Stay);
+        assert_eq!(sim.at(at + 19_999, both).step(on_hdmi), Action::Stay);
+        assert_eq!(sim.at(at + 20_000, both).step(on_hdmi), to_dp2);
+        // A move that worked: the next one only waits the usual 5 s.
+        sim.done(to_dp2, true);
+        let on_dp2 = monitor("DP-2", false);
+        let to_hdmi = Action::ToPreferred("HDMI-A-1".into());
+        assert_eq!(sim.at(at + 21_000, &["HDMI-A-1", "DP-2"]).step(on_dp2), Action::Stay);
+        assert_eq!(sim.at(at + 24_999, &["HDMI-A-1", "DP-2"]).step(on_dp2), Action::Stay);
+        assert_eq!(sim.at(at + 25_000, &["HDMI-A-1", "DP-2"]).step(on_dp2), to_hdmi);
     }
 
     #[test]
@@ -922,7 +1031,7 @@ mod tests {
         let mut asked = Vec::new();
         let kwin_did = || Some(VIRT.to_owned());
         let open = opens(&mut asked);
-        let done = carry_out(Action::GoVirtual, None::<&Fake>, None, (1280, 800), open, kwin_did, never_primary);
+        let done = carry_out(&Action::GoVirtual, None::<&Fake>, None, (1280, 800), open, kwin_did, never_primary);
         assert_eq!(done.unwrap(), Some(Change::Replace(Fake { name: VIRT.into(), virt: true })));
         assert_eq!(asked, [CaptureTarget::Virtual { name: "DeckStream".into(), width: 1280, height: 800 }]);
 
@@ -934,7 +1043,7 @@ mod tests {
         let current = Fake { name: "DP-2".into(), virt: false };
         let main = || Some("HDMI-A-1".into());
         let open = opens(&mut asked);
-        let done = carry_out(Action::GoVirtual, Some(&current), None, (1920, 1080), open, main, set_primary);
+        let done = carry_out(&Action::GoVirtual, Some(&current), None, (1920, 1080), open, main, set_primary);
         let made_it = matches!(done, Ok(Some(Change::Replace(Fake { virt: true, .. }))));
         assert!(made_it, "a failed kscreen-doctor is no failure");
         assert_eq!(made_main, [VIRT]);
@@ -947,27 +1056,72 @@ mod tests {
         let open = opens(&mut asked);
         let pinned = Some("DP-2");
         let (back, size) = (Action::BackToMonitor, (1280, 800));
-        let done = carry_out(back, Some(&current), pinned, size, open, never_main, never_primary);
+        let done = carry_out(&back, Some(&current), pinned, size, open, never_main, never_primary);
         assert_eq!(done.unwrap(), Some(Change::Replace(Fake { name: "DP-2".into(), virt: false })));
         assert_eq!(asked, [CaptureTarget::Monitor { name: Some("DP-2".into()), except: Some(VIRT.into()) }]);
         asked.clear();
         let current = Fake { name: "DP-2".into(), virt: false };
         let open = opens(&mut asked);
-        carry_out(Action::ReopenMonitor, Some(&current), None, (1280, 800), open, never_main, never_primary).unwrap();
+        carry_out(&Action::ReopenMonitor, Some(&current), None, (1280, 800), open, never_main, never_primary).unwrap();
         assert_eq!(asked, [CaptureTarget::Monitor { name: None, except: None }]);
+    }
+
+    #[test]
+    fn the_preferred_monitor_is_opened_by_its_name() {
+        // Our virtual output may still be listed (and KWin's main output): asking by name never takes it.
+        let mut asked = Vec::new();
+        let current = Fake { name: "HDMI-A-1".into(), virt: false };
+        let to_dp2 = Action::ToPreferred("DP-2".into());
+        let done = carry_out(&to_dp2, Some(&current), None, (1280, 800), opens(&mut asked), never_main, never_primary);
+        assert_eq!(done.unwrap(), Some(Change::Replace(Fake { name: "DP-2".into(), virt: false })));
+        assert_eq!(asked, [CaptureTarget::Monitor { name: Some("DP-2".into()), except: None }]);
+        // Also with another one pinned (it is the pinned one when listed; this one was worked out by `step`).
+        asked.clear();
+        let pinned = Some("HDMI-A-1");
+        carry_out(&to_dp2, Some(&current), pinned, (1280, 800), opens(&mut asked), never_main, never_primary).unwrap();
+        assert_eq!(asked, [CaptureTarget::Monitor { name: Some("DP-2".into()), except: None }]);
+    }
+
+    #[test]
+    fn kwin_opening_another_monitor_is_a_failed_move() {
+        // KWin falls back to its main output when the asked one is not there: that capture goes, the old one stays.
+        struct Counted<'a>(Fake, &'a AtomicBool);
+        impl DeckCapture for Counted<'_> {
+            fn output_name(&self) -> &str {
+                &self.0.name
+            }
+            fn is_virtual(&self) -> bool {
+                false
+            }
+        }
+        impl Drop for Counted<'_> {
+            fn drop(&mut self) {
+                self.1.store(true, Ordering::Relaxed);
+            }
+        }
+        let dropped = AtomicBool::new(false);
+        let current = Counted(Fake { name: "HDMI-A-1".into(), virt: false }, &AtomicBool::new(false));
+        let opens_main = |_: &CaptureTarget| Ok(Counted(Fake { name: VIRT.into(), virt: false }, &dropped));
+        let to_dp2 = Action::ToPreferred("DP-2".into());
+        let e = carry_out(&to_dp2, Some(&current), None, (1280, 800), opens_main, never_main, never_primary);
+        assert_eq!(format!("{:#}", e.err().unwrap()), "KWin opened Virtual-DeckStream instead of DP-2");
+        assert!(dropped.load(Ordering::Relaxed), "the wrong capture is closed");
+        let fails = |_: &CaptureTarget| -> Result<Fake> { Err(anyhow::anyhow!("no such output")) };
+        let e = carry_out(&to_dp2, None::<&Fake>, None, (1280, 800), fails, never_main, never_primary);
+        assert_eq!(format!("{:#}", e.unwrap_err()), "DP-2 did not open: no such output");
     }
 
     #[test]
     fn a_failed_open_changes_nothing() {
         let fails = |_: &CaptureTarget| -> Result<Fake> { Err(anyhow::anyhow!("protocol version 1")) };
-        let e = carry_out(Action::GoVirtual, None::<&Fake>, None, (1280, 800), fails, never_main, never_primary);
+        let e = carry_out(&Action::GoVirtual, None::<&Fake>, None, (1280, 800), fails, never_main, never_primary);
         assert_eq!(format!("{:#}", e.unwrap_err()), "KWin did not make the virtual display: protocol version 1");
-        let e = carry_out(Action::BackToMonitor, None::<&Fake>, None, (1280, 800), fails, never_main, never_primary);
+        let e = carry_out(&Action::BackToMonitor, None::<&Fake>, None, (1280, 800), fails, never_main, never_primary);
         assert!(e.is_err());
         let never = |_: &CaptureTarget| -> Result<Fake> { panic!("nothing to open") };
-        let stay = carry_out(Action::Stay, None::<&Fake>, None, (1280, 800), never, never_main, never_primary);
+        let stay = carry_out(&Action::Stay, None::<&Fake>, None, (1280, 800), never, never_main, never_primary);
         assert_eq!(stay.unwrap(), None);
-        let drop = carry_out(Action::DropVirtual, None::<&Fake>, None, (1280, 800), never, never_main, never_primary);
+        let drop = carry_out(&Action::DropVirtual, None::<&Fake>, None, (1280, 800), never, never_main, never_primary);
         assert_eq!(drop.unwrap(), Some(Change::Drop));
     }
 

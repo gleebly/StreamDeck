@@ -1147,7 +1147,7 @@ fn follow_outputs(
     let action = m.fallback.step(now, &view);
     let leaving = kwin_guard.as_ref().filter(|k| k.virtual_output).map(|k| k.output_name.clone());
     let result = display::carry_out(
-        action,
+        &action,
         kwin_guard.as_ref(),
         args.monitor.as_deref(),
         config.virtual_size,
@@ -1155,7 +1155,7 @@ fn follow_outputs(
         kwin_main_output,
         make_primary_in_background,
     );
-    m.fallback.done(action, result.is_ok(), now);
+    m.fallback.done(&action, result.is_ok(), now);
     match result {
         Ok(Some(display::Change::Replace(new_kwin))) => {
             log::info!(
