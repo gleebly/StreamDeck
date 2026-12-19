@@ -2076,6 +2076,10 @@ const SETTINGS_ATTEMPTS: usize = 4;
 /// The launcher reads the settings again this often: a change made on the PC shows, and the challenge a change needs
 /// stays well inside the host's 30 s.
 const SETTINGS_READ_EVERY: Duration = Duration::from_secs(20);
+/// How long the launcher uses a challenge after receiving it. The host hands out challenges under 30 s old and takes
+/// them until they are 60 s old; past this, a change reads first, and a read goes without the challenge (one with an
+/// expired challenge is dropped).
+const SETTINGS_CHALLENGE_FRESH: Duration = Duration::from_secs(25);
 
 #[derive(Debug)]
 struct SettingsInflight {
@@ -2092,7 +2096,8 @@ struct SettingsInflight {
 /// `SETTINGS_READ_EVERY` and changes end in `NoAnswer`.
 #[derive(Debug)]
 struct SettingsExchange {
-    challenge: Option<[u8; 16]>,
+    /// The challenge of the last reply, and when it came.
+    challenge: Option<([u8; 16], Instant)>,
     inflight: Option<SettingsInflight>,
     /// The newest change asked for and not yet sent.
     queued: Option<SettingsAction>,
@@ -2111,14 +2116,18 @@ impl SettingsExchange {
         }
     }
 
+    /// The challenge to send, while it is fresh enough for the host to take.
+    fn fresh_challenge(&self, now: Instant) -> Option<[u8; 16]> {
+        self.challenge
+            .filter(|&(_, at)| now.saturating_duration_since(at) < SETTINGS_CHALLENGE_FRESH)
+            .map(|(challenge, _)| challenge)
+    }
+
     /// The request to send now, if any, and the event for a request given up.
     fn poll(&mut self, now: Instant) -> (Option<SettingsRequest>, Option<SettingsEvent>) {
-        let challenge = self.challenge;
-        let request = |action| SettingsRequest {
-            action,
-            challenge: if action == SettingsAction::Get { [0; 16] } else { challenge.unwrap_or_default() },
-            nonce: rand::random(),
-        };
+        let challenge = self.fresh_challenge(now);
+        // Reads carry it too, so the host can drop copies of old reads; zeros when there is none (the first read).
+        let request = |action| SettingsRequest { action, challenge: challenge.unwrap_or_default(), nonce: rand::random() };
         if let Some(inflight) = &mut self.inflight {
             if inflight.sent_at.is_some_and(|at| now.saturating_duration_since(at) < SETTINGS_ATTEMPT_GAP) {
                 return (None, None);
@@ -2139,11 +2148,11 @@ impl SettingsExchange {
             return (None, event);
         }
         let action = match self.queued {
-            Some(change) if self.challenge.is_some() => {
+            Some(change) if challenge.is_some() => {
                 self.queued = None;
                 change
             }
-            // A change carries a challenge from a reply, so the first one waits for a read.
+            // A change carries a recent challenge from a reply, so without one it waits for a read.
             Some(_) => SettingsAction::Get,
             None if now >= self.next_read => SettingsAction::Get,
             None => return (None, None),
@@ -2159,7 +2168,7 @@ impl SettingsExchange {
         if !inflight.nonces.contains(&reply.nonce) {
             return Vec::new();
         }
-        self.challenge = Some(reply.challenge);
+        self.challenge = Some((reply.challenge, now));
         self.next_read = now + SETTINGS_READ_EVERY;
         let mut events = vec![SettingsEvent::State { web: reply.web, virtual_display: reply.virtual_display }];
         let action = inflight.action;
@@ -2215,7 +2224,11 @@ pub fn spawn_settings_link(peer: SocketAddr, psk: String) -> SettingsLink {
                 return;
             }
         };
-        let _ = sock.set_read_timeout(Some(Duration::from_millis(25)));
+        // Without a timeout the thread would wait in recv_from for good and never see its stop flag.
+        if let Err(e) = sock.set_read_timeout(Some(Duration::from_millis(25))) {
+            log::warn!("No read timeout for the host's settings socket ({e}); not asking for them");
+            return;
+        }
         let mut exchange = SettingsExchange::new(Instant::now());
         let mut buf = [0u8; 512];
         while !thread_stop.load(Ordering::Relaxed) {
@@ -3134,6 +3147,26 @@ mod tests {
         // Stale a second time: given up with the reason.
         let events = ex.on_reply(&stale(again.nonce, 4), t0);
         assert_eq!(events.last(), Some(&SettingsEvent::Failed(SettingsAction::Virtual(true), "expired".into())));
+    }
+
+    #[test]
+    fn reads_carry_a_fresh_challenge_and_an_old_one_is_read_again_before_a_change() {
+        let t0 = Instant::now();
+        let mut ex = SettingsExchange::new(t0);
+        let read = ex.poll(t0).0.unwrap();
+        ex.on_reply(&settings_reply(read.nonce, false, false, 5), t0);
+        let t1 = t0 + SETTINGS_READ_EVERY;
+        let again = ex.poll(t1).0.expect("the periodic read");
+        assert_eq!((again.action, again.challenge), (SettingsAction::Get, [5; 16]));
+        ex.on_reply(&settings_reply(again.nonce, false, false, 6), t1);
+        // Past its freshness the challenge is not sent: a read goes without it, a change waits for that read.
+        let t2 = t1 + SETTINGS_CHALLENGE_FRESH;
+        ex.want(SettingsAction::Web(true), t2);
+        let first = ex.poll(t2).0.unwrap();
+        assert_eq!((first.action, first.challenge), (SettingsAction::Get, [0; 16]));
+        ex.on_reply(&settings_reply(first.nonce, false, false, 7), t2);
+        let change = ex.poll(t2).0.unwrap();
+        assert_eq!((change.action, change.challenge), (SettingsAction::Web(true), [7; 16]));
     }
 
     #[test]

@@ -1134,6 +1134,12 @@ pub fn run_launcher(
                 trigger_quit = true;
             }
 
+            // View = browser client, Menu = monitors-off streaming: on release, and only pressed on their own. Followed
+            // every frame, so a press that began while waiting for buttons to be let go is never taken for a tap.
+            let chord = buttons::LB | buttons::RB | buttons::START | buttons::BACK;
+            let view_tapped = view_tap.update(gp.buttons, buttons::BACK, chord & !buttons::BACK);
+            let menu_tapped = menu_tap.update(gp.buttons, buttons::START, chord & !buttons::START);
+
             if wait_release {
                 if (gp.buttons & held_mask) == 0 {
                     wait_release = false;
@@ -1262,12 +1268,10 @@ pub fn run_launcher(
                     codec_armed = true;
                 }
 
-                // View = browser client, Menu = monitors-off streaming: on release, and only pressed on their own.
-                let chord = buttons::LB | buttons::RB | buttons::START | buttons::BACK;
-                if view_tap.update(gp.buttons, buttons::BACK, chord & !buttons::BACK) {
+                if view_tapped {
                     trigger_host = Some(HostSetting::Browser);
                 }
-                if menu_tap.update(gp.buttons, buttons::START, chord & !buttons::START) {
+                if menu_tapped {
                     trigger_host = Some(HostSetting::MonitorsOff);
                 }
             }

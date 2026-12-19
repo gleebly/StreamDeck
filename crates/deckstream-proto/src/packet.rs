@@ -1008,7 +1008,7 @@ pub fn decode_launch_app_ack(body: &[u8]) -> Result<LaunchAppAck> {
 //
 // Request body, exactly `SETTINGS_REQ_LEN` bytes:
 //   action u8 (0 read, 1 browser client, 2 virtual display) | value u8 (0 off, 1 on; 0 for a read)
-//   | challenge [16] (from the host's last reply; zeros for a read) | nonce [16] | tag [16]
+//   | challenge [16] (from a recent reply of the host; zeros when the client has none) | nonce [16] | tag [16]
 //   tag = handshake_tag(psk, "SETTINGS", nonce, action | value | challenge)
 // Reply body, exactly `SETTINGS_REPLY_MIN_LEN` + reason bytes:
 //   nonce [16] (the request's) | flags u8 | challenge [16] (for the next change) | reason_len u8 | reason | tag [16]
@@ -1069,7 +1069,8 @@ impl SettingsAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SettingsRequest {
     pub action: SettingsAction,
-    /// The challenge from the host's most recent reply; zeros when there is none yet (a read needs none).
+    /// The challenge from the host's most recent reply while it is recent; zeros when there is none (a launcher's
+    /// first read). A change needs one; a read with an expired one is dropped.
     pub challenge: [u8; 16],
     /// Fresh and random for every request, retries included.
     pub nonce: [u8; 16],

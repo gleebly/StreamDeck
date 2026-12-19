@@ -1999,17 +1999,17 @@ async fn main() -> Result<()> {
             // Host settings from the launcher take the control socket's path through `handle_control`.
             #[cfg(target_os = "linux")]
             PacketType::SettingsReq => {
+                let now = Instant::now();
                 let req = match decode_settings_req(&psk, body) {
                     Ok(req) => req,
                     Err(e) => {
-                        log::warn!("Rejected a settings request from {peer}: {e}");
+                        settings_gate.turn_away(peer, &e, now);
                         continue;
                     }
                 };
-                let now = Instant::now();
                 let answer = match settings_gate.check(&req, now) {
                     remote_settings::Verdict::Drop(why) => {
-                        log::warn!("Dropped a settings request from {peer}: {why}");
+                        settings_gate.turn_away(peer, &why, now);
                         continue;
                     }
                     remote_settings::Verdict::Stale => None,

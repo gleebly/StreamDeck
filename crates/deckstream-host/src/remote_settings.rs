@@ -2,10 +2,17 @@
 //!
 //! A request has already passed its PSK tag when it gets here. What this adds, before the request reaches the same
 //! `handle_control` the control socket uses:
-//! - **Copies:** every nonce is remembered for as long as any challenge it could carry is accepted, and a nonce seen
-//!   before is dropped. A change also has to carry a challenge from a recent reply, so a recorded change cannot be
-//!   played back later, after its nonce was forgotten. A read needs no challenge: a copy of one only gets a reply.
-//! - **Rate:** a small token bucket, shared by all senders, because a sender's address proves nothing.
+//! - **Challenges:** a change has to carry a challenge from a recent reply, so a recorded change cannot be played back
+//!   once that challenge has expired. A read carries the launcher's challenge too while it has a recent one; a read
+//!   with an expired one is dropped. Only a launcher's first read carries none.
+//! - **Copies:** the nonce of every change with a current challenge is remembered for as long as that challenge is
+//!   accepted, and a copy is dropped. Reads and expired changes are not remembered: a copy of one changes nothing and
+//!   only gets a reply, so it cannot fill the memory either.
+//! - **Rate:** two token buckets, shared by all senders because a sender's address proves nothing. Reads (and the
+//!   answers to expired changes) have a small one of their own, so copies of an old read cannot use up the changes'.
+//!
+//! What a copier can still do is use up the reads' bucket with copies of a launcher's first read. The launcher then
+//! sees no fresh settings, and once its challenge is old, cannot change them either; jamming the radio does as much.
 //!
 //! Only explicit on and off travel, never toggle, so a client may repeat a change whose reply was lost.
 
@@ -18,18 +25,21 @@ use std::time::{Duration, Instant};
 /// just received is good for at least this long.
 const CHALLENGE_PERIOD: Duration = Duration::from_secs(30);
 const CHALLENGE_LIFETIME: Duration = Duration::from_secs(60);
-/// Most nonces remembered at once. Past it requests are dropped until old ones are forgotten (fail closed); an honest
-/// launcher sends a few a minute.
+/// Most change nonces remembered at once. Past it changes are dropped until old ones are forgotten (fail closed). Only
+/// a holder of the key can add one, and an honest launcher sends a few a minute.
 const MAX_NONCES: usize = 256;
-/// Requests taken at once, and one more back every `REFILL`.
-const BURST: u32 = 8;
-const REFILL: Duration = Duration::from_millis(250);
+/// Changes: 8 at once, then 4 a second.
+const CHANGES: Bucket = Bucket { burst: 8, refill: Duration::from_millis(250) };
+/// Reads and the answers to expired changes: 4 at once, then 2 a second. A launcher reads every 20 s, 4 tries at most.
+const READS: Bucket = Bucket { burst: 4, refill: Duration::from_millis(500) };
+/// Turned-away requests are summed up in the log at most this often.
+const REJECT_SUMMARY_EVERY: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     /// Carry this out with `handle_control`, then reply.
     Run(ControlCommand),
-    /// Authentic and new, but its challenge expired: change nothing, reply with a fresh one.
+    /// An authentic change whose challenge expired: change nothing, reply with a fresh one.
     Stale,
     /// No reply at all, for this reason.
     Drop(&'static str),
@@ -52,14 +62,52 @@ impl Challenge {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Bucket {
+    burst: u32,
+    refill: Duration,
+}
+
+#[derive(Debug)]
+struct Tokens {
+    bucket: Bucket,
+    left: u32,
+    refilled_at: Instant,
+}
+
+impl Tokens {
+    fn new(bucket: Bucket, now: Instant) -> Self {
+        Self { bucket, left: bucket.burst, refilled_at: now }
+    }
+
+    fn take(&mut self, now: Instant) -> bool {
+        let Bucket { burst, refill } = self.bucket;
+        let elapsed = now.saturating_duration_since(self.refilled_at);
+        let earned = u32::try_from(elapsed.as_millis() / refill.as_millis()).unwrap_or(u32::MAX);
+        if earned > 0 {
+            self.left = self.left.saturating_add(earned).min(burst);
+            // A full bucket starts counting afresh; otherwise the part of a refill already waited for is kept.
+            self.refilled_at = if self.left == burst { now } else { self.refilled_at + refill * earned };
+        }
+        if self.left == 0 {
+            return false;
+        }
+        self.left -= 1;
+        true
+    }
+}
+
 #[derive(Debug)]
 pub struct RemoteSettings {
     current: Challenge,
     previous: Option<Challenge>,
-    /// Nonces of the requests taken, oldest first, with when each arrived.
+    /// Nonces of the changes taken, oldest first, with when each arrived.
     nonces: VecDeque<([u8; 16], Instant)>,
-    tokens: u32,
-    refilled_at: Instant,
+    changes: Tokens,
+    reads: Tokens,
+    /// Requests turned away since the last summary, and when that was.
+    rejected: u32,
+    summarized_at: Option<Instant>,
 }
 
 impl RemoteSettings {
@@ -68,8 +116,10 @@ impl RemoteSettings {
             current: Challenge::new(now),
             previous: None,
             nonces: VecDeque::new(),
-            tokens: BURST,
-            refilled_at: now,
+            changes: Tokens::new(CHANGES, now),
+            reads: Tokens::new(READS, now),
+            rejected: 0,
+            summarized_at: None,
         }
     }
 
@@ -81,6 +131,10 @@ impl RemoteSettings {
         self.current.value
     }
 
+    fn accepts(&self, challenge: &[u8; 16], now: Instant) -> bool {
+        self.current.accepts(challenge, now) || self.previous.as_ref().is_some_and(|p| p.accepts(challenge, now))
+    }
+
     /// What to do with an authenticated request.
     pub fn check(&mut self, req: &SettingsRequest, now: Instant) -> Verdict {
         while let Some(&(_, at)) = self.nonces.front()
@@ -88,44 +142,58 @@ impl RemoteSettings {
         {
             self.nonces.pop_front();
         }
+        let switch = |on| if on { Switch::On } else { Switch::Off };
+        let command = match req.action {
+            SettingsAction::Get => {
+                if req.challenge != [0; 16] && !self.accepts(&req.challenge, now) {
+                    return Verdict::Drop("a read with an expired challenge (a copy?)");
+                }
+                return if self.reads.take(now) {
+                    Verdict::Run(ControlCommand::Status)
+                } else {
+                    Verdict::Drop("too many reads at once")
+                };
+            }
+            SettingsAction::Web(on) => ControlCommand::Web(switch(on)),
+            SettingsAction::Virtual(on) => ControlCommand::Virtual(switch(on)),
+        };
+        if !self.accepts(&req.challenge, now) {
+            // Nothing changes, so it is answered like a read: from the reads' bucket and without remembering it.
+            return if self.reads.take(now) { Verdict::Stale } else { Verdict::Drop("too many reads at once") };
+        }
         if self.nonces.iter().any(|(seen, _)| *seen == req.nonce) {
             return Verdict::Drop("its nonce was used before (a copy)");
         }
         if self.nonces.len() >= MAX_NONCES {
-            return Verdict::Drop("too many requests in the last minute");
+            return Verdict::Drop("too many changes in the last minute");
         }
-        // Remembered before the rate check, so that a request dropped for its rate cannot be played back later.
+        // Remembered before the rate check, so that a change dropped for its rate cannot be played back later while
+        // its challenge lasts. Only a holder of the key makes new ones; copies stop at the check above.
         self.nonces.push_back((req.nonce, now));
-        if !self.take_token(now) {
-            return Verdict::Drop("too many requests at once");
+        if !self.changes.take(now) {
+            return Verdict::Drop("too many changes at once");
         }
-        let switch = |on| if on { Switch::On } else { Switch::Off };
-        let command = match req.action {
-            SettingsAction::Get => return Verdict::Run(ControlCommand::Status),
-            SettingsAction::Web(on) => ControlCommand::Web(switch(on)),
-            SettingsAction::Virtual(on) => ControlCommand::Virtual(switch(on)),
-        };
-        let current = self.current.accepts(&req.challenge, now);
-        if current || self.previous.as_ref().is_some_and(|p| p.accepts(&req.challenge, now)) {
-            Verdict::Run(command)
-        } else {
-            Verdict::Stale
+        Verdict::Run(command)
+    }
+
+    /// Logs a request turned away (a bad tag or length, or a `Drop`): each one at debug, and at most every
+    /// `REJECT_SUMMARY_EVERY` a warning with how many there were, so a flood of junk cannot fill the log.
+    pub fn turn_away(&mut self, peer: std::net::SocketAddr, why: &dyn std::fmt::Display, now: Instant) {
+        log::debug!("Turned away a settings request from {peer}: {why}");
+        if let Some(count) = self.rejected(now) {
+            log::warn!("Turned away {count} settings request(s) since the last such note; the latest from {peer}: {why}");
         }
     }
 
-    fn take_token(&mut self, now: Instant) -> bool {
-        let elapsed = now.saturating_duration_since(self.refilled_at);
-        let earned = u32::try_from(elapsed.as_millis() / REFILL.as_millis()).unwrap_or(u32::MAX);
-        if earned > 0 {
-            self.tokens = self.tokens.saturating_add(earned).min(BURST);
-            // A full bucket starts counting afresh; otherwise the part of a refill already waited for is kept.
-            self.refilled_at = if self.tokens == BURST { now } else { self.refilled_at + REFILL * earned };
+    /// Counts a request turned away. Returns how many were since the last summary when one is due (the first one at
+    /// once, then at most every `REJECT_SUMMARY_EVERY`), so the log gets a line, not one per packet.
+    fn rejected(&mut self, now: Instant) -> Option<u32> {
+        self.rejected = self.rejected.saturating_add(1);
+        if self.summarized_at.is_some_and(|at| now.saturating_duration_since(at) < REJECT_SUMMARY_EVERY) {
+            return None;
         }
-        if self.tokens == 0 {
-            return false;
-        }
-        self.tokens -= 1;
-        true
+        self.summarized_at = Some(now);
+        Some(std::mem::take(&mut self.rejected))
     }
 }
 
@@ -200,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_is_dropped_however_it_arrives() {
+    fn a_copied_change_is_dropped_and_a_copied_read_changes_nothing() {
         let t0 = Instant::now();
         let mut gate = RemoteSettings::new(t0);
         let c = gate.challenge(t0);
@@ -210,11 +278,13 @@ mod tests {
         // Still a copy just before its nonce is forgotten; after that, its challenge has expired with it.
         assert!(matches!(gate.check(&change, t0 + CHALLENGE_LIFETIME - Duration::from_millis(1)), Verdict::Drop(_)));
         assert_eq!(gate.check(&change, t0 + CHALLENGE_LIFETIME), Verdict::Stale);
-        // A read is also dropped when copied.
+        assert!(gate.nonces.is_empty(), "the first is forgotten by now, and the expired copy is not remembered");
+        // A copied read is answered again (it changes nothing) and is not remembered.
         let read = req(SettingsAction::Get, [0; 16], 2);
         let t1 = t0 + Duration::from_secs(120);
         assert_eq!(gate.check(&read, t1), Verdict::Run(ControlCommand::Status));
-        assert!(matches!(gate.check(&read, t1), Verdict::Drop(_)));
+        assert_eq!(gate.check(&read, t1), Verdict::Run(ControlCommand::Status));
+        assert!(gate.nonces.is_empty());
     }
 
     #[test]
@@ -243,40 +313,125 @@ mod tests {
     }
 
     #[test]
-    fn requests_beyond_the_rate_are_dropped_and_the_bucket_refills() {
+    fn a_read_with_an_expired_challenge_is_dropped_without_a_token() {
         let t0 = Instant::now();
         let mut gate = RemoteSettings::new(t0);
+        let c = gate.challenge(t0);
+        assert_eq!(gate.check(&req(SettingsAction::Get, c, 1), t0), Verdict::Run(ControlCommand::Status));
+        let late = t0 + CHALLENGE_LIFETIME;
+        let left = gate.reads.left;
+        for nonce in 2..50 {
+            assert!(matches!(gate.check(&req(SettingsAction::Get, c, nonce), late), Verdict::Drop(_)));
+        }
+        assert_eq!(gate.reads.left, left);
+        assert!(matches!(gate.check(&req(SettingsAction::Get, [9; 16], 50), t0), Verdict::Drop(_)), "made up");
+    }
+
+    #[test]
+    fn reads_and_changes_each_have_a_bucket_that_refills() {
+        let t0 = Instant::now();
+        let mut gate = RemoteSettings::new(t0);
+        let c = gate.challenge(t0);
         let mut nonce = 0u8;
-        let mut read = |gate: &mut RemoteSettings, at| {
+        let mut ask = |gate: &mut RemoteSettings, action, at| {
             nonce += 1;
-            gate.check(&req(SettingsAction::Get, [0; 16], nonce), at)
+            gate.check(&req(action, c, nonce), at)
         };
-        for _ in 0..BURST {
-            assert_eq!(read(&mut gate, t0), Verdict::Run(ControlCommand::Status));
+        let status = Verdict::Run(ControlCommand::Status);
+        let off = Verdict::Run(ControlCommand::Web(Switch::Off));
+        for _ in 0..READS.burst {
+            assert_eq!(ask(&mut gate, SettingsAction::Get, t0), status);
         }
-        assert!(matches!(read(&mut gate, t0), Verdict::Drop(_)));
-        assert!(matches!(read(&mut gate, t0 + REFILL - Duration::from_millis(1)), Verdict::Drop(_)));
-        assert_eq!(read(&mut gate, t0 + REFILL), Verdict::Run(ControlCommand::Status));
-        assert!(matches!(read(&mut gate, t0 + REFILL), Verdict::Drop(_)));
-        // A long pause fills the bucket, never beyond its size.
+        assert!(matches!(ask(&mut gate, SettingsAction::Get, t0), Verdict::Drop(_)));
+        // Reads used up leave the changes theirs, and the other way round.
+        for _ in 0..CHANGES.burst {
+            assert_eq!(ask(&mut gate, SettingsAction::Web(false), t0), off);
+        }
+        assert!(matches!(ask(&mut gate, SettingsAction::Web(false), t0), Verdict::Drop(_)));
+        let almost = t0 + READS.refill - Duration::from_millis(1);
+        assert!(matches!(ask(&mut gate, SettingsAction::Get, almost), Verdict::Drop(_)));
+        assert_eq!(ask(&mut gate, SettingsAction::Get, t0 + READS.refill), status);
+        assert!(matches!(ask(&mut gate, SettingsAction::Get, t0 + READS.refill), Verdict::Drop(_)));
+        assert_eq!(ask(&mut gate, SettingsAction::Web(false), t0 + CHANGES.refill), off);
+        assert!(matches!(ask(&mut gate, SettingsAction::Web(false), t0 + CHANGES.refill), Verdict::Drop(_)));
+        // A long pause fills a bucket, never beyond its size.
+        let mut tokens = Tokens::new(READS, t0);
+        while tokens.take(t0) {}
         let later = t0 + Duration::from_secs(3600);
-        for _ in 0..BURST {
-            assert_eq!(read(&mut gate, later), Verdict::Run(ControlCommand::Status));
-        }
-        assert!(matches!(read(&mut gate, later), Verdict::Drop(_)));
+        assert_eq!((0..10).filter(|_| tokens.take(later)).count(), READS.burst as usize);
     }
 
     #[test]
     fn a_full_nonce_memory_fails_closed_until_old_nonces_expire() {
         let t0 = Instant::now();
         let mut gate = RemoteSettings::new(t0);
-        for i in 0..MAX_NONCES {
-            let nonce: [u8; 16] = std::array::from_fn(|b| (i >> (8 * (b % 2))) as u8);
-            gate.check(&SettingsRequest { action: SettingsAction::Get, challenge: [0; 16], nonce }, t0);
+        let c = gate.challenge(t0);
+        let change = |i: usize, challenge| SettingsRequest {
+            action: SettingsAction::Virtual(true),
+            challenge,
+            nonce: std::array::from_fn(|b| (i >> (8 * (b % 2))) as u8),
+        };
+        // Changes beyond the rate are dropped but remembered, so they cannot be played back later either.
+        let ran = (0..MAX_NONCES)
+            .filter(|&i| gate.check(&change(i, c), t0) == Verdict::Run(ControlCommand::Virtual(Switch::On)))
+            .count();
+        assert_eq!(ran, CHANGES.burst as usize);
+        assert_eq!(gate.nonces.len(), MAX_NONCES);
+        let t1 = t0 + Duration::from_secs(30);
+        assert_eq!(gate.check(&change(MAX_NONCES, c), t1), Verdict::Drop("too many changes in the last minute"));
+        // Reads do not need the memory.
+        assert_eq!(gate.check(&req(SettingsAction::Get, [0; 16], 1), t1), Verdict::Run(ControlCommand::Status));
+        let t2 = t0 + CHALLENGE_LIFETIME;
+        let fresh = gate.challenge(t2);
+        let on = Verdict::Run(ControlCommand::Virtual(Switch::On));
+        assert_eq!(gate.check(&change(MAX_NONCES, fresh), t2), on);
+        assert_eq!(gate.nonces.len(), 1);
+    }
+
+    #[test]
+    fn copies_of_an_old_read_or_change_neither_fill_the_memory_nor_block_a_change() {
+        let t0 = Instant::now();
+        let mut gate = RemoteSettings::new(t0);
+        let old = gate.challenge(t0);
+        let first_read = req(SettingsAction::Get, [0; 16], 1);
+        let old_change = req(SettingsAction::Web(true), old, 2);
+        assert_eq!(gate.check(&old_change, t0), Verdict::Run(ControlCommand::Web(Switch::On)));
+        // Ten minutes of copies, five a second, long after both nonces would have been forgotten.
+        let mut t = t0 + CHALLENGE_LIFETIME;
+        let end = t + Duration::from_secs(600);
+        let mut latest = old;
+        while t < end {
+            for copy in [first_read, old_change] {
+                assert_ne!(gate.check(&copy, t), Verdict::Run(ControlCommand::Web(Switch::On)));
+            }
+            assert!(gate.nonces.is_empty(), "copies are not remembered");
+            if t.saturating_duration_since(t0).as_secs().is_multiple_of(20) {
+                latest = gate.challenge(t);
+            }
+            // The real launcher's change, with the challenge of its last reply, goes through.
+            if t.saturating_duration_since(t0).as_millis().is_multiple_of(7000) {
+                let real = SettingsRequest {
+                    action: SettingsAction::Web(false),
+                    challenge: latest,
+                    nonce: rand::random(),
+                };
+                assert_eq!(gate.check(&real, t), Verdict::Run(ControlCommand::Web(Switch::Off)));
+                gate.nonces.clear();
+            }
+            t += Duration::from_millis(200);
         }
-        let fresh = req(SettingsAction::Get, [0; 16], 0xEE);
-        assert!(matches!(gate.check(&fresh, t0 + Duration::from_secs(30)), Verdict::Drop(_)));
-        assert_eq!(gate.check(&fresh, t0 + CHALLENGE_LIFETIME), Verdict::Run(ControlCommand::Status));
+    }
+
+    #[test]
+    fn turned_away_requests_are_summed_up_at_most_every_half_minute() {
+        let t0 = Instant::now();
+        let mut gate = RemoteSettings::new(t0);
+        assert_eq!(gate.rejected(t0), Some(1));
+        for i in 1..100 {
+            assert_eq!(gate.rejected(t0 + Duration::from_millis(i * 100)), None);
+        }
+        assert_eq!(gate.rejected(t0 + REJECT_SUMMARY_EVERY), Some(100));
+        assert_eq!(gate.rejected(t0 + REJECT_SUMMARY_EVERY + Duration::from_secs(1)), None);
     }
 
     /// The packet path in `main`: bytes from a launcher, through the gate and `handle_control`, to the reply's bytes.
