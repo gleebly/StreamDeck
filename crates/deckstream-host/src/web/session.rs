@@ -30,8 +30,9 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone)]
 pub enum WebSource {
     /// A KWin screencast of its own, of this monitor (or the main one): the Deck's capture may be reopened or closed
-    /// at any time, and one each keeps them apart.
-    Kwin { monitor: Option<String> },
+    /// at any time, and one each keeps them apart. The host changes the monitor when it switches the virtual display
+    /// on or off; each stream reads it when it starts.
+    Kwin { monitor: Arc<Mutex<Option<String>>> },
     /// The source the host was started with (portal, PipeWire node, test pattern).
     Fixed(VideoSource),
 }
@@ -130,6 +131,7 @@ impl WebSession {
     fn start_codec(id: u64, source: &WebSource, params: StreamParams, input_enabled: bool) -> Result<(Self, String)> {
         let (video_source, kwin) = match source {
             WebSource::Kwin { monitor } => {
+                let monitor = monitor.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
                 let kwin = kwin_capture::open_kwin_primary_screencast(monitor.as_deref())
                     .context("Could not open a KWin screencast for the browser")?;
                 (VideoSource::PipeWireNode(kwin.node_id), Some(kwin))

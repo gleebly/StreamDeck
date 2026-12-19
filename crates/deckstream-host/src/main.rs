@@ -3,6 +3,8 @@ mod audio;
 mod config;
 #[cfg(target_os = "linux")]
 mod control;
+#[cfg(target_os = "linux")]
+mod display;
 mod input;
 #[cfg(target_os = "linux")]
 mod kwin_capture;
@@ -992,15 +994,51 @@ unsafe extern "system" {
     fn timeBeginPeriod(u_period: u32) -> u32;
 }
 
-/// Starts the browser server with this run's options. Browsers get a capture of their own, so a KWin capture is opened
-/// afresh for each; other sources are shared.
+/// What browsers capture. With a KWin capture each gets one of its own, of `web_monitor`: the output the Deck sees,
+/// which follows the virtual display. Other sources are shared.
 #[cfg(target_os = "linux")]
-fn start_web_server(args: &Args, kwin: bool, video_source: &video::VideoSource) -> Result<web::WebServer> {
-    let source = if kwin {
-        web::WebSource::Kwin { monitor: args.monitor.clone() }
+fn web_source(
+    kwin: bool,
+    web_monitor: &Arc<Mutex<Option<String>>>,
+    video_source: &video::VideoSource,
+) -> web::WebSource {
+    if kwin {
+        web::WebSource::Kwin { monitor: Arc::clone(web_monitor) }
     } else {
         web::WebSource::Fixed(video_source.clone())
-    };
+    }
+}
+
+/// The output browsers capture next to `kwin`: a virtual display of ours by its name, else `--monitor` (or the main
+/// one).
+#[cfg(target_os = "linux")]
+fn web_monitor_for(args: &Args, kwin: Option<&kwin_capture::KwinCapture>) -> Option<String> {
+    kwin.filter(|k| k.virtual_output).map(|k| k.output_name.clone()).or_else(|| args.monitor.clone())
+}
+
+/// KWin's main output now.
+#[cfg(target_os = "linux")]
+fn kwin_main_output() -> Option<String> {
+    kwin_capture::list_outputs().and_then(|list| list.order.into_iter().next())
+}
+
+/// The Deck's KWin capture at start: the monitor, or the virtual display when KWin has no monitor at all and
+/// monitors-off streaming is on.
+#[cfg(target_os = "linux")]
+fn open_deck_capture(args: &Args, config: &config::HostConfig) -> Result<kwin_capture::KwinCapture> {
+    display::open_at_start(
+        args.monitor.as_deref(),
+        config.virtual_display.then_some(config.virtual_size),
+        kwin_capture::open_kwin_screencast,
+        || kwin_capture::list_outputs().map(|list| list.names),
+        kwin_main_output,
+        display::kscreen_make_primary,
+    )
+}
+
+/// Starts the browser server with this run's options.
+#[cfg(target_os = "linux")]
+fn start_web_server(args: &Args, source: web::WebSource) -> Result<web::WebServer> {
     match web::start(web::WebOptions {
         port: args.web_port,
         local_only: args.local_only,
@@ -1021,13 +1059,14 @@ fn start_web_server(args: &Args, kwin: bool, video_source: &video::VideoSource) 
 
 /// Carries out one control socket command and gives its one-line answer. A browser server that is turned off stops
 /// on a thread of its own (ending a stream can take a moment); one turned on again waits for that stop first, so the
-/// port is free.
+/// port is free. `virtual` turns monitors-off streaming on or off; the main loop acts on it (`display::Fallback`).
 #[cfg(target_os = "linux")]
 fn handle_control(
     command: control::ControlCommand,
     config: &mut config::HostConfig,
     web_server: &mut Option<web::WebServer>,
     web_stopping: &mut Option<std::thread::JoinHandle<()>>,
+    fallback: display::Status,
     start_web: impl FnOnce() -> Result<web::WebServer>,
 ) -> String {
     use control::ControlCommand;
@@ -1041,8 +1080,10 @@ fn handle_control(
     // What runs, not what is saved: --no-web or a port that was taken can leave the two apart.
     let status = |config: &config::HostConfig, web_server: &Option<web::WebServer>| {
         let on_off = |on: bool| if on { "on" } else { "off" };
-        format!("web={} virtual={}", on_off(web_server.is_some()), on_off(config.virtual_display))
+        let active = if fallback == display::Status::Active { " fallback=active" } else { "" };
+        format!("web={} virtual={}{active}", on_off(web_server.is_some()), on_off(config.virtual_display))
     };
+    let mut note = "";
     match command {
         ControlCommand::Status => return format!("ok {}", status(config, web_server)),
         ControlCommand::Web(switch) => {
@@ -1069,13 +1110,16 @@ fn handle_control(
         ControlCommand::Virtual(switch) => {
             config.virtual_display = switch.apply(config.virtual_display);
             log::info!(
-                "Virtual display set {} from the control socket",
+                "Monitors-off streaming (virtual display) set {} from the control socket",
                 if config.virtual_display { "on" } else { "off" }
             );
+            if fallback == display::Status::Unavailable {
+                note = " note: saved; it applies when the host captures through KWin (--source auto or kwin)";
+            }
         }
     }
     match config.save() {
-        Ok(()) => format!("ok {}", status(config, web_server)),
+        Ok(()) => format!("ok {}{note}", status(config, web_server)),
         Err(e) => {
             log::warn!("{e:#}");
             format!("err applied but not saved ({e:#}); now {}", status(config, web_server))
@@ -1143,12 +1187,15 @@ async fn main() -> Result<()> {
     };
 
     #[cfg(target_os = "linux")]
+    let mut host_config = config::HostConfig::load();
+    #[cfg(target_os = "linux")]
     let mut video_source = match args.source {
-        SourceMode::Auto => match kwin_capture::open_kwin_primary_screencast(args.monitor.as_deref()) {
+        SourceMode::Auto => match open_deck_capture(&args, &host_config) {
             Ok(kwin) => {
                 let node_id = kwin.node_id;
                 log::info!(
-                    "Auto-selected main monitor '{}' directly via KWin (zero confirmation dialog!)",
+                    "Auto-selected {} '{}' directly via KWin (zero confirmation dialog!)",
+                    if kwin.virtual_output { "the virtual display (no monitor)" } else { "main monitor" },
                     kwin.output_name
                 );
                 kwin_guard = Some(kwin);
@@ -1163,7 +1210,7 @@ async fn main() -> Result<()> {
             }
         },
         SourceMode::Kwin => {
-            let kwin = kwin_capture::open_kwin_primary_screencast(args.monitor.as_deref())?;
+            let kwin = open_deck_capture(&args, &host_config)?;
             let node_id = kwin.node_id;
             kwin_guard = Some(kwin);
             video::VideoSource::PipeWireNode(node_id)
@@ -1204,8 +1251,27 @@ async fn main() -> Result<()> {
         }
     };
 
+    // This run captures through KWin itself, so monitors-off streaming can act.
     #[cfg(target_os = "linux")]
-    let mut host_config = config::HostConfig::load();
+    let kwin_source = kwin_guard.is_some();
+    // The output browsers capture: changed when the Deck moves to or from the virtual display.
+    #[cfg(target_os = "linux")]
+    let web_monitor = Arc::new(Mutex::new(web_monitor_for(&args, kwin_guard.as_ref())));
+    // Which outputs KWin has, asked on a thread of its own. Without it the host reopens a closed capture as before.
+    #[cfg(target_os = "linux")]
+    let output_watch = if kwin_source {
+        display::OutputWatch::start(|| kwin_capture::list_outputs().map(|list| list.names))
+            .inspect_err(|e| log::warn!("Monitors-off streaming unavailable: {e:#}"))
+            .ok()
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    let mut fallback = display::Fallback::default();
+    #[cfg(target_os = "linux")]
+    let mut fallback_check = Every::new(Duration::from_millis(100), Instant::now());
+    #[cfg(target_os = "linux")]
+    let mut kwin_was_closed = false;
     #[cfg(target_os = "linux")]
     let mut web_server = if args.no_web || !host_config.web_enabled {
         if !args.no_web {
@@ -1213,7 +1279,7 @@ async fn main() -> Result<()> {
         }
         None
     } else {
-        start_web_server(&args, kwin_guard.is_some(), &video_source).ok()
+        start_web_server(&args, web_source(kwin_source, &web_monitor, &video_source)).ok()
     };
     // A browser server being stopped on a thread of its own, so the main loop does not wait on it.
     #[cfg(target_os = "linux")]
@@ -1260,8 +1326,6 @@ async fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     let mut settings_gate = remote_settings::RemoteSettings::new(Instant::now());
     let mut told_mismatch: Option<Instant> = None;
-    #[cfg(target_os = "linux")]
-    let mut last_kwin_reopen: Option<Instant> = None;
 
     log::info!("Ready for Steam Deck / Windows DeckStream connections (LAN + Remote IPv6/Tailscale/UPnP)...");
 
@@ -1275,49 +1339,97 @@ async fn main() -> Result<()> {
     }
 
     while !shutdown_requested() {
+        // A new KWin capture (reopened, or the virtual display switched) needs the Deck's encoder restarted on it.
+        #[cfg(target_os = "linux")]
+        let mut kwin_reopened = false;
         #[cfg(target_os = "linux")]
         if let Some(ref rx) = control_rx {
             while let Ok((command, reply)) = rx.try_recv() {
+                let web_source = web_source(kwin_source, &web_monitor, &video_source);
+                let status = match kwin_guard.as_ref() {
+                    _ if !kwin_source => display::Status::Unavailable,
+                    Some(k) if k.virtual_output => display::Status::Active,
+                    _ => display::Status::Ready,
+                };
                 let answer = handle_control(
                     command,
                     &mut host_config,
                     &mut web_server,
                     &mut web_stopping,
-                    || start_web_server(&args, kwin_guard.is_some(), &video_source),
+                    status,
+                    || start_web_server(&args, web_source),
                 );
                 // The client may have given up waiting; nothing more to do then.
                 let _ = reply.try_send(answer);
             }
         }
 
-        // Auto-reopen KWin PipeWire screencast if the monitor went to sleep/DPMS or replugged!
+        // Reopen the KWin capture after standby or a mode change; move the Deck to the virtual display when the
+        // monitors are switched off, and back when one returns (`display::Fallback`).
         #[cfg(target_os = "linux")]
-        let mut kwin_reopened = false;
-        #[cfg(target_os = "linux")]
-        if kwin_guard.as_ref().is_some_and(|k| k.is_closed())
-            && last_kwin_reopen.is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
-        {
-            last_kwin_reopen = Some(Instant::now());
-            log::warn!(
-                "KWin screencast stream closed (display sleep/mode change) — reopening fresh PipeWire node..."
+        if kwin_source && fallback_check.due(Instant::now()) {
+            let now = Instant::now();
+            let showing = match kwin_guard.as_ref() {
+                Some(k) if k.virtual_output => {
+                    display::Showing::Virtual { name: &k.output_name, closed: k.is_closed() }
+                }
+                Some(k) => display::Showing::Monitor { name: &k.output_name, closed: k.is_closed() },
+                None => display::Showing::Nothing,
+            };
+            // A list taken after the close tells standby from a monitor switched off: ask for one now.
+            if showing.closed() && !kwin_was_closed {
+                log::warn!("KWin screencast stream closed (display sleep, mode change or monitor off)");
+                if let Some(watch) = output_watch.as_ref() {
+                    watch.refresh();
+                }
+            }
+            kwin_was_closed = showing.closed();
+            let latest = output_watch.as_ref().and_then(|w| w.latest());
+            let view = display::View {
+                outputs: latest.as_ref().map(|(at, names)| (*at, names.as_slice())),
+                showing,
+                fallback_on: host_config.virtual_display,
+                pinned: args.monitor.as_deref(),
+            };
+            let action = fallback.step(now, &view);
+            let result = display::carry_out(
+                action,
+                kwin_guard.as_ref(),
+                args.monitor.as_deref(),
+                host_config.virtual_size,
+                kwin_capture::open_kwin_screencast,
+                kwin_main_output,
+                display::kscreen_make_primary,
             );
-            match kwin_capture::open_kwin_primary_screencast(args.monitor.as_deref()) {
-                Ok(new_kwin) => {
-                    let new_node = new_kwin.node_id;
+            fallback.done(action, result.is_ok(), now);
+            match result {
+                Ok(Some(display::Change::Replace(new_kwin))) => {
+                    log::info!(
+                        "{action:?}: the Deck now sees {} '{}' (PipeWire node_id={})",
+                        if new_kwin.virtual_output { "the virtual display" } else { "monitor" },
+                        new_kwin.output_name,
+                        new_kwin.node_id
+                    );
+                    video_source = video::VideoSource::PipeWireNode(new_kwin.node_id);
+                    let next = web_monitor_for(&args, Some(&new_kwin));
+                    *web_monitor.lock().unwrap_or_else(|p| p.into_inner()) = next;
+                    // Dropping the old capture closes it, and a virtual output with it: KWin moves the windows back.
                     kwin_guard = Some(new_kwin);
-                    video_source = video::VideoSource::PipeWireNode(new_node);
                     kwin_reopened = true;
-                    log::info!("Reopened KWin screencast cleanly on PipeWire node_id={new_node}");
-                    // A wake or mode change may have resized or moved the monitor: touches follow the new layout.
+                    // The new output may lie elsewhere on the desktop: touches follow it.
                     update_pointer_area(&mut virtual_input, &kwin_guard);
                 }
-                Err(e) => {
-                    log::warn!("KWin screencast reopen failed (will retry in 2s): {e}");
+                Ok(Some(display::Change::Drop)) => {
+                    log::info!("Monitors-off streaming turned off with no monitor: the virtual display goes");
+                    kwin_guard = None;
+                    *web_monitor.lock().unwrap_or_else(|p| p.into_inner()) = args.monitor.clone();
                 }
+                Ok(None) => {}
+                Err(e) => log::warn!("{action:?} failed (tries again later): {e:#}"),
             }
         }
         #[cfg(target_os = "linux")]
-        let kwin_is_closed = kwin_guard.as_ref().is_some_and(|k| k.is_closed());
+        let kwin_is_closed = kwin_source && kwin_guard.as_ref().is_none_or(|k| k.is_closed());
         #[cfg(not(target_os = "linux"))]
         let (kwin_reopened, kwin_is_closed) = (false, false);
 
@@ -2102,7 +2214,7 @@ mod tests {
         fit_stream_size, from_session_client, heal_in_background, input_is_current, open_input, queue_launcher_job,
         spawn_launcher,
     };
-    use super::{config, control, handle_control};
+    use super::{config, control, display, handle_control};
     use deckstream_proto::crypto::InputCipher;
     use deckstream_proto::packet::{
         GamepadState, HeldInput, InputEvent, PacketType, decode_app_list_chunk, parse_header,
@@ -2587,7 +2699,9 @@ mod tests {
 
     #[test]
     fn control_commands_change_and_save_settings_but_not_a_failed_start() {
-        use control::{ControlCommand, Switch};
+        use control::ControlCommand::{Status, Virtual, Web};
+        use control::Switch::{Off, Toggle};
+        use display::Status::Ready;
         let dir = std::env::temp_dir().join(format!("deckstream-handle-control-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let file = dir.join("host.conf");
@@ -2596,24 +2710,54 @@ mod tests {
         let mut stopping = None;
         let never = || -> anyhow::Result<crate::web::WebServer> { panic!("nothing asked for a browser server") };
 
-        assert_eq!(handle_control(ControlCommand::Status, &mut config, &mut web, &mut stopping, never), "ok web=off virtual=off");
+        assert_eq!(handle_control(Status, &mut config, &mut web, &mut stopping, Ready, never), "ok web=off virtual=on");
         assert!(!file.exists(), "a status leaves the file alone");
 
-        let answer = handle_control(ControlCommand::Virtual(Switch::Toggle), &mut config, &mut web, &mut stopping, never);
-        assert_eq!(answer, "ok web=off virtual=on");
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "web=on\nvirtual_display=on\n");
+        let answer = handle_control(Virtual(Toggle), &mut config, &mut web, &mut stopping, Ready, never);
+        assert_eq!(answer, "ok web=off virtual=off");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "web=on\nvirtual_display=off\nvirtual_size=1280x800\n");
 
         // web off while nothing runs is saved as off.
-        let answer = handle_control(ControlCommand::Web(Switch::Off), &mut config, &mut web, &mut stopping, never);
-        assert_eq!(answer, "ok web=off virtual=on");
+        let answer = handle_control(Web(Off), &mut config, &mut web, &mut stopping, Ready, never);
+        assert_eq!(answer, "ok web=off virtual=off");
         assert!(!config.web_enabled);
 
         // A start that fails answers with the error and saves nothing.
         let fails = || Err(anyhow::anyhow!("TCP port 47990 for the browser stream is taken"));
-        let answer = handle_control(ControlCommand::Web(Switch::Toggle), &mut config, &mut web, &mut stopping, fails);
+        let answer = handle_control(Web(Toggle), &mut config, &mut web, &mut stopping, Ready, fails);
         assert!(answer.starts_with("err the browser server did not start: TCP port 47990"), "{answer}");
         assert!(web.is_none() && !config.web_enabled);
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "web=off\nvirtual_display=on\n");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "web=off\nvirtual_display=off\nvirtual_size=1280x800\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn control_replies_say_whether_the_virtual_display_is_in_use_or_cannot_be() {
+        use control::ControlCommand::{Status, Virtual};
+        use control::Switch::{Off, On};
+        use display::Status::{Active, Unavailable};
+        let dir = std::env::temp_dir().join(format!("deckstream-handle-virtual-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("host.conf");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&file, "web=off\nvirtual_size=1920x1080\n").unwrap();
+        let mut config = config::HostConfig::load_from(file.clone());
+        let (mut web, mut stopping) = (None, None);
+        let never = || -> anyhow::Result<crate::web::WebServer> { panic!("nothing asked for a browser server") };
+
+        // In use: the status says so; turning it off is saved, and the main loop goes back to a monitor.
+        let answer = handle_control(Status, &mut config, &mut web, &mut stopping, Active, never);
+        assert_eq!(answer, "ok web=off virtual=on fallback=active");
+        let answer = handle_control(Virtual(Off), &mut config, &mut web, &mut stopping, Active, never);
+        assert_eq!(answer, "ok web=off virtual=off fallback=active");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "web=off\nvirtual_display=off\nvirtual_size=1920x1080\n");
+
+        // Another source (portal, test pattern): saved for a later start, and the answer says so.
+        let answer = handle_control(Virtual(On), &mut config, &mut web, &mut stopping, Unavailable, never);
+        assert!(answer.starts_with("ok web=off virtual=on note: saved;"), "{answer}");
+        assert!(answer.contains("--source auto or kwin"), "{answer}");
+        assert!(config.virtual_display);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "web=off\nvirtual_display=on\nvirtual_size=1920x1080\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

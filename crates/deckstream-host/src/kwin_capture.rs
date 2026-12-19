@@ -1,5 +1,5 @@
 use anyhow::{Result, bail};
-use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::ptr;
 use std::sync::{
     Arc,
@@ -111,10 +111,11 @@ static ZKDE_SCREENCAST_STREAM_INTERFACE: WlInterface = WlInterface {
     events: STREAM_EVENTS.as_ptr(),
 };
 
-// Static type array for stream_output(new_id stream, object wl_output, uint pointer)
-// Note: we initialize the pointer to `wl_output_interface` at runtime in a OnceLock-safe static wrapper.
-struct SyncTypes([*const WlInterface; 3]);
-unsafe impl Sync for SyncTypes {}
+// Type arrays of requests, one entry per argument: the interface of each new_id or object, null for the rest.
+// Built at runtime, because `wl_output_interface` is an extern static.
+struct SyncTypes<const N: usize>([*const WlInterface; N]);
+// SAFETY: the pointers name immutable protocol descriptors that outlive every proxy using them.
+unsafe impl<const N: usize> Sync for SyncTypes<N> {}
 
 struct SyncFnTable<const N: usize>([*const c_void; N]);
 unsafe impl<const N: usize> Sync for SyncFnTable<N> {}
@@ -157,9 +158,12 @@ struct CaptureState {
     outputs: Vec<*mut OutputEntry>,
     ordered_names: Vec<String>,
     sc_mgr: *mut WlProxy,
+    /// The version `sc_mgr` was bound at: `stream_virtual_output` needs 2.
+    sc_version: u32,
     sc_iface: Box<WlInterface>,
-    _sc_msgs: Box<[WlMessage; 3]>,
-    _sc_types: Box<SyncTypes>,
+    _sc_msgs: Box<[WlMessage; 4]>,
+    _sc_types: Box<SyncTypes<3>>,
+    _sc_virtual_types: Box<SyncTypes<6>>,
     order_mgr: *mut WlProxy,
     node_id: Option<u32>,
     error: Option<String>,
@@ -249,12 +253,13 @@ static OUT_LISTENER: SyncFnTable<6> = SyncFnTable([
     out_desc as *const c_void,
 ]);
 
+/// Listener data: the `Vec<String>` that collects the names, main output first.
 unsafe extern "C" fn order_output(data: *mut c_void, _p: *mut WlProxy, name: *const c_char) {
     if !data.is_null() && !name.is_null() {
-        let st = unsafe { &mut *(data as *mut CaptureState) };
+        let names = unsafe { &mut *(data as *mut Vec<String>) };
         let s = unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned();
-        if !st.ordered_names.contains(&s) {
-            st.ordered_names.push(s);
+        if !names.contains(&s) {
+            names.push(s);
         }
     }
 }
@@ -350,6 +355,7 @@ unsafe extern "C" fn reg_global(
                 )
             };
             st.sc_mgr = proxy;
+            st.sc_version = bind_ver;
         }
         "kde_output_order_v1" if st.order_mgr.is_null() => {
             let proxy = unsafe {
@@ -365,8 +371,10 @@ unsafe extern "C" fn reg_global(
                 )
             };
             if !proxy.is_null() {
+                // SAFETY: `ordered_names` lives in the boxed state, which outlives this proxy (`cleanup_wayland`
+                // destroys it first), and is only touched between dispatches otherwise.
                 unsafe {
-                    wl_proxy_add_listener(proxy, ORDER_LISTENER.0.as_ptr(), data);
+                    wl_proxy_add_listener(proxy, ORDER_LISTENER.0.as_ptr(), &raw mut st.ordered_names as *mut c_void);
                 }
                 st.order_mgr = proxy;
             }
@@ -379,12 +387,26 @@ unsafe extern "C" fn reg_remove(_data: *mut c_void, _reg: *mut WlProxy, _name: u
 static REG_LISTENER: SyncFnTable<2> =
     SyncFnTable([reg_global as *const c_void, reg_remove as *const c_void]);
 
+/// What a KWin capture shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureTarget {
+    /// The monitor called `name`, else KWin's main one. `except` is never picked: a virtual output of ours that is
+    /// about to go, while it is still the main one.
+    Monitor { name: Option<String>, except: Option<String> },
+    /// A new virtual output of this size in pixels, which KWin keeps exactly as long as the capture is open. KWin
+    /// gives it a name of its own, derived from `name`.
+    Virtual { name: String, width: u32, height: u32 },
+}
+
 /// Holds an active zero-popup KWin Wayland PipeWire screencast stream open in the background.
 pub struct KwinCapture {
     pub node_id: u32,
+    /// The captured output, as KWin names it (for a virtual output: the name it gave it).
     pub output_name: String,
     /// Size of the captured picture in pixels.
     pub size: Option<(u32, u32)>,
+    /// The capture made its own virtual output, which goes away with it.
+    pub virtual_output: bool,
     stop_flag: Arc<AtomicBool>,
     closed_flag: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -407,11 +429,67 @@ impl Drop for KwinCapture {
     }
 }
 
+/// An output's name, and its pixel size and refresh in mHz if known.
+type NamedOutput = (String, Option<(u32, u32, u32)>);
+
+/// An output's current mode as the picture shows it: width and height swapped for a quarter turn.
+fn oriented_mode(out: &OutputEntry) -> Option<(u32, u32, u32)> {
+    out.mode.map(|(w, h, mhz)| if out.sideways { (h, w, mhz) } else { (w, h, mhz) })
+}
+
+/// Which of the outputs that appeared after a virtual output was asked for is that output: the first whose name
+/// contains the name asked for, else the first with a name at all (KWin need not keep the name as it is). Outputs
+/// whose name has not arrived yet do not count.
+fn pick_new_output(names: &[&str], asked: &str) -> Option<usize> {
+    let named = || names.iter().enumerate().filter(|(_, n)| !n.is_empty());
+    named().find(|(_, n)| n.contains(asked)).or_else(|| named().next()).map(|(i, _)| i)
+}
+
+/// Waits up to two seconds for the output that KWin adds for a virtual output stream, and its name: entries past
+/// `known` in `outputs` are the ones bound since the request. Round trips dispatch the registry, so each new global
+/// is bound, and then its name event.
+///
+/// # Safety
+/// `state` is live and is the listener data of `dpy`'s proxies; the caller holds no reference to it across this call.
+unsafe fn wait_for_new_output(
+    dpy: *mut WlDisplay,
+    state: *mut CaptureState,
+    known: usize,
+    asked: &str,
+) -> Option<NamedOutput> {
+    let start = std::time::Instant::now();
+    loop {
+        // SAFETY: the references made here end with this block, before the next dispatch.
+        let found = unsafe {
+            let fresh: Vec<&OutputEntry> = (*state).outputs.iter().skip(known).map(|&p| &*p).collect();
+            let names: Vec<&str> = fresh.iter().map(|o| o.name.as_str()).collect();
+            pick_new_output(&names, asked).and_then(|i| fresh.get(i)).map(|o| (o.name.clone(), oriented_mode(o)))
+        };
+        // SAFETY: as above; a plain read of two fields.
+        let gone = unsafe { (*state).closed || (*state).error.is_some() };
+        if found.is_some() || gone || start.elapsed() >= std::time::Duration::from_secs(2) {
+            return found;
+        }
+        // SAFETY: `dpy` is connected; this thread is its only user, so the round trip's dispatch is the only one.
+        if unsafe { wl_display_roundtrip(dpy) } < 0 {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// Opens a direct KWin PipeWire screencast stream of the primary/main monitor (or `--monitor <NAME>`)
 /// via `kde_output_order_v1` + `zkde_screencast_unstable_v1` — with **ZERO confirmation dialogs**!
 pub fn open_kwin_primary_screencast(preferred_monitor: Option<&str>) -> Result<KwinCapture> {
-    let preferred = preferred_monitor.map(|s| s.to_string());
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(u32, String, Option<(u32, u32, u32)>)>>(1);
+    open_kwin_screencast(&CaptureTarget::Monitor { name: preferred_monitor.map(str::to_owned), except: None })
+}
+
+/// Opens a KWin screencast of `target` without any dialog: a monitor (`stream_output`) or a new virtual output of
+/// its own (`stream_virtual_output`, protocol version 2 and later).
+pub fn open_kwin_screencast(target: &CaptureTarget) -> Result<KwinCapture> {
+    let target = target.clone();
+    let virtual_output = matches!(target, CaptureTarget::Virtual { .. });
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(u32, NamedOutput)>>(1);
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop_flag);
     let closed_flag = Arc::new(AtomicBool::new(false));
@@ -433,6 +511,15 @@ pub fn open_kwin_primary_screencast(preferred_monitor: Option<&str>) -> Result<K
                 unsafe { &wl_output_interface as *const WlInterface },
                 ptr::null(),
             ]));
+            // stream_virtual_output(new_id stream, string name, int width, int height, fixed scale, uint pointer)
+            let sc_virtual_types = Box::new(SyncTypes([
+                &ZKDE_SCREENCAST_STREAM_INTERFACE as *const WlInterface,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+            ]));
             let sc_msgs = Box::new([
                 WlMessage {
                     name: c"stream_output".as_ptr(),
@@ -449,11 +536,16 @@ pub fn open_kwin_primary_screencast(preferred_monitor: Option<&str>) -> Result<K
                     signature: c"".as_ptr(),
                     types: ptr::null(),
                 },
+                WlMessage {
+                    name: c"stream_virtual_output".as_ptr(),
+                    signature: c"2nsiifu".as_ptr(),
+                    types: sc_virtual_types.0.as_ptr(),
+                },
             ]);
             let sc_iface = Box::new(WlInterface {
                 name: c"zkde_screencast_unstable_v1".as_ptr(),
                 version: 6,
-                method_count: 3,
+                method_count: 4,
                 methods: sc_msgs.as_ptr(),
                 event_count: 0,
                 events: ptr::null(),
@@ -466,9 +558,11 @@ pub fn open_kwin_primary_screencast(preferred_monitor: Option<&str>) -> Result<K
                 outputs: Vec::new(),
                 ordered_names: Vec::new(),
                 sc_mgr: ptr::null_mut(),
+                sc_version: 0,
                 sc_iface,
                 _sc_msgs: sc_msgs,
                 _sc_types: sc_types,
+                _sc_virtual_types: sc_virtual_types,
                 order_mgr: ptr::null_mut(),
                 node_id: None,
                 error: None,
@@ -518,55 +612,95 @@ pub fn open_kwin_primary_screencast(preferred_monitor: Option<&str>) -> Result<K
                 return;
             }
 
-            // Pick preferred monitor, else KWin's primary/main monitor (first in `kde_output_order_v1`)!
-            let desired_name = preferred
-                .or_else(|| unsafe { (*state).ordered_names.first().cloned() })
-                .unwrap_or_default();
+            // The stream, and for a monitor its name and mode. A virtual output's name is only known once KWin has
+            // announced the output: `outputs_before` marks where its entry will be.
+            let mut outputs_before = 0;
+            let requested: Result<(*mut WlProxy, Option<NamedOutput>)> = match &target {
+                CaptureTarget::Monitor { name, except } => {
+                    // Pick preferred monitor, else KWin's primary/main monitor (first in `kde_output_order_v1`)!
+                    let allowed = |n: &str| except.as_deref() != Some(n);
+                    let desired_name = name
+                        .clone()
+                        .or_else(|| unsafe { (*state).ordered_names.iter().find(|n| allowed(n)).cloned() })
+                        .unwrap_or_default();
 
-            // The borrows end with this block, before the next dispatch.
-            let chosen = unsafe {
-                let outputs = &(*state).outputs;
-                outputs
-                    .iter()
-                    .map(|&p| &*p)
-                    .find(|o| !desired_name.is_empty() && o.name == desired_name)
-                    .or_else(|| outputs.first().map(|&p| &*p))
-                    .map(|out| {
-                        let mode = out.mode.map(|(w, h, mhz)| {
-                            if out.sideways {
-                                (h, w, mhz)
+                    // The borrows end with this block, before the next dispatch.
+                    let chosen = unsafe {
+                        let outputs: Vec<&OutputEntry> = (*state).outputs.iter().map(|&p| &*p).collect();
+                        outputs
+                            .iter()
+                            .find(|o| !desired_name.is_empty() && o.name == desired_name)
+                            .or_else(|| outputs.iter().find(|o| allowed(&o.name)))
+                            .map(|out| (out.name.clone(), out.proxy, oriented_mode(out)))
+                    };
+                    match chosen {
+                        None => Err(anyhow::anyhow!("No Wayland outputs found")),
+                        Some((chosen_name, chosen_proxy, chosen_mode)) => {
+                            // Request stream_output(new_id, wl_output, pointer=2 [embedded cursor])
+                            let stream = unsafe {
+                                wl_proxy_marshal_constructor(
+                                    (*state).sc_mgr,
+                                    0,
+                                    &ZKDE_SCREENCAST_STREAM_INTERFACE,
+                                    ptr::null::<c_void>(),
+                                    chosen_proxy,
+                                    2u32 as c_uint,
+                                )
+                            };
+                            if stream.is_null() {
+                                Err(anyhow::anyhow!("zkde_screencast stream_output returned null"))
                             } else {
-                                (w, h, mhz)
+                                Ok((stream, Some((chosen_name, chosen_mode))))
                             }
-                        });
-                        (out.name.clone(), out.proxy, mode)
-                    })
+                        }
+                    }
+                }
+                CaptureTarget::Virtual { name, width, height } => {
+                    let version = unsafe { (*state).sc_version };
+                    let size = i32::try_from(*width).ok().zip(i32::try_from(*height).ok());
+                    match (CString::new(name.as_str()), size) {
+                        _ if version < 2 => Err(anyhow::anyhow!(
+                            "KWin's screencast protocol is version {version}; virtual outputs need version 2"
+                        )),
+                        (Err(_), _) => Err(anyhow::anyhow!("virtual output name {name:?} contains a NUL byte")),
+                        (_, None) => Err(anyhow::anyhow!("virtual output size {width}x{height} is out of range")),
+                        (Ok(cname), Some((w, h))) => {
+                            outputs_before = unsafe { (*state).outputs.len() };
+                            // Scale is a wl_fixed_t (24.8 fixed point): 256 is 1.0. Pointer 2 embeds the cursor in
+                            // the picture, as for a monitor.
+                            // SAFETY: `sc_mgr` is a live proxy bound at version 2 or later, whose interface lists
+                            // opcode 3 with signature `2nsiifu`; the variadic arguments follow it (new_id
+                            // placeholder, C string alive until the call returns, two ints, fixed, uint).
+                            let stream = unsafe {
+                                wl_proxy_marshal_constructor(
+                                    (*state).sc_mgr,
+                                    3,
+                                    &ZKDE_SCREENCAST_STREAM_INTERFACE,
+                                    ptr::null::<c_void>(),
+                                    cname.as_ptr(),
+                                    w as c_int,
+                                    h as c_int,
+                                    256 as c_int,
+                                    2u32 as c_uint,
+                                )
+                            };
+                            if stream.is_null() {
+                                Err(anyhow::anyhow!("zkde_screencast stream_virtual_output returned null"))
+                            } else {
+                                Ok((stream, None))
+                            }
+                        }
+                    }
+                }
             };
-
-            let Some((chosen_name, chosen_proxy, chosen_mode)) = chosen else {
-                unsafe { cleanup_wayland(state, reg, ptr::null_mut(), dpy) };
-                let _ = tx.send(Err(anyhow::anyhow!("No Wayland outputs found")));
-                return;
+            let (stream, monitor) = match requested {
+                Ok(requested) => requested,
+                Err(e) => {
+                    unsafe { cleanup_wayland(state, reg, ptr::null_mut(), dpy) };
+                    let _ = tx.send(Err(e));
+                    return;
+                }
             };
-
-            // Request stream_output(new_id, wl_output, pointer=2 [embedded cursor])
-            let stream = unsafe {
-                wl_proxy_marshal_constructor(
-                    (*state).sc_mgr,
-                    0,
-                    &ZKDE_SCREENCAST_STREAM_INTERFACE,
-                    ptr::null::<c_void>(),
-                    chosen_proxy,
-                    2u32 as c_uint,
-                )
-            };
-            if stream.is_null() {
-                unsafe { cleanup_wayland(state, reg, ptr::null_mut(), dpy) };
-                let _ = tx.send(Err(anyhow::anyhow!(
-                    "zkde_screencast stream_output returned null"
-                )));
-                return;
-            }
             unsafe {
                 wl_proxy_add_listener(stream, STREAM_LISTENER.0.as_ptr(), state_ptr);
                 wl_display_flush(dpy);
@@ -636,7 +770,24 @@ pub fn open_kwin_primary_screencast(preferred_monitor: Option<&str>) -> Result<K
                 return;
             };
 
-            let _ = tx.send(Ok((node_id, chosen_name, chosen_mode)));
+            // A monitor is known already; a virtual output once KWin has announced it. Its size is the one asked
+            // for until its mode arrives.
+            let output = match (monitor, &target) {
+                (Some(known), _) => Some(known),
+                (None, CaptureTarget::Virtual { name, width, height }) => {
+                    // SAFETY: `state` is live and no reference to it is held here.
+                    unsafe { wait_for_new_output(dpy, state, outputs_before, name) }
+                        .map(|(output, mode)| (output, mode.or(Some((*width, *height, 0)))))
+                }
+                (None, CaptureTarget::Monitor { .. }) => None,
+            };
+            let Some((output_name, mode)) = output else {
+                // Closing the stream takes the virtual output away again.
+                unsafe { cleanup_wayland(state, reg, stream, dpy) };
+                let _ = tx.send(Err(anyhow::anyhow!("KWin announced no new output for the virtual display")));
+                return;
+            };
+            let _ = tx.send(Ok((node_id, (output_name, mode))));
 
             // Keep the Wayland connection alive so KWin keeps the PipeWire node active!
             while !stop_bg.load(Ordering::Relaxed) && !unsafe { (*state).closed } {
@@ -685,15 +836,20 @@ pub fn open_kwin_primary_screencast(preferred_monitor: Option<&str>) -> Result<K
         })?;
 
     match rx.recv() {
-        Ok(Ok((node_id, output_name, mode))) => {
+        Ok(Ok((node_id, (output_name, mode)))) => {
             log::info!(
-                "Zero-popup KWin ScreenCast active on main monitor '{output_name}' (PipeWire node_id={node_id}, {})",
-                mode.map_or("unknown mode".into(), |(w, h, mhz)| format!("{w}x{h}@{:.0}Hz", mhz as f32 / 1000.0))
+                "Zero-popup KWin ScreenCast active on {} '{output_name}' (PipeWire node_id={node_id}, {})",
+                if virtual_output { "virtual output" } else { "monitor" },
+                mode.map_or("unknown mode".into(), |(w, h, mhz)| match mhz {
+                    0 => format!("{w}x{h}"),
+                    _ => format!("{w}x{h}@{:.0}Hz", mhz as f32 / 1000.0),
+                })
             );
             Ok(KwinCapture {
                 node_id,
                 output_name,
                 size: mode.map(|(w, h, _)| (w, h)),
+                virtual_output,
                 stop_flag,
                 closed_flag,
                 handle: Some(handle),
@@ -948,6 +1104,115 @@ pub fn desktop_layout(output_name: &str) -> Option<([i32; 4], [i32; 4])> {
     found
 }
 
+/// The outputs KWin has now, by name, and its output order (main output first). A monitor in standby is still listed;
+/// one switched off at its power button usually is not.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutputList {
+    pub names: Vec<String>,
+    pub order: Vec<String>,
+}
+
+struct ListState {
+    outputs: Vec<*mut OutputEntry>,
+    order: Vec<String>,
+    order_mgr: *mut WlProxy,
+}
+
+unsafe extern "C" fn list_global(data: *mut c_void, reg: *mut WlProxy, name: u32, iface: *const c_char, ver: u32) {
+    if data.is_null() || iface.is_null() {
+        return;
+    }
+    let st = unsafe { &mut *(data as *mut ListState) };
+    match unsafe { CStr::from_ptr(iface) }.to_bytes() {
+        b"wl_output" => {
+            let bind_ver = ver.min(4);
+            // SAFETY: `reg` is the live registry this global came from; the arguments follow wl_registry::bind.
+            let proxy = unsafe {
+                wl_proxy_marshal_constructor_versioned(
+                    reg,
+                    0,
+                    &wl_output_interface,
+                    bind_ver,
+                    name,
+                    wl_output_interface.name,
+                    bind_ver,
+                    ptr::null::<c_void>(),
+                )
+            };
+            if !proxy.is_null() {
+                let raw =
+                    Box::into_raw(Box::new(OutputEntry { proxy, name: String::new(), mode: None, sideways: false }));
+                // SAFETY: the entry is freed only after this proxy is destroyed (`list_outputs`).
+                unsafe { wl_proxy_add_listener(proxy, OUT_LISTENER.0.as_ptr(), raw as *mut c_void) };
+                st.outputs.push(raw);
+            }
+        }
+        b"kde_output_order_v1" if st.order_mgr.is_null() => {
+            // SAFETY: as for wl_output; `order` lives in the boxed state, which outlives the proxy.
+            unsafe {
+                let proxy = wl_proxy_marshal_constructor_versioned(
+                    reg,
+                    0,
+                    &KDE_OUTPUT_ORDER_INTERFACE,
+                    1,
+                    name,
+                    KDE_OUTPUT_ORDER_INTERFACE.name,
+                    1u32,
+                    ptr::null::<c_void>(),
+                );
+                if !proxy.is_null() {
+                    wl_proxy_add_listener(proxy, ORDER_LISTENER.0.as_ptr(), &raw mut st.order as *mut c_void);
+                    st.order_mgr = proxy;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+static LIST_REG_LISTENER: SyncFnTable<2> = SyncFnTable([list_global as *const c_void, reg_remove as *const c_void]);
+
+/// Asks KWin which outputs it has: a connection of its own and two round trips, a few milliseconds. `None` without a
+/// compositor that answers.
+pub fn list_outputs() -> Option<OutputList> {
+    // SAFETY: a null name connects to $WAYLAND_DISPLAY; the result is checked before use.
+    let dpy = unsafe { wl_display_connect(ptr::null()) };
+    if dpy.is_null() {
+        return None;
+    }
+    // Listener data for the registry and the output order: only reached through this raw pointer outside the
+    // callbacks, so the `&mut` a libwayland callback makes is the only reference while it runs.
+    let state: *mut ListState =
+        Box::into_raw(Box::new(ListState { outputs: Vec::new(), order: Vec::new(), order_mgr: ptr::null_mut() }));
+    let mut found = None;
+    // SAFETY: `state` stays allocated until the end of this block, after every proxy that names it (or a field of it,
+    // or an entry it owns) as listener data is destroyed. References through it end before the next dispatch.
+    unsafe {
+        let reg = wl_proxy_marshal_constructor(dpy as *mut WlProxy, 1, &wl_registry_interface, ptr::null::<c_void>());
+        if !reg.is_null() {
+            wl_proxy_add_listener(reg, LIST_REG_LISTENER.0.as_ptr(), state as *mut c_void);
+            // The first round trip binds the globals, the second brings the names and the order.
+            if wl_display_roundtrip(dpy) >= 0 && wl_display_roundtrip(dpy) >= 0 {
+                let names =
+                    (*state).outputs.iter().map(|&o| (*o).name.clone()).filter(|n| !n.is_empty()).collect();
+                found = Some(OutputList { names, order: (*state).order.clone() });
+            }
+            if !(*state).order_mgr.is_null() {
+                wl_proxy_marshal((*state).order_mgr, 0); // destroy
+                wl_proxy_destroy((*state).order_mgr);
+            }
+            for raw in (*state).outputs.drain(..) {
+                wl_proxy_destroy(Box::from_raw(raw).proxy);
+            }
+            wl_proxy_destroy(reg);
+        }
+        wl_display_flush(dpy);
+        wl_display_disconnect(dpy);
+        drop(Box::from_raw(state));
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -967,5 +1232,50 @@ mod tests {
     fn this_desktop() {
         let name = std::env::var("DECKSTREAM_MONITOR").unwrap_or_else(|_| "DP-2".into());
         println!("{name}: {:?}", desktop_layout(&name));
+    }
+
+    #[test]
+    fn the_new_output_is_the_one_named_after_the_request() {
+        assert_eq!(pick_new_output(&[], "DeckStream"), None);
+        assert_eq!(pick_new_output(&[""], "DeckStream"), None, "its name has not arrived yet");
+        assert_eq!(pick_new_output(&["Virtual-DeckStream"], "DeckStream"), Some(0));
+        // A monitor plugged in at the same moment does not win over ours, wherever it comes.
+        assert_eq!(pick_new_output(&["HDMI-A-1", "", "Virtual-DeckStream"], "DeckStream"), Some(2));
+        // KWin may name it differently: then the only new output with a name is it.
+        assert_eq!(pick_new_output(&["", "Virtual-1"], "DeckStream"), Some(1));
+    }
+
+    /// Asks the running compositor which outputs it has; prints them.
+    #[test]
+    #[ignore]
+    fn these_outputs() {
+        println!("{:?}", list_outputs());
+    }
+
+    /// Makes a virtual output on the running desktop for a moment: it appears as a new monitor, so run it only by
+    /// hand, with nobody streaming.
+    #[test]
+    #[ignore = "adds a monitor to the live desktop"]
+    fn virtual_output_comes_and_goes() {
+        let target = CaptureTarget::Virtual { name: "DeckStreamTest".into(), width: 1280, height: 800 };
+        let capture = open_kwin_screencast(&target).expect("KWin made no virtual output");
+        let name = capture.output_name.clone();
+        println!("virtual output {name:?}: PipeWire node {}, size {:?}", capture.node_id, capture.size);
+        assert!(capture.node_id > 0);
+        assert!(capture.virtual_output);
+        assert!(!name.is_empty());
+        assert_eq!(capture.size, Some((1280, 800)));
+        let (monitor, _) = desktop_layout(&name).expect("the virtual output is not on the desktop");
+        assert_eq!((monitor[2], monitor[3]), (1280, 800), "{monitor:?}");
+        let listed = list_outputs().expect("no output list");
+        println!("outputs {:?}, order {:?}", listed.names, listed.order);
+        assert!(listed.names.contains(&name) && listed.order.contains(&name), "{listed:?}");
+        drop(capture);
+        // KWin removes it once the stream is closed; give it a moment to tell.
+        let start = std::time::Instant::now();
+        while desktop_layout(&name).is_some() || list_outputs().is_none_or(|l| l.names.contains(&name)) {
+            assert!(start.elapsed() < std::time::Duration::from_secs(3), "{name} is still there after the close");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
 }

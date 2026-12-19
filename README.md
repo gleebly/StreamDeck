@@ -71,6 +71,17 @@ With a firewall, allow TCP 47990 (the page) and UDP 47991–47995 (the stream), 
 
 To turn the browser client on or off while the host runs, and keep that choice across restarts, use `./scripts/deckstream-ctl.sh web on|off|toggle` (`./scripts/deckstream-ctl.sh` alone shows the settings). Turning it off ends a browser stream that is playing and frees port 47990 at once. The choice is saved in `~/.config/deckstream/host.conf` (`web=on|off`). When the host is not running, the script changes that file and the host reads it at its next start. The script talks to the host over `$XDG_RUNTIME_DIR/deckstream-host.sock`, which only your user can open.
 
+### 5. Monitors-off streaming (virtual display)
+With the monitors on, nothing changes: the game shows on your main monitor and on the Deck, as always, and DeckStream never touches which display is the main one. Switch the monitors off at their power buttons while streaming and the Deck keeps showing the game: when the captured monitor is gone from KWin's outputs and no other is left, the host asks KWin for a virtual display of its own, 1280×800 like the Deck's screen, and streams that. KWin moves the windows, the game too, onto the only display left. Should KWin not make the virtual display the main one by itself, the host does (`kscreen-doctor`).
+
+Switch a monitor back on and, once it has stayed connected for 2 s (a waking monitor may come and go), the Deck sees the monitor again and only then is the virtual display closed: KWin puts the windows back on the physical monitor, still streaming to the Deck. A monitor that only goes to sleep (standby) stays listed by KWin, and then the host reopens that monitor as before instead of making a virtual display. If another monitor is still on, the Deck gets that one instead. With `--monitor`, only that monitor counts. Browser streams started afterwards show whatever the Deck shows; one that was showing the virtual display ends when it closes, so start it again.
+
+A fullscreen game changes between the monitor's resolution and 1280×800 when it moves; a streaming Deck switches over without reconnecting but keeps the picture's shape, so reconnect (hold `LB + RB + X`) for a picture without bars or stretching. When KWin cannot make a virtual display, `host.log` says why, the host keeps trying the monitor every 2 s and the virtual display again every 10 s.
+
+It is on by default. `./scripts/deckstream-ctl.sh virtual off` turns it off (`on` and `toggle` too), saved as `virtual_display=on|off` in `~/.config/deckstream/host.conf`. Turned off while the virtual display is in use, the Deck goes back to a monitor if one is on, or the virtual display simply closes. `virtual_size=WxH` in the same file changes the size (640×360 up to 3840×2160; anything else keeps 1280×800), from the next time a virtual display is made. It needs the host's own KWin capture (`--source auto`, the default, or `kwin`); with another `--source` the setting is only saved, and the script says so. The host checks KWin's outputs once a second on a thread of its own. When the host stops, KWin removes its virtual display.
+
+The live test of the virtual display adds a display to the desktop for a moment, so it is ignored by default and run by hand while nobody streams: `cargo test -p deckstream-host virtual_output_comes_and_goes -- --ignored`.
+
 ### Controls & Shortcuts
 In the launcher (the game grid):
 * **Browser client on/off:** press `View` on its own, `B` on a keyboard, or tap the `BROWSER:` pill in the header. Turning it off ends a browser stream that is playing.

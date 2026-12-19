@@ -4,7 +4,8 @@
 #
 #   ./scripts/deckstream-ctl.sh                         show the settings
 #   ./scripts/deckstream-ctl.sh web on|off|toggle       serve the browser client (https://<this PC>:47990) or not
-#   ./scripts/deckstream-ctl.sh virtual on|off|toggle   the virtual display setting
+#   ./scripts/deckstream-ctl.sh virtual on|off|toggle   monitors-off streaming: a virtual display for the Deck while
+#                                                       every monitor is switched off (on by default)
 set -euo pipefail
 
 usage() {
@@ -37,21 +38,31 @@ import os, socket, sys
 path, command, config = sys.argv[1], sys.argv[2], sys.argv[3]
 
 def show(line):
+    line, _, note = line.partition(" note: ")
     fields = dict(f.split("=", 1) for f in line.split() if "=" in f)
     print(f"Browser client : {fields.get('web', '?')}")
-    print(f"Virtual display: {fields.get('virtual', '?')}")
+    print(f"Virtual display: {fields.get('virtual', '?')} (monitors-off streaming)")
+    if fields.get("fallback") == "active":
+        print("                 in use now: the monitors are off and the Deck sees the virtual display")
+    if note:
+        print(f"Note: {note}")
 
 def offline():
-    """No host runs: read and change host.conf the way the host does (atomically, junk ignored)."""
+    """No host runs: read and change host.conf the way the host does (atomically, junk ignored). Lines for other
+    settings (virtual_size, say) are kept as they are."""
     truth = {"on": True, "true": True, "1": True, "off": False, "false": False, "0": False}
-    settings = {"web": True, "virtual_display": False}
+    settings = {"web": True, "virtual_display": True}
+    others = []
     try:
         with open(config) as f:
             for line in f:
                 key, sep, value = line.partition("=")
                 key, value = key.strip(), truth.get(value.strip().lower())
-                if sep and key in settings and value is not None:
-                    settings[key] = value
+                if sep and key in settings:
+                    if value is not None:
+                        settings[key] = value
+                elif line.strip():
+                    others.append(line.rstrip("\r\n"))
     except FileNotFoundError:
         pass
     words = command.split()
@@ -63,6 +74,8 @@ def offline():
         with open(tmp, "w") as f:
             for k in ("web", "virtual_display"):
                 f.write(f"{k}={'on' if settings[k] else 'off'}\n")
+            for line in others:
+                f.write(line + "\n")
         os.replace(tmp, config)
     print(f"The DeckStream host is not running; {'saved to' if words[0] != 'status' else 'read from'} {config}")
     if words[0] != "status":

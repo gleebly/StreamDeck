@@ -1,7 +1,8 @@
 //! Host settings kept across restarts: `~/.config/deckstream/host.conf`, one `key=value` per line.
 //!
-//! `web=on|off` serves the browser client or not; `virtual_display=on|off` is read by the virtual display (a later
-//! change). The command line still wins for the run it starts (`--no-web`).
+//! `web=on|off` serves the browser client or not. `virtual_display=on|off` is monitors-off streaming (on unless
+//! turned off): with every monitor switched off, the Deck gets a KWin virtual output of `virtual_size=WxH` pixels
+//! (default 1280x800, the Deck's screen) instead. The command line still wins for the run it starts (`--no-web`).
 
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -10,12 +11,19 @@ use std::path::{Path, PathBuf};
 pub struct HostConfig {
     pub web_enabled: bool,
     pub virtual_display: bool,
+    /// Width and height of the virtual display in pixels.
+    pub virtual_size: (u32, u32),
     file: Option<PathBuf>,
 }
 
+/// The Steam Deck's own screen.
+pub const DEFAULT_VIRTUAL_SIZE: (u32, u32) = (1280, 800);
+const VIRTUAL_WIDTHS: std::ops::RangeInclusive<u32> = 640..=3840;
+const VIRTUAL_HEIGHTS: std::ops::RangeInclusive<u32> = 360..=2160;
+
 impl Default for HostConfig {
     fn default() -> Self {
-        Self { web_enabled: true, virtual_display: false, file: None }
+        Self { web_enabled: true, virtual_display: true, virtual_size: DEFAULT_VIRTUAL_SIZE, file: None }
     }
 }
 
@@ -34,6 +42,13 @@ fn parse_bool(value: &str) -> Option<bool> {
         "off" | "false" | "0" => Some(false),
         _ => None,
     }
+}
+
+/// `WxH`, each within what a virtual display may be.
+fn parse_size(value: &str) -> Option<(u32, u32)> {
+    let (w, h) = value.trim().to_ascii_lowercase().split_once('x').map(|(w, h)| (w.trim().parse(), h.trim().parse()))?;
+    let (w, h) = (w.ok()?, h.ok()?);
+    (VIRTUAL_WIDTHS.contains(&w) && VIRTUAL_HEIGHTS.contains(&h)).then_some((w, h))
 }
 
 fn on_off(value: bool) -> &'static str {
@@ -64,10 +79,10 @@ impl HostConfig {
     fn parse(text: &str) -> Self {
         let mut config = Self::default();
         for (key, value) in text.lines().filter_map(|l| l.split_once('=')) {
-            let Some(value) = parse_bool(value) else { continue };
             match key.trim() {
-                "web" => config.web_enabled = value,
-                "virtual_display" => config.virtual_display = value,
+                "web" => config.web_enabled = parse_bool(value).unwrap_or(config.web_enabled),
+                "virtual_display" => config.virtual_display = parse_bool(value).unwrap_or(config.virtual_display),
+                "virtual_size" => config.virtual_size = parse_size(value).unwrap_or(config.virtual_size),
                 _ => {}
             }
         }
@@ -75,7 +90,9 @@ impl HostConfig {
     }
 
     fn to_text(&self) -> String {
-        format!("web={}\nvirtual_display={}\n", on_off(self.web_enabled), on_off(self.virtual_display))
+        let (w, h) = self.virtual_size;
+        let (web, virt) = (on_off(self.web_enabled), on_off(self.virtual_display));
+        format!("web={web}\nvirtual_display={virt}\nvirtual_size={w}x{h}\n")
     }
 
     /// Writes the file whole or not at all: a temporary file renamed over it.
@@ -106,10 +123,10 @@ mod tests {
     }
 
     #[test]
-    fn defaults_serve_the_browser_without_a_virtual_display() {
+    fn defaults_serve_the_browser_and_keep_streaming_with_the_monitors_off() {
         let c = HostConfig::default();
         assert!(c.web_enabled);
-        assert!(!c.virtual_display);
+        assert!(c.virtual_display);
         assert_eq!(HostConfig::parse(""), c);
     }
 
@@ -141,14 +158,47 @@ mod tests {
         let dir = temp_dir("roundtrip");
         let file = dir.join("deckstream").join("host.conf");
         let mut c = HostConfig::load_from(file.clone());
-        assert_eq!((c.web_enabled, c.virtual_display), (true, false), "missing file gives the defaults");
+        assert_eq!((c.web_enabled, c.virtual_display), (true, true), "missing file gives the defaults");
+        c.virtual_display = false;
+        c.save().unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "web=on\nvirtual_display=off\nvirtual_size=1280x800\n");
+        assert!(!HostConfig::load_from(file.clone()).virtual_display, "off is remembered");
         c.web_enabled = false;
         c.virtual_display = true;
         c.save().unwrap();
         assert!(!file.with_extension("conf.tmp").exists());
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "web=off\nvirtual_display=on\n");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "web=off\nvirtual_display=on\nvirtual_size=1280x800\n");
         assert_eq!(HostConfig::load_from(file.clone()), c);
+        c.virtual_size = (1920, 1080);
+        c.save().unwrap();
+        assert_eq!(HostConfig::load_from(file.clone()).virtual_size, (1920, 1080));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_the_virtual_size_and_keeps_the_default_for_junk() {
+        assert_eq!(HostConfig::default().virtual_size, (1280, 800));
+        for (text, size) in [
+            ("virtual_size=1920x1080", (1920, 1080)),
+            ("virtual_size = 2560X1440\r\n", (2560, 1440)),
+            ("virtual_size=640x360", (640, 360)),
+            ("virtual_size=3840x2160", (3840, 2160)),
+            // Out of range, junk and empty values keep the default.
+            ("virtual_size=639x400", (1280, 800)),
+            ("virtual_size=1280x2161", (1280, 800)),
+            ("virtual_size=0x0", (1280, 800)),
+            ("virtual_size=-1280x800", (1280, 800)),
+            ("virtual_size=99999999999x800", (1280, 800)),
+            ("virtual_size=1280", (1280, 800)),
+            ("virtual_size=1280x800x2", (1280, 800)),
+            ("virtual_size=big", (1280, 800)),
+            ("virtual_size=", (1280, 800)),
+            ("virtual_size=\u{FF11}280x800", (1280, 800)),
+            // A bad line does not undo a good one.
+            ("virtual_size=1920x1200\nvirtual_size=huge", (1920, 1200)),
+        ] {
+            assert_eq!(HostConfig::parse(text).virtual_size, size, "{text:?}");
+        }
     }
 
     #[test]

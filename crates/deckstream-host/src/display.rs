@@ -1,0 +1,757 @@
+//! Monitors-off streaming: when the captured monitor goes away (switched off at its power button) and no other is
+//! left, the Deck gets a KWin virtual output of the host's own instead, and KWin moves the windows onto it. When a
+//! monitor is back for `BACK_AFTER`, the Deck sees the monitor again and the virtual output goes, so KWin moves the
+//! windows back. While a monitor is connected nothing changes: no virtual output, and the main display stays.
+//!
+//! `Fallback::step` decides, from what is captured and which outputs KWin lists; `carry_out` does it, with the steps
+//! that touch the desktop passed in so that tests stand in for them. `OutputWatch` lists KWin's outputs on a thread of
+//! its own, so the main loop never waits for KWin.
+
+use crate::kwin_capture::{CaptureTarget, KwinCapture};
+use anyhow::{Context, Result, bail};
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// KWin names the virtual output after this.
+pub const VIRTUAL_OUTPUT: &str = "DeckStream";
+/// Captures are opened at most this often, as the reopen after a closed stream always was.
+pub const REOPEN_EVERY: Duration = Duration::from_secs(2);
+/// A monitor has to be back this long before the Deck leaves the virtual output: a waking monitor may come and go.
+pub const BACK_AFTER: Duration = Duration::from_secs(2);
+/// After KWin could not make a virtual output, the next try waits this long.
+pub const VIRTUAL_RETRY: Duration = Duration::from_secs(10);
+/// A closed capture waits this long for an output list taken after it closed, to tell standby (still listed) from a
+/// monitor switched off (gone).
+const FRESH_WAIT: Duration = Duration::from_millis(1500);
+/// How often `OutputWatch` asks KWin, and the least time between two lists when asked to hurry.
+const WATCH_EVERY: Duration = Duration::from_secs(1);
+const WATCH_MIN_GAP: Duration = Duration::from_millis(100);
+/// `kscreen-doctor` answers in well under a second; a hung one must not hold the host up for longer than this.
+const KSCREEN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What the Deck's capture shows now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Showing<'a> {
+    /// A monitor, by its output name; `closed` once KWin ended the stream.
+    Monitor { name: &'a str, closed: bool },
+    /// Our virtual output.
+    Virtual { name: &'a str, closed: bool },
+    /// No capture: the virtual output was dropped with no monitor to go back to.
+    Nothing,
+}
+
+impl Showing<'_> {
+    pub fn closed(&self) -> bool {
+        match *self {
+            Showing::Monitor { closed, .. } | Showing::Virtual { closed, .. } => closed,
+            Showing::Nothing => true,
+        }
+    }
+}
+
+/// What `Fallback::step` sees.
+#[derive(Debug, Clone, Copy)]
+pub struct View<'a> {
+    /// KWin's latest output list and when it was taken (our own virtual output may be in it). `None`: unknown, and
+    /// then the host never goes virtual.
+    pub outputs: Option<(Instant, &'a [String])>,
+    pub showing: Showing<'a>,
+    /// `virtual_display=on`: keep streaming when the monitors are off.
+    pub fallback_on: bool,
+    /// `--monitor`: only that monitor counts.
+    pub pinned: Option<&'a str>,
+}
+
+/// What to do about the Deck's capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Stay,
+    /// Open the monitor again (`--monitor`, or the main one): after standby, or onto another monitor that is left.
+    ReopenMonitor,
+    /// Make the virtual output and show it.
+    GoVirtual,
+    /// A monitor is back (or the fallback was turned off): show it, then let the virtual output go.
+    BackToMonitor,
+    /// The fallback was turned off with no monitor to go back to: let the virtual output go.
+    DropVirtual,
+}
+
+/// The decisions, with their clocks. Time comes in from the caller, so tests choose it.
+#[derive(Debug, Default)]
+pub struct Fallback {
+    /// Since when the capture is closed.
+    closed_since: Option<Instant>,
+    /// The last time a capture was opened (or tried).
+    last_open: Option<Instant>,
+    /// Since when a monitor is back while the virtual output is shown.
+    back_since: Option<Instant>,
+    /// The last time KWin could not make the virtual output.
+    virtual_failed: Option<Instant>,
+}
+
+impl Fallback {
+    pub fn step(&mut self, now: Instant, view: &View) -> Action {
+        let closed = view.showing.closed();
+        if closed {
+            self.closed_since.get_or_insert(now);
+        } else {
+            self.closed_since = None;
+        }
+        let elapsed = |since: Instant| now.saturating_duration_since(since);
+        let ours = match view.showing {
+            Showing::Virtual { name, .. } => Some(name),
+            _ => None,
+        };
+        // The monitors KWin lists: everything but our own virtual output.
+        let physical: Option<Vec<&str>> = match view.outputs {
+            Some((at, _)) if self.closed_since.is_some_and(|c| at < c && elapsed(c) < FRESH_WAIT) => {
+                return Action::Stay;
+            }
+            Some((_, names)) => Some(names.iter().map(String::as_str).filter(|n| Some(*n) != ours).collect()),
+            None => None,
+        };
+        // A monitor the Deck may show: the pinned one, or any.
+        let present = physical.as_ref().map(|names| match view.pinned {
+            Some(pinned) => names.contains(&pinned),
+            None => !names.is_empty(),
+        });
+        let open_due = self.last_open.is_none_or(|t| elapsed(t) >= REOPEN_EVERY);
+        let virtual_due = open_due && self.virtual_failed.is_none_or(|t| elapsed(t) >= VIRTUAL_RETRY);
+        let go_virtual = view.fallback_on && present == Some(false) && virtual_due;
+
+        match view.showing {
+            Showing::Monitor { name, closed } => {
+                self.back_since = None;
+                if !open_due {
+                    return Action::Stay;
+                }
+                let gone = physical.as_ref().is_some_and(|names| !names.contains(&name));
+                if !gone {
+                    // Standby or a mode change: the output is still there, so it is the one to reopen.
+                    return if closed { Action::ReopenMonitor } else { Action::Stay };
+                }
+                if go_virtual {
+                    Action::GoVirtual
+                } else if present == Some(true) || closed {
+                    Action::ReopenMonitor
+                } else {
+                    // Gone, nothing to go to: KWin ends the stream next, and the reopen retries from then.
+                    Action::Stay
+                }
+            }
+            Showing::Virtual { closed, .. } => {
+                if !view.fallback_on {
+                    self.back_since = None;
+                    return match present {
+                        Some(true) if open_due => Action::BackToMonitor,
+                        Some(true) => Action::Stay,
+                        _ => Action::DropVirtual,
+                    };
+                }
+                if present == Some(true) {
+                    let back = *self.back_since.get_or_insert(now);
+                    return if elapsed(back) >= BACK_AFTER && open_due { Action::BackToMonitor } else { Action::Stay };
+                }
+                self.back_since = None;
+                if closed && virtual_due { Action::GoVirtual } else { Action::Stay }
+            }
+            Showing::Nothing => {
+                self.back_since = None;
+                if !open_due {
+                    Action::Stay
+                } else if go_virtual {
+                    Action::GoVirtual
+                } else {
+                    Action::ReopenMonitor
+                }
+            }
+        }
+    }
+
+    /// The caller carried `action` out (`ok`) or failed to.
+    pub fn done(&mut self, action: Action, ok: bool, now: Instant) {
+        match action {
+            Action::Stay | Action::DropVirtual => return,
+            Action::GoVirtual => self.virtual_failed = if ok { None } else { Some(now) },
+            // A failure waits for the monitor to be back for another `BACK_AFTER`.
+            Action::BackToMonitor => self.back_since = None,
+            Action::ReopenMonitor => {}
+        }
+        self.last_open = Some(now);
+    }
+}
+
+/// What switching needs to know of the Deck's capture.
+pub trait DeckCapture {
+    fn output_name(&self) -> &str;
+    /// The capture made its own virtual output.
+    fn is_virtual(&self) -> bool;
+}
+
+impl DeckCapture for KwinCapture {
+    fn output_name(&self) -> &str {
+        &self.output_name
+    }
+    fn is_virtual(&self) -> bool {
+        self.virtual_output
+    }
+}
+
+/// What became of the Deck's capture.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Change<C> {
+    /// Show this one; dropping the old one closes it (and a virtual output with it).
+    Replace(C),
+    /// No capture any more.
+    Drop,
+}
+
+/// Carries out `action`. The new capture is open before the caller drops the old one, so a failure leaves streaming
+/// as it was. `main_output` gives KWin's main output now; the virtual output is made main only when KWin did not.
+pub fn carry_out<C: DeckCapture>(
+    action: Action,
+    current: Option<&C>,
+    pinned: Option<&str>,
+    virtual_size: (u32, u32),
+    open: impl FnOnce(&CaptureTarget) -> Result<C>,
+    main_output: impl FnOnce() -> Option<String>,
+    set_primary: impl FnOnce(&str) -> Result<()>,
+) -> Result<Option<Change<C>>> {
+    match action {
+        Action::Stay => Ok(None),
+        Action::DropVirtual => Ok(Some(Change::Drop)),
+        Action::ReopenMonitor | Action::BackToMonitor => {
+            // Our virtual output may still be KWin's main one until it closes: never pick it.
+            let leaving = current.filter(|c| c.is_virtual()).map(|c| c.output_name().to_owned());
+            let target = CaptureTarget::Monitor { name: pinned.map(str::to_owned), except: leaving };
+            Ok(Some(Change::Replace(open(&target).context("the monitor capture did not open")?)))
+        }
+        Action::GoVirtual => {
+            let (width, height) = virtual_size;
+            let target = CaptureTarget::Virtual { name: VIRTUAL_OUTPUT.into(), width, height };
+            let capture = open(&target).context("KWin did not make the virtual display")?;
+            let name = capture.output_name();
+            match main_output() {
+                Some(main) if main == name => log::info!("{name} is the main display"),
+                main => match set_primary(name) {
+                    Ok(()) => log::info!("{name} is now the main display (it was {main:?})"),
+                    Err(e) => log::warn!("Could not make {name} the main display: {e:#}"),
+                },
+            }
+            Ok(Some(Change::Replace(capture)))
+        }
+    }
+}
+
+/// At start: the monitor, as always. Only when that fails because KWin has no output at all, and the fallback is on
+/// (`virtual_size` given), the virtual output.
+pub fn open_at_start<C: DeckCapture>(
+    pinned: Option<&str>,
+    virtual_size: Option<(u32, u32)>,
+    mut open: impl FnMut(&CaptureTarget) -> Result<C>,
+    outputs: impl FnOnce() -> Option<Vec<String>>,
+    main_output: impl FnOnce() -> Option<String>,
+    set_primary: impl FnOnce(&str) -> Result<()>,
+) -> Result<C> {
+    let e = match open(&CaptureTarget::Monitor { name: pinned.map(str::to_owned), except: None }) {
+        Ok(capture) => return Ok(capture),
+        Err(e) => e,
+    };
+    let Some(size) = virtual_size.filter(|_| outputs().is_some_and(|names| names.is_empty())) else {
+        return Err(e);
+    };
+    log::info!("No monitor to capture ({e:#}); starting on the virtual display");
+    match carry_out(Action::GoVirtual, None, pinned, size, open, main_output, set_primary)? {
+        Some(Change::Replace(capture)) => Ok(capture),
+        _ => bail!("no virtual display was made"),
+    }
+}
+
+/// For `deckstream-ctl.sh`: whether the fallback can act in this run and whether it does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// This run does not capture through KWin itself (portal, PipeWire node, test pattern).
+    Unavailable,
+    /// A monitor is shown.
+    Ready,
+    /// The virtual output is shown.
+    Active,
+}
+
+/// An output list and when it was taken.
+pub type Listed = (Instant, Vec<String>);
+
+/// Lists KWin's outputs once a second on a thread of its own, sooner when asked (`refresh`).
+pub struct OutputWatch {
+    latest: Arc<Mutex<Option<Listed>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl OutputWatch {
+    /// `list` gives the output names, or `None` when KWin does not answer (the list is then unknown).
+    pub fn start(list: impl Fn() -> Option<Vec<String>> + Send + 'static) -> Result<Self> {
+        let latest = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (latest_bg, stop_bg) = (Arc::clone(&latest), Arc::clone(&stop));
+        let thread = std::thread::Builder::new()
+            .name("ds-outputs".into())
+            .spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    // Stamped before asking, so a list never looks newer than it is.
+                    let at = Instant::now();
+                    let names = list();
+                    *latest_bg.lock().unwrap_or_else(|p| p.into_inner()) = names.map(|names| (at, names));
+                    std::thread::park_timeout(WATCH_EVERY);
+                    if let Some(rest) = WATCH_MIN_GAP.checked_sub(at.elapsed()) {
+                        std::thread::sleep(rest);
+                    }
+                }
+            })
+            .context("could not start the output watch")?;
+        Ok(Self { latest, stop, thread: Some(thread) })
+    }
+
+    /// The latest list and when it was taken.
+    pub fn latest(&self) -> Option<Listed> {
+        self.latest.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Lists again now rather than within the second.
+    pub fn refresh(&self) {
+        if let Some(thread) = &self.thread {
+            thread.thread().unpark();
+        }
+    }
+}
+
+impl Drop for OutputWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            if thread.join().is_err() {
+                log::error!("Output watch thread panicked");
+            }
+        }
+    }
+}
+
+/// Makes `output` KDE's main display: `kscreen-doctor output.<name>.priority.1`, given five seconds.
+pub fn kscreen_make_primary(output: &str) -> Result<()> {
+    let mut child = Command::new("kscreen-doctor")
+        .arg(format!("output.{output}.priority.1"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("could not run kscreen-doctor")?;
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().context("waiting for kscreen-doctor")? {
+            if status.success() {
+                return Ok(());
+            }
+            let mut said = String::new();
+            if let Some(mut stderr) = child.stderr.take() {
+                // It has exited: the pipe ends, so this read does not wait.
+                let _ = stderr.read_to_string(&mut said);
+            }
+            bail!("kscreen-doctor {status}: {}", said.trim());
+        }
+        if start.elapsed() >= KSCREEN_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("kscreen-doctor did not finish in {} s", KSCREEN_TIMEOUT.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VIRT: &str = "Virtual-DeckStream";
+
+    /// Drives a `Fallback` the way the main loop does, with a clock of its own.
+    struct Sim {
+        fallback: Fallback,
+        t0: Instant,
+        now: Duration,
+        outputs: Option<Vec<String>>,
+        /// When the list was taken, relative to `t0`.
+        listed_at: Duration,
+        fallback_on: bool,
+        pinned: Option<&'static str>,
+    }
+
+    impl Sim {
+        fn new(outputs: &[&str]) -> Self {
+            Sim {
+                fallback: Fallback::default(),
+                t0: Instant::now(),
+                now: Duration::ZERO,
+                outputs: Some(outputs.iter().map(|s| s.to_string()).collect()),
+                listed_at: Duration::ZERO,
+                fallback_on: true,
+                pinned: None,
+            }
+        }
+        /// Moves the clock on; the watch lists the outputs at that moment.
+        fn at(&mut self, ms: u64, outputs: &[&str]) -> &mut Self {
+            self.now = Duration::from_millis(ms);
+            self.listed_at = self.now;
+            self.outputs = Some(outputs.iter().map(|s| s.to_string()).collect());
+            self
+        }
+        fn step(&mut self, showing: Showing) -> Action {
+            let now = self.t0 + self.now;
+            let listed = self.t0 + self.listed_at;
+            let view = View {
+                outputs: self.outputs.as_deref().map(|o| (listed, o)),
+                showing,
+                fallback_on: self.fallback_on,
+                pinned: self.pinned,
+            };
+            self.fallback.step(now, &view)
+        }
+        fn done(&mut self, action: Action, ok: bool) {
+            self.fallback.done(action, ok, self.t0 + self.now);
+        }
+    }
+
+    fn monitor(name: &str, closed: bool) -> Showing<'_> {
+        Showing::Monitor { name, closed }
+    }
+    fn virt(closed: bool) -> Showing<'static> {
+        Showing::Virtual { name: VIRT, closed }
+    }
+
+    #[test]
+    fn a_monitor_that_stays_on_is_left_alone() {
+        let mut sim = Sim::new(&["DP-2", "HDMI-A-1"]);
+        for ms in [0, 500, 5000, 60_000] {
+            assert_eq!(sim.at(ms, &["DP-2", "HDMI-A-1"]).step(monitor("DP-2", false)), Action::Stay);
+        }
+    }
+
+    #[test]
+    fn the_monitor_switched_off_brings_the_virtual_display() {
+        let mut sim = Sim::new(&["DP-2"]);
+        assert_eq!(sim.at(0, &["DP-2"]).step(monitor("DP-2", false)), Action::Stay);
+        // The stream closes; the list from before the close does not tell yet whether the monitor is gone.
+        sim.now = Duration::from_millis(1000);
+        assert_eq!(sim.step(monitor("DP-2", true)), Action::Stay);
+        assert_eq!(sim.at(1100, &[]).step(monitor("DP-2", true)), Action::GoVirtual);
+        sim.done(Action::GoVirtual, true);
+        // Showing the virtual output, which is now listed: it is no monitor, so the Deck stays on it.
+        assert_eq!(sim.at(1200, &[VIRT]).step(virt(false)), Action::Stay);
+        assert_eq!(sim.at(9000, &[VIRT]).step(virt(false)), Action::Stay);
+    }
+
+    #[test]
+    fn a_monitor_removed_while_its_stream_still_runs_counts_as_off() {
+        let mut sim = Sim::new(&["DP-2"]);
+        assert_eq!(sim.at(1000, &[]).step(monitor("DP-2", false)), Action::GoVirtual);
+    }
+
+    #[test]
+    fn standby_reopens_the_same_monitor_and_never_goes_virtual() {
+        let mut sim = Sim::new(&["DP-2"]);
+        // Closed, still listed, with a list taken after the close: standby.
+        sim.now = Duration::from_millis(1000);
+        assert_eq!(sim.step(monitor("DP-2", true)), Action::Stay, "waits for a list from after the close");
+        assert_eq!(sim.at(1050, &["DP-2"]).step(monitor("DP-2", true)), Action::ReopenMonitor);
+        sim.done(Action::ReopenMonitor, false);
+        // A failed reopen is tried again every 2 s, as before.
+        assert_eq!(sim.at(2000, &["DP-2"]).step(monitor("DP-2", true)), Action::Stay);
+        assert_eq!(sim.at(3050, &["DP-2"]).step(monitor("DP-2", true)), Action::ReopenMonitor);
+        // Without any list (KWin does not answer it), a closed stream is reopened as before, never made virtual.
+        let mut sim = Sim { outputs: None, ..Sim::new(&[]) };
+        assert_eq!(sim.step(monitor("DP-2", true)), Action::ReopenMonitor);
+        let mut sim = Sim { outputs: None, ..Sim::new(&[]) };
+        assert_eq!(sim.step(Showing::Nothing), Action::ReopenMonitor);
+    }
+
+    #[test]
+    fn a_stale_list_is_used_once_the_wait_is_over() {
+        let mut sim = Sim::new(&["DP-2"]);
+        sim.now = Duration::from_millis(100);
+        assert_eq!(sim.step(monitor("DP-2", true)), Action::Stay);
+        sim.now = Duration::from_millis(1700);
+        assert_eq!(sim.step(monitor("DP-2", true)), Action::ReopenMonitor);
+    }
+
+    #[test]
+    fn another_monitor_left_is_shown_instead() {
+        let mut sim = Sim::new(&["DP-2", "HDMI-A-1"]);
+        assert_eq!(sim.at(1000, &["HDMI-A-1"]).step(monitor("DP-2", true)), Action::ReopenMonitor);
+        // Even before the stream closes.
+        let mut sim = Sim::new(&["DP-2", "HDMI-A-1"]);
+        assert_eq!(sim.at(1000, &["HDMI-A-1"]).step(monitor("DP-2", false)), Action::ReopenMonitor);
+    }
+
+    #[test]
+    fn a_pinned_monitor_that_is_gone_brings_the_virtual_display_even_with_others_left() {
+        let mut sim = Sim::new(&["DP-2", "HDMI-A-1"]);
+        sim.pinned = Some("DP-2");
+        assert_eq!(sim.at(1000, &["HDMI-A-1"]).step(monitor("DP-2", true)), Action::GoVirtual);
+        sim.done(Action::GoVirtual, true);
+        // HDMI-A-1 does not bring the Deck back; DP-2 does.
+        assert_eq!(sim.at(5000, &["HDMI-A-1", VIRT]).step(virt(false)), Action::Stay);
+        assert_eq!(sim.at(6000, &["HDMI-A-1", VIRT, "DP-2"]).step(virt(false)), Action::Stay);
+        assert_eq!(sim.at(8000, &["HDMI-A-1", VIRT, "DP-2"]).step(virt(false)), Action::BackToMonitor);
+    }
+
+    #[test]
+    fn a_monitor_back_for_two_seconds_takes_over_again() {
+        let mut sim = Sim::new(&[VIRT]);
+        assert_eq!(sim.at(10_000, &[VIRT, "DP-2"]).step(virt(false)), Action::Stay);
+        assert_eq!(sim.at(11_000, &[VIRT, "DP-2"]).step(virt(false)), Action::Stay);
+        assert_eq!(sim.at(11_999, &[VIRT, "DP-2"]).step(virt(false)), Action::Stay);
+        assert_eq!(sim.at(12_000, &[VIRT, "DP-2"]).step(virt(false)), Action::BackToMonitor);
+        sim.done(Action::BackToMonitor, true);
+        // The Deck shows DP-2 again, and the virtual output is still listed for a moment: nothing more to do.
+        assert_eq!(sim.at(12_100, &[VIRT, "DP-2"]).step(monitor("DP-2", false)), Action::Stay);
+        assert_eq!(sim.at(13_000, &["DP-2"]).step(monitor("DP-2", false)), Action::Stay);
+    }
+
+    #[test]
+    fn a_flickering_monitor_does_not_take_the_deck_back() {
+        let mut sim = Sim::new(&[VIRT]);
+        for (ms, listed) in [(1000, true), (2500, true), (2900, false), (3500, true), (5000, true), (5400, false)] {
+            let outputs: &[&str] = if listed { &[VIRT, "DP-2"] } else { &[VIRT] };
+            assert_eq!(sim.at(ms, outputs).step(virt(false)), Action::Stay, "at {ms} ms");
+        }
+        // Back for good: 2 s after it came back the last time.
+        assert_eq!(sim.at(6000, &[VIRT, "DP-2"]).step(virt(false)), Action::Stay);
+        assert_eq!(sim.at(8000, &[VIRT, "DP-2"]).step(virt(false)), Action::BackToMonitor);
+    }
+
+    #[test]
+    fn a_failed_return_waits_for_another_two_seconds() {
+        let mut sim = Sim::new(&[VIRT, "DP-2"]);
+        assert_eq!(sim.at(0, &[VIRT, "DP-2"]).step(virt(false)), Action::Stay);
+        assert_eq!(sim.at(2000, &[VIRT, "DP-2"]).step(virt(false)), Action::BackToMonitor);
+        sim.done(Action::BackToMonitor, false);
+        assert_eq!(sim.at(3000, &[VIRT, "DP-2"]).step(virt(false)), Action::Stay);
+        assert_eq!(sim.at(4999, &[VIRT, "DP-2"]).step(virt(false)), Action::Stay);
+        assert_eq!(sim.at(5000, &[VIRT, "DP-2"]).step(virt(false)), Action::BackToMonitor);
+    }
+
+    #[test]
+    fn with_the_fallback_off_the_host_never_goes_virtual() {
+        let mut sim = Sim::new(&["DP-2"]);
+        sim.fallback_on = false;
+        assert_eq!(sim.at(1000, &[]).step(monitor("DP-2", false)), Action::Stay);
+        assert_eq!(sim.at(1100, &[]).step(monitor("DP-2", true)), Action::ReopenMonitor);
+        sim.done(Action::ReopenMonitor, false);
+        assert_eq!(sim.at(3100, &[]).step(monitor("DP-2", true)), Action::ReopenMonitor);
+    }
+
+    #[test]
+    fn turned_off_while_in_use_it_goes_back_or_lets_go() {
+        // A monitor is there: back to it at once, no 2 s wait.
+        let mut sim = Sim::new(&[VIRT, "DP-2"]);
+        sim.fallback_on = false;
+        assert_eq!(sim.at(0, &[VIRT, "DP-2"]).step(virt(false)), Action::BackToMonitor);
+        // None is: the virtual output goes, and the host then tries the monitor as it always did.
+        let mut sim = Sim::new(&[VIRT]);
+        sim.fallback_on = false;
+        assert_eq!(sim.at(0, &[VIRT]).step(virt(false)), Action::DropVirtual);
+        sim.done(Action::DropVirtual, true);
+        assert_eq!(sim.at(100, &[VIRT]).step(Showing::Nothing), Action::ReopenMonitor);
+    }
+
+    #[test]
+    fn turned_on_with_a_monitor_changes_nothing() {
+        let mut sim = Sim::new(&["DP-2"]);
+        sim.fallback_on = false;
+        assert_eq!(sim.at(0, &["DP-2"]).step(monitor("DP-2", false)), Action::Stay);
+        sim.fallback_on = true;
+        assert_eq!(sim.at(100, &["DP-2"]).step(monitor("DP-2", false)), Action::Stay);
+    }
+
+    #[test]
+    fn a_virtual_display_kwin_cannot_make_is_tried_again_later() {
+        let mut sim = Sim::new(&["DP-2"]);
+        assert_eq!(sim.at(1000, &[]).step(monitor("DP-2", true)), Action::GoVirtual);
+        sim.done(Action::GoVirtual, false);
+        // Meanwhile the monitor is tried every 2 s, as before; the virtual output again after 10 s.
+        assert_eq!(sim.at(2000, &[]).step(monitor("DP-2", true)), Action::Stay);
+        assert_eq!(sim.at(3000, &[]).step(monitor("DP-2", true)), Action::ReopenMonitor);
+        sim.done(Action::ReopenMonitor, false);
+        assert_eq!(sim.at(5000, &[]).step(monitor("DP-2", true)), Action::ReopenMonitor);
+        sim.done(Action::ReopenMonitor, false);
+        assert_eq!(sim.at(10_999, &[]).step(monitor("DP-2", true)), Action::ReopenMonitor);
+        sim.done(Action::ReopenMonitor, false);
+        assert_eq!(sim.at(13_000, &[]).step(monitor("DP-2", true)), Action::GoVirtual);
+        // A virtual output KWin closed is made again, rate-limited the same way.
+        let mut sim = Sim::new(&[]);
+        assert_eq!(sim.at(0, &[]).step(virt(true)), Action::GoVirtual);
+        sim.done(Action::GoVirtual, false);
+        assert_eq!(sim.at(5000, &[]).step(virt(true)), Action::Stay);
+        assert_eq!(sim.at(10_000, &[]).step(virt(true)), Action::GoVirtual);
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Fake {
+        name: String,
+        virt: bool,
+    }
+
+    impl DeckCapture for Fake {
+        fn output_name(&self) -> &str {
+            &self.name
+        }
+        fn is_virtual(&self) -> bool {
+            self.virt
+        }
+    }
+
+    fn opens(asked: &mut Vec<CaptureTarget>) -> impl FnMut(&CaptureTarget) -> Result<Fake> + '_ {
+        |t: &CaptureTarget| {
+            asked.push(t.clone());
+            Ok(match t {
+                CaptureTarget::Virtual { .. } => Fake { name: VIRT.into(), virt: true },
+                CaptureTarget::Monitor { name, .. } => {
+                    Fake { name: name.clone().unwrap_or("DP-2".into()), virt: false }
+                }
+            })
+        }
+    }
+
+    fn never_main() -> Option<String> {
+        panic!("nobody asked for the main output")
+    }
+    fn never_primary(_: &str) -> Result<()> {
+        panic!("nothing to make main")
+    }
+
+    #[test]
+    fn going_virtual_makes_it_main_only_when_kwin_did_not() {
+        let mut asked = Vec::new();
+        let kwin_did = || Some(VIRT.to_owned());
+        let open = opens(&mut asked);
+        let done = carry_out(Action::GoVirtual, None::<&Fake>, None, (1280, 800), open, kwin_did, never_primary);
+        assert_eq!(done.unwrap(), Some(Change::Replace(Fake { name: VIRT.into(), virt: true })));
+        assert_eq!(asked, [CaptureTarget::Virtual { name: "DeckStream".into(), width: 1280, height: 800 }]);
+
+        let mut made_main = Vec::new();
+        let set_primary = |o: &str| {
+            made_main.push(o.to_owned());
+            Err(anyhow::anyhow!("kscreen-doctor exit status: 1"))
+        };
+        let current = Fake { name: "DP-2".into(), virt: false };
+        let main = || Some("HDMI-A-1".into());
+        let open = opens(&mut asked);
+        let done = carry_out(Action::GoVirtual, Some(&current), None, (1920, 1080), open, main, set_primary);
+        let made_it = matches!(done, Ok(Some(Change::Replace(Fake { virt: true, .. }))));
+        assert!(made_it, "a failed kscreen-doctor is no failure");
+        assert_eq!(made_main, [VIRT]);
+    }
+
+    #[test]
+    fn going_back_never_picks_our_virtual_output() {
+        let mut asked = Vec::new();
+        let current = Fake { name: VIRT.into(), virt: true };
+        let open = opens(&mut asked);
+        let pinned = Some("DP-2");
+        let (back, size) = (Action::BackToMonitor, (1280, 800));
+        let done = carry_out(back, Some(&current), pinned, size, open, never_main, never_primary);
+        assert_eq!(done.unwrap(), Some(Change::Replace(Fake { name: "DP-2".into(), virt: false })));
+        assert_eq!(asked, [CaptureTarget::Monitor { name: Some("DP-2".into()), except: Some(VIRT.into()) }]);
+        asked.clear();
+        let current = Fake { name: "DP-2".into(), virt: false };
+        let open = opens(&mut asked);
+        carry_out(Action::ReopenMonitor, Some(&current), None, (1280, 800), open, never_main, never_primary).unwrap();
+        assert_eq!(asked, [CaptureTarget::Monitor { name: None, except: None }]);
+    }
+
+    #[test]
+    fn a_failed_open_changes_nothing() {
+        let fails = |_: &CaptureTarget| -> Result<Fake> { Err(anyhow::anyhow!("protocol version 1")) };
+        let e = carry_out(Action::GoVirtual, None::<&Fake>, None, (1280, 800), fails, never_main, never_primary);
+        assert_eq!(format!("{:#}", e.unwrap_err()), "KWin did not make the virtual display: protocol version 1");
+        let e = carry_out(Action::BackToMonitor, None::<&Fake>, None, (1280, 800), fails, never_main, never_primary);
+        assert!(e.is_err());
+        let never = |_: &CaptureTarget| -> Result<Fake> { panic!("nothing to open") };
+        let stay = carry_out(Action::Stay, None::<&Fake>, None, (1280, 800), never, never_main, never_primary);
+        assert_eq!(stay.unwrap(), None);
+        let drop = carry_out(Action::DropVirtual, None::<&Fake>, None, (1280, 800), never, never_main, never_primary);
+        assert_eq!(drop.unwrap(), Some(Change::Drop));
+    }
+
+    #[test]
+    fn at_start_the_virtual_display_only_comes_without_any_monitor() {
+        fn monitor_fails(asked: &mut Vec<CaptureTarget>) -> impl FnMut(&CaptureTarget) -> Result<Fake> + '_ {
+            |t: &CaptureTarget| {
+                asked.push(t.clone());
+                match t {
+                    CaptureTarget::Virtual { .. } => Ok(Fake { name: VIRT.into(), virt: true }),
+                    CaptureTarget::Monitor { .. } => Err(anyhow::anyhow!("No Wayland outputs found")),
+                }
+            }
+        }
+        let mut asked = Vec::new();
+        let main = || Some(VIRT.to_owned());
+        let started =
+            open_at_start(None, Some((1280, 800)), monitor_fails(&mut asked), || Some(vec![]), main, never_primary);
+        assert_eq!(started.unwrap(), Fake { name: VIRT.into(), virt: true });
+        assert_eq!(asked.len(), 2);
+
+        // A monitor that opens is used, whatever the setting.
+        let mut asked = Vec::new();
+        let no_list = || -> Option<Vec<String>> { panic!("no need to list") };
+        let (pinned, open) = (Some("HDMI-A-1"), opens(&mut asked));
+        let started = open_at_start(pinned, Some((1280, 800)), open, no_list, never_main, never_primary);
+        assert_eq!(started.unwrap(), Fake { name: "HDMI-A-1".into(), virt: false });
+        // The fallback off, outputs listed, or no list: the monitor's error.
+        let size = Some((1280, 800));
+        for (size, outputs) in [(None, Some(vec![])), (size, Some(vec!["DP-2".to_string()])), (size, None)] {
+            let mut asked = Vec::new();
+            let e = open_at_start(None, size, monitor_fails(&mut asked), || outputs, never_main, never_primary);
+            assert_eq!(format!("{:#}", e.unwrap_err()), "No Wayland outputs found");
+            assert_eq!(asked.len(), 1);
+        }
+    }
+
+    #[test]
+    fn the_watch_lists_the_outputs_and_stops() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let watch = OutputWatch::start(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            Some(vec!["DP-2".to_string()])
+        })
+        .unwrap();
+        let start = Instant::now();
+        while watch.latest().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(2), "no list");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (at, names) = watch.latest().unwrap();
+        assert_eq!(names, ["DP-2"]);
+        assert!(at.elapsed() < Duration::from_secs(2));
+        // Asked to hurry, it lists again well within its second.
+        let before = calls.load(Ordering::Relaxed);
+        watch.refresh();
+        let start = Instant::now();
+        while calls.load(Ordering::Relaxed) == before {
+            assert!(start.elapsed() < Duration::from_millis(800), "refresh did not list again");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let start = Instant::now();
+        drop(watch);
+        assert!(start.elapsed() < Duration::from_millis(500), "the watch did not stop at once");
+
+        // KWin not answering: the list is unknown.
+        let watch = OutputWatch::start(|| None).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(watch.latest(), None);
+    }
+}
