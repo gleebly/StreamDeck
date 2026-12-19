@@ -1,31 +1,52 @@
 //! Who may use the browser stream: anyone with a token from pairing. Pairing takes a six-digit code that the PC
 //! shows (a desktop notification, which the Deck's stream shows too) and the browser has to type in.
 //!
-//! A code lives five minutes and takes five tries; after ten wrong tries within an hour pairing stops for the rest of
-//! that hour. With at most ten guesses an hour, finding a code by chance takes an attacker on the LAN some ten
-//! thousand hours. Tokens are stored as BLAKE3 hashes, one paired browser per line; deleting a line (or the file)
+//! A code belongs to the address that asked for it: only guesses from that address can pair with it, so someone who
+//! reads the code off the screen (or off the Deck's picture, which crosses the network unencrypted) cannot pair with
+//! it from elsewhere, and their wrong guesses cannot use it up either. A code lives five minutes and takes five tries.
+//! Each address gets five wrong tries an hour, and all addresses together fifty, after which pairing stops for the
+//! rest of that hour. Tokens are stored as BLAKE3 hashes, one paired browser per line; deleting a line (or the file)
 //! unpairs.
+//!
+//! Why guessing does not work: an address can only guess at its own code, which the PC shows on its screen and not to
+//! the browser. Every code is a fresh random one of a million, and only guesses at a code count toward the fifty an
+//! hour, so finding one by chance takes about 1 000 000 / 50 = 20 000 hours, more than two years, of guessing that
+//! can't go unnoticed: every code an attacker asks for pops up as a notification on the PC. Wrong guesses from
+//! addresses that own no code can never pair; they count against that address only, so that they cannot lock
+//! everyone else out.
 
 use anyhow::{Context, Result};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CODE_LIFETIME: Duration = Duration::from_secs(5 * 60);
 const TRIES_PER_CODE: u8 = 5;
 const FAILURE_WINDOW: Duration = Duration::from_secs(60 * 60);
-const FAILURES_PER_WINDOW: usize = 10;
+const FAILURES_PER_PEER: usize = 5;
+/// A backstop for an attacker with many addresses (IPv6 hands out plenty).
+const FAILURES_IN_ALL: usize = 50;
+/// Each code is a notification over whatever runs on the PC, so one address gets at most one every this long, be it
+/// a new code or the same one again.
+const ANNOUNCE_EVERY: Duration = Duration::from_secs(30);
+/// Codes waiting at once, one per address, so that a crowd of addresses cannot fill the screen with notifications.
+const LIVE_CODES: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PairError {
-    /// No code is waiting: the browser has to ask for one first.
+    /// No code is waiting for this address: the browser has to ask for one first.
     NoCode,
     WrongCode {
         tries_left: u8,
     },
-    /// Too many wrong tries lately; pairing opens again after this long.
+    /// Too many wrong tries lately, from this address or all of them; pairing opens again after this long.
     Locked(Duration),
+    /// The last notification for this address was too recent; a new code may be asked for after this long.
+    TooSoon(Duration),
+    /// Other browsers' codes are waiting.
+    Busy,
 }
 
 impl std::fmt::Display for PairError {
@@ -37,8 +58,18 @@ impl std::fmt::Display for PairError {
             Self::Locked(d) => {
                 write!(f, "Too many wrong codes. Pairing opens again in {} minutes.", d.as_secs().div_ceil(60).max(1))
             }
+            Self::TooSoon(d) => write!(f, "Wait {} seconds before asking for a new code.", d.as_secs().max(1)),
+            Self::Busy => write!(f, "Other browsers are pairing. Try again in a few minutes."),
         }
     }
+}
+
+/// A code to show on the PC, and whether to show it now: asking again for a code still waiting shows it again only
+/// once in a while.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Requested {
+    pub code: String,
+    pub announce: bool,
 }
 
 struct ActiveCode {
@@ -48,55 +79,114 @@ struct ActiveCode {
 }
 
 #[derive(Default)]
-pub struct Pairing {
+struct Peer {
     code: Option<ActiveCode>,
+    failures: VecDeque<Instant>,
+    announced: Option<Instant>,
+}
+
+#[derive(Default)]
+pub struct Pairing {
+    peers: HashMap<IpAddr, Peer>,
     failures: VecDeque<Instant>,
 }
 
 impl Pairing {
-    /// The code to show on the PC: a new one, or the one still waiting (asking again shows it again).
-    pub fn request(&mut self, now: Instant) -> Result<String, PairError> {
-        self.check_lock(now)?;
-        if let Some(active) = &self.code
-            && now.duration_since(active.created) < CODE_LIFETIME
-            && active.tries < TRIES_PER_CODE
-        {
-            return Ok(active.code.clone());
+    /// The code to show on the PC for the browser at `ip`: a new one, or the one still waiting for it.
+    pub fn request(&mut self, ip: IpAddr, now: Instant) -> Result<Requested, PairError> {
+        let ip = ip.to_canonical();
+        self.tidy(now);
+        self.check_lock(ip, now)?;
+        let live = self.peers.values().filter(|p| p.code.is_some()).count();
+        if let Some(peer) = self.peers.get_mut(&ip) {
+            let since_announced = peer.announced.map(|t| now.duration_since(t));
+            let may_announce = since_announced.is_none_or(|d| d >= ANNOUNCE_EVERY);
+            if let Some(active) = &peer.code {
+                let code = active.code.clone();
+                if may_announce {
+                    peer.announced = Some(now);
+                }
+                return Ok(Requested { code, announce: may_announce });
+            }
+            if let Some(since) = since_announced.filter(|_| !may_announce) {
+                return Err(PairError::TooSoon(ANNOUNCE_EVERY - since));
+            }
         }
+        if live >= LIVE_CODES {
+            return Err(PairError::Busy);
+        }
+        let peer = self.peers.entry(ip).or_default();
         let code = format!("{:06}", rand::random_range(0..1_000_000u32));
-        self.code = Some(ActiveCode { code: code.clone(), created: now, tries: 0 });
-        Ok(code)
+        peer.code = Some(ActiveCode { code: code.clone(), created: now, tries: 0 });
+        peer.announced = Some(now);
+        Ok(Requested { code, announce: true })
     }
 
-    /// Whether `guess` is the code waiting; a right guess uses it up.
-    pub fn attempt(&mut self, guess: &str, now: Instant) -> Result<(), PairError> {
-        self.check_lock(now)?;
-        let Some(active) = self.code.as_mut().filter(|a| now.duration_since(a.created) < CODE_LIFETIME) else {
-            self.code = None;
+    /// Whether `guess` from `ip` is the code waiting for that address; a right guess uses it up.
+    pub fn attempt(&mut self, ip: IpAddr, guess: &str, now: Instant) -> Result<(), PairError> {
+        let ip = ip.to_canonical();
+        self.tidy(now);
+        self.check_lock(ip, now)?;
+        let others_waiting = self.peers.iter().any(|(&other, p)| other != ip && p.code.is_some());
+        let Some(peer) = self.peers.get_mut(&ip).filter(|p| p.code.is_some()) else {
+            // A guess at someone else's code (or a page left open past its code's life, if no other code waits,
+            // which costs nothing). It could never pair, so it only counts against this address.
+            if others_waiting {
+                self.peers.entry(ip).or_default().failures.push_back(now);
+                self.check_lock(ip, now)?;
+            }
             return Err(PairError::NoCode);
         };
+        let Some(active) = peer.code.as_mut() else { return Err(PairError::NoCode) };
         if constant_time_eq(guess.trim().as_bytes(), active.code.as_bytes()) {
-            self.code = None;
+            peer.code = None;
             return Ok(());
         }
         active.tries += 1;
         let tries_left = TRIES_PER_CODE.saturating_sub(active.tries);
         if tries_left == 0 {
-            self.code = None;
+            peer.code = None;
         }
+        peer.failures.push_back(now);
         self.failures.push_back(now);
-        self.check_lock(now)?;
+        self.check_lock(ip, now)?;
         Err(PairError::WrongCode { tries_left })
     }
 
-    fn check_lock(&mut self, now: Instant) -> Result<(), PairError> {
-        while self.failures.front().is_some_and(|&t| now.duration_since(t) >= FAILURE_WINDOW) {
+    /// Forgets expired codes, failures older than the window and addresses with nothing left to remember, so that the
+    /// map stays as small as the limits above keep it.
+    fn tidy(&mut self, now: Instant) {
+        let old = |t: &Instant| now.duration_since(*t) >= FAILURE_WINDOW;
+        while self.failures.front().is_some_and(old) {
             self.failures.pop_front();
         }
-        if self.failures.len() >= FAILURES_PER_WINDOW {
-            self.code = None;
-            let oldest = self.failures[self.failures.len() - FAILURES_PER_WINDOW];
-            return Err(PairError::Locked(FAILURE_WINDOW.saturating_sub(now.duration_since(oldest))));
+        self.peers.retain(|_, peer| {
+            if peer.code.as_ref().is_some_and(|c| now.duration_since(c.created) >= CODE_LIFETIME) {
+                peer.code = None;
+            }
+            while peer.failures.front().is_some_and(old) {
+                peer.failures.pop_front();
+            }
+            peer.code.is_some()
+                || !peer.failures.is_empty()
+                || peer.announced.is_some_and(|t| now.duration_since(t) < ANNOUNCE_EVERY)
+        });
+    }
+
+    fn check_lock(&mut self, ip: IpAddr, now: Instant) -> Result<(), PairError> {
+        let locked_for = |failures: &VecDeque<Instant>, limit: usize| {
+            (failures.len() >= limit)
+                .then(|| FAILURE_WINDOW.saturating_sub(now.duration_since(failures[failures.len() - limit])))
+        };
+        if let Some(wait) = locked_for(&self.failures, FAILURES_IN_ALL) {
+            self.peers.values_mut().for_each(|p| p.code = None);
+            return Err(PairError::Locked(wait));
+        }
+        if let Some(peer) = self.peers.get_mut(&ip)
+            && let Some(wait) = locked_for(&peer.failures, FAILURES_PER_PEER)
+        {
+            peer.code = None;
+            return Err(PairError::Locked(wait));
         }
         Ok(())
     }
@@ -164,45 +254,155 @@ fn append_private(path: &Path, line: &str) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn ip(last: u8) -> IpAddr {
+        IpAddr::from([192, 168, 5, last])
+    }
+
+    fn wrong(code: &str) -> &'static str {
+        if code == "000000" { "000001" } else { "000000" }
+    }
+
     #[test]
     fn a_code_pairs_once() {
         let mut p = Pairing::default();
         let now = Instant::now();
-        let code = p.request(now).unwrap();
-        assert_eq!(code.len(), 6);
-        assert_eq!(p.request(now).unwrap(), code, "asking again shows the same code");
-        assert_eq!(p.attempt(&format!(" {code} "), now), Ok(()));
-        assert_eq!(p.attempt(&code, now), Err(PairError::NoCode), "used up");
+        let first = p.request(ip(1), now).unwrap();
+        assert_eq!(first.code.len(), 6);
+        assert!(first.announce);
+        let again = p.request(ip(1), now + ANNOUNCE_EVERY).unwrap();
+        assert_eq!(again, Requested { code: first.code.clone(), announce: true }, "asking again shows the same code");
+        assert_eq!(p.attempt(ip(1), &format!(" {} ", first.code), now), Ok(()));
+        assert_eq!(p.attempt(ip(1), &first.code, now), Err(PairError::NoCode), "used up");
+    }
+
+    #[test]
+    fn the_same_address_as_ipv4_mapped_ipv6_is_the_same_peer() {
+        let mut p = Pairing::default();
+        let now = Instant::now();
+        let code = p.request(ip(1), now).unwrap().code;
+        let mapped: IpAddr = "::ffff:192.168.5.1".parse().unwrap();
+        assert_eq!(p.attempt(mapped, &code, now), Ok(()));
     }
 
     #[test]
     fn codes_expire() {
         let mut p = Pairing::default();
         let now = Instant::now();
-        let code = p.request(now).unwrap();
-        assert_eq!(p.attempt(&code, now + CODE_LIFETIME), Err(PairError::NoCode));
+        let code = p.request(ip(1), now).unwrap().code;
+        assert_eq!(p.attempt(ip(1), &code, now + CODE_LIFETIME), Err(PairError::NoCode));
+        assert_eq!(p.attempt(ip(1), &code, now + CODE_LIFETIME), Err(PairError::NoCode), "that cost nothing");
+        assert!(p.request(ip(1), now + CODE_LIFETIME).unwrap().announce, "a new code");
     }
 
     #[test]
-    fn wrong_tries_use_up_the_code_then_lock_pairing() {
+    fn another_address_can_neither_use_nor_burn_the_code() {
         let mut p = Pairing::default();
         let now = Instant::now();
-        let code = p.request(now).unwrap();
-        let wrong = if code == "000000" { "000001" } else { "000000" };
-        for left in (1..TRIES_PER_CODE).rev() {
-            assert_eq!(p.attempt(wrong, now), Err(PairError::WrongCode { tries_left: left }));
+        let code = p.request(ip(1), now).unwrap().code;
+        assert_eq!(p.attempt(ip(2), &code, now), Err(PairError::NoCode), "the right code from elsewhere");
+        for _ in 0..FAILURES_PER_PEER - 2 {
+            assert_eq!(p.attempt(ip(2), wrong(&code), now), Err(PairError::NoCode));
         }
-        assert_eq!(p.attempt(wrong, now), Err(PairError::WrongCode { tries_left: 0 }));
-        assert_eq!(p.attempt(&code, now), Err(PairError::NoCode), "five wrong tries end the code");
+        assert!(matches!(p.attempt(ip(2), &code, now), Err(PairError::Locked(_))), "it counts against that address");
+        assert!(matches!(p.request(ip(2), now), Err(PairError::Locked(_))));
+        assert_eq!(p.attempt(ip(1), wrong(&code), now), Err(PairError::WrongCode { tries_left: TRIES_PER_CODE - 1 }));
+        assert_eq!(p.attempt(ip(1), &code, now), Ok(()), "the owner's code and tries were left alone");
+    }
 
-        let code = p.request(now).unwrap();
-        let wrong = if code == "000000" { "000001" } else { "000000" };
-        for _ in 0..TRIES_PER_CODE - 1 {
-            assert!(matches!(p.attempt(wrong, now), Err(PairError::WrongCode { .. })));
+    #[test]
+    fn wrong_tries_lock_only_that_address() {
+        let mut p = Pairing::default();
+        let now = Instant::now();
+        let code = p.request(ip(1), now).unwrap().code;
+        for left in (1..TRIES_PER_CODE).rev() {
+            assert_eq!(p.attempt(ip(1), wrong(&code), now), Err(PairError::WrongCode { tries_left: left }));
         }
-        assert!(matches!(p.attempt(wrong, now), Err(PairError::Locked(_))), "ten wrong tries lock");
-        assert!(matches!(p.request(now), Err(PairError::Locked(_))));
-        assert!(p.request(now + FAILURE_WINDOW).is_ok(), "the lock lifts after an hour");
+        assert!(matches!(p.attempt(ip(1), wrong(&code), now), Err(PairError::Locked(_))), "five wrong tries lock");
+        assert!(matches!(p.attempt(ip(1), &code, now), Err(PairError::Locked(_))), "and end the code");
+        assert!(matches!(p.request(ip(1), now + ANNOUNCE_EVERY), Err(PairError::Locked(_))));
+
+        let other = p.request(ip(2), now).unwrap().code;
+        assert_eq!(p.attempt(ip(2), &other, now), Ok(()), "everyone else can still pair");
+
+        let later = now + FAILURE_WINDOW;
+        let code = p.request(ip(1), later).unwrap().code;
+        assert_eq!(p.attempt(ip(1), &code, later), Ok(()), "the lock lifts after an hour");
+    }
+
+    #[test]
+    fn many_addresses_together_lock_pairing_for_everyone() {
+        let mut p = Pairing::default();
+        let now = Instant::now();
+        let mut failures = 0;
+        let mut last = Ok(());
+        for peer in 10..=100 {
+            // Each address asks for its own code (none of them sees it) and guesses until it is locked out.
+            let t = now + Duration::from_secs(u64::from(peer));
+            let Ok(code) = p.request(ip(peer), t) else { break };
+            for _ in 0..FAILURES_PER_PEER {
+                last = p.attempt(ip(peer), wrong(&code.code), t);
+                failures += 1;
+                if failures == FAILURES_IN_ALL {
+                    break;
+                }
+            }
+            if failures == FAILURES_IN_ALL {
+                break;
+            }
+        }
+        assert!(matches!(last, Err(PairError::Locked(_))));
+        let t = now + Duration::from_secs(200);
+        assert!(matches!(p.request(ip(1), t), Err(PairError::Locked(_))), "the backstop stops everyone");
+        assert!(p.request(ip(1), now + FAILURE_WINDOW + Duration::from_secs(200)).is_ok(), "for an hour");
+    }
+
+    #[test]
+    fn asking_again_announces_at_most_every_thirty_seconds() {
+        let mut p = Pairing::default();
+        let now = Instant::now();
+        let code = p.request(ip(1), now).unwrap().code;
+        let quiet = Requested { code: code.clone(), announce: false };
+        assert_eq!(p.request(ip(1), now + Duration::from_secs(1)), Ok(quiet.clone()));
+        assert_eq!(p.request(ip(1), now + ANNOUNCE_EVERY - Duration::from_millis(1)), Ok(quiet.clone()));
+        let t = now + ANNOUNCE_EVERY;
+        assert_eq!(p.request(ip(1), t), Ok(Requested { code: code.clone(), announce: true }));
+        assert_eq!(p.request(ip(1), t + Duration::from_secs(29)), Ok(quiet), "counted from the last announcement");
+    }
+
+    #[test]
+    fn a_new_code_waits_for_the_cooldown() {
+        let mut p = Pairing::default();
+        let now = Instant::now();
+        let code = p.request(ip(1), now).unwrap().code;
+        assert_eq!(p.attempt(ip(1), &code, now), Ok(()));
+        let t = now + Duration::from_secs(10);
+        assert_eq!(p.request(ip(1), t), Err(PairError::TooSoon(Duration::from_secs(20))));
+        assert!(p.request(ip(1), now + ANNOUNCE_EVERY).unwrap().announce);
+    }
+
+    #[test]
+    fn only_a_few_codes_wait_at_once() {
+        let mut p = Pairing::default();
+        let now = Instant::now();
+        for peer in 0..LIVE_CODES as u8 {
+            assert!(p.request(ip(peer), now).unwrap().announce);
+        }
+        assert_eq!(p.request(ip(200), now), Err(PairError::Busy));
+        assert!(p.request(ip(200), now + CODE_LIFETIME).unwrap().announce, "until the others expire");
+    }
+
+    #[test]
+    fn forgets_addresses_with_nothing_to_remember() {
+        let mut p = Pairing::default();
+        let now = Instant::now();
+        for peer in 0..LIVE_CODES as u8 {
+            p.request(ip(peer), now).unwrap();
+        }
+        let _ = p.attempt(ip(100), "123456", now);
+        let _ = p.request(ip(101), now);
+        assert_eq!(p.peers.len(), LIVE_CODES + 1, "the failed guess stays for its hour");
+        p.tidy(now + FAILURE_WINDOW);
+        assert!(p.peers.is_empty());
     }
 
     #[test]

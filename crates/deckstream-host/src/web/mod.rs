@@ -22,6 +22,7 @@ pub use session::WebSource;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use session::{StreamParams, WebSession};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,6 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub const DEFAULT_PORT: u16 = 47990;
 /// UDP ports the browser stream's WebRTC traffic uses on the PC, so that a firewall can allow them.
@@ -40,6 +42,17 @@ const APP_JS: &str = include_str!("../../web/app.js");
 const MAX_HEAD: usize = 16 * 1024;
 /// An SDP answer is a few kilobytes.
 const MAX_BODY: usize = 64 * 1024;
+/// Connections open at once, in all and from one address. Each costs a file descriptor, and the process has 1024 for
+/// everything, the Deck's stream included; a page needs two or three at a time.
+const MAX_CONNECTIONS: usize = 32;
+const MAX_CONNECTIONS_PER_PEER: usize = 6;
+/// How long a browser has for the TLS handshake and its whole request. Every request is a single short one (there is
+/// no streaming or long polling), so a connection still sending after this is holding a slot, not using it.
+const CLIENT_DEADLINE: Duration = Duration::from_secs(15);
+/// How long the PC may take over an answer, starting a stream being the slowest, and how long the browser then has to
+/// take it.
+const ANSWER_DEADLINE: Duration = Duration::from_secs(30);
+const SEND_DEADLINE: Duration = Duration::from_secs(5);
 
 pub struct WebOptions {
     pub port: u16,
@@ -52,6 +65,7 @@ pub struct WebOptions {
 
 struct Server {
     tls: tokio_rustls::TlsAcceptor,
+    connections: Arc<ConnectionLimits>,
     pairing: Mutex<auth::Pairing>,
     clients: auth::Clients,
     session: Mutex<Option<WebSession>>,
@@ -93,6 +107,7 @@ pub fn start(opts: WebOptions) -> Result<WebServer> {
     let listener = bind(opts.port, opts.local_only)?;
     let server = Arc::new(Server {
         tls,
+        connections: Arc::new(ConnectionLimits::new(MAX_CONNECTIONS, MAX_CONNECTIONS_PER_PEER)),
         pairing: Mutex::default(),
         clients: auth::Clients::new(dir.join("web-clients")),
         session: Mutex::new(None),
@@ -170,8 +185,60 @@ async fn serve(server: Arc<Server>, listener: std::net::TcpListener) {
             log::warn!("Browser server: turned away {peer}, which is not on the local network");
             continue;
         }
+        // Over the limit the connection is closed at once (dropping it), before it costs a task or a handshake.
+        let Some(permit) = server.connections.try_acquire(peer.ip()) else {
+            log::debug!("Browser server: turned away {peer}, too many connections");
+            continue;
+        };
         let server = Arc::clone(&server);
-        tokio::spawn(async move { serve_connection(server, stream, peer).await });
+        tokio::spawn(async move {
+            serve_connection(server, stream, peer).await;
+            drop(permit);
+        });
+    }
+}
+
+/// Caps connections open at once, in all and per address, so that a flood of them cannot use up the file descriptors
+/// the rest of the host (the Deck's stream) needs.
+struct ConnectionLimits {
+    total: Arc<Semaphore>,
+    per_peer: Mutex<HashMap<IpAddr, usize>>,
+    per_peer_max: usize,
+}
+
+/// One open connection; dropping it frees its place.
+struct ConnectionPermit {
+    limits: Arc<ConnectionLimits>,
+    ip: IpAddr,
+    _total: OwnedSemaphorePermit,
+}
+
+impl ConnectionLimits {
+    fn new(total: usize, per_peer: usize) -> Self {
+        Self { total: Arc::new(Semaphore::new(total)), per_peer: Mutex::default(), per_peer_max: per_peer }
+    }
+
+    fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConnectionPermit> {
+        let ip = ip.to_canonical();
+        let mut per_peer = self.per_peer.lock().unwrap_or_else(|e| e.into_inner());
+        if per_peer.get(&ip).is_some_and(|&n| n >= self.per_peer_max) {
+            return None;
+        }
+        let total = Arc::clone(&self.total).try_acquire_owned().ok()?;
+        *per_peer.entry(ip).or_insert(0) += 1;
+        Some(ConnectionPermit { limits: Arc::clone(self), ip, _total: total })
+    }
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        let mut per_peer = self.limits.per_peer.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = per_peer.get_mut(&self.ip) {
+            *count -= 1;
+            if *count == 0 {
+                per_peer.remove(&self.ip);
+            }
+        }
     }
 }
 
@@ -191,19 +258,24 @@ fn is_local_peer(ip: IpAddr) -> bool {
 
 async fn serve_connection(server: Arc<Server>, stream: TcpStream, peer: SocketAddr) {
     let _ = stream.set_nodelay(true);
+    // One deadline for all the browser sends, so that a slow sender cannot stretch it step by step.
+    let deadline = tokio::time::Instant::now() + CLIENT_DEADLINE;
     let mut first = [0u8; 1];
-    match tokio::time::timeout(Duration::from_secs(10), stream.peek(&mut first)).await {
+    match tokio::time::timeout_at(deadline, stream.peek(&mut first)).await {
         Ok(Ok(1)) => {}
         _ => return,
     }
     // 0x16 starts every TLS handshake; anything else is plain HTTP, which goes to HTTPS.
     if first[0] == 0x16 {
-        let Ok(Ok(tls)) = tokio::time::timeout(Duration::from_secs(10), server.tls.accept(stream)).await else {
-            return;
+        let received = async {
+            let mut tls = server.tls.accept(stream).await.ok()?;
+            let request = read_request(&mut tls).await.ok()??;
+            Some((tls, request))
         };
-        let _ = tokio::time::timeout(Duration::from_secs(30), handle(server, tls, peer)).await;
+        let Ok(Some((tls, request))) = tokio::time::timeout_at(deadline, received).await else { return };
+        answer(&server, tls, request, peer).await;
     } else {
-        let _ = tokio::time::timeout(Duration::from_secs(10), redirect_to_https(stream, server.opts.port)).await;
+        let _ = tokio::time::timeout_at(deadline, redirect_to_https(stream, server.opts.port)).await;
     }
 }
 
@@ -211,6 +283,8 @@ struct Request {
     method: String,
     path: String,
     host: Option<String>,
+    origin: Option<String>,
+    content_type: Option<String>,
     bearer: Option<String>,
     body: Vec<u8>,
 }
@@ -248,6 +322,8 @@ async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Option<Req
             method: parsed.method.unwrap_or("").to_string(),
             path: parsed.path.unwrap_or("/").to_string(),
             host: header("host"),
+            origin: header("origin"),
+            content_type: header("content-type"),
             bearer: header("authorization").and_then(|v| v.strip_prefix("Bearer ").map(|t| t.trim().to_string())),
             body: buf[head_len..].to_vec(),
         };
@@ -287,6 +363,7 @@ impl Response {
             403 => "Forbidden",
             404 => "Not Found",
             409 => "Conflict",
+            415 => "Unsupported Media Type",
             429 => "Too Many Requests",
             _ => "Error",
         };
@@ -341,12 +418,34 @@ fn host_without_port(host: &str) -> &str {
     }
 }
 
-async fn handle<S: AsyncRead + AsyncWrite + Unpin>(server: Arc<Server>, mut stream: S, peer: SocketAddr) -> Result<()> {
-    let Some(request) = read_request(&mut stream).await? else { return Ok(()) };
-    let response = route(&server, request, peer).await;
-    stream.write_all(&response.bytes()).await?;
-    let _ = stream.shutdown().await;
-    Ok(())
+async fn answer<S: AsyncWrite + Unpin>(server: &Arc<Server>, mut stream: S, request: Request, peer: SocketAddr) {
+    let Ok(response) = tokio::time::timeout(ANSWER_DEADLINE, route(server, request, peer)).await else { return };
+    let send = async {
+        stream.write_all(&response.bytes()).await?;
+        stream.shutdown().await
+    };
+    let _ = tokio::time::timeout(SEND_DEADLINE, send).await;
+}
+
+/// A page from any other site can make the browser send requests here too. Those whose `Origin` is not this page are
+/// refused, and posts have to be JSON: a page from elsewhere can only send that after asking first (a CORS
+/// preflight), which this server never answers, having no OPTIONS route, so the browser does not send the post at all.
+fn refusal(request: &Request) -> Option<Response> {
+    if let Some(origin) = request.origin.as_deref().map(str::trim) {
+        let host = request.host.as_deref().map(str::trim).filter(|h| !h.is_empty());
+        let ours =
+            host.is_some_and(|host| origin.strip_prefix("https://").is_some_and(|o| o.eq_ignore_ascii_case(host)));
+        if !ours {
+            return Some(Response::error(403, "Requests from other sites are refused"));
+        }
+    }
+    let json = request.content_type.as_deref().is_some_and(|t| {
+        t.split(';').next().is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+    });
+    if request.method == "POST" && !json {
+        return Some(Response::error(415, "Requests have to be JSON"));
+    }
+    None
 }
 
 #[derive(Deserialize)]
@@ -407,6 +506,10 @@ struct StopBody {
 }
 
 async fn route(server: &Arc<Server>, request: Request, peer: SocketAddr) -> Response {
+    if let Some(refused) = refusal(&request) {
+        log::debug!("Browser server: refused {} {} from {peer}", request.method, request.path);
+        return refused;
+    }
     let paired = request.bearer.as_deref().is_some_and(|t| server.clients.is_paired(t));
     let path = request.path.split('?').next().unwrap_or("/");
     match (request.method.as_str(), path) {
@@ -439,11 +542,18 @@ async fn route(server: &Arc<Server>, request: Request, peer: SocketAddr) -> Resp
             let Ok(body) = serde_json::from_slice::<PairBody>(&request.body) else {
                 return Response::error(400, "Bad request");
             };
-            let result = server.pairing.lock().unwrap_or_else(|e| e.into_inner()).attempt(&body.code, Instant::now());
+            let result =
+                server.pairing.lock().unwrap_or_else(|e| e.into_inner()).attempt(peer.ip(), &body.code, Instant::now());
             match result {
                 Ok(()) => match server.clients.add(&body.name) {
                     Ok(token) => {
-                        log::info!("Browser server: paired {peer} ({})", auth::clean_name(&body.name));
+                        let name = auth::clean_name(&body.name);
+                        log::info!("Browser server: paired {peer} ({name})");
+                        // So that a pairing nobody here asked for does not go unnoticed.
+                        let body = format!("Paired the {name} at {}", peer.ip().to_canonical());
+                        if let Err(e) = notify("DeckStream pairing", &body).await {
+                            log::warn!("Browser server: no desktop notification for the new pairing ({e})");
+                        }
                         Response::json(200, serde_json::json!({ "token": token }))
                     }
                     Err(e) => {
@@ -452,7 +562,7 @@ async fn route(server: &Arc<Server>, request: Request, peer: SocketAddr) -> Resp
                     }
                 },
                 Err(e) => {
-                    log::warn!("Browser server: {peer} entered a wrong pairing code");
+                    log::warn!("Browser server: {peer} failed to pair: {e}");
                     Response::error(if matches!(e, auth::PairError::Locked(_)) { 429 } else { 403 }, e)
                 }
             }
@@ -478,8 +588,9 @@ async fn route(server: &Arc<Server>, request: Request, peer: SocketAddr) -> Resp
                     Some(session) => match session.accept_answer(&body.sdp) {
                         Ok(()) => Response::json(200, serde_json::json!({})),
                         Err(e) => {
+                            // The details name the PC's devices and pipelines: the log has them, the browser not.
                             log::warn!("Browser stream {}: {e:#}", body.id);
-                            Response::error(400, format!("{e:#}"))
+                            Response::error(400, "The PC could not use the browser's answer")
                         }
                     },
                     None => Response::error(409, "That stream has ended"),
@@ -508,14 +619,19 @@ async fn route(server: &Arc<Server>, request: Request, peer: SocketAddr) -> Resp
 }
 
 async fn request_code(server: &Arc<Server>, peer: SocketAddr) -> Response {
-    let code = server.pairing.lock().unwrap_or_else(|e| e.into_inner()).request(Instant::now());
+    let code = server.pairing.lock().unwrap_or_else(|e| e.into_inner()).request(peer.ip(), Instant::now());
     match code {
-        Ok(code) => {
+        Ok(auth::Requested { code, announce: true }) => {
             log::info!("Browser server: {peer} asks to pair; the code is shown on the PC");
             announce_code(&code, peer).await;
             Response::json(200, serde_json::json!({}))
         }
-        Err(e) => Response::error(429, e),
+        // Shown a moment ago: once more would only be another notification over the game.
+        Ok(auth::Requested { announce: false, .. }) => Response::json(200, serde_json::json!({})),
+        Err(e) => {
+            log::debug!("Browser server: {peer} asks to pair: {e}");
+            Response::error(429, e)
+        }
     }
 }
 
@@ -544,7 +660,11 @@ async fn announce_code(code: &str, peer: SocketAddr) {
 }
 
 async fn notify(summary: &str, body: &str) -> Result<()> {
-    use std::collections::HashMap;
+    // A notification daemon that hangs must not hold the browser's connection (and its place) for long.
+    tokio::time::timeout(Duration::from_secs(5), notify_now(summary, body)).await.context("timed out")?
+}
+
+async fn notify_now(summary: &str, body: &str) -> Result<()> {
     use zbus::zvariant::Value;
     let conn = zbus::Connection::session().await?;
     let hints: HashMap<&str, Value> = HashMap::from([("urgency", Value::U8(2))]);
@@ -593,7 +713,7 @@ async fn start_session(server: &Arc<Server>, body: SessionBody, peer: SocketAddr
             }
             Err(e) => {
                 log::error!("Browser stream {id} failed to start: {e:#}");
-                Response::error(500, format!("The PC could not start the stream: {e:#}"))
+                Response::error(500, "The PC could not start the stream; its log says why")
             }
         }
     })
@@ -677,6 +797,79 @@ mod tests {
         assert_eq!(r.bearer.as_deref(), Some("abc"));
         assert_eq!(r.host.as_deref(), Some("pc:47990"));
         assert_eq!(r.body, b"hello");
+    }
+
+    fn request(method: &str, host: Option<&str>, origin: Option<&str>, content_type: Option<&str>) -> Request {
+        Request {
+            method: method.to_string(),
+            path: "/api/pair".to_string(),
+            host: host.map(str::to_owned),
+            origin: origin.map(str::to_owned),
+            content_type: content_type.map(str::to_owned),
+            bearer: None,
+            body: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn posts_have_to_be_json() {
+        let host = Some("192.168.5.13:47990");
+        for ok in ["application/json", "application/json; charset=utf-8", "Application/JSON"] {
+            assert!(refusal(&request("POST", host, None, Some(ok))).is_none(), "{ok}");
+        }
+        for no in [None, Some("text/plain"), Some("application/x-www-form-urlencoded"), Some("multipart/form-data")] {
+            assert_eq!(refusal(&request("POST", host, None, no)).map(|r| r.status), Some(415), "{no:?}");
+        }
+        assert!(refusal(&request("GET", host, None, None)).is_none(), "gets need none");
+    }
+
+    #[test]
+    fn requests_from_other_sites_are_refused() {
+        let json = Some("application/json");
+        let ours = |host: &str, origin: &str| refusal(&request("POST", Some(host), Some(origin), json)).is_none();
+        assert!(ours("192.168.5.13:47990", "https://192.168.5.13:47990"));
+        assert!(ours("[fe80::1]:47990", "https://[fe80::1]:47990"));
+        assert!(ours("PC.local:47990", "https://pc.local:47990"));
+        assert!(!ours("192.168.5.13:47990", "https://evil.example"));
+        assert!(!ours("192.168.5.13:47990", "http://192.168.5.13:47990"), "not over plain http");
+        assert!(!ours("192.168.5.13:47990", "https://192.168.5.13:47991"));
+        assert!(!ours("192.168.5.13:47990", "https://192.168.5.13:47990.evil.example"));
+        assert!(!ours("192.168.5.13:47990", "null"));
+        assert!(refusal(&request("POST", None, Some("https://192.168.5.13:47990"), json)).is_some(), "no host");
+        assert!(refusal(&request("GET", Some("pc:47990"), Some("https://evil.example"), None)).is_some());
+        assert!(refusal(&request("GET", Some("pc:47990"), None, None)).is_none(), "no origin: a page load");
+    }
+
+    #[tokio::test]
+    async fn reads_origin_and_content_type() {
+        let raw = b"POST /api/pair HTTP/1.1\r\nHost: pc:47990\r\nOrigin: https://pc:47990\r\n\
+                    Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+        let mut reader: &[u8] = raw;
+        let r = read_request(&mut reader).await.unwrap().unwrap();
+        assert_eq!(r.origin.as_deref(), Some("https://pc:47990"));
+        assert_eq!(r.content_type.as_deref(), Some("application/json"));
+        assert!(refusal(&r).is_none());
+    }
+
+    #[test]
+    fn connections_are_capped_in_all_and_per_address() {
+        let limits = Arc::new(ConnectionLimits::new(4, 2));
+        let a: IpAddr = "192.168.5.20".parse().unwrap();
+        let b: IpAddr = "192.168.5.21".parse().unwrap();
+        let a1 = limits.try_acquire(a).unwrap();
+        let a2 = limits.try_acquire("::ffff:192.168.5.20".parse().unwrap()).unwrap();
+        assert!(limits.try_acquire(a).is_none(), "two per address");
+        let b1 = limits.try_acquire(b).unwrap();
+        let b2 = limits.try_acquire(b).unwrap();
+        let c: IpAddr = "192.168.5.22".parse().unwrap();
+        assert!(limits.try_acquire(c).is_none(), "four in all");
+        assert!(!limits.per_peer.lock().unwrap().contains_key(&c), "a refusal leaves nothing behind");
+        drop(a1);
+        assert!(limits.try_acquire(b).is_none(), "b still has its two");
+        let c1 = limits.try_acquire(c).unwrap();
+        drop((a2, b1, b2, c1));
+        assert!(limits.per_peer.lock().unwrap().is_empty());
+        assert_eq!(limits.total.available_permits(), 4);
     }
 
     #[tokio::test]
