@@ -100,6 +100,8 @@ Both sides write a `quality:` line every five seconds: the host to `~/.local/sta
 | Deck `sound` made up more than a few hundred ms | Wi-Fi stalls longer than the 60 ms the sound can wait |
 | Host `receiving` tens of Mbps or more | Something on the PC is downloading (a Steam update, say) over the same Wi-Fi |
 
+`scripts/stream-report.sh` sums the host's log up per 5 minutes, one row for the Deck and one for the browser (medians; max for counts like `held back`), followed by the sessions, restarts and warnings of the same time, with repeats folded into one line. Without arguments it shows the last session; `--since 14:30 --until 15:45` picks a range (UTC, the most recent such time in the log), `--every 1m` finer buckets. `scripts/test-stream-report.sh` checks it against `scripts/testdata/host-sample.log`.
+
 When the picture stands still for 1.5 s, the Deck says why at the bottom of the screen: nothing arrives from the PC, the Wi-Fi delays or loses it, or the PC sends no new picture. After 4.5 s without any packet it reconnects by itself. Once in six days here, the Deck's Wi-Fi stopped hearing the router for 80 s although the signal was strong; then SteamOS reconnected, and streaming worked again.
 
 ## How the picture gets to the Deck
