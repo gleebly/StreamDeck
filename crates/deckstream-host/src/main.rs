@@ -1080,7 +1080,7 @@ struct MonitorsOff {
 impl MonitorsOff {
     fn new(args: &Args, kwin_source: bool, kwin_guard: Option<&kwin_capture::KwinCapture>) -> Self {
         let watch = if kwin_source {
-            display::OutputWatch::start(|| kwin_capture::list_outputs().map(|list| list.names))
+            display::OutputWatch::start(kwin_capture::list_outputs)
                 .inspect_err(|e| log::warn!("Monitors-off streaming unavailable: {e:#}"))
                 .ok()
         } else {
@@ -1101,7 +1101,7 @@ impl MonitorsOff {
     fn layout_settled(&mut self) -> bool {
         let Some((name, since)) = &self.leaving else { return false };
         let latest = self.watch.as_ref().and_then(|w| w.latest());
-        let gone = latest.is_some_and(|(at, names)| at > *since && !names.contains(name));
+        let gone = latest.is_some_and(|(at, list)| at > *since && !list.names.contains(name));
         if gone || since.elapsed() >= Duration::from_secs(3) {
             self.leaving = None;
             return true;
@@ -1137,7 +1137,9 @@ fn follow_outputs(
     m.was_closed = showing.closed();
     let latest = m.watch.as_ref().and_then(|w| w.latest());
     let view = display::View {
-        outputs: latest.as_ref().map(|(at, names)| (*at, names.as_slice())),
+        outputs: latest.as_ref().map(|(at, list)| (*at, list.names.as_slice())),
+        order: latest.as_ref().map_or(&[], |(_, list)| list.order.as_slice()),
+        pinned: args.monitor.as_deref(),
         showing,
         fallback_on: config.virtual_display,
         streaming,
