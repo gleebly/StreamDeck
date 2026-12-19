@@ -279,28 +279,36 @@ pub fn carry_out<C: DeckCapture>(
     }
 }
 
-/// At start: the monitor, as always. Only when that fails because KWin has no output at all, and the fallback is on
-/// (`virtual_size` given), the virtual output.
+/// How the Deck's KWin capture starts.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Start<C> {
+    Capture(C),
+    /// KWin answers but has no monitor: no capture yet. The main loop tries the monitor every `REOPEN_EVERY`, and
+    /// makes the virtual output only once something streams.
+    NoMonitor,
+}
+
+/// At start: the monitor, as always. When that fails because KWin lists no monitor (all switched off), the host
+/// still captures through KWin, just not yet; only a KWin that does not answer is an error (the caller may then try
+/// the portal).
 pub fn open_at_start<C: DeckCapture>(
     pinned: Option<&str>,
-    virtual_size: Option<(u32, u32)>,
-    mut open: impl FnMut(&CaptureTarget) -> Result<C>,
+    open: impl FnOnce(&CaptureTarget) -> Result<C>,
     outputs: impl FnOnce() -> Option<Vec<String>>,
-    main_output: impl FnOnce() -> Option<String>,
-    set_primary: impl FnOnce(&str) -> Result<()>,
-) -> Result<C> {
-    let e = match open(&CaptureTarget::Monitor { name: pinned.map(str::to_owned), except: None }) {
-        Ok(capture) => return Ok(capture),
-        Err(e) => e,
-    };
-    let Some(size) = virtual_size.filter(|_| outputs().is_some_and(|names| names.is_empty())) else {
-        return Err(e);
-    };
-    log::info!("No monitor to capture ({e:#}); starting on the virtual display");
-    match carry_out(Action::GoVirtual, None, pinned, size, open, main_output, set_primary)? {
-        Some(Change::Replace(capture)) => Ok(capture),
-        _ => bail!("no virtual display was made"),
+) -> Result<Start<C>> {
+    match open(&CaptureTarget::Monitor { name: pinned.map(str::to_owned), except: None }) {
+        Ok(capture) => Ok(Start::Capture(capture)),
+        Err(e) if outputs().is_some_and(|names| !monitor_listed(&names, "")) => {
+            log::info!("No monitor to capture yet ({e:#}); trying again every {} s", REOPEN_EVERY.as_secs());
+            Ok(Start::NoMonitor)
+        }
+        Err(e) => Err(e),
     }
+}
+
+/// Whether `names` holds a monitor: any output but `virtual_name` and virtual outputs of ours.
+pub fn monitor_listed(names: &[String], virtual_name: &str) -> bool {
+    names.iter().any(|n| !is_ours(n) && n != virtual_name)
 }
 
 /// For `deckstream-ctl.sh`: whether the fallback can act in this run and whether it does.
@@ -847,37 +855,53 @@ mod tests {
     }
 
     #[test]
-    fn at_start_the_virtual_display_only_comes_without_any_monitor() {
-        fn monitor_fails(asked: &mut Vec<CaptureTarget>) -> impl FnMut(&CaptureTarget) -> Result<Fake> + '_ {
+    fn at_start_no_monitor_means_no_capture_yet_and_no_virtual_display() {
+        fn monitor_fails(asked: &mut Vec<CaptureTarget>) -> impl FnOnce(&CaptureTarget) -> Result<Fake> + '_ {
             |t: &CaptureTarget| {
                 asked.push(t.clone());
-                match t {
-                    CaptureTarget::Virtual { .. } => Ok(Fake { name: VIRT.into(), virt: true }),
-                    CaptureTarget::Monitor { .. } => Err(anyhow::anyhow!("No Wayland outputs found")),
-                }
+                Err(anyhow::anyhow!("No Wayland outputs found"))
             }
         }
+        // KWin answers with no monitor: no capture yet, and nothing is made (only the monitor was asked for).
         let mut asked = Vec::new();
-        let main = || Some(VIRT.to_owned());
-        let started =
-            open_at_start(None, Some((1280, 800)), monitor_fails(&mut asked), || Some(vec![]), main, never_primary);
-        assert_eq!(started.unwrap(), Fake { name: VIRT.into(), virt: true });
-        assert_eq!(asked.len(), 2);
+        assert_eq!(open_at_start(None, monitor_fails(&mut asked), || Some(vec![])).unwrap(), Start::NoMonitor);
+        assert_eq!(asked, [CaptureTarget::Monitor { name: None, except: None }]);
+        let ours = || Some(vec![VIRT.to_string()]);
+        assert_eq!(open_at_start(Some("DP-2"), monitor_fails(&mut Vec::new()), ours).unwrap(), Start::NoMonitor);
 
-        // A monitor that opens is used, whatever the setting.
+        // A monitor that opens is used.
         let mut asked = Vec::new();
         let no_list = || -> Option<Vec<String>> { panic!("no need to list") };
-        let (pinned, open) = (Some("HDMI-A-1"), opens(&mut asked));
-        let started = open_at_start(pinned, Some((1280, 800)), open, no_list, never_main, never_primary);
-        assert_eq!(started.unwrap(), Fake { name: "HDMI-A-1".into(), virt: false });
-        // The fallback off, outputs listed, or no list: the monitor's error.
-        let size = Some((1280, 800));
-        for (size, outputs) in [(None, Some(vec![])), (size, Some(vec!["DP-2".to_string()])), (size, None)] {
-            let mut asked = Vec::new();
-            let e = open_at_start(None, size, monitor_fails(&mut asked), || outputs, never_main, never_primary);
-            assert_eq!(format!("{:#}", e.unwrap_err()), "No Wayland outputs found");
-            assert_eq!(asked.len(), 1);
+        let started = open_at_start(Some("HDMI-A-1"), opens(&mut asked), no_list).unwrap();
+        assert_eq!(started, Start::Capture(Fake { name: "HDMI-A-1".into(), virt: false }));
+        // A monitor listed but not opened, or KWin not answering: the error, for the caller (portal, or none).
+        for outputs in [Some(vec!["DP-2".to_string()]), None] {
+            let e = open_at_start(None, monitor_fails(&mut Vec::new()), || outputs).unwrap_err();
+            assert_eq!(format!("{e:#}"), "No Wayland outputs found");
         }
+    }
+
+    #[test]
+    fn a_monitor_is_any_output_but_ours() {
+        let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert!(!monitor_listed(&list(&[]), VIRT));
+        assert!(!monitor_listed(&list(&[VIRT]), ""));
+        assert!(!monitor_listed(&list(&["Virtual-Other"]), "Virtual-Other"));
+        assert!(monitor_listed(&list(&[VIRT, "DP-2"]), VIRT));
+        assert!(monitor_listed(&list(&["Virtual-1"]), VIRT), "another program's virtual output is no output of ours");
+    }
+
+    /// From no capture at start, the monitor is tried every 2 s and taken as soon as it is back.
+    #[test]
+    fn from_no_capture_the_monitor_is_tried_every_two_seconds() {
+        let mut sim = Sim::new(&[]);
+        sim.streaming = false;
+        assert_eq!(sim.at(0, &[]).step(Showing::Nothing), Action::ReopenMonitor);
+        sim.done(Action::ReopenMonitor, false);
+        assert_eq!(sim.at(1000, &[]).step(Showing::Nothing), Action::Stay);
+        assert_eq!(sim.at(2000, &[]).step(Showing::Nothing), Action::ReopenMonitor);
+        sim.done(Action::ReopenMonitor, false);
+        assert_eq!(sim.at(4000, &["DP-2"]).step(Showing::Nothing), Action::ReopenMonitor);
     }
 
     #[test]

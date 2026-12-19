@@ -197,8 +197,9 @@ impl RemoteSettings {
     }
 }
 
-/// The reply to a request with `nonce`. `answer` is `handle_control`'s line (`ok web=on virtual=off`, or
-/// `err <reason>`), `None` for a stale request. Settings the answer does not name come from `web_running` and
+/// The reply to a request with `nonce`. `answer` is `handle_control`'s line (`ok web=on virtual=off`, maybe with
+/// ` note: <text>` after it, which becomes the reason of a reply that did not fail; or `err <reason>`), `None` for a
+/// stale request. Settings the answer does not name come from `web_running` and
 /// `virtual_display`, the host's state after the command.
 pub fn reply(
     nonce: [u8; 16],
@@ -230,7 +231,11 @@ pub fn reply(
         }
     }
     let failed = !answer.starts_with("ok");
-    let reason = if failed { answer.strip_prefix("err ").unwrap_or(answer) } else { "" };
+    let reason = if failed {
+        answer.strip_prefix("err ").unwrap_or(answer)
+    } else {
+        answer.split_once(" note: ").map_or("", |(_, note)| note)
+    };
     SettingsReply {
         nonce,
         web,
@@ -511,6 +516,8 @@ mod tests {
         let note = "ok web=on virtual=off note: saved; it applies when the host captures through KWin (--source auto)";
         let noted = reply([1; 16], [2; 16], Some(note), false, true);
         assert_eq!((noted.web, noted.virtual_display, noted.failed), (true, false, false));
+        // The note reaches the Deck as the reason, without the reply counting as failed.
+        assert_eq!(noted.reason, "saved; it applies when the host captures through KWin (--source auto)");
 
         let stale = reply([1; 16], [3; 16], None, true, false);
         assert!(stale.failed && stale.stale && stale.web && !stale.virtual_display);

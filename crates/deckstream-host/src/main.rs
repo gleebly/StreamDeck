@@ -1028,26 +1028,27 @@ fn make_primary_in_background(output: &str) -> Result<()> {
     let output = output.to_owned();
     std::thread::Builder::new()
         .name("ds-primary".into())
-        .spawn(move || match display::kscreen_make_primary(&output) {
-            Ok(()) => log::info!("{output} is now the main display"),
-            Err(e) => log::warn!("Could not make {output} the main display: {e:#}"),
+        .spawn(move || {
+            // A monitor back in the meantime keeps its place: the virtual output is about to go anyway.
+            if kwin_capture::list_outputs().is_some_and(|list| display::monitor_listed(&list.names, &output)) {
+                log::info!("A monitor is back: {output} is not made the main display");
+                return;
+            }
+            match display::kscreen_make_primary(&output) {
+                Ok(()) => log::info!("{output} is now the main display"),
+                Err(e) => log::warn!("Could not make {output} the main display: {e:#}"),
+            }
         })
         .context("could not start a thread for kscreen-doctor")?;
     Ok(())
 }
 
-/// The Deck's KWin capture at start: the monitor, or the virtual display when KWin has no monitor at all and
-/// monitors-off streaming is on.
+/// The Deck's KWin capture at start: the monitor, or none yet when KWin lists no monitor (see `display::Start`).
 #[cfg(target_os = "linux")]
-fn open_deck_capture(args: &Args, config: &config::HostConfig) -> Result<kwin_capture::KwinCapture> {
-    display::open_at_start(
-        args.monitor.as_deref(),
-        config.virtual_display.then_some(config.virtual_size),
-        kwin_capture::open_kwin_screencast,
-        || kwin_capture::list_outputs().map(|list| list.names),
-        kwin_main_output,
-        make_primary_in_background,
-    )
+fn open_deck_capture(args: &Args) -> Result<display::Start<kwin_capture::KwinCapture>> {
+    display::open_at_start(args.monitor.as_deref(), kwin_capture::open_kwin_screencast, || {
+        kwin_capture::list_outputs().map(|list| list.names)
+    })
 }
 
 /// What `handle_control` reports of monitors-off streaming.
@@ -1089,7 +1090,8 @@ impl MonitorsOff {
             fallback: display::Fallback::default(),
             watch,
             check: Every::new(Duration::from_millis(100), Instant::now()),
-            was_closed: false,
+            // Started without a capture (no monitor): nothing closed, nothing to announce.
+            was_closed: kwin_guard.is_none(),
             web_monitor: Arc::new(Mutex::new(web_monitor_for(args, kwin_guard))),
             leaving: None,
         }
@@ -1337,18 +1339,28 @@ async fn main() -> Result<()> {
 
     #[cfg(target_os = "linux")]
     let mut host_config = config::HostConfig::load();
+    // Captures through KWin itself (auto or kwin), so monitors-off streaming can act; also with no capture yet.
+    #[cfg(target_os = "linux")]
+    let mut kwin_source = false;
+    // The source the Deck's encoder never uses while KWin has no monitor yet: a Hello then finds no capture.
+    #[cfg(target_os = "linux")]
+    let no_capture_yet = video::VideoSource::TestPattern;
     #[cfg(target_os = "linux")]
     let mut video_source = match args.source {
-        SourceMode::Auto => match open_deck_capture(&args, &host_config) {
-            Ok(kwin) => {
+        SourceMode::Auto => match open_deck_capture(&args) {
+            Ok(display::Start::Capture(kwin)) => {
                 let node_id = kwin.node_id;
                 log::info!(
-                    "Auto-selected {} '{}' directly via KWin (zero confirmation dialog!)",
-                    if kwin.virtual_output { "the virtual display (no monitor)" } else { "main monitor" },
+                    "Auto-selected main monitor '{}' directly via KWin (zero confirmation dialog!)",
                     kwin.output_name
                 );
                 kwin_guard = Some(kwin);
+                kwin_source = true;
                 video::VideoSource::PipeWireNode(node_id)
+            }
+            Ok(display::Start::NoMonitor) => {
+                kwin_source = true;
+                no_capture_yet
             }
             Err(e) => {
                 log::warn!("Direct KWin screencast unavailable ({e}); falling back to xdg-desktop-portal");
@@ -1359,10 +1371,15 @@ async fn main() -> Result<()> {
             }
         },
         SourceMode::Kwin => {
-            let kwin = open_deck_capture(&args, &host_config)?;
-            let node_id = kwin.node_id;
-            kwin_guard = Some(kwin);
-            video::VideoSource::PipeWireNode(node_id)
+            kwin_source = true;
+            match open_deck_capture(&args)? {
+                display::Start::Capture(kwin) => {
+                    let node_id = kwin.node_id;
+                    kwin_guard = Some(kwin);
+                    video::VideoSource::PipeWireNode(node_id)
+                }
+                display::Start::NoMonitor => no_capture_yet,
+            }
         }
         SourceMode::Portal => {
             let Some(src) = open_portal_source(false, args.reset_portal).await? else {
@@ -1400,9 +1417,8 @@ async fn main() -> Result<()> {
         }
     };
 
-    // This run captures through KWin itself, so monitors-off streaming can act.
     #[cfg(target_os = "linux")]
-    let kwin_source = kwin_guard.is_some();
+    let kwin_source = kwin_source;
     #[cfg(target_os = "linux")]
     let mut monitors_off = MonitorsOff::new(&args, kwin_source, kwin_guard.as_ref());
     #[cfg(target_os = "linux")]
@@ -1755,6 +1771,13 @@ async fn main() -> Result<()> {
                 #[cfg(target_os = "linux")]
                 if kwin_source {
                     follow_outputs(&mut monitors_off, &args, &host_config, true, &mut kwin_guard, &mut video_source);
+                    if kwin_guard.is_none() {
+                        log::warn!(
+                            "No picture for {peer}: no monitor, and no virtual display (monitors-off streaming {})",
+                            if host_config.virtual_display { "could not make one yet" } else { "is off" }
+                        );
+                        continue;
+                    }
                 }
 
                 let width = hello.width.clamp(640, 2560);
