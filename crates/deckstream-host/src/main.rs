@@ -1050,6 +1050,16 @@ fn open_deck_capture(args: &Args, config: &config::HostConfig) -> Result<kwin_ca
     )
 }
 
+/// What `handle_control` reports of monitors-off streaming.
+#[cfg(target_os = "linux")]
+fn fallback_status(kwin_source: bool, kwin_guard: Option<&kwin_capture::KwinCapture>) -> display::Status {
+    match kwin_guard {
+        _ if !kwin_source => display::Status::Unavailable,
+        Some(k) if k.virtual_output => display::Status::Active,
+        _ => display::Status::Ready,
+    }
+}
+
 /// Monitors-off streaming in the main loop (see `display`).
 #[cfg(target_os = "linux")]
 struct MonitorsOff {
@@ -1469,17 +1479,12 @@ async fn main() -> Result<()> {
         if let Some(ref rx) = control_rx {
             while let Ok((command, reply)) = rx.try_recv() {
                 let web_source = web_source(kwin_source, &monitors_off.web_monitor, &video_source);
-                let status = match kwin_guard.as_ref() {
-                    _ if !kwin_source => display::Status::Unavailable,
-                    Some(k) if k.virtual_output => display::Status::Active,
-                    _ => display::Status::Ready,
-                };
                 let answer = handle_control(
                     command,
                     &mut host_config,
                     &mut web_server,
                     &mut web_stopping,
-                    status,
+                    fallback_status(kwin_source, kwin_guard.as_ref()),
                     || start_web_server(&args, web_source),
                 );
                 // The client may have given up waiting; nothing more to do then.
@@ -2205,12 +2210,14 @@ async fn main() -> Result<()> {
                     }
                     remote_settings::Verdict::Stale => None,
                     remote_settings::Verdict::Run(command) => {
+                        let web_source = web_source(kwin_source, &monitors_off.web_monitor, &video_source);
                         let answer = handle_control(
                             command,
                             &mut host_config,
                             &mut web_server,
                             &mut web_stopping,
-                            || start_web_server(&args, kwin_guard.is_some(), &video_source),
+                            fallback_status(kwin_source, kwin_guard.as_ref()),
+                            || start_web_server(&args, web_source),
                         );
                         if command != control::ControlCommand::Status {
                             log::info!("{peer} changed a host setting from the launcher ({command:?}): {answer}");

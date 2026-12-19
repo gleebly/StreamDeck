@@ -454,9 +454,12 @@ mod tests {
                 Verdict::Drop(_) => return None,
                 Verdict::Stale => None,
                 // A test cannot start a real browser server: every start fails as a taken port would.
-                Verdict::Run(command) => Some(crate::handle_control(command, &mut config, &mut web, &mut stopping, || {
-                    Err(anyhow::anyhow!("TCP port 47990 is taken"))
-                })),
+                Verdict::Run(command) => {
+                    let ready = crate::display::Status::Ready;
+                    Some(crate::handle_control(command, &mut config, &mut web, &mut stopping, ready, || {
+                        Err(anyhow::anyhow!("TCP port 47990 is taken"))
+                    }))
+                }
             };
             let out = reply(req.nonce, gate.challenge(t0), answer.as_deref(), web.is_some(), config.virtual_display);
             let bytes = encode_settings_reply(PSK, &out);
@@ -465,21 +468,22 @@ mod tests {
 
         let read = encode_settings_req(PSK, &req(SettingsAction::Get, [0; 16], 1));
         let state = ask(&read).expect("a read is answered");
-        assert_eq!((state.nonce, state.web, state.virtual_display, state.failed), ([1; 16], false, false, false));
+        // Monitors-off streaming is on by default.
+        assert_eq!((state.nonce, state.web, state.virtual_display, state.failed), ([1; 16], false, true, false));
 
-        let on = encode_settings_req(PSK, &req(SettingsAction::Virtual(true), state.challenge, 2));
-        let after = ask(&on).expect("a change is answered");
-        assert!(after.virtual_display && !after.failed, "{after:?}");
-        assert!(ask(&on).is_none(), "a copy of the change is dropped");
+        let off = encode_settings_req(PSK, &req(SettingsAction::Virtual(false), state.challenge, 2));
+        let after = ask(&off).expect("a change is answered");
+        assert!(!after.virtual_display && !after.failed, "{after:?}");
+        assert!(ask(&off).is_none(), "a copy of the change is dropped");
 
         let web_on = encode_settings_req(PSK, &req(SettingsAction::Web(true), after.challenge, 3));
         let failed = ask(&web_on).expect("a failed change is answered");
-        assert!(failed.failed && !failed.web && failed.virtual_display, "{failed:?}");
+        assert!(failed.failed && !failed.web && !failed.virtual_display, "{failed:?}");
         assert!(failed.reason.contains("TCP port 47990 is taken"), "{}", failed.reason);
 
-        let forged = encode_settings_req("another key", &req(SettingsAction::Virtual(false), after.challenge, 4));
+        let forged = encode_settings_req("another key", &req(SettingsAction::Virtual(true), after.challenge, 4));
         assert!(ask(&forged).is_none());
-        assert!(config.virtual_display, "a request under another key changes nothing");
+        assert!(!config.virtual_display, "a request under another key changes nothing");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -499,6 +503,14 @@ mod tests {
         let unsaved = reply([1; 16], [2; 16], Some(unsaved), true, false);
         assert_eq!((unsaved.web, unsaved.virtual_display, unsaved.failed), (false, true, true));
         assert!(unsaved.reason.starts_with("applied but not saved"));
+
+        // Monitors-off streaming's extras in the line change nothing in the state read from it.
+        let active = reply([1; 16], [2; 16], Some("ok web=off virtual=on fallback=active"), true, false);
+        assert_eq!((active.web, active.virtual_display, active.failed), (false, true, false));
+        assert_eq!(active.reason, "");
+        let note = "ok web=on virtual=off note: saved; it applies when the host captures through KWin (--source auto)";
+        let noted = reply([1; 16], [2; 16], Some(note), false, true);
+        assert_eq!((noted.web, noted.virtual_display, noted.failed), (true, false, false));
 
         let stale = reply([1; 16], [3; 16], None, true, false);
         assert!(stale.failed && stale.stale && stale.web && !stale.virtual_display);
