@@ -2,6 +2,16 @@
 
 use std::path::{Path, PathBuf};
 
+/// `deckstream` under `XDG_CONFIG_HOME`, `APPDATA` or `~/.config`, whichever is set first; `None` without any.
+pub fn config_dir() -> Option<PathBuf> {
+    let non_empty = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
+    non_empty("XDG_CONFIG_HOME")
+        .or_else(|| non_empty("APPDATA"))
+        .map(PathBuf::from)
+        .or_else(|| non_empty("HOME").map(|home| Path::new(&home).join(".config")))
+        .map(|d| d.join("deckstream"))
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Settings {
     pub hud: Option<String>,
@@ -12,12 +22,7 @@ pub struct Settings {
 
 impl Settings {
     pub fn load() -> Self {
-        let non_empty = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
-        let dir = non_empty("XDG_CONFIG_HOME")
-            .or_else(|| non_empty("APPDATA"))
-            .map(PathBuf::from)
-            .or_else(|| non_empty("HOME").map(|home| Path::new(&home).join(".config")));
-        let Some(file) = dir.map(|d| d.join("deckstream").join("client.conf")) else {
+        let Some(file) = config_dir().map(|d| d.join("client.conf")) else {
             return Self::default();
         };
         let text = std::fs::read_to_string(&file).unwrap_or_default();

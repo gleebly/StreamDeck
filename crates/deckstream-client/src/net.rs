@@ -2,6 +2,7 @@ use crate::recovery::{Ask, Evidence, LinkClock, shards_to_request};
 use anyhow::{Context, Result, bail};
 use deckstream_proto::{
     DEFAULT_PORT, PROTOCOL_VERSION,
+    pairing::PairBundle,
     crypto::{InputCipher, handshake_tag, verify_handshake_tag},
     fec::{FecCodecCache, is_frame_ready_mask},
     packet::*,
@@ -602,6 +603,15 @@ pub fn race_endpoints(
     socket: &UdpSocket,
     candidates: &[SocketAddr],
 ) -> Result<(SocketAddr, Duration)> {
+    race_endpoints_discovering(socket, candidates).map(|(peer, rtt, _)| (peer, rtt))
+}
+
+/// `race_endpoints`, also returning every endpoint the host advertised in its `Pong`s that passed validation, so a
+/// paired PC's saved endpoints can follow its address changes.
+pub fn race_endpoints_discovering(
+    socket: &UdpSocket,
+    candidates: &[SocketAddr],
+) -> Result<(SocketAddr, Duration, Vec<SocketAddr>)> {
     if candidates.is_empty() {
         bail!("No valid host endpoints provided");
     }
@@ -609,6 +619,7 @@ pub fn race_endpoints(
     let start = Instant::now();
     let mut probed: Vec<SocketAddr> = candidates.iter().map(|&c| to_v6_mapped(c)).collect();
     let allow_loopback = probed.iter().any(|c| c.ip().to_canonical().is_loopback());
+    let mut advertised: Vec<SocketAddr> = Vec::new();
 
     let ping0 = encode_ping(0, start.elapsed().as_micros() as u64);
     for &c in &probed {
@@ -703,6 +714,7 @@ pub fn race_endpoints(
             }
 
             let newly_added = add_discovered_endpoints(&mut probed, extra_eps, allow_loopback);
+            advertised.extend(newly_added.iter().copied());
             if !newly_added.is_empty() {
                 discovered_extra_at = Some(Instant::now());
                 let ping_disc = encode_ping(0, start.elapsed().as_micros() as u64);
@@ -737,9 +749,10 @@ pub fn race_endpoints(
     {
         return Err(OtherBuild(theirs).into());
     }
-    best.context(
+    let (peer, rtt) = best.context(
         "No host responded to UDP probes (is deckstream-host running and port 47998 open?)",
-    )
+    )?;
+    Ok((peer, rtt, advertised))
 }
 
 pub struct HandshakeResult {
@@ -2269,6 +2282,485 @@ pub fn spawn_settings_link(peer: SocketAddr, psk: String) -> SettingsLink {
     SettingsLink { events, wants, stop }
 }
 
+// ============================================================================
+// LAN discovery and native pairing, the client's side (see `deckstream_proto::pairing`)
+// ============================================================================
+
+/// A PC that answered a `DiscoverReq`. Everything in it came off the network unauthenticated: it says where to try,
+/// never whom to trust (pairing and every later packet prove that).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredHost {
+    pub host_id: [u8; 16],
+    /// `host_id` as the 32 lowercase hex digits a pairing bundle names the host by.
+    pub host_id_hex: String,
+    pub host_name: String,
+    /// Where the reply came from: where to pair, and to stream from.
+    pub addr: SocketAddr,
+    pub udp_port: u16,
+    pub web_port: u16,
+    pub flags: u8,
+    /// Other endpoints the PC advertised, already checked like a `Pong`'s.
+    pub endpoints: Vec<SocketAddr>,
+    pub rtt: Duration,
+}
+
+impl DiscoveredHost {
+    pub fn pairing_available(&self) -> bool {
+        self.flags & DISCOVER_FLAG_PAIRING_AVAILABLE != 0
+    }
+
+    pub fn is_streaming(&self) -> bool {
+        self.flags & DISCOVER_FLAG_STREAMING != 0
+    }
+}
+
+/// The 32 lowercase hex digits of a host id.
+pub fn host_id_hex(id: &[u8; 16]) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Most PCs one discovery reports; a home network has a few.
+const MAX_DISCOVERED_HOSTS: usize = 32;
+/// Most subnet broadcast addresses a discovery is sent to.
+const MAX_BROADCASTS: usize = 8;
+
+/// `name` without control characters (a terminal or log could be confused by them) and trimmed.
+fn printable_name(name: &str) -> String {
+    name.chars().filter(|c| !c.is_control()).collect::<String>().trim().to_string()
+}
+
+/// The PC in a `DiscoverReply` packet `buf` from `from`, answering `nonce` after `rtt`; `None` for anything else.
+fn parse_discover_reply(buf: &[u8], from: SocketAddr, nonce: &[u8; 16], rtt: Duration) -> Option<DiscoveredHost> {
+    let (PacketType::DiscoverReply, 0, body) = parse_header(buf).ok()? else { return None };
+    let reply = decode_discover_reply(body).ok()?;
+    let from_ip = from.ip().to_canonical();
+    if reply.nonce != *nonce || reply.host_id == [0; 16] || from_ip.is_unspecified() || from_ip.is_multicast() {
+        return None;
+    }
+    let from_loopback = from_ip.is_loopback();
+    let mut endpoints = Vec::new();
+    for ep in reply.endpoints {
+        let ep = SocketAddr::new(ep.ip().to_canonical(), ep.port());
+        if is_valid_discovered_endpoint(ep, from_loopback) && !endpoints.contains(&ep) {
+            endpoints.push(ep);
+        }
+    }
+    let addr = SocketAddr::new(from_ip, from.port());
+    let host_name = match printable_name(&reply.host_name) {
+        name if name.is_empty() => addr.ip().to_string(),
+        name => name,
+    };
+    Some(DiscoveredHost {
+        host_id: reply.host_id,
+        host_id_hex: host_id_hex(&reply.host_id),
+        host_name,
+        addr,
+        udp_port: reply.udp_port,
+        web_port: reply.web_port,
+        flags: reply.flags,
+        endpoints,
+        rtt,
+    })
+}
+
+/// Adds `found` to `hosts`, one entry per host id: the fastest reply's address wins, endpoints are merged.
+fn merge_discovered(hosts: &mut Vec<DiscoveredHost>, found: DiscoveredHost) {
+    if let Some(known) = hosts.iter_mut().find(|h| h.host_id == found.host_id) {
+        let mut eps = std::mem::take(&mut known.endpoints);
+        for ep in found.endpoints.iter().chain(std::iter::once(&found.addr)) {
+            if !eps.contains(ep) && eps.len() < MAX_DISCOVER_ENDPOINTS * 2 {
+                eps.push(*ep);
+            }
+        }
+        if found.rtt < known.rtt {
+            let old_addr = known.addr;
+            *known = DiscoveredHost { endpoints: Vec::new(), ..found };
+            if !eps.contains(&old_addr) {
+                eps.push(old_addr);
+            }
+        }
+        eps.retain(|ep| *ep != known.addr);
+        known.endpoints = eps;
+    } else if hosts.len() < MAX_DISCOVERED_HOSTS {
+        hosts.push(found);
+    }
+}
+
+/// Collects replies to `nonce` on `sock` until `deadline`, re-sending `resend` once halfway (Wi-Fi drops the odd
+/// broadcast). Only replies `accept` lets through count. Sorted by round trip, fastest first.
+fn collect_discover_replies(
+    sock: &UdpSocket,
+    nonce: &[u8; 16],
+    start: Instant,
+    deadline: Instant,
+    mut resend: impl FnMut(),
+    accept: impl Fn(SocketAddr) -> bool,
+) -> Vec<DiscoveredHost> {
+    let mut hosts: Vec<DiscoveredHost> = Vec::new();
+    let resend_at = start + deadline.saturating_duration_since(start) / 2;
+    let mut resent = false;
+    let mut buf = [0u8; 1500];
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        if !resent && now >= resend_at {
+            resend();
+            resent = true;
+        }
+        let wait = deadline.saturating_duration_since(now).min(Duration::from_millis(30)).max(Duration::from_millis(1));
+        if sock.set_read_timeout(Some(wait)).is_err() {
+            break;
+        }
+        let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
+        if !accept(from) {
+            continue;
+        }
+        if let Some(found) = parse_discover_reply(&buf[..n], from, nonce, start.elapsed()) {
+            merge_discovered(&mut hosts, found);
+        }
+    }
+    hosts.sort_by_key(|h| h.rtt);
+    hosts
+}
+
+/// The broadcast address of each IPv4 network this machine is on (`ip | !netmask`), at most `MAX_BROADCASTS`.
+#[cfg(target_os = "linux")]
+fn local_ipv4_broadcasts() -> Vec<std::net::Ipv4Addr> {
+    let mut out = Vec::new();
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `getifaddrs` writes the head of a list it allocated to `list` and returns 0, or returns -1 and writes
+    // nothing; the list is freed exactly once below.
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return out;
+    }
+    let mut cur = list;
+    while !cur.is_null() && out.len() < MAX_BROADCASTS {
+        // SAFETY: `cur` is a node of the list `getifaddrs` returned, which stays valid until `freeifaddrs`.
+        let ifa = unsafe { &*cur };
+        cur = ifa.ifa_next;
+        let wanted = libc::IFF_UP as libc::c_uint | libc::IFF_BROADCAST as libc::c_uint;
+        if ifa.ifa_flags & wanted != wanted || ifa.ifa_addr.is_null() || ifa.ifa_netmask.is_null() {
+            continue;
+        }
+        // SAFETY: both pointers are non-null and point at socket addresses owned by the list; the family is read
+        // before either is taken as a `sockaddr_in`, which an `AF_INET` address is.
+        let (ip, mask) = unsafe {
+            if i32::from((*ifa.ifa_addr).sa_family) != libc::AF_INET
+                || i32::from((*ifa.ifa_netmask).sa_family) != libc::AF_INET
+            {
+                continue;
+            }
+            let ip = (*(ifa.ifa_addr as *const libc::sockaddr_in)).sin_addr.s_addr;
+            let mask = (*(ifa.ifa_netmask as *const libc::sockaddr_in)).sin_addr.s_addr;
+            (u32::from_be(ip), u32::from_be(mask))
+        };
+        let broadcast = std::net::Ipv4Addr::from(ip | !mask);
+        if mask != u32::MAX && !broadcast.is_loopback() && !out.contains(&broadcast) {
+            out.push(broadcast);
+        }
+    }
+    // SAFETY: `list` came from a successful `getifaddrs` and is freed once; nothing borrowed from it outlives this.
+    unsafe { libc::freeifaddrs(list) };
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+fn local_ipv4_broadcasts() -> Vec<std::net::Ipv4Addr> {
+    Vec::new()
+}
+
+/// Asks every DeckStream PC on the local IPv4 networks to say who it is: a `DiscoverReq` with a fresh random nonce
+/// to the limited broadcast address, each local subnet's broadcast address and this machine itself, collecting
+/// answers for `timeout`. One entry per PC, fastest first. Fails soft: no network gives an empty list.
+pub fn discover_lan_hosts(port: u16, timeout: Duration) -> Vec<DiscoveredHost> {
+    let nonce: [u8; 16] = match deckstream_proto::pairing::random_bytes() {
+        Ok(n) => n,
+        Err(e) => {
+            log::warn!("No discovery nonce: {e}");
+            return Vec::new();
+        }
+    };
+    let sock = (|| -> Result<UdpSocket> {
+        let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        sock.set_broadcast(true)?;
+        sock.bind(&SocketAddr::from(([0, 0, 0, 0], 0)).into())?;
+        Ok(sock.into())
+    })();
+    let sock = match sock {
+        Ok(sock) => sock,
+        Err(e) => {
+            log::warn!("No socket for LAN discovery: {e}");
+            return Vec::new();
+        }
+    };
+    let mut targets = vec![SocketAddr::from(([255, 255, 255, 255], port))];
+    targets.extend(local_ipv4_broadcasts().into_iter().map(|b| SocketAddr::from((b, port))));
+    targets.push(SocketAddr::from(([127, 0, 0, 1], port)));
+    let req = encode_discover_req(&nonce);
+    let send_all = || {
+        for t in &targets {
+            if let Err(e) = sock.send_to(&req, t) {
+                log::debug!("Discovery to {t} not sent: {e}");
+            }
+        }
+    };
+    let start = Instant::now();
+    send_all();
+    collect_discover_replies(&sock, &nonce, start, start + timeout, send_all, |_| true)
+}
+
+/// Asks the one address `addr` (a typed-in IP, a Tailscale address, IPv4 or IPv6) whether a DeckStream PC is there,
+/// trying up to three times within `timeout`.
+pub fn probe_direct_host(addr: SocketAddr, timeout: Duration) -> Option<DiscoveredHost> {
+    let nonce: [u8; 16] = deckstream_proto::pairing::random_bytes().ok()?;
+    let sock = create_dual_stack_client_socket().inspect_err(|e| log::warn!("No socket to probe {addr}: {e}")).ok()?;
+    let target = to_v6_mapped(addr);
+    let req = encode_discover_req(&nonce);
+    let start = Instant::now();
+    for attempt in 0..3u32 {
+        if let Err(e) = sock.send_to(&req, target) {
+            log::debug!("Probe of {addr} not sent: {e}");
+        }
+        let deadline = start + timeout * (attempt + 1) / 3;
+        let found =
+            collect_discover_replies(&sock, &nonce, start, deadline, || {}, |from| to_v6_mapped(from) == target);
+        if let Some(first) = found.into_iter().next() {
+            return Some(first);
+        }
+    }
+    None
+}
+
+/// Sends a pairing request up to this many times, each with its own wait.
+const PAIR_ATTEMPTS: u32 = 3;
+const PAIR_ATTEMPT_WAIT: Duration = Duration::from_millis(700);
+
+/// What a `PairInit` brought back.
+#[derive(Debug)]
+pub enum PairInitOutcome {
+    /// The PC now shows a six-digit code: have the user type it and call `pair_confirm`.
+    Challenge(PendingClientPair),
+    /// The PC said no for now (locked after wrong codes, asked too soon, busy, pairing off).
+    Refused { status: PairChallengeStatus, retry_after_secs: u32, message: String },
+}
+
+/// One pairing exchange waiting for its code. Its `Debug` leaves the secret out; dropping it wipes the secret.
+pub struct PendingClientPair {
+    pub addr: SocketAddr,
+    pub host_id: [u8; 16],
+    pub host_name: String,
+    client_nonce: [u8; 16],
+    shared_secret: [u8; 32],
+    transcript: [u8; 32],
+}
+
+impl std::fmt::Debug for PendingClientPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingClientPair")
+            .field("addr", &self.addr)
+            .field("host_id", &host_id_hex(&self.host_id))
+            .field("host_name", &self.host_name)
+            .field("shared_secret", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for PendingClientPair {
+    fn drop(&mut self) {
+        self.shared_secret.iter_mut().for_each(|b| *b = 0);
+        std::hint::black_box(&mut self.shared_secret);
+    }
+}
+
+/// What a `PairConfirm` brought back.
+pub enum PairConfirmOutcome {
+    /// Paired: `bundle` holds this device's key; `responder` is the PC's address that answered.
+    Paired { bundle: PairBundle, responder: SocketAddr },
+    WrongCode { tries_left: u8 },
+    /// The code expired or was replaced: ask for a new one.
+    NoCode,
+    Locked { retry_after_secs: u32 },
+    Failed { message: String },
+}
+
+impl std::fmt::Debug for PairConfirmOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            // `PairBundle`'s own `Debug` already leaves the key out.
+            Self::Paired { bundle, responder } => write!(f, "Paired({bundle:?} from {responder})"),
+            Self::WrongCode { tries_left } => write!(f, "WrongCode({tries_left} left)"),
+            Self::NoCode => f.write_str("NoCode"),
+            Self::Locked { retry_after_secs } => write!(f, "Locked({retry_after_secs} s)"),
+            Self::Failed { message } => write!(f, "Failed({message})"),
+        }
+    }
+}
+
+/// Sends `packet(attempt)` to `target` up to `PAIR_ATTEMPTS` times and returns the first body of type `want` from
+/// `target` that `accept` takes.
+fn pair_exchange<T>(
+    target: SocketAddr,
+    want: PacketType,
+    mut packet: impl FnMut(u32) -> Result<Vec<u8>>,
+    mut accept: impl FnMut(&[u8]) -> Option<T>,
+) -> Result<T> {
+    let sock = create_dual_stack_client_socket().context("no socket for pairing")?;
+    sock.set_read_timeout(Some(Duration::from_millis(25))).context("pairing socket timeout")?;
+    let target = to_v6_mapped(target);
+    let mut buf = [0u8; 2048];
+    for attempt in 0..PAIR_ATTEMPTS {
+        let pkt = packet(attempt)?;
+        sock.send_to(&pkt, target).with_context(|| format!("sending to {target}"))?;
+        let deadline = Instant::now() + PAIR_ATTEMPT_WAIT;
+        while Instant::now() < deadline {
+            let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
+            if to_v6_mapped(from) != target {
+                continue;
+            }
+            if let Ok((ptype, 0, body)) = parse_header(&buf[..n])
+                && ptype == want
+                && let Some(out) = accept(body)
+            {
+                return Ok(out);
+            }
+        }
+    }
+    bail!("the PC at {} did not answer", SocketAddr::new(target.ip().to_canonical(), target.port()))
+}
+
+/// Starts pairing with the PC at `addr`: the PC shows a code if it agrees. Each attempt carries a fresh nonce and only
+/// the answer to the latest counts, so a late answer to an earlier attempt (whose exchange the PC has since replaced)
+/// is never used.
+pub fn pair_init(addr: SocketAddr, device_name: &str, device_kind: PairDeviceKind) -> Result<PairInitOutcome> {
+    use deckstream_proto::pairing::{PairKeypair, PairTranscriptParams, random_bytes};
+    let keypair = PairKeypair::generate()?;
+    let client_pubkey = keypair.public_bytes();
+    let current = std::cell::Cell::new([0u8; 16]);
+    let challenge = pair_exchange(
+        addr,
+        PacketType::PairChallenge,
+        |_| {
+            let nonce: [u8; 16] = random_bytes()?;
+            current.set(nonce);
+            Ok(encode_pair_init(&PairInit {
+                client_nonce: nonce,
+                client_pubkey,
+                device_kind,
+                device_name: device_name.to_string(),
+            }))
+        },
+        |body| decode_pair_challenge(body).ok().filter(|ch| ch.client_nonce == current.get()),
+    )?;
+    let message = printable_name(&challenge.message);
+    if challenge.status != PairChallengeStatus::Ok {
+        return Ok(PairInitOutcome::Refused {
+            status: challenge.status,
+            retry_after_secs: challenge.retry_after_secs,
+            message,
+        });
+    }
+    let shared_secret = keypair.agree(&challenge.host_pubkey).context("the PC's pairing key is unusable")?;
+    let transcript = PairTranscriptParams {
+        client_nonce: challenge.client_nonce,
+        host_id: challenge.host_id,
+        client_pubkey,
+        host_pubkey: challenge.host_pubkey,
+        salt: challenge.salt,
+    }
+    .transcript_hash();
+    let host_name = match printable_name(&challenge.host_name) {
+        name if name.is_empty() => addr.ip().to_canonical().to_string(),
+        name => name,
+    };
+    Ok(PairInitOutcome::Challenge(PendingClientPair {
+        addr: SocketAddr::new(addr.ip().to_canonical(), addr.port()),
+        host_id: challenge.host_id,
+        host_name,
+        client_nonce: challenge.client_nonce,
+        shared_secret,
+        transcript,
+    }))
+}
+
+/// Proves the code `pin` the user read off the PC and, if it is right, opens the device's key. A wrong code costs
+/// one of the PC's tries; the exchange stays usable until the PC says otherwise.
+pub fn pair_confirm(pending: &PendingClientPair, pin: &str) -> Result<PairConfirmOutcome> {
+    use deckstream_proto::pairing::{decrypt_pair_bundle, derive_pair_keys, is_valid_pin};
+    if !is_valid_pin(pin) {
+        bail!("a pairing code is six digits");
+    }
+    let keys = derive_pair_keys(&pending.shared_secret, pin, &pending.transcript)?;
+    let confirm = encode_pair_confirm(&PairConfirm {
+        client_nonce: pending.client_nonce,
+        client_proof: keys.client_proof(&pending.transcript),
+    });
+    let result = pair_exchange(
+        pending.addr,
+        PacketType::PairResult,
+        |_| Ok(confirm.clone()),
+        |body| decode_pair_result(body).ok().filter(|r| r.client_nonce == pending.client_nonce),
+    )?;
+    let message = printable_name(&result.message);
+    Ok(match result.status {
+        PairResultStatus::Paired => match decrypt_pair_bundle(&keys, &pending.transcript, &result.encrypted_bundle) {
+            Ok(bundle) if pending.host_id != [0; 16] && !bundle.host_id.eq_ignore_ascii_case(&host_id_hex(&pending.host_id)) => {
+                log::warn!("Pairing bundle from {} names another PC; refused", pending.addr);
+                PairConfirmOutcome::Failed { message: "The PC's answer named a different PC".into() }
+            }
+            Ok(bundle) => PairConfirmOutcome::Paired { bundle, responder: pending.addr },
+            Err(e) => {
+                log::warn!("Pairing answer from {} did not verify: {e}", pending.addr);
+                PairConfirmOutcome::Failed { message: "The PC's answer did not verify".into() }
+            }
+        },
+        PairResultStatus::WrongCode => PairConfirmOutcome::WrongCode { tries_left: result.tries_left },
+        PairResultStatus::NoCode => PairConfirmOutcome::NoCode,
+        PairResultStatus::Locked => PairConfirmOutcome::Locked { retry_after_secs: result.retry_after_secs },
+        PairResultStatus::Error => PairConfirmOutcome::Failed { message },
+    })
+}
+
+/// The name and kind this device pairs as, from `/etc/os-release` text and the host name: SteamOS is a Steam Deck,
+/// anything else a desktop named after its host name.
+pub fn device_identity(os_release: &str, hostname: &str) -> (String, PairDeviceKind) {
+    let field = |key: &str| {
+        os_release.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=')).map(|v| v.trim().trim_matches('"').to_ascii_lowercase())
+    };
+    let steamos = field("ID").is_some_and(|v| v == "steamos")
+        || field("ID_LIKE").is_some_and(|v| v.split_whitespace().any(|w| w == "steamos"))
+        || field("VARIANT_ID").is_some_and(|v| v == "steamdeck")
+        || hostname.trim().eq_ignore_ascii_case("steamdeck");
+    if steamos {
+        return ("Steam Deck".to_string(), PairDeviceKind::SteamDeck);
+    }
+    let name = printable_name(hostname);
+    let name = &name[..name.floor_char_boundary(MAX_PAIR_DEVICE_NAME)];
+    let name = if name.trim().is_empty() { "DeckStream Client" } else { name.trim() };
+    (name.to_string(), PairDeviceKind::Desktop)
+}
+
+fn local_identity() -> (String, PairDeviceKind) {
+    let os_release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .or_else(|_| std::fs::read_to_string("/etc/hostname"))
+        .ok()
+        .or_else(|| std::env::var("COMPUTERNAME").ok())
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .unwrap_or_default();
+    device_identity(&os_release, &hostname)
+}
+
+/// The name this device asks to be paired as: "Steam Deck" on SteamOS, the host name elsewhere.
+pub fn detect_device_name() -> String {
+    local_identity().0
+}
+
+pub fn detect_device_kind() -> PairDeviceKind {
+    local_identity().1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3218,5 +3710,228 @@ mod tests {
         assert!(asked.elapsed() < Duration::from_millis(50));
         assert!(silent.recv_from(&mut buf).is_ok());
         assert!(link.events.recv_timeout(Duration::from_millis(300)).is_err());
+    }
+
+    /// A stand-in PC on loopback for discovery and pairing: it answers what `reply` makes of each packet, for
+    /// `packets` packets or until `life` runs out.
+    fn fake_pc(
+        packets: usize,
+        reply: impl Fn(usize, PacketType, &[u8]) -> Vec<Vec<u8>> + Send + 'static,
+    ) -> (SocketAddr, std::thread::JoinHandle<()>) {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let addr = sock.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(6);
+            let mut buf = [0u8; 2048];
+            let mut seen = 0;
+            while seen < packets && Instant::now() < deadline {
+                let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
+                let Ok((ptype, _, body)) = parse_header(&buf[..n]) else { continue };
+                for out in reply(seen, ptype, body) {
+                    sock.send_to(&out, from).unwrap();
+                }
+                seen += 1;
+            }
+        });
+        (addr, handle)
+    }
+
+    fn discover_reply(nonce: [u8; 16], host_id: [u8; 16], name: &str, endpoints: Vec<SocketAddr>) -> Vec<u8> {
+        encode_discover_reply(&DiscoverReply {
+            nonce,
+            host_id,
+            udp_port: 47998,
+            web_port: 8443,
+            flags: DISCOVER_FLAG_PAIRING_AVAILABLE,
+            host_name: name.into(),
+            endpoints,
+        })
+    }
+
+    #[test]
+    fn lan_discovery_finds_a_pc_once_and_ignores_stale_replies() {
+        let (addr, pc) = fake_pc(1, |_, ptype, body| {
+            assert_eq!(ptype, PacketType::DiscoverReq);
+            let nonce = decode_discover_req(body).unwrap();
+            vec![
+                // An answer to some other request, then junk endpoints, then the same PC again.
+                discover_reply([0xEE; 16], [1; 16], "Stale", vec![]),
+                discover_reply(nonce, [7; 16], "Den\u{7}PC", vec![
+                    "192.168.5.13:47998".parse().unwrap(),
+                    "224.0.0.1:47998".parse().unwrap(),
+                    "0.0.0.0:47998".parse().unwrap(),
+                ]),
+                discover_reply(nonce, [7; 16], "Den PC", vec![]),
+            ]
+        });
+        let found = discover_lan_hosts(addr.port(), Duration::from_millis(400));
+        pc.join().unwrap();
+        let ours: Vec<_> = found.iter().filter(|h| h.host_id == [7; 16]).collect();
+        assert_eq!(ours.len(), 1, "{found:?}");
+        let h = ours[0];
+        assert!(!found.iter().any(|h| h.host_id == [1; 16]), "the stale reply counts for nothing");
+        assert_eq!((h.host_name.as_str(), h.addr), ("DenPC", addr), "control characters are dropped");
+        assert_eq!(h.host_id_hex, "07".repeat(16));
+        assert_eq!(h.endpoints, ["192.168.5.13:47998".parse::<SocketAddr>().unwrap()]);
+        assert!(h.pairing_available() && !h.is_streaming());
+        assert!(h.rtt < Duration::from_millis(400));
+    }
+
+    #[test]
+    fn a_typed_in_address_is_probed_directly() {
+        let (addr, pc) = fake_pc(1, |_, _, body| {
+            vec![discover_reply(decode_discover_req(body).unwrap(), [9; 16], "Office", vec![])]
+        });
+        let found = probe_direct_host(addr, Duration::from_millis(600)).expect("the PC answers");
+        pc.join().unwrap();
+        assert_eq!((found.host_id, found.addr, found.host_name.as_str()), ([9; 16], addr, "Office"));
+        // Nobody there: nothing, within the time given.
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let started = Instant::now();
+        assert!(probe_direct_host(silent.local_addr().unwrap(), Duration::from_millis(300)).is_none());
+        assert!(started.elapsed() < Duration::from_millis(900));
+    }
+
+    /// The PC's half of a pairing, as `deckstream-host` does it, with code `pin`; drops the first `PairInit` (a lost
+    /// packet) and keeps up to 5 tries.
+    fn pairing_pc(pin: &'static str, packets: usize) -> (SocketAddr, std::thread::JoinHandle<()>) {
+        use deckstream_proto::pairing::*;
+        /// The client nonce, host nonce and shared secret of the exchange under way.
+        type Exchange = ([u8; 16], [u8; 32], [u8; 32]);
+        let state: Mutex<Option<Exchange>> = Mutex::new(None);
+        let tries = Mutex::new(5u8);
+        let host_id = [0xAB; 16];
+        fake_pc(packets, move |seen, ptype, body| match ptype {
+            PacketType::PairInit if seen == 0 => vec![],
+            PacketType::PairInit => {
+                let init = decode_pair_init(body).unwrap();
+                assert_eq!(init.device_name, "Steam Deck");
+                let kp = PairKeypair::generate().unwrap();
+                let host_pubkey = kp.public_bytes();
+                let salt = [3; 16];
+                let transcript = PairTranscriptParams {
+                    client_nonce: init.client_nonce,
+                    host_id,
+                    client_pubkey: init.client_pubkey,
+                    host_pubkey,
+                    salt,
+                }
+                .transcript_hash();
+                *state.lock().unwrap() = Some((init.client_nonce, kp.agree(&init.client_pubkey).unwrap(), transcript));
+                vec![encode_pair_challenge(&PairChallenge {
+                    client_nonce: init.client_nonce,
+                    status: PairChallengeStatus::Ok,
+                    retry_after_secs: 0,
+                    host_id,
+                    host_pubkey,
+                    salt,
+                    host_name: "Den PC".into(),
+                    message: String::new(),
+                })]
+            }
+            PacketType::PairConfirm => {
+                let confirm = decode_pair_confirm(body).unwrap();
+                let (nonce, secret, transcript) = state.lock().unwrap().unwrap();
+                assert_eq!(confirm.client_nonce, nonce, "the confirm answers the latest exchange");
+                let keys = derive_pair_keys(&secret, pin, &transcript).unwrap();
+                let mut tries = tries.lock().unwrap();
+                let result = if keys.verify_client_proof(&transcript, &confirm.client_proof) {
+                    let bundle = PairBundle {
+                        device_id: "dev-42".into(),
+                        device_key: "the-device-key".into(),
+                        host_id: host_id_hex(&host_id),
+                        host_name: "Den PC".into(),
+                        endpoints: vec!["192.168.5.13:47998".parse().unwrap()],
+                    };
+                    PairResult {
+                        client_nonce: nonce,
+                        status: PairResultStatus::Paired,
+                        tries_left: *tries,
+                        retry_after_secs: 0,
+                        message: String::new(),
+                        encrypted_bundle: encrypt_pair_bundle(&keys, &transcript, &bundle).unwrap(),
+                    }
+                } else {
+                    *tries -= 1;
+                    PairResult {
+                        client_nonce: nonce,
+                        status: PairResultStatus::WrongCode,
+                        tries_left: *tries,
+                        retry_after_secs: 0,
+                        message: "Wrong code".into(),
+                        encrypted_bundle: Vec::new(),
+                    }
+                };
+                vec![encode_pair_result(&result).unwrap()]
+            }
+            other => panic!("unexpected {other:?}"),
+        })
+    }
+
+    #[test]
+    fn pairing_survives_a_lost_packet_counts_wrong_codes_and_opens_the_key() {
+        let (addr, pc) = pairing_pc("123456", 4);
+        let PairInitOutcome::Challenge(pending) = pair_init(addr, "Steam Deck", PairDeviceKind::SteamDeck).unwrap()
+        else {
+            panic!("no challenge")
+        };
+        assert_eq!((pending.host_name.as_str(), pending.host_id), ("Den PC", [0xAB; 16]));
+        let debug = format!("{pending:?}");
+        assert!(debug.contains("<redacted>") && !debug.contains(&format!("{:?}", pending.shared_secret)), "{debug}");
+
+        assert!(pair_confirm(&pending, "12345").is_err(), "five digits never reach the PC");
+        assert!(pair_confirm(&pending, "12345a").is_err());
+        match pair_confirm(&pending, "000000").unwrap() {
+            PairConfirmOutcome::WrongCode { tries_left, .. } => assert_eq!(tries_left, 4),
+            other => panic!("{other:?}"),
+        }
+        match pair_confirm(&pending, "123456").unwrap() {
+            PairConfirmOutcome::Paired { bundle, responder } => {
+                assert_eq!((bundle.device_id.as_str(), bundle.device_key.as_str()), ("dev-42", "the-device-key"));
+                assert_eq!(responder, addr);
+                assert!(!format!("{:?}", PairConfirmOutcome::Paired { bundle, responder }).contains("the-device-key"));
+            }
+            other => panic!("{other:?}"),
+        }
+        pc.join().unwrap();
+    }
+
+    #[test]
+    fn a_refusing_or_silent_pc_ends_pairing_cleanly() {
+        let (addr, pc) = fake_pc(1, |_, _, body| {
+            let init = decode_pair_init(body).unwrap();
+            vec![encode_pair_challenge(&PairChallenge {
+                client_nonce: init.client_nonce,
+                status: PairChallengeStatus::Locked,
+                retry_after_secs: 300,
+                host_id: [1; 16],
+                host_pubkey: [0; 32],
+                salt: [0; 16],
+                host_name: "Den PC".into(),
+                message: "Too many wrong codes".into(),
+            })]
+        });
+        match pair_init(addr, "Deck", PairDeviceKind::SteamDeck).unwrap() {
+            PairInitOutcome::Refused { status, retry_after_secs, message } => {
+                assert_eq!((status, retry_after_secs, message.as_str()), (PairChallengeStatus::Locked, 300, "Too many wrong codes"));
+            }
+            other => panic!("{other:?}"),
+        }
+        pc.join().unwrap();
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let err = pair_init(silent.local_addr().unwrap(), "Deck", PairDeviceKind::SteamDeck).unwrap_err();
+        assert!(err.to_string().contains("did not answer"), "{err}");
+    }
+
+    #[test]
+    fn this_device_names_itself_by_platform() {
+        let steamos = "NAME=\"SteamOS\"\nID=steamos\nID_LIKE=arch\nVARIANT_ID=steamdeck\n";
+        assert_eq!(device_identity(steamos, "steamdeck"), ("Steam Deck".to_string(), PairDeviceKind::SteamDeck));
+        assert_eq!(device_identity("ID=arch\n", "steamdeck\n").1, PairDeviceKind::SteamDeck);
+        assert_eq!(device_identity("ID=cachyos\nID_LIKE=arch\n", "gaming-rig\n"), ("gaming-rig".to_string(), PairDeviceKind::Desktop));
+        assert_eq!(device_identity("", "  \n").0, "DeckStream Client");
+        let long = "a-very-long-host-name-that-goes-on-and-on-and-on-forever.example.org";
+        assert!(device_identity("", long).0.len() <= MAX_PAIR_DEVICE_NAME);
     }
 }

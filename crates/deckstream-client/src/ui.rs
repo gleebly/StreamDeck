@@ -1,14 +1,13 @@
 use crate::audio::{AudioOutput, AudioPackets, OpenFailed};
 use crate::decoder::{DecodedFrame, FrameMailbox, FrameOutput};
 use crate::gl_video::{GlVideo, Planes};
-use crate::hud::{
-    draw_hud_pill_fitted, draw_progress_pill, draw_text, draw_text_truncated, fit_pill_text, hud_pill_size, text_width,
-    truncate_to_width,
-};
+use crate::hud::{draw_hud_pill_fitted, draw_progress_pill, fit_pill_text, hud_pill_size};
+use crate::font::{FontCache, measure_text, truncate_text};
 use crate::net::{InputSender, TelemetryStats};
 use crate::pacing::Playout;
 use crate::pointer::{MouseMode, Pointer, TOUCH_MOUSE_ID, mouse_button_bit, normalize_wheel_y, should_place_wheel};
 use crate::settings::Settings;
+use crate::theme;
 use anyhow::{Result, anyhow};
 use deckstream_proto::packet::{GamepadState, HeldInput, InputEvent, buttons};
 use deckstream_proto::wifi::WifiLink;
@@ -43,8 +42,8 @@ const BITRATE_PRESETS_KBPS: &[u32] = &[
     5_000, 10_000, 15_000, 25_000, 40_000, 65_000, 85_000, 100_000, 120_000,
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PacingMode {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PacingMode {
     UltraLowLag,
     AdaptiveSmooth,
     Vsync,
@@ -59,11 +58,12 @@ impl PacingMode {
         }
     }
 
-    fn from_tag(tag: &str) -> Option<Self> {
+    pub(crate) fn from_tag(tag: &str) -> Option<Self> {
         [Self::UltraLowLag, Self::AdaptiveSmooth, Self::Vsync].into_iter().find(|m| m.hud_tag() == tag)
     }
 
-    fn hud_tag(self) -> &'static str {
+    /// What client.conf keeps for this mode.
+    pub(crate) fn hud_tag(self) -> &'static str {
         match self {
             Self::UltraLowLag => "LOW-LAG",
             Self::AdaptiveSmooth => "SMOOTH",
@@ -217,36 +217,43 @@ impl SdlApp {
 
     /// Renders a sleek midnight OLED splash card (used while connecting or launching a game).
     pub fn show_status_splash(&mut self, headline: &str, detail: &str, accent: Color) {
-        self.canvas.set_draw_color(Color::RGB(9, 13, 22));
+        let texture_creator = self.canvas.texture_creator();
+        let mut fonts = FontCache::new(&texture_creator);
+        self.canvas.set_draw_color(theme::BG_BASE);
         self.canvas.clear();
-        draw_status_card(&mut self.canvas, headline, detail, None, accent);
+        draw_status_card(&mut self.canvas, &mut fonts, headline, detail, None, accent);
         self.canvas.present();
         self.event_pump.pump_events();
     }
 }
 
 /// Room between a status card's border and its text, each side.
-const CARD_PAD_X: i32 = 24;
-const CARD_H: u32 = 164;
+const CARD_PAD_X: i32 = 28;
+const CARD_H: u32 = 180;
+const CARD_RADIUS: i32 = 20;
+/// Sizes tried for a status card's lines, largest first.
+const HEADLINE_PX: [u16; 4] = [30, 25, 21, 18];
+const DETAIL_PX: [u16; 3] = [18, 16, 14];
+const CUE_PX: u16 = 13;
 
-/// Where a status card and its two lines go: every line at the largest scale that fits, cut with `..` past that.
+/// Where a status card and its lines go: every line at the largest size that fits, cut with `…` past that.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SplashLayout {
     card: Rect,
     inner_x: i32,
     inner_w: i32,
-    headline_scale: i32,
+    headline_px: u16,
     /// Left edge, top edge and drawn width of the headline.
     headline: (i32, i32, i32),
-    detail_scale: i32,
+    detail_px: u16,
     detail: (i32, i32, i32),
-    /// Top edge of the optional scale-1 cue line along the bottom.
+    /// Top edge of the optional cue line along the bottom.
     cue_y: i32,
 }
 
-/// Left edge and drawn width of `text` centered in `inner_w` pixels from `inner_x`, cut as `draw_text_truncated` cuts.
-fn centered_text(inner_x: i32, inner_w: i32, text: &str, scale: i32) -> (i32, i32) {
-    let w = text_width(&truncate_to_width(text, scale, inner_w), scale);
+/// Left edge and drawn width of `text` centered in `inner_w` pixels from `inner_x`, cut as the font cache cuts it.
+fn centered_text(inner_x: i32, inner_w: i32, text: &str, px: u16, bold: bool) -> (i32, i32) {
+    let w = measure_text(&truncate_text(text, px, bold, inner_w), px, bold).0;
     (inner_x + (inner_w - w).max(0) / 2, w)
 }
 
@@ -255,74 +262,91 @@ fn splash_card_layout(win_w: u32, win_h: u32, headline: &str, detail: &str) -> S
         .saturating_sub(80)
         .clamp(280, 860)
         .min(win_w.saturating_sub(20).max(1));
+    let card_h = CARD_H.min(win_h.max(1));
     let x = i32::try_from(win_w.saturating_sub(card_w) / 2).unwrap_or(0);
-    let y = i32::try_from(win_h.saturating_sub(CARD_H) / 2).unwrap_or(0);
-    let card = Rect::new(x, y, card_w, CARD_H);
+    let y = i32::try_from(win_h.saturating_sub(card_h) / 2).unwrap_or(0);
+    let card = Rect::new(x, y, card_w, card_h);
     let inner_x = x + CARD_PAD_X;
     let inner_w = (i32::try_from(card_w).unwrap_or(i32::MAX) - 2 * CARD_PAD_X).max(0);
-    let pick = |text: &str, scales: &[i32]| {
-        scales.iter().copied().find(|&s| text_width(text, s) <= inner_w).unwrap_or(1)
+    let pick = |text: &str, sizes: &[u16], bold: bool| {
+        let smallest = sizes.last().copied().unwrap_or(14);
+        sizes.iter().copied().find(|&px| measure_text(text, px, bold).0 <= inner_w).unwrap_or(smallest)
     };
-    let headline_scale = pick(headline, &[3, 2, 1]);
-    let detail_scale = pick(detail, &[2, 1]);
-    // Each line is centered on its own row: the headline's at 50 px down, the detail's at 104 px.
-    let (hx, hw) = centered_text(inner_x, inner_w, headline, headline_scale);
-    let (dx, dw) = centered_text(inner_x, inner_w, detail, detail_scale);
+    let headline_px = pick(headline, &HEADLINE_PX, true);
+    let detail_px = pick(detail, &DETAIL_PX, false);
+    // Each line is centered on its own row: the headline's 58 px down, the detail's 104 px, the cue's 146 px.
+    let row = |text: &str, px: u16, bold: bool, mid: i32| {
+        let (lx, lw) = centered_text(inner_x, inner_w, text, px, bold);
+        (lx, y + mid - measure_text("Ag", px, bold).1 / 2, lw)
+    };
     SplashLayout {
         card,
         inner_x,
         inner_w,
-        headline_scale,
-        headline: (hx, y + 50 - 7 * headline_scale / 2, hw),
-        detail_scale,
-        detail: (dx, y + 104 - 7 * detail_scale / 2, dw),
-        cue_y: y + 138,
+        headline_px,
+        headline: row(headline, headline_px, true, 58),
+        detail_px,
+        detail: row(detail, detail_px, false, 104),
+        cue_y: y + 146 - measure_text("Ag", CUE_PX, false).1 / 2,
     }
 }
 
-/// A centered dark-glass card with an accent top edge, a headline, a detail line in the accent color and, if given,
-/// a muted cue along the bottom. Nothing it says ever runs past its border.
-fn draw_status_card(canvas: &mut Canvas<Window>, headline: &str, detail: &str, cue: Option<&str>, accent: Color) {
+/// A centered rounded dark-glass card with a soft shadow, an accent glow along its top, a headline, a detail line in
+/// the accent color and, if given, a muted cue along the bottom. Nothing it says ever runs past its border.
+fn draw_status_card(
+    canvas: &mut Canvas<Window>,
+    fonts: &mut FontCache<'_>,
+    headline: &str,
+    detail: &str,
+    cue: Option<&str>,
+    accent: Color,
+) {
     let (w, h) = canvas.output_size().unwrap_or((1280, 800));
     let l = splash_card_layout(w, h, headline, detail);
 
     canvas.set_blend_mode(sdl2::render::BlendMode::Blend);
-    canvas.set_draw_color(Color::RGBA(16, 23, 38, 240));
-    let _ = canvas.fill_rect(l.card);
-    canvas.set_draw_color(accent);
-    let _ = canvas.fill_rect(Rect::new(l.card.x(), l.card.y(), l.card.width(), 4));
-    canvas.set_draw_color(Color::RGBA(255, 255, 255, 36));
-    let _ = canvas.draw_rect(l.card);
+    theme::draw_shadow(canvas, l.card, CARD_RADIUS, 200);
+    theme::fill_rounded_rect(canvas, l.card, CARD_RADIUS, Color::RGBA(18, 25, 39, 246));
+    // A glow of the accent just under the top edge, fading down.
+    let glow = Rect::new(l.card.x() + CARD_RADIUS, l.card.y() + 1, l.card.width().saturating_sub(2 * CARD_RADIUS as u32).max(1), 40);
+    theme::fill_vertical_gradient(canvas, glow, theme::with_alpha(accent, 40), theme::with_alpha(accent, 0));
+    theme::fill_rounded_rect(
+        canvas,
+        Rect::new(l.card.x() + l.card.width() as i32 / 2 - 28, l.card.y() + 14, 56, 4),
+        2,
+        accent,
+    );
+    theme::draw_rounded_rect(canvas, l.card, CARD_RADIUS, theme::BORDER_SUBTLE);
 
     let (hx, hy, _) = l.headline;
-    draw_text_truncated(canvas, hx, hy, l.headline_scale, headline, l.inner_w, Color::RGB(238, 244, 252));
+    fonts.draw_text_truncated(canvas, hx, hy, headline, l.headline_px, true, l.inner_w, theme::TEXT_PRIMARY);
     let (dx, dy, _) = l.detail;
-    draw_text_truncated(canvas, dx, dy, l.detail_scale, detail, l.inner_w, accent);
+    fonts.draw_text_truncated(canvas, dx, dy, detail, l.detail_px, false, l.inner_w, accent);
     if let Some(cue) = cue {
-        let (cx, _) = centered_text(l.inner_x, l.inner_w, cue, 1);
-        draw_text_truncated(canvas, cx, l.cue_y, 1, cue, l.inner_w, Color::RGB(150, 162, 182));
+        let (cx, _) = centered_text(l.inner_x, l.inner_w, cue, CUE_PX, false);
+        fonts.draw_text_truncated(canvas, cx, l.cue_y, cue, CUE_PX, false, l.inner_w, theme::TEXT_MUTED);
     }
 }
 
 /// What the Shortcuts Overlay lists, per section: keys, what they do, and whether only a launcher session has it.
 const GAMEPAD_SHORTCUTS: &[(&str, &str, bool)] = &[
-    ("LB+RB + VIEW", "CYCLE HUD", false),
-    ("LB+RB + UP/DN", "BITRATE CAP", false),
-    ("LB+RB + B", "FRAME PACING", false),
-    ("LB+RB + Y", "REFRESH KEYFRAME", false),
-    ("LB+RB + R3", "MOUSE ABS/REL", false),
-    ("HOLD LB+RB + A", "LAUNCHER", true),
-    ("HOLD LB+RB + X", "RECONNECT", false),
-    ("HOLD LB+RB + VIEW+MENU", "QUIT", false),
+    ("LB+RB + View", "Cycle HUD", false),
+    ("LB+RB + Up/Down", "Bitrate cap", false),
+    ("LB+RB + B", "Frame pacing", false),
+    ("LB+RB + Y", "Refresh keyframe", false),
+    ("LB+RB + R3", "Mouse abs/rel", false),
+    ("Hold LB+RB + A", "Launcher", true),
+    ("Hold LB+RB + X", "Reconnect", false),
+    ("Hold LB+RB + View+Menu", "Quit", false),
 ];
 const KEYBOARD_SHORTCUTS: &[(&str, &str, bool)] = &[
-    ("F3", "CYCLE HUD", false),
-    ("CTRL+SHIFT+M", "MOUSE ABS/REL (FPS)", false),
-    ("CTRL+SHIFT+L", "LAUNCHER", true),
-    ("CTRL+SHIFT+Q", "QUIT", false),
+    ("F3", "Cycle HUD", false),
+    ("Ctrl+Shift+M", "Mouse abs/rel (FPS)", false),
+    ("Ctrl+Shift+L", "Launcher", true),
+    ("Ctrl+Shift+Q", "Quit", false),
 ];
-const HELP_TITLE: &str = "DECKSTREAM SHORTCUTS";
-const HELP_CLOSE_HINT: &str = "F1 OR LB+RB+MENU TO CLOSE";
+const HELP_TITLE: &str = "DeckStream Shortcuts";
+const HELP_CLOSE_HINT: &str = "F1 or LB+RB+Menu to close";
 /// How long the Shortcuts Overlay stays up unless closed sooner.
 const HELP_OVERLAY_FOR: Duration = Duration::from_secs(6);
 
@@ -331,12 +355,28 @@ enum HelpInk {
     Title,
     Hint,
     Section,
+    /// A key chip: drawn as text on a rounded key cap.
     Keys,
     Action,
 }
 
-/// One line of the Shortcuts Overlay: left edge, top edge, scale, text and how it is colored.
-type HelpItem = (i32, i32, i32, &'static str, HelpInk);
+/// One line of the Shortcuts Overlay: left edge, top edge, pixel size, text and how it is drawn.
+type HelpItem = (i32, i32, u16, &'static str, HelpInk);
+
+/// The font face a Shortcuts Overlay line is set in.
+fn help_bold(ink: HelpInk) -> bool {
+    matches!(ink, HelpInk::Title | HelpInk::Section | HelpInk::Keys)
+}
+
+/// Width and height of a Shortcuts Overlay line as drawn (a key chip includes its cap).
+fn help_item_size(px: u16, text: &str, ink: HelpInk) -> (i32, i32) {
+    let (w, h) = measure_text(text, px, help_bold(ink));
+    if ink == HelpInk::Keys { (w + 2 * KEY_CAP_PAD, h) } else { (w, h) }
+}
+
+/// Room each side of the text inside a key chip.
+const KEY_CAP_PAD: i32 = 8;
+const HELP_RADIUS: i32 = 20;
 
 #[derive(Debug)]
 struct HelpOverlayLayout {
@@ -344,7 +384,7 @@ struct HelpOverlayLayout {
     items: Vec<HelpItem>,
 }
 
-/// Lays the Shortcuts Overlay out at scale 2 if that fits the window with a 10 px margin, at scale 1 otherwise.
+/// Lays the Shortcuts Overlay out at the largest text size that fits the window with a 10 px margin.
 fn help_overlay_layout(win_w: u32, win_h: u32, has_launcher: bool) -> HelpOverlayLayout {
     let w = i32::try_from(win_w).unwrap_or(i32::MAX);
     let h = i32::try_from(win_h).unwrap_or(i32::MAX);
@@ -353,39 +393,36 @@ fn help_overlay_layout(win_w: u32, win_h: u32, has_launcher: bool) -> HelpOverla
         ("KEYBOARD / MOUSE", KEYBOARD_SHORTCUTS.iter().filter(|r| has_launcher || !r.2).map(|r| (r.0, r.1)).collect()),
     ];
     let mut layout = HelpOverlayLayout { card: Rect::new(0, 0, 1, 1), items: Vec::new() };
-    for scale in [2, 1] {
-        let pad = 12 * scale;
-        let line_h = 7 * scale;
-        let row_h = line_h + 5 * scale;
-        let col_gap = 16 * scale;
+    for (title_px, px, small_px) in [(24u16, 17u16, 13u16), (20, 15, 12), (17, 13, 11), (15, 11, 10)] {
+        let pad = i32::from(px) + 8;
+        let line_h = measure_text("Ag", px, false).1;
+        let row_h = line_h + i32::from(px) / 2;
+        let col_gap = i32::from(px);
+        let title_h = measure_text("Ag", title_px, true).1;
+        let small_h = measure_text("Ag", small_px, true).1;
         let rows = sections.iter().flat_map(|(_, rows)| rows.iter());
-        let key_w = rows.clone().map(|(k, _)| text_width(k, scale)).max().unwrap_or(0);
-        let action_w = rows.map(|(_, a)| text_width(a, scale)).max().unwrap_or(0);
-        let title_w = text_width(HELP_TITLE, scale) + 24 + text_width(HELP_CLOSE_HINT, 1);
+        let key_w = rows.clone().map(|(k, _)| help_item_size(px, k, HelpInk::Keys).0).max().unwrap_or(0);
+        let action_w = rows.map(|(_, a)| help_item_size(px, a, HelpInk::Action).0).max().unwrap_or(0);
+        let hint_w = help_item_size(small_px, HELP_CLOSE_HINT, HelpInk::Hint).0;
+        let title_w = help_item_size(title_px, HELP_TITLE, HelpInk::Title).0 + 24 + hint_w;
         let content_w = (key_w + col_gap + action_w).max(title_w);
         let card_w = content_w + 2 * pad;
 
         let mut items = Vec::new();
         // Laid out from y = 0, then moved to the center once the height is known.
         let mut y = pad;
-        items.push((pad, y, scale, HELP_TITLE, HelpInk::Title));
-        items.push((
-            pad + content_w - text_width(HELP_CLOSE_HINT, 1),
-            y + (line_h - 7) / 2,
-            1,
-            HELP_CLOSE_HINT,
-            HelpInk::Hint,
-        ));
-        y += line_h + 8 * scale;
+        items.push((pad, y, title_px, HELP_TITLE, HelpInk::Title));
+        items.push((pad + content_w - hint_w, y + (title_h - small_h) / 2, small_px, HELP_CLOSE_HINT, HelpInk::Hint));
+        y += title_h + i32::from(px);
         for (i, (name, rows)) in sections.iter().enumerate() {
             if i > 0 {
-                y += 6 * scale;
+                y += i32::from(px) / 2;
             }
-            items.push((pad, y, 1, *name, HelpInk::Section));
-            y += 7 + 4 * scale;
+            items.push((pad, y, small_px, *name, HelpInk::Section));
+            y += small_h + 6;
             for (keys, action) in rows {
-                items.push((pad, y, scale, *keys, HelpInk::Keys));
-                items.push((pad + key_w + col_gap, y, scale, *action, HelpInk::Action));
+                items.push((pad, y, px, *keys, HelpInk::Keys));
+                items.push((pad + key_w + col_gap, y, px, *action, HelpInk::Action));
                 y += row_h;
             }
         }
@@ -406,29 +443,31 @@ fn help_overlay_layout(win_w: u32, win_h: u32, has_launcher: bool) -> HelpOverla
     layout
 }
 
-fn draw_help_overlay(canvas: &mut Canvas<Window>, has_launcher: bool) {
+fn draw_help_overlay(canvas: &mut Canvas<Window>, fonts: &mut FontCache<'_>, has_launcher: bool) {
     let (w, h) = canvas.output_size().unwrap_or((1280, 800));
     let layout = help_overlay_layout(w, h, has_launcher);
-    let sky = Color::RGB(90, 195, 255);
     canvas.set_blend_mode(sdl2::render::BlendMode::Blend);
     // Dim the picture so the card reads clearly over any game.
     canvas.set_draw_color(Color::RGBA(0, 0, 0, 150));
     let _ = canvas.fill_rect(Rect::new(0, 0, w, h));
-    canvas.set_draw_color(Color::RGBA(16, 23, 38, 242));
-    let _ = canvas.fill_rect(layout.card);
-    canvas.set_draw_color(sky);
-    let _ = canvas.fill_rect(Rect::new(layout.card.x(), layout.card.y(), layout.card.width(), 4));
-    canvas.set_draw_color(Color::RGBA(255, 255, 255, 36));
-    let _ = canvas.draw_rect(layout.card);
-    for (x, y, scale, text, ink) in layout.items {
+    theme::draw_shadow(canvas, layout.card, HELP_RADIUS, 200);
+    theme::draw_glass_panel(canvas, layout.card, HELP_RADIUS);
+    for (x, y, px, text, ink) in layout.items {
+        let bold = help_bold(ink);
         let color = match ink {
-            HelpInk::Title => Color::RGB(238, 244, 252),
-            HelpInk::Hint => Color::RGB(150, 162, 182),
-            HelpInk::Section => sky,
+            HelpInk::Title => theme::TEXT_PRIMARY,
+            HelpInk::Hint => theme::TEXT_MUTED,
+            HelpInk::Section => theme::ACCENT_SKY,
             HelpInk::Keys => Color::RGB(255, 214, 120),
-            HelpInk::Action => Color::RGB(226, 232, 240),
+            HelpInk::Action => theme::TEXT_SECONDARY,
         };
-        draw_text(canvas, x, y, scale, text, color);
+        if ink == HelpInk::Keys {
+            let (cw, ch) = help_item_size(px, text, ink);
+            theme::fill_rounded_rect(canvas, Rect::new(x, y, cw.max(1) as u32, ch.max(1) as u32), 6, Color::RGBA(255, 255, 255, 18));
+            fonts.draw_text(canvas, x + KEY_CAP_PAD, y, text, px, bold, color);
+        } else {
+            fonts.draw_text(canvas, x, y, text, px, bold, color);
+        }
     }
 }
 
@@ -469,8 +508,8 @@ enum HudChord {
     Cancelled,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HudMode {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HudMode {
     Compact,
     Detailed,
     Off,
@@ -485,11 +524,12 @@ impl HudMode {
         }
     }
 
-    fn from_label(label: &str) -> Option<Self> {
+    pub(crate) fn from_label(label: &str) -> Option<Self> {
         [Self::Compact, Self::Detailed, Self::Off].into_iter().find(|m| m.label() == label)
     }
 
-    fn label(self) -> &'static str {
+    /// What client.conf keeps for this mode.
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Compact => "HUD: COMPACT",
             Self::Detailed => "HUD: DETAILED",
@@ -1035,6 +1075,8 @@ pub fn run_ui_session(
 
     let texture_creator = app.canvas.texture_creator();
     let mut video_out = VideoOutput { creator: &texture_creator, fallback: None, in_use: [None, None] };
+    // Text of the waiting card and the Shortcuts Overlay, rasterized once and reused every frame.
+    let mut fonts = FontCache::new(&texture_creator);
 
     let mut held = HeldInput::default();
     let mut held_sent = Instant::now();
@@ -1684,23 +1726,23 @@ pub fn run_ui_session(
                 app.canvas.clear();
                 let st = stats.lock().unwrap().clone();
                 let (headline, detail, accent) = match &st.decoder_error {
-                    Some(err) => ("DECODER ERROR", err.clone(), Color::RGB(255, 95, 90)),
+                    Some(err) => ("Decoder error", err.clone(), theme::ACCENT_CORAL),
                     None => (
-                        "WAITING FOR VIDEO",
+                        "Waiting for video",
                         format!(
-                            "[{}] {} | RX {} DEC {} | RTT {:.1}MS",
+                            "{} · {} · received {} · decoded {} · RTT {:.1} ms",
                             st.path_label, st.codec, st.frames_received, st.decoded_frames, st.rtt_ms
                         ),
-                        Color::RGB(90, 190, 255),
+                        theme::ACCENT_SKY,
                     ),
                 };
                 // Esc goes to the game here, so the cue names only what really leaves.
                 let cue = if has_launcher {
-                    "HOLD LB+RB+VIEW+MENU OR CTRL+SHIFT+Q TO QUIT | HOLD LB+RB+A FOR LAUNCHER"
+                    "Hold LB+RB+View+Menu or Ctrl+Shift+Q to quit · Hold LB+RB+A for the launcher"
                 } else {
-                    "HOLD LB+RB+VIEW+MENU OR CTRL+SHIFT+Q TO QUIT"
+                    "Hold LB+RB+View+Menu or Ctrl+Shift+Q to quit"
                 };
-                draw_status_card(&mut app.canvas, headline, &detail, Some(cue), accent);
+                draw_status_card(&mut app.canvas, &mut fonts, headline, &detail, Some(cue), accent);
             }
 
             if let Some((ref msg, ts, dur)) = toast {
@@ -1716,7 +1758,7 @@ pub fn run_ui_session(
                 help_overlay_until = None;
             }
             if help_overlay_until.is_some() {
-                draw_help_overlay(&mut app.canvas, has_launcher);
+                draw_help_overlay(&mut app.canvas, &mut fonts, has_launcher);
             }
 
             if let Some((reason, since)) = leaving {
@@ -1895,57 +1937,66 @@ mod tests {
         assert_eq!(stall_notice(secs(2), &st(10, 0.0, 6.0)).unwrap(), "NO NEW PICTURE FOR 2 S - THE PC SENDS NO NEW PICTURE");
     }
 
-    /// Every line a status card draws lies within the card, 24 px clear of its sides, and the card within the window.
+    /// Every line a status card draws lies within the card, clear of its sides, and the card within the window.
     fn assert_splash_fits(win: (u32, u32), headline: &str, detail: &str) {
         let l = splash_card_layout(win.0, win.1, headline, detail);
         let card = l.card;
         let (left, right) = (card.x(), card.x() + card.width() as i32);
         let (top, bottom) = (card.y(), card.y() + card.height() as i32);
         assert!(left >= 0 && right <= win.0 as i32 && top >= 0 && bottom <= win.1 as i32, "card {card:?} in {win:?}");
-        let cue = "HOLD LB+RB+VIEW+MENU OR CTRL+SHIFT+Q TO QUIT | HOLD LB+RB+A FOR LAUNCHER";
-        let (cue_x, cue_w) = centered_text(l.inner_x, l.inner_w, cue, 1);
-        for (text, scale, (x, y, w)) in [
-            (headline, l.headline_scale, l.headline),
-            (detail, l.detail_scale, l.detail),
-            (cue, 1, (cue_x, l.cue_y, cue_w)),
-        ] {
-            // The width is what draw_text_truncated actually draws.
-            assert_eq!(w, text_width(&truncate_to_width(text, scale, l.inner_w), scale), "{text:?}");
-            assert!(x >= left + CARD_PAD_X && x + w <= right - CARD_PAD_X, "{text:?} at {scale} overflows {card:?} in {win:?}");
-            assert!(y > top + 4 && y + 7 * scale <= bottom - 8, "{text:?} at {scale} leaves {card:?} vertically");
+        if win.1 < CARD_H {
+            return; // A window shorter than the card: it fills the height, lines may be clipped.
         }
-        assert!(l.headline.1 + 7 * l.headline_scale < l.detail.1, "headline and detail overlap in {win:?}");
-        assert!(l.detail.1 + 7 * l.detail_scale < l.cue_y, "detail and cue overlap in {win:?}");
+        let cue = "Hold LB+RB+View+Menu or Ctrl+Shift+Q to quit · Hold LB+RB+A for the launcher";
+        let (cue_x, cue_w) = centered_text(l.inner_x, l.inner_w, cue, CUE_PX, false);
+        let line_h = |px: u16, bold: bool| measure_text("Ag", px, bold).1;
+        for (text, px, bold, (x, y, w)) in [
+            (headline, l.headline_px, true, l.headline),
+            (detail, l.detail_px, false, l.detail),
+            (cue, CUE_PX, false, (cue_x, l.cue_y, cue_w)),
+        ] {
+            // The width is what the font cache actually draws.
+            assert_eq!(w, measure_text(&truncate_text(text, px, bold, l.inner_w), px, bold).0, "{text:?}");
+            assert!(x >= left + CARD_PAD_X && x + w <= right - CARD_PAD_X, "{text:?} at {px} overflows {card:?} in {win:?}");
+            assert!(y > top + 18 && y + line_h(px, bold) <= bottom - 8, "{text:?} at {px} leaves {card:?} vertically");
+        }
+        assert!(l.headline.1 + line_h(l.headline_px, true) <= l.detail.1, "headline and detail overlap in {win:?}");
+        assert!(l.detail.1 + line_h(l.detail_px, false) <= l.cue_y, "detail and cue overlap in {win:?}");
     }
 
     #[test]
     fn splash_card_keeps_long_lines_inside_the_card() {
-        let other_build = ("HOST PC RUNS ANOTHER DECKSTREAM BUILD", "REDEPLOY THIS DECK SO BOTH MATCH (ESC OR LB+RB+VIEW+MENU TO QUIT)");
-        let long_game = "LAUNCHING THE ELDER SCROLLS V: SKYRIM SPECIAL EDITION \u{2014} ANNIVERSARY UPGRADE PACK";
-        for win in [(640, 480), (800, 600), (1280, 800), (1920, 1080), (320, 240), (100, 400)] {
+        let other_build = ("Your PC runs another DeckStream build", "Update this device so both match · Esc or LB+RB+View+Menu to quit · Press Y / View for Switch or Pair PC");
+        let long_game = "Launching The Elder Scrolls V: Skyrim Special Edition \u{2014} Anniversary Upgrade Pack";
+        for win in [(640, 480), (800, 600), (1280, 800), (1920, 1080), (3840, 2160), (320, 240), (100, 400), (640, 120)] {
             assert_splash_fits(win, other_build.0, other_build.1);
-            assert_splash_fits(win, long_game, "PLEASE WAIT FOR THE GAME TO START ON THE HOST PC");
-            assert_splash_fits(win, "DECKSTREAM", "CONNECTING TO HOST PC...");
+            assert_splash_fits(win, long_game, "Please wait for the game to start on your PC");
+            assert_splash_fits(win, "DeckStream", "Connecting to your PC…");
             assert_splash_fits(win, "", "");
         }
     }
 
     #[test]
-    fn splash_card_picks_the_largest_scale_that_fits() {
-        let (headline, detail) = ("HOST PC RUNS ANOTHER DECKSTREAM BUILD", "REDEPLOY THIS DECK SO BOTH MATCH (ESC OR LB+RB+VIEW+MENU TO QUIT)");
-        // On the Deck's 1280x800 the detail is 778 px at scale 2: the old 760 px card cut it off; this one fits it whole.
+    fn splash_card_picks_the_largest_size_that_fits() {
+        let (headline, detail) = ("Your PC runs another DeckStream build", "Update this device so both match · Esc or LB+RB+View+Menu to quit");
         let deck = splash_card_layout(1280, 800, headline, detail);
         assert_eq!(deck.card.width(), 860);
-        assert_eq!((deck.headline_scale, deck.detail_scale), (3, 2));
-        assert_eq!(deck.detail.2, text_width(detail, 2));
-        // At 640x480 both drop a size rather than overflow, and neither needs cutting.
+        assert_eq!(deck.headline_px, HEADLINE_PX[0]);
+        // Each line is drawn at the largest size whose width fits, and whole when it fits at all.
+        for l in [&deck, &splash_card_layout(640, 480, headline, detail)] {
+            let fits = |text: &str, px: u16, bold: bool| measure_text(text, px, bold).0 <= l.inner_w;
+            let larger_detail = DETAIL_PX.iter().take_while(|&&px| px > l.detail_px);
+            assert!(larger_detail.clone().all(|&px| !fits(detail, px, false)), "a larger detail size fits");
+            if fits(detail, l.detail_px, false) {
+                assert_eq!(l.detail.2, measure_text(detail, l.detail_px, false).0);
+            }
+            assert!(HEADLINE_PX.iter().take_while(|&&px| px > l.headline_px).all(|&px| !fits(headline, px, true)));
+        }
         let small = splash_card_layout(640, 480, headline, detail);
-        assert_eq!((small.headline_scale, small.detail_scale), (2, 1));
-        assert_eq!(small.detail.2, text_width(detail, 1));
-        assert_eq!(small.headline.2, text_width(headline, 2));
+        assert!(small.inner_w < deck.inner_w && small.detail.2 <= small.inner_w, "the narrow card fits its lines");
         // Short lines stay at full size and centered.
-        let short = splash_card_layout(1280, 800, "DECKSTREAM", "CONNECTING TO HOST PC...");
-        assert_eq!((short.headline_scale, short.detail_scale), (3, 2));
+        let short = splash_card_layout(1280, 800, "DeckStream", "Connecting to your PC…");
+        assert_eq!((short.headline_px, short.detail_px), (HEADLINE_PX[0], DETAIL_PX[0]));
         let card_mid = short.card.x() + short.card.width() as i32 / 2;
         assert!((short.headline.0 + short.headline.2 / 2 - card_mid).abs() <= 1);
     }
@@ -1953,33 +2004,38 @@ mod tests {
     #[test]
     fn shortcuts_overlay_fits_supported_windows() {
         for has_launcher in [true, false] {
-            for (w, h) in [(640, 480), (800, 600), (1280, 800), (1920, 1080)] {
+            for (w, h) in [(640, 480), (800, 600), (1280, 800), (1920, 1080), (3840, 2160)] {
                 let l = help_overlay_layout(w, h, has_launcher);
                 let card = l.card;
                 let (left, right) = (card.x(), card.x() + card.width() as i32);
                 let (top, bottom) = (card.y(), card.y() + card.height() as i32);
                 assert!(left >= 10 && right <= w as i32 - 10 && top >= 10 && bottom <= h as i32 - 10, "{card:?} in {w}x{h}");
-                for &(x, y, scale, text, _) in &l.items {
-                    assert!(x >= left + 12 && x + text_width(text, scale) <= right - 12, "{text:?} overflows {card:?}");
-                    assert!(y >= top + 12 && y + 7 * scale <= bottom - 12, "{text:?} leaves {card:?} vertically");
+                let size = |i: &HelpItem| help_item_size(i.2, i.3, i.4);
+                for item in &l.items {
+                    let (x, y, _, text, _) = *item;
+                    let (iw, ih) = size(item);
+                    assert!(x >= left + 12 && x + iw <= right - 12, "{text:?} overflows {card:?}");
+                    assert!(y >= top + 12 && y + ih <= bottom - 12, "{text:?} leaves {card:?} vertically");
                 }
                 // No two lines overlap.
                 for (i, a) in l.items.iter().enumerate() {
                     for b in &l.items[i + 1..] {
-                        let apart_x = a.0 + text_width(a.3, a.2) <= b.0 || b.0 + text_width(b.3, b.2) <= a.0;
-                        let apart_y = a.1 + 7 * a.2 <= b.1 || b.1 + 7 * b.2 <= a.1;
+                        let (aw, ah) = size(a);
+                        let (bw, bh) = size(b);
+                        let apart_x = a.0 + aw <= b.0 || b.0 + bw <= a.0;
+                        let apart_y = a.1 + ah <= b.1 || b.1 + bh <= a.1;
                         assert!(apart_x || apart_y, "{:?} overlaps {:?} in {w}x{h}", a.3, b.3);
                     }
                 }
                 let has = |text: &str| l.items.iter().any(|i| i.3 == text);
-                assert!(has(HELP_TITLE) && has(HELP_CLOSE_HINT) && has("HOLD LB+RB + VIEW+MENU") && has("LB+RB + R3"));
-                assert!(has("CTRL+SHIFT+M") && has("MOUSE ABS/REL (FPS)") && has("F3") && has("CTRL+SHIFT+Q"));
-                assert_eq!(has("HOLD LB+RB + A"), has_launcher, "launcher row only with a launcher");
-                assert_eq!(has("CTRL+SHIFT+L"), has_launcher, "launcher key only with a launcher");
+                assert!(has(HELP_TITLE) && has(HELP_CLOSE_HINT) && has("Hold LB+RB + View+Menu") && has("LB+RB + R3"));
+                assert!(has("Ctrl+Shift+M") && has("Mouse abs/rel (FPS)") && has("F3") && has("Ctrl+Shift+Q"));
+                assert_eq!(has("Hold LB+RB + A"), has_launcher, "launcher row only with a launcher");
+                assert_eq!(has("Ctrl+Shift+L"), has_launcher, "launcher key only with a launcher");
             }
         }
         // The Deck gets the large text.
-        assert!(help_overlay_layout(1280, 800, true).items.iter().any(|i| i.3 == HELP_TITLE && i.2 == 2));
+        assert!(help_overlay_layout(1280, 800, true).items.iter().any(|i| i.3 == HELP_TITLE && i.2 == 24));
     }
 
     #[test]

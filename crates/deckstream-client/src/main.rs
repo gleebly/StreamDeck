@@ -1,20 +1,26 @@
 mod audio;
 mod audio_buffer;
 mod decoder;
+mod font;
 mod gl_video;
+mod hosts;
 mod hud;
 mod launcher;
 mod net;
+mod pair_ui;
 mod pacing;
 mod pointer;
 mod recovery;
 mod settings;
+mod theme;
 mod ui;
 
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
 use deckstream_proto::packet::{LauncherApp, LauncherAppList, VideoCodec, buttons};
+use hosts::{HostStore, SavedHost};
 use launcher::{LauncherOutcome, StreamProfile};
+use pair_ui::HostPickOutcome;
 use sdl2::event::Event;
 use sdl2::keyboard::Scancode;
 use sdl2::pixels::Color;
@@ -48,17 +54,18 @@ impl From<CodecArg> for VideoCodec {
 #[derive(Parser, Debug)]
 #[command(name = "deckstream-client", about = "Ultra-low-latency Steam Deck OLED streaming client & game launcher")]
 struct Args {
-    /// Host endpoint(s) to race (LAN IP + IPv6 + Tailscale IP for automatic Home/Remote switching)
-    #[arg(short = 'H', long = "host", required = true)]
+    /// Host endpoint(s) to race (LAN IP + IPv6 + Tailscale IP for automatic Home/Remote switching). Give it with
+    /// --psk, or leave both out to pick (or pair) a PC on screen
+    #[arg(short = 'H', long = "host")]
     hosts: Vec<String>,
 
     /// Default UDP port if omitted in --host
     #[arg(short, long, default_value_t = net::default_port())]
     port: u16,
 
-    /// Pre-shared pairing key from deckstream-host (~/.config/deckstream/psk)
+    /// Pre-shared pairing key from deckstream-host (~/.config/deckstream/psk); goes with --host
     #[arg(long)]
-    psk: String,
+    psk: Option<String>,
 
     /// Largest stream width. 1080p scaled down on the Deck beats a panel-sized stream at every bitrate
     #[arg(long, default_value_t = 1920)]
@@ -110,29 +117,113 @@ struct Args {
     list_apps: bool,
 }
 
-/// Checks if the user pressed Quit/Esc/B while waiting on a splash screen.
-fn poll_splash_quit(app: &mut ui::SdlApp) -> bool {
-    let events: Vec<Event> = app.event_pump.poll_iter().collect();
-    for ev in events {
-        match ev {
-            Event::Quit { .. } => return true,
-            Event::ControllerDeviceAdded { .. } | Event::ControllerDeviceRemoved { .. } => {
-                app.handle_controller_hotplug(&ev);
+/// What the player asked for on a waiting splash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SplashChoice {
+    Wait,
+    Quit,
+    SwitchHost,
+}
+
+/// Follows the buttons across the polls of one splash: Y on its press, View on its release and only when pressed
+/// on its own (it is part of the quit chord).
+struct SplashKeys {
+    y_armed: bool,
+    view: launcher::CleanTap,
+}
+
+impl SplashKeys {
+    /// Buttons already held when the splash appears count only once let go.
+    fn new(app: &ui::SdlApp) -> Self {
+        let held = ui::read_merged_controllers(&app.controllers).map_or(0, |g| g.buttons);
+        Self { y_armed: held & buttons::Y == 0, view: launcher::CleanTap::default() }
+    }
+
+    /// Checks for Quit (window close, Esc, the quit chord) and, when `can_switch`, for Switch or Pair PC (Y, View,
+    /// Tab, P).
+    fn poll(&mut self, app: &mut ui::SdlApp, can_switch: bool) -> SplashChoice {
+        let mut choice = SplashChoice::Wait;
+        let events: Vec<Event> = app.event_pump.poll_iter().collect();
+        for ev in events {
+            match ev {
+                Event::Quit { .. } => return SplashChoice::Quit,
+                Event::ControllerDeviceAdded { .. } | Event::ControllerDeviceRemoved { .. } => {
+                    app.handle_controller_hotplug(&ev);
+                }
+                Event::KeyDown { scancode: Some(Scancode::Escape), .. } => return SplashChoice::Quit,
+                Event::KeyDown { scancode: Some(Scancode::Tab | Scancode::P | Scancode::Y), repeat: false, .. }
+                    if can_switch =>
+                {
+                    choice = SplashChoice::SwitchHost;
+                }
+                _ => {}
             }
-            Event::KeyDown {
-                scancode: Some(Scancode::Escape),
-                ..
-            } => return true,
-            _ => {}
+        }
+        if let Some(gp) = ui::read_merged_controllers(&app.controllers) {
+            let quit_chord = buttons::LB | buttons::RB | buttons::START | buttons::BACK;
+            if (gp.buttons & quit_chord) == quit_chord {
+                return SplashChoice::Quit;
+            }
+            let view_tapped = self.view.update(gp.buttons, buttons::BACK, quit_chord & !buttons::BACK);
+            let y_down = gp.buttons & buttons::Y != 0;
+            let y_pressed = y_down && self.y_armed;
+            self.y_armed = !y_down;
+            if can_switch && (view_tapped || y_pressed) {
+                choice = SplashChoice::SwitchHost;
+            }
+        }
+        choice
+    }
+}
+
+/// Shows a waiting splash for about 1.2 s, or until the player quits or asks for the PC picker.
+fn wait_on_splash(app: &mut ui::SdlApp, can_switch: bool) -> SplashChoice {
+    let mut keys = SplashKeys::new(app);
+    for _ in 0..12 {
+        match keys.poll(app, can_switch) {
+            SplashChoice::Wait => std::thread::sleep(Duration::from_millis(100)),
+            other => return other,
         }
     }
-    if let Some(gp) = ui::read_merged_controllers(&app.controllers) {
-        let quit_chord = buttons::LB | buttons::RB | buttons::START | buttons::BACK;
-        if (gp.buttons & quit_chord) == quit_chord {
-            return true;
-        }
+    SplashChoice::Wait
+}
+
+/// Who to stream from: the endpoints and key given on the command line, or a PC paired on this device.
+struct Target {
+    candidates: Vec<SocketAddr>,
+    /// The PSK, or this device's key on a paired PC. Never logged.
+    psk: String,
+    /// The paired PC, when not streaming from the command line's.
+    host: Option<SavedHost>,
+}
+
+impl Target {
+    fn saved(host: SavedHost) -> Self {
+        Self { candidates: host.endpoint_addrs(), psk: host.device_key.clone(), host: Some(host) }
     }
-    false
+}
+
+/// The paired PC's own profile on top of the command line's, with a codec this device decodes.
+fn profile_for(host: &SavedHost, base: StreamProfile) -> StreamProfile {
+    let mut profile = host.apply_profile(base);
+    profile.codec = decoder::pick_supported_codec(profile.codec);
+    profile
+}
+
+/// Whether `--host` and `--psk` make a command-line target: both, or neither (`None`: pick a paired PC).
+fn cli_target(args: &Args) -> Result<Option<Target>> {
+    match (args.hosts.is_empty(), &args.psk) {
+        (false, Some(psk)) => {
+            let candidates = net::resolve_endpoints(&args.hosts, args.port);
+            if candidates.is_empty() {
+                anyhow::bail!("Could not resolve any host endpoints from {:?}", args.hosts);
+            }
+            Ok(Some(Target { candidates, psk: psk.clone(), host: None }))
+        }
+        (true, None) => Ok(None),
+        (false, None) => anyhow::bail!("--host needs --psk too (or leave both out to pick a paired PC on screen)"),
+        (true, Some(_)) => anyhow::bail!("--psk needs --host too (or leave both out to pick a paired PC on screen)"),
+    }
 }
 
 struct StreamDump {
@@ -227,6 +318,7 @@ fn open_session(
 
 fn run_headless_benchmark(
     args: &Args,
+    psk: &str,
     candidates: &[SocketAddr],
     negotiated_codec: VideoCodec,
     secs: u64,
@@ -254,13 +346,7 @@ fn run_headless_benchmark(
         stats,
         mailbox,
         video_dec,
-    } = open_session(
-        &socket,
-        peer,
-        &args.psk,
-        &profile,
-        decoder::FrameOutput::TenBit,
-    )?;
+    } = open_session(&socket, peer, psk, &profile, decoder::FrameOutput::TenBit)?;
     let (audio_tx, audio_rx) = mpsc::sync_channel::<(Instant, audio_buffer::AudioPacket)>(64);
     let (rumble_tx, _rumble_rx) = mpsc::sync_channel::<(u16, u16, u16)>(16);
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -295,7 +381,7 @@ fn run_headless_benchmark(
         Arc::clone(&socket),
         Arc::clone(&peer_shared),
         welcome.session_id,
-        &args.psk,
+        psk,
         &client_nonce,
         &welcome.nonce,
         Arc::clone(&stats),
@@ -425,9 +511,9 @@ fn main() -> Result<()> {
     gstreamer::init().context("Failed to initialize GStreamer")?;
 
     let args = Args::parse();
-    let candidates = net::resolve_endpoints(&args.hosts, args.port);
-    if candidates.is_empty() {
-        anyhow::bail!("Could not resolve any host endpoints from {:?}", args.hosts);
+    let cli = cli_target(&args)?;
+    if cli.is_none() && (args.list_apps || args.headless_bench.is_some()) {
+        anyhow::bail!("--list-apps and --headless-bench need --host and --psk");
     }
 
     let negotiated_codec = decoder::pick_supported_codec(args.codec.into());
@@ -437,13 +523,14 @@ fn main() -> Result<()> {
         args.height,
         args.fps,
         negotiated_codec.name(),
-        candidates
+        cli.as_ref().map(|t| t.candidates.as_slice()).unwrap_or_default()
     );
 
-    if args.list_apps {
+    if let Some(cli) = cli.as_ref().filter(|_| args.list_apps) {
+        let (candidates, psk) = (&cli.candidates, &cli.psk);
         let socket = net::create_dual_stack_client_socket()?;
-        let (peer, rtt) = net::race_endpoints(&socket, &candidates)?;
-        let list = net::fetch_app_list(&socket, peer, &args.psk)?;
+        let (peer, rtt) = net::race_endpoints(&socket, candidates)?;
+        let list = net::fetch_app_list(&socket, peer, psk)?;
         println!(
             "Host: {} ({} [{:.2} ms]) | {} entries | running_app_id={}",
             list.host_name,
@@ -466,12 +553,7 @@ fn main() -> Result<()> {
         // Also verify real UDP cover art fetch for the first game with cover art!
         if let Some(first_game) = list.apps.iter().find(|a| a.app_id != 0 && a.has_cover) {
             let stop = Arc::new(AtomicBool::new(false));
-            let rx = net::spawn_cover_fetcher(
-                peer,
-                args.psk.clone(),
-                vec![first_game.app_id],
-                Arc::clone(&stop),
-            );
+            let rx = net::spawn_cover_fetcher(peer, psk.clone(), vec![first_game.app_id], Arc::clone(&stop));
             match rx.recv_timeout(Duration::from_secs(2)) {
                 Ok(cov) => {
                     println!(
@@ -489,13 +571,20 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    if let Some(secs) = args.headless_bench {
-        return run_headless_benchmark(&args, &candidates, negotiated_codec, secs);
+    if let (Some(cli), Some(secs)) = (cli.as_ref(), args.headless_bench) {
+        return run_headless_benchmark(&args, &cli.psk, &cli.candidates, negotiated_codec, secs);
     }
+
+    // The PCs paired on this device. Unreadable: start with none rather than refuse to run.
+    let mut store = HostStore::load().unwrap_or_else(|e| {
+        log::warn!("Could not read the paired PCs ({e:#}); keeping new pairings in memory only");
+        HostStore::in_memory()
+    });
 
     // Create the SDL2 window/canvas/controllers ONCE so Launcher <-> Game transitions never flicker!
     let mut sdl_app = ui::SdlApp::init(args.width as u32, args.height as u32, args.fullscreen)?;
-    let mut profile = StreamProfile {
+    // The command line's profile; a paired PC's remembered quality goes on top of it.
+    let base_profile = StreamProfile {
         width: args.width,
         height: args.height,
         fps: args.fps.max(1),
@@ -507,6 +596,19 @@ fn main() -> Result<()> {
             .unwrap_or(65_000),
     };
 
+    // Without --host: the PC used last, or the picker when none is paired yet.
+    let mut target = match cli {
+        Some(t) => t,
+        None => match store.most_recent() {
+            Some(host) => Target::saved(host),
+            None => match pair_ui::run_host_picker(&mut sdl_app, &mut store, false)? {
+                HostPickOutcome::Connect(host) => Target::saved(host),
+                HostPickOutcome::Back | HostPickOutcome::Quit => return Ok(()),
+            },
+        },
+    };
+    let mut profile = target.host.as_ref().map_or(base_profile, |h| profile_for(h, base_profile));
+
     let mut mode = if args.direct {
         AppMode::Stream
     } else {
@@ -514,40 +616,74 @@ fn main() -> Result<()> {
     };
     let mut active_peer: Option<(SocketAddr, Duration)> = None;
     let mut last_selected_app_id: Option<u32> = None;
+    let mut switch_host = false;
 
     loop {
+        if std::mem::take(&mut switch_host) {
+            match pair_ui::run_host_picker(&mut sdl_app, &mut store, true)? {
+                HostPickOutcome::Connect(host) => {
+                    log::info!("Switching to {} ({})", host.host_name, host.host_id);
+                    profile = profile_for(&host, base_profile);
+                    target = Target::saved(host);
+                    last_selected_app_id = None;
+                }
+                HostPickOutcome::Back => {}
+                HostPickOutcome::Quit => return Ok(()),
+            }
+            mode = AppMode::Launcher;
+            active_peer = None;
+        }
+        // A paired PC can be switched from every waiting splash; a command-line one only from the launcher.
+        let can_switch = target.host.is_some();
+        let switch_hint = if can_switch { " · Press Y / View for Switch or Pair PC" } else { "" };
         let socket = Arc::new(net::create_dual_stack_client_socket()?);
 
         // 1. Discover fastest host path (reuse recent probe when launching directly from Launcher!)
         let (peer, probe_rtt) = match active_peer.take() {
             Some(existing) => existing,
             None => {
-                sdl_app.show_status_splash(
-                    "DECKSTREAM",
-                    "CONNECTING TO HOST PC...",
-                    Color::RGB(56, 189, 248),
-                );
-                match net::race_endpoints(&socket, &candidates) {
-                    Ok(x) => x,
+                let connecting = match &target.host {
+                    Some(h) => format!("Connecting to {}…", h.host_name),
+                    None => "Connecting to your PC…".to_string(),
+                };
+                sdl_app.show_status_splash("DeckStream", &connecting, Color::RGB(56, 189, 248));
+                match net::race_endpoints_discovering(&socket, &target.candidates) {
+                    Ok((peer, rtt, advertised)) => {
+                        // A paired PC's saved endpoints follow its address changes.
+                        if let Some(host_id) = target.host.as_ref().map(|h| h.host_id.clone()) {
+                            let mut seen = advertised;
+                            seen.insert(0, peer);
+                            if let Err(e) = store.merge_endpoints(&host_id, &seen) {
+                                log::warn!("Could not save the PC's new addresses: {e:#}");
+                            }
+                            if let Err(e) = store.touch_connected(&host_id, hosts::now_unix()) {
+                                log::warn!("Could not save when the PC was last used: {e:#}");
+                            }
+                            if let Some(updated) = store.get(&host_id) {
+                                target.candidates = updated.endpoint_addrs();
+                                target.host = Some(updated.clone());
+                            }
+                        }
+                        (peer, rtt)
+                    }
                     Err(e) => {
                         log::warn!("{e} — retrying in 1.2s...");
                         let (title, line) = if e.downcast_ref::<net::OtherBuild>().is_some() {
                             (
-                                "HOST PC RUNS ANOTHER DECKSTREAM BUILD",
-                                "REDEPLOY THIS DECK SO BOTH MATCH (ESC OR LB+RB+VIEW+MENU TO QUIT)",
+                                "Your PC runs another DeckStream build",
+                                format!("Update this device so both match · Esc or LB+RB+View+Menu to quit{switch_hint}"),
                             )
                         } else {
                             (
-                                "HOST PC UNREACHABLE",
-                                "RETRYING CONNECTION... (ESC OR LB+RB+VIEW+MENU TO QUIT)",
+                                "Can't reach your PC",
+                                format!("Retrying… · Esc or LB+RB+View+Menu to quit{switch_hint}"),
                             )
                         };
-                        sdl_app.show_status_splash(title, line, Color::RGB(251, 191, 36));
-                        for _ in 0..12 {
-                            if poll_splash_quit(&mut sdl_app) {
-                                return Ok(());
-                            }
-                            std::thread::sleep(Duration::from_millis(100));
+                        sdl_app.show_status_splash(title, &line, Color::RGB(251, 191, 36));
+                        match wait_on_splash(&mut sdl_app, can_switch) {
+                            SplashChoice::Quit => return Ok(()),
+                            SplashChoice::SwitchHost => switch_host = true,
+                            SplashChoice::Wait => {}
                         }
                         continue;
                     }
@@ -564,16 +700,17 @@ fn main() -> Result<()> {
         // 2. Moonlight-style Steam Game Launcher mode
         if mode == AppMode::Launcher {
             sdl_app.show_status_splash(
-                "DECKSTREAM",
-                &format!("LOADING STEAM LIBRARY OVER {path_label}..."),
+                "DeckStream",
+                &format!("Loading your Steam library over {path_label}…"),
                 Color::RGB(56, 189, 248),
             );
-            let (catalog, library_notice) = match net::fetch_app_list(&socket, peer, &args.psk) {
+            let (catalog, library_notice) = match net::fetch_app_list(&socket, peer, &target.psk) {
                 Ok(list) => (list, None),
                 Err(e) => {
                     log::warn!("Could not fetch Steam library ({e}); showing Desktop fallback");
+                    let host_name = target.host.as_ref().map_or_else(|| "Host PC".to_string(), |h| h.host_name.clone());
                     let fallback = LauncherAppList {
-                        host_name: "HOST PC".to_string(),
+                        host_name,
                         running_app_id: 0,
                         apps: vec![LauncherApp {
                             app_id: 0,
@@ -583,7 +720,7 @@ fn main() -> Result<()> {
                             is_running: false,
                         }],
                     };
-                    (fallback, Some("COULD NOT LOAD STEAM LIBRARY - PRESS X TO RETRY"))
+                    (fallback, Some("Could not load the Steam library · press X to retry"))
                 }
             };
 
@@ -592,7 +729,7 @@ fn main() -> Result<()> {
                 &socket,
                 peer,
                 probe_rtt,
-                &args.psk,
+                &target.psk,
                 &catalog,
                 profile,
                 last_selected_app_id,
@@ -606,6 +743,10 @@ fn main() -> Result<()> {
                     active_peer = None;
                     continue;
                 }
+                LauncherOutcome::SwitchHost => {
+                    switch_host = true;
+                    continue;
+                }
                 LauncherOutcome::Launch {
                     app_id,
                     app_name,
@@ -616,19 +757,24 @@ fn main() -> Result<()> {
                         sdl_app.settings.save();
                     }
                     profile = chosen_profile;
+                    if let Some(host_id) = target.host.as_ref().map(|h| h.host_id.clone())
+                        && let Err(e) = store.update_profile(&host_id, &profile)
+                    {
+                        log::warn!("Could not save the quality for this PC: {e:#}");
+                    }
                     last_selected_app_id = Some(app_id);
                     let headline = if app_id == 0 {
-                        "CONNECTING TO DESKTOP".to_string()
+                        "Connecting to Desktop".to_string()
                     } else {
-                        format!("LAUNCHING {}", app_name.to_ascii_uppercase())
+                        format!("Launching {app_name}")
                     };
                     sdl_app.show_status_splash(
                         &headline,
-                        &format!("STARTING {} STREAM OVER {}...", profile.short_label(), path_label),
+                        &format!("Starting {} stream over {}…", profile.short_label(), path_label),
                         Color::RGB(72, 232, 152),
                     );
                     if app_id != 0 {
-                        match net::launch_remote_app(&socket, peer, &args.psk, app_id) {
+                        match net::launch_remote_app(&socket, peer, &target.psk, app_id) {
                             Ok(msg) => log::info!("Host launch ack: {msg}"),
                             Err(e) => log::warn!("Host launch warning for app_id={app_id}: {e}"),
                         }
@@ -647,25 +793,24 @@ fn main() -> Result<()> {
             stats,
             mailbox,
             video_dec,
-        } = match open_session(&socket, peer, &args.psk, &profile, sdl_app.frame_output) {
+        } = match open_session(&socket, peer, &target.psk, &profile, sdl_app.frame_output) {
             Ok(session) => session,
             Err(e) => {
                 log::error!("Handshake failed: {e}");
-                sdl_app.show_status_splash(
-                    "HANDSHAKE FAILED",
-                    "CHECK PAIRING KEY / HOST — RETRYING...",
-                    Color::RGB(255, 105, 97),
-                );
-                for _ in 0..12 {
-                    if poll_splash_quit(&mut sdl_app) {
-                        return Ok(());
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
+                let detail = if target.host.is_some() {
+                    format!("Your PC did not accept this device · retrying…{switch_hint}")
+                } else {
+                    "Check the pairing key / PC · retrying…".to_string()
+                };
+                sdl_app.show_status_splash("Handshake failed", &detail, Color::RGB(255, 105, 97));
+                match wait_on_splash(&mut sdl_app, can_switch) {
+                    SplashChoice::Quit => return Ok(()),
+                    SplashChoice::SwitchHost => switch_host = true,
+                    SplashChoice::Wait => {}
                 }
                 continue;
             }
         };
-
         log::info!(
             "Session {} established: {}x{}@{}Hz {} (init {} kbps)",
             welcome.session_id,
@@ -688,7 +833,7 @@ fn main() -> Result<()> {
         let rx_handle = net::run_recv_loop(
             Arc::clone(&socket),
             Arc::clone(&peer_shared),
-            candidates.clone(),
+            target.candidates.clone(),
             welcome.session_id,
             welcome.codec,
             move |bytes, meta| vdec_cb.push_encoded(bytes, meta),
@@ -709,7 +854,7 @@ fn main() -> Result<()> {
             Arc::clone(&socket),
             Arc::clone(&peer_shared),
             welcome.session_id,
-            &args.psk,
+            &target.psk,
             &client_nonce,
             &welcome.nonce,
             Arc::clone(&stats),
@@ -751,8 +896,8 @@ fn main() -> Result<()> {
             ui::UiExitReason::ReconnectNeeded => {
                 log::info!("Reconnecting automatically (sleep/wake or Wi-Fi switch)...");
                 sdl_app.show_status_splash(
-                    "RECONNECTING",
-                    "RE-RACING FASTEST PATH TO PC...",
+                    "Reconnecting",
+                    "Finding the fastest path to your PC…",
                     Color::RGB(251, 191, 36),
                 );
                 std::thread::sleep(Duration::from_millis(400));

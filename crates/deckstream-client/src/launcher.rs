@@ -1,12 +1,13 @@
 use crate::decoder;
-use crate::hud::{draw_hud_pill, draw_text, draw_text_truncated, fit_pill_text, hud_pill_size, text_width};
+use crate::font::{FontCache, measure_text};
 use crate::net::{self, DecodedCover, SettingsEvent};
 use crate::pointer::normalize_wheel_y;
-use crate::ui::{SdlApp, read_merged_controllers};
+use crate::theme::{self, Icon, PillStyle};
+use crate::ui::{HudMode, PacingMode, SdlApp, read_merged_controllers};
 use anyhow::Result;
 use deckstream_proto::packet::{LauncherApp, LauncherAppList, SettingsAction, VideoCodec, buttons};
 use sdl2::event::{Event, WindowEvent};
-use sdl2::keyboard::Scancode;
+use sdl2::keyboard::{Mod, Scancode};
 use sdl2::mouse::{MouseButton, MouseWheelDirection};
 use sdl2::pixels::{Color, PixelFormatEnum};
 use sdl2::rect::Rect;
@@ -31,7 +32,7 @@ pub struct StreamProfile {
 
 impl StreamProfile {
     pub fn short_label(&self) -> String {
-        format!("{}P@{}HZ {}", self.height, self.fps, self.codec.name())
+        format!("{}p · {} Hz {}", self.height, self.fps, self.codec.name())
     }
 }
 
@@ -42,43 +43,49 @@ pub enum LauncherOutcome {
         profile: StreamProfile,
     },
     Refresh,
+    /// Pick another PC, or pair with a new one.
+    SwitchHost,
     Quit,
 }
 
 const QUALITY_PRESETS: &[(u16, u16, u16, &str)] = &[
-    (1920, 1080, 90, "1080P@90HZ BEST QUALITY"),
-    (1280, 800, 90, "800P@90HZ LIGHTER DECODE"),
-    (1280, 800, 60, "800P@60HZ REMOTE/BATTERY"),
-    (1920, 1080, 60, "1080P@60HZ SAVE BATTERY"),
+    (1920, 1080, 90, "1080p · 90 Hz"),
+    (1280, 800, 90, "800p · 90 Hz"),
+    (1280, 800, 60, "800p · 60 Hz"),
+    (1920, 1080, 60, "1080p · 60 Hz"),
 ];
 
-fn format_last_played(ts: u64, now_unix: u64) -> String {
+/// The bitrate caps the settings drawer steps through, in Mbps.
+const BITRATE_STEPS_MBPS: &[u32] = &[10, 15, 20, 25, 30, 40, 50, 65, 85, 100, 120];
+
+/// When a game was last played, as a card says it.
+pub(crate) fn format_last_played(ts: u64, now_unix: u64) -> String {
     if ts == 0 {
-        return "INSTALLED".to_string();
+        return "Installed".to_string();
     }
     if ts >= now_unix {
-        return "JUST NOW".to_string();
+        return "Just now".to_string();
     }
     let diff = now_unix - ts;
     if diff < 3600 {
         let mins = (diff / 60).max(1);
-        format!("{mins}M AGO")
+        format!("{mins}m ago")
     } else if diff < 86400 {
-        format!("{}H AGO", diff / 3600)
+        format!("{}h ago", diff / 3600)
     } else if diff < 172_800 {
-        "YESTERDAY".to_string()
+        "Yesterday".to_string()
     } else if diff < 86400 * 14 {
-        format!("{}D AGO", diff / 86400)
+        format!("{}d ago", diff / 86400)
     } else if diff < 86400 * 60 {
-        format!("{}W AGO", diff / (86400 * 7))
+        format!("{}w ago", diff / (86400 * 7))
     } else {
-        format!("{}MO AGO", diff / (86400 * 30))
+        format!("{}mo ago", diff / (86400 * 30))
     }
 }
 
 fn card_accent_color(app_id: u32) -> Color {
     if app_id == 0 {
-        return Color::RGB(56, 189, 248);
+        return theme::ACCENT_SKY;
     }
     let palette = [
         Color::RGB(56, 189, 248),  // sky
@@ -102,7 +109,7 @@ fn app_monogram(name: &str) -> String {
         let mut s = String::new();
         for w in words.iter().take(2) {
             if let Some(ch) = w.chars().next() {
-                s.push(ch.to_ascii_uppercase());
+                s.extend(ch.to_uppercase());
             }
         }
         return s;
@@ -110,7 +117,7 @@ fn app_monogram(name: &str) -> String {
     name.chars()
         .filter(|c| c.is_alphanumeric())
         .take(2)
-        .map(|c| c.to_ascii_uppercase())
+        .flat_map(char::to_uppercase)
         .collect()
 }
 
@@ -126,82 +133,31 @@ fn upload_cover_texture<'a>(
     Some(tex)
 }
 
+/// The Desktop card: a deep sky gradient with a glowing monitor.
 fn draw_desktop_art(canvas: &mut Canvas<Window>, rect: Rect) {
-    // Rich dark-teal vertical poster background
-    canvas.set_draw_color(Color::RGB(15, 29, 48));
-    let _ = canvas.fill_rect(rect);
-    canvas.set_draw_color(Color::RGB(20, 44, 72));
-    let _ = canvas.fill_rect(Rect::new(rect.x, rect.y, rect.w as u32, (rect.h / 2) as u32));
-
-    // Stylized widescreen monitor illustration centered in upper 62% of card
-    let mon_w = ((rect.w as f32) * 0.68) as i32;
-    let mon_h = ((mon_w as f32) * 0.62) as i32;
-    let mon_x = rect.x + (rect.w - mon_w) / 2;
-    let mon_y = rect.y + (rect.h * 22) / 100;
-
-    // Outer bezel
-    canvas.set_draw_color(Color::RGB(56, 189, 248));
-    let _ = canvas.fill_rect(Rect::new(mon_x - 3, mon_y - 3, (mon_w + 6) as u32, (mon_h + 6) as u32));
-    // Inner glowing screen
-    canvas.set_draw_color(Color::RGB(12, 24, 42));
-    let _ = canvas.fill_rect(Rect::new(mon_x, mon_y, mon_w as u32, mon_h as u32));
-    // Subtle desktop wallpaper window accent bars inside the monitor
-    canvas.set_draw_color(Color::RGBA(56, 189, 248, 90));
-    let _ = canvas.fill_rect(Rect::new(
-        mon_x + 10,
-        mon_y + 12,
-        (mon_w / 2) as u32,
-        (mon_h / 2) as u32,
-    ));
-    canvas.set_draw_color(Color::RGBA(72, 232, 152, 110));
-    let _ = canvas.fill_rect(Rect::new(
-        mon_x + mon_w / 3,
-        mon_y + mon_h / 3,
-        (mon_w / 2) as u32,
-        (mon_h / 2 - 4).max(8) as u32,
-    ));
-    // Monitor neck & base
-    let neck_w = (mon_w / 6).max(12);
-    let neck_h = (mon_h / 5).max(10);
-    canvas.set_draw_color(Color::RGB(100, 130, 165));
-    let _ = canvas.fill_rect(Rect::new(
-        rect.x + (rect.w - neck_w) / 2,
-        mon_y + mon_h + 3,
-        neck_w as u32,
-        neck_h as u32,
-    ));
-    let base_w = (mon_w * 46) / 100;
-    let _ = canvas.fill_rect(Rect::new(
-        rect.x + (rect.w - base_w) / 2,
-        mon_y + mon_h + neck_h + 2,
-        base_w as u32,
-        5,
-    ));
+    theme::fill_vertical_gradient(canvas, rect, Color::RGB(23, 52, 88), Color::RGB(10, 18, 32));
+    let c = rect.center();
+    let glow = (rect.width() as i32 * 34) / 100;
+    theme::fill_circle(canvas, c.x(), rect.y() + rect.height() as i32 * 36 / 100, glow, Color::RGBA(56, 189, 248, 34));
+    theme::draw_icon(
+        canvas,
+        Icon::Monitor,
+        c.x(),
+        rect.y() + rect.height() as i32 * 38 / 100,
+        (rect.width() as i32 * 52) / 100,
+        theme::ACCENT_SKY,
+    );
 }
 
-fn draw_placeholder_art(canvas: &mut Canvas<Window>, rect: Rect, app: &LauncherApp) {
+/// A game without cover art: its accent as a soft gradient, and its monogram.
+fn draw_placeholder_art(canvas: &mut Canvas<Window>, fonts: &mut FontCache<'_>, rect: Rect, app: &LauncherApp) {
     let acc = card_accent_color(app.app_id);
-    canvas.set_draw_color(Color::RGB(
-        (acc.r / 6).saturating_add(12),
-        (acc.g / 6).saturating_add(16),
-        (acc.b / 6).saturating_add(24),
-    ));
-    let _ = canvas.fill_rect(rect);
-
-    // Subtle top accent band
-    canvas.set_draw_color(Color::RGBA(acc.r, acc.g, acc.b, 55));
-    let _ = canvas.fill_rect(Rect::new(rect.x, rect.y, rect.w as u32, (rect.h / 3) as u32));
-
+    let top = Color::RGB(acc.r / 3 + 10, acc.g / 3 + 12, acc.b / 3 + 20);
+    theme::fill_vertical_gradient(canvas, rect, top, Color::RGB(12, 16, 26));
     let mono = app_monogram(&app.name);
-    let mw = text_width(&mono, 5);
-    draw_text(
-        canvas,
-        rect.x + (rect.w - mw) / 2,
-        rect.y + (rect.h * 28) / 100,
-        5,
-        &mono,
-        Color::RGBA(acc.r, acc.g, acc.b, 220),
-    );
+    let px = (rect.width() as i32 / 3).clamp(28, 96) as u16;
+    let area = Rect::new(rect.x(), rect.y() + rect.height() as i32 / 5, rect.width(), rect.height() / 3);
+    fonts.draw_text_centered(canvas, area, &mono, px, true, Color::RGBA(acc.r, acc.g, acc.b, 230));
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,14 +173,16 @@ struct GridLayout {
     viewport_bottom: i32,
 }
 
+/// Height of the top bar and the footer.
+const HEADER_H: i32 = 72;
+const FOOTER_H: i32 = 64;
+
 fn compute_grid_layout(win_w: u32, win_h: u32) -> GridLayout {
     let w = win_w as i32;
     let h = win_h as i32;
-    let header_h = 66;
-    let footer_h = 56;
     let pad_x = 34;
-    let gap_x = 20;
-    let gap_y = 22;
+    let gap_x = 22;
+    let gap_y = 26;
 
     let cols: usize = if w >= 1650 {
         6
@@ -249,9 +207,9 @@ fn compute_grid_layout(win_w: u32, win_h: u32) -> GridLayout {
         gap_x,
         gap_y,
         origin_x,
-        origin_y: header_h + 18,
-        viewport_top: header_h,
-        viewport_bottom: h - footer_h,
+        origin_y: HEADER_H + 22,
+        viewport_top: HEADER_H,
+        viewport_bottom: h - FOOTER_H,
     }
 }
 
@@ -267,33 +225,46 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(550);
 const LIBRARY_NOTICE_TOAST: Duration = Duration::from_millis(4500);
 const FRAME_DIRTY: Duration = Duration::from_millis(12);
 const FRAME_IDLE: Duration = Duration::from_millis(25);
+/// The newest this many played games make the Recent tab.
+const RECENT_LIMIT: usize = 24;
 
-const BRAND_TEXT: &str = "DECKSTREAM";
+const BRAND_TEXT: &str = "DeckStream";
 const BRAND_X: i32 = 40;
-const REFRESH_LABEL: &str = "REFRESH";
-const PILL_Y: i32 = 22;
-/// Height of a scale-1 `draw_hud_pill`: 7 px glyphs plus 6 px padding above and below.
-const PILL_H: i32 = 19;
-const PILL_GAP: i32 = 8;
 const HEADER_MARGIN_R: i32 = 24;
-/// Space kept clear between the brand, the host badge and the header pills.
-const HEADER_CLEARANCE: i32 = 12;
-/// A host badge narrower than this would be a few unreadable letters, so it is hidden instead.
-const HOST_BADGE_MIN_W: i32 = 40;
-/// Header pills are only 19 px tall; their hit area reaches this far above and below so touch targets are ~29 px.
+/// Space kept clear between the brand, the PC pill and the controls.
+const HEADER_CLEARANCE: i32 = 16;
+/// A PC pill narrower than this would show a few letters, so it is hidden instead.
+const PC_PILL_MIN_W: i32 = 90;
+const ICON_BUTTON: i32 = 40;
+const FILTER_GAP: i32 = 6;
+/// Pills and buttons are this much easier to hit than they look, above and below.
 const PILL_HIT_SLOP_Y: i32 = 5;
 
 const FOOTER_TITLE_X: i32 = 28;
-const FOOTER_MARGIN_R: i32 = 28;
+const FOOTER_MARGIN_R: i32 = 24;
 const FOOTER_CLEARANCE: i32 = 24;
-/// The footer drops to shorter hints rather than squeeze the selected game's title below this width.
+/// The footer drops to fewer hints rather than squeeze the selected game's title below this width.
 const FOOTER_TITLE_MIN_W: i32 = 240;
-const FOOTER_HINTS: [&str; 4] = [
-    "[A] LAUNCH  [Y] QUALITY  [RB] CODEC  [X] REFRESH  [VIEW] BROWSER  [MENU] MONITORS-OFF STREAMING  [B] QUIT",
-    "[A] PLAY [Y] QUALITY [RB] CODEC [X] REFRESH [VIEW] BROWSER [MENU] MONITORS OFF [B] QUIT",
-    "[A] PLAY [X] REFRESH [VIEW] WEB [MENU] M-OFF [B] QUIT",
-    "[A] PLAY [X] REFRESH [B] QUIT",
+const HINT_GAP: i32 = 18;
+const FOOTER_HINTS: [&[(&str, &str)]; 4] = [
+    &[
+        ("A", "Play"),
+        ("Y", "Quality"),
+        ("LB/RB", "Filter"),
+        ("X", "Refresh"),
+        ("Menu", "Settings"),
+        ("View", "Switch PC"),
+        ("B", "Quit"),
+    ],
+    &[("A", "Play"), ("LB/RB", "Filter"), ("Menu", "Settings"), ("View", "Switch PC"), ("B", "Quit")],
+    &[("A", "Play"), ("Menu", "Settings"), ("B", "Quit")],
+    &[("A", "Play"), ("B", "Quit")],
 ];
+
+fn hints_width(hints: &[(&str, &str)]) -> i32 {
+    let n = i32::try_from(hints.len()).unwrap_or(0);
+    hints.iter().map(|(k, l)| theme::key_hint_width(k, l)).sum::<i32>() + HINT_GAP * (n - 1).max(0)
+}
 
 /// Maps a mouse position from SDL's logical window coordinates to the canvas output pixels the launcher lays itself
 /// out in. On a scaled (HiDPI) display the two differ and an unmapped click lands on the wrong card.
@@ -309,12 +280,61 @@ fn window_to_canvas(x: i32, y: i32, win_size: (u32, u32), out_size: (u32, u32)) 
     ((f64::from(x) * sx).round() as i32, (f64::from(y) * sy).round() as i32)
 }
 
+/// Which games the grid shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LibraryFilter {
+    All,
+    Recent,
+    Running,
+}
+
+const FILTERS: [LibraryFilter; 3] = [LibraryFilter::All, LibraryFilter::Recent, LibraryFilter::Running];
+
+impl LibraryFilter {
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Recent => "Recent",
+            Self::Running => "Running",
+        }
+    }
+
+    fn index(self) -> usize {
+        FILTERS.iter().position(|&f| f == self).unwrap_or(0)
+    }
+
+    /// The tab `step` places along, wrapping.
+    fn step(self, step: i32) -> Self {
+        let n = FILTERS.len() as i32;
+        FILTERS[((self.index() as i32 + step).rem_euclid(n)) as usize]
+    }
+}
+
+/// Indices into `apps` the grid shows under `filter`. The Desktop always comes first, so no tab is ever empty: Recent
+/// is the `RECENT_LIMIT` games played last, newest first; Running is what runs on the PC now.
+fn filter_apps(apps: &[LauncherApp], filter: LibraryFilter) -> Vec<usize> {
+    let desktop = apps.iter().position(|a| a.app_id == 0);
+    let games = apps.iter().enumerate().filter(|(_, a)| a.app_id != 0);
+    let mut out: Vec<usize> = desktop.into_iter().collect();
+    match filter {
+        LibraryFilter::All => out.extend(games.map(|(i, _)| i)),
+        LibraryFilter::Recent => {
+            let mut played: Vec<(usize, u64)> =
+                games.filter(|(_, a)| a.last_played > 0).map(|(i, a)| (i, a.last_played)).collect();
+            played.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            out.extend(played.into_iter().take(RECENT_LIMIT).map(|(i, _)| i));
+        }
+        LibraryFilter::Running => out.extend(games.filter(|(_, a)| a.is_running).map(|(i, _)| i)),
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HeaderAction {
-    Quality,
-    Codec,
+    SwitchHost,
+    Filter(LibraryFilter),
+    Settings,
     Refresh,
-    Host(HostSetting),
 }
 
 /// The host settings the launcher can switch: the PC's browser client, and monitors-off streaming (the host's
@@ -344,27 +364,19 @@ impl HostSetting {
 
     fn name(self) -> &'static str {
         match self {
-            Self::Browser => "BROWSER CLIENT",
-            Self::MonitorsOff => "MONITORS-OFF STREAMING",
+            Self::Browser => "Browser client",
+            Self::MonitorsOff => "Monitors-off streaming",
         }
     }
+}
 
-    /// The header pill's text; `short` for narrow windows. `?` until the host has said (or for a host too old to).
-    fn label(self, state: Option<bool>, short: bool) -> &'static str {
-        match (self, short, state) {
-            (Self::Browser, false, Some(true)) => "BROWSER: ON",
-            (Self::Browser, false, Some(false)) => "BROWSER: OFF",
-            (Self::Browser, false, None) => "BROWSER: ?",
-            (Self::Browser, true, Some(true)) => "WEB: ON",
-            (Self::Browser, true, Some(false)) => "WEB: OFF",
-            (Self::Browser, true, None) => "WEB: ?",
-            (Self::MonitorsOff, false, Some(true)) => "MONITORS OFF: ON",
-            (Self::MonitorsOff, false, Some(false)) => "MONITORS OFF: OFF",
-            (Self::MonitorsOff, false, None) => "MONITORS OFF: ?",
-            (Self::MonitorsOff, true, Some(true)) => "M-OFF: ON",
-            (Self::MonitorsOff, true, Some(false)) => "M-OFF: OFF",
-            (Self::MonitorsOff, true, None) => "M-OFF: ?",
-        }
+/// How a host setting reads in the drawer: on, off, or not known yet (no reply, or a host too old to say).
+fn host_value_label(state: Option<bool>, pending: bool) -> &'static str {
+    match (pending, state) {
+        (true, _) => "Switching…",
+        (false, Some(true)) => "On",
+        (false, Some(false)) => "Off",
+        (false, None) => "Checking…",
     }
 }
 
@@ -392,19 +404,19 @@ impl HostSettings {
     /// while that is unknown, nothing while a change is under way.
     fn press(&mut self, setting: HostSetting) -> (Option<SettingsAction>, Notice) {
         if self.pending.is_some() {
-            return (None, ("STILL WAITING FOR THE PC".into(), false));
+            return (None, ("Still waiting for the PC".into(), false));
         }
         let Some(on) = self.get(setting) else {
-            return (Some(SettingsAction::Get), ("ASKING THE PC FOR ITS SETTINGS...".into(), false));
+            return (Some(SettingsAction::Get), ("Asking the PC for its settings…".into(), false));
         };
         self.pending = Some(setting);
-        let verb = if on { "OFF" } else { "ON" };
-        (Some(setting.action(!on)), (format!("TURNING {} {verb}...", setting.name()), false))
+        let verb = if on { "off" } else { "on" };
+        (Some(setting.action(!on)), (format!("Turning {} {verb}…", setting.name().to_lowercase()), false))
     }
 
     /// Takes in what the settings link reports; returns a notice for the toast, if the event deserves one.
     fn apply(&mut self, event: &SettingsEvent) -> Option<Notice> {
-        let on_off = |on: bool| if on { "ON" } else { "OFF" };
+        let on_off = |on: bool| if on { "on" } else { "off" };
         match event {
             SettingsEvent::State { web, virtual_display } => {
                 self.web = Some(*web);
@@ -419,13 +431,13 @@ impl HostSettings {
             SettingsEvent::Failed(action, reason) => {
                 self.pending = None;
                 let (setting, _) = HostSetting::of(*action)?;
-                let reason = if reason.trim().is_empty() { "NO REASON GIVEN" } else { reason.trim() };
-                Some((format!("{} NOT CHANGED: {}", setting.name(), reason.to_uppercase()), true))
+                let reason = if reason.trim().is_empty() { "no reason given" } else { reason.trim() };
+                Some((format!("{} not changed: {reason}", setting.name()), true))
             }
             SettingsEvent::NoAnswer(action) => {
                 self.pending = None;
                 let (setting, _) = HostSetting::of(*action)?;
-                Some((format!("{} NOT CHANGED: NO ANSWER (OLDER DECKSTREAM ON THE PC?)", setting.name()), true))
+                Some((format!("{} not changed: no answer (older DeckStream on the PC?)", setting.name()), true))
             }
         }
     }
@@ -433,15 +445,15 @@ impl HostSettings {
 
 /// A press of one button with none of `others` held at any time during it, reported on release. The quit chord
 /// (LB + RB + Menu + View) can be pressed in any order, and a plain press of View or Menu on its way would otherwise
-/// switch a host setting.
+/// open the PC picker or the settings drawer.
 #[derive(Debug, Default, Clone, Copy)]
-struct CleanTap {
+pub(crate) struct CleanTap {
     down: bool,
     spoiled: bool,
 }
 
 impl CleanTap {
-    fn update(&mut self, held: u32, button: u32, others: u32) -> bool {
+    pub(crate) fn update(&mut self, held: u32, button: u32, others: u32) -> bool {
         let mixed = held & others != 0;
         if held & button != 0 {
             self.spoiled = if self.down { self.spoiled || mixed } else { mixed };
@@ -454,202 +466,108 @@ impl CleanTap {
     }
 }
 
-/// Where the header and footer chrome goes, chosen so no two pieces of text overlap at any window width.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Where the top bar and footer go, chosen so nothing overlaps at any window width.
+#[derive(Debug, Clone, PartialEq)]
 struct ChromeLayout {
-    brand_scale: i32,
+    /// `0` when there is no room for the brand's name (the accent bar stays).
+    brand_px: u16,
     brand_right: i32,
-    host_badge_x: i32,
-    /// `0` when there is no room for the badge.
-    host_badge_max_w: i32,
-    /// `None` when the window is too narrow for the connection pill.
-    conn_rect: Option<Rect>,
+    /// The Active PC pill; `None` when too narrow to read.
+    pc_rect: Option<Rect>,
+    filter_rects: [Rect; 3],
+    settings_rect: Rect,
     refresh_rect: Rect,
-    codec_rect: Rect,
-    quality_rect: Rect,
-    monitors_rect: Rect,
-    browser_rect: Rect,
-    monitors_label: &'static str,
-    browser_label: &'static str,
-    hints_text: &'static str,
+    hints: &'static [(&'static str, &'static str)],
     hints_x: i32,
     footer_title_max_w: i32,
     footer_h: u32,
 }
 
-/// One candidate header arrangement of `compute_chrome_layout`.
-struct HeaderPlan {
-    brand_scale: i32,
-    brand_right: i32,
-    conn_rect: Option<Rect>,
-    refresh_rect: Rect,
-    codec_rect: Rect,
-    quality_rect: Rect,
-    monitors_rect: Rect,
-    browser_rect: Rect,
-    monitors_label: &'static str,
-    browser_label: &'static str,
+fn pill_at(x: i32, width: i32) -> Rect {
+    Rect::new(x, (HEADER_H - theme::PILL_H) / 2, width.max(1) as u32, theme::PILL_H as u32)
 }
 
-/// Width of a scale-1 `draw_hud_pill`, from the same geometry `hud::draw_hud_pill` draws with.
-fn pill_width(text: &str) -> i32 {
-    crate::hud::hud_pill_size(text, 1).0
+fn icon_button_at(x: i32) -> Rect {
+    Rect::new(x, (HEADER_H - ICON_BUTTON) / 2, ICON_BUTTON as u32, ICON_BUTTON as u32)
 }
 
-fn pill_rect(x: i32, width: i32) -> Rect {
-    Rect::new(x, PILL_Y, width.max(1) as u32, PILL_H as u32)
-}
-
-/// `host` is what the launcher knows of the host's browser client and monitors-off streaming (`None`: not yet).
-fn compute_chrome_layout(
-    win_w: u32,
-    win_h: u32,
-    layout: &GridLayout,
-    quality_label: &str,
-    codec_label: &str,
-    conn_label: &str,
-    host: HostSettings,
-) -> ChromeLayout {
+/// `pc_label` is what the Active PC pill says (PC name, path and round trip).
+fn compute_chrome_layout(win_w: u32, win_h: u32, layout: &GridLayout, pc_label: &str) -> ChromeLayout {
     let w = i32::try_from(win_w).unwrap_or(i32::MAX);
     let h = i32::try_from(win_h).unwrap_or(i32::MAX);
-    let conn_w = pill_width(conn_label);
-    let refresh_w = pill_width(REFRESH_LABEL);
-    let codec_w = pill_width(codec_label);
-    let quality_w = pill_width(quality_label);
 
-    // Pills are packed from the right edge: connection, refresh, codec, quality, then the host's settings. Wide
-    // windows get the large brand and every pill; narrower ones shrink the brand, then drop the connection pill (the
-    // only one that is not a control), then shorten the host settings' labels before anything could overlap.
-    let tiers = [(3, true, false), (2, true, false), (2, false, false), (2, false, true)];
-    let mut header = None;
-    for (brand_scale, show_conn, short) in tiers {
-        let browser_label = HostSetting::Browser.label(host.web, short);
-        let monitors_label = HostSetting::MonitorsOff.label(host.virtual_display, short);
-        let mut right = w.saturating_sub(HEADER_MARGIN_R);
-        let conn_rect = show_conn.then(|| {
-            let x = right.saturating_sub(conn_w);
-            right = x.saturating_sub(PILL_GAP);
-            pill_rect(x, conn_w)
-        });
-        let mut next = |width: i32| {
-            let x = right.saturating_sub(width);
-            right = x.saturating_sub(PILL_GAP);
-            pill_rect(x, width)
-        };
-        let refresh_rect = next(refresh_w);
-        let codec_rect = next(codec_w);
-        let quality_rect = next(quality_w);
-        let monitors_rect = next(pill_width(monitors_label));
-        let browser_rect = next(pill_width(browser_label));
-        let brand_right = BRAND_X + text_width(BRAND_TEXT, brand_scale);
-        let fits = browser_rect.x().saturating_sub(HEADER_CLEARANCE) >= brand_right;
-        header = Some(HeaderPlan {
-            brand_scale,
-            brand_right,
-            conn_rect,
-            refresh_rect,
-            codec_rect,
-            quality_rect,
-            monitors_rect,
-            browser_rect,
-            monitors_label,
-            browser_label,
-        });
-        if fits {
+    // From the right edge: Refresh, Settings, then the filter tabs.
+    let refresh_rect = icon_button_at(w.saturating_sub(HEADER_MARGIN_R + ICON_BUTTON));
+    let settings_rect = icon_button_at(refresh_rect.x() - 10 - ICON_BUTTON);
+    let mut right = settings_rect.x() - HEADER_CLEARANCE;
+    let mut filter_rects = [Rect::new(0, 0, 1, 1); 3];
+    for (i, f) in FILTERS.iter().enumerate().rev() {
+        let fw = theme::pill_width(f.label(), false);
+        let x = right - fw;
+        filter_rects[i] = pill_at(x, fw);
+        right = x - FILTER_GAP;
+    }
+    let controls_left = filter_rects[0].x();
+
+    // The brand at the largest size that still leaves the PC pill readable, then without its name.
+    let pc_want = theme::pill_width(pc_label, true);
+    let mut chosen = (0u16, BRAND_X - 6, None);
+    for brand_px in [26u16, 22, 0] {
+        let brand_right = if brand_px == 0 { BRAND_X - 6 } else { BRAND_X + measure_text(BRAND_TEXT, brand_px, true).0 };
+        let pc_x = brand_right + HEADER_CLEARANCE;
+        let room = controls_left - HEADER_CLEARANCE - pc_x;
+        let pc_rect = (room >= PC_PILL_MIN_W).then(|| pill_at(pc_x, pc_want.min(room)));
+        chosen = (brand_px, brand_right, pc_rect);
+        if pc_rect.is_some() {
             break;
         }
     }
-    let HeaderPlan {
-        brand_scale,
-        brand_right,
-        conn_rect,
-        refresh_rect,
-        codec_rect,
-        quality_rect,
-        monitors_rect,
-        browser_rect,
-        monitors_label,
-        browser_label,
-    } = header.unwrap_or(HeaderPlan {
-        brand_scale: 2,
-        brand_right: BRAND_X,
-        conn_rect: None,
-        refresh_rect: pill_rect(w, 1),
-        codec_rect: pill_rect(w, 1),
-        quality_rect: pill_rect(w, 1),
-        monitors_rect: pill_rect(w, 1),
-        browser_rect: pill_rect(w, 1),
-        monitors_label: "",
-        browser_label: "",
-    });
+    let (brand_px, brand_right, pc_rect) = chosen;
 
-    let host_badge_x = brand_right + 16;
-    let badge_room = browser_rect
-        .x()
-        .saturating_sub(HEADER_CLEARANCE)
-        .saturating_sub(host_badge_x);
-    let host_badge_max_w = if badge_room < HOST_BADGE_MIN_W { 0 } else { badge_room };
-
-    // Footer: the longest hint line that still leaves the selected title a readable width.
+    // Footer: the most hints that still leave the selected title a readable width.
     let mut footer = None;
     for hints in FOOTER_HINTS {
-        let hints_x = w
-            .saturating_sub(text_width(hints, 1))
-            .saturating_sub(FOOTER_MARGIN_R);
-        let title_max_w = hints_x
-            .saturating_sub(FOOTER_CLEARANCE)
-            .saturating_sub(FOOTER_TITLE_X);
+        let hints_x = w.saturating_sub(hints_width(hints)).saturating_sub(FOOTER_MARGIN_R);
+        let title_max_w = hints_x.saturating_sub(FOOTER_CLEARANCE).saturating_sub(FOOTER_TITLE_X);
         footer = Some((hints, hints_x, title_max_w));
         if title_max_w >= FOOTER_TITLE_MIN_W {
             break;
         }
     }
-    let (hints_text, hints_x, title_max_w) = footer.unwrap_or(("", w, 0));
+    let (hints, hints_x, title_max_w) = footer.unwrap_or((&[], w, 0));
 
     ChromeLayout {
-        brand_scale,
+        brand_px,
         brand_right,
-        host_badge_x,
-        host_badge_max_w,
-        conn_rect,
+        pc_rect,
+        filter_rects,
+        settings_rect,
         refresh_rect,
-        codec_rect,
-        quality_rect,
-        monitors_rect,
-        browser_rect,
-        monitors_label,
-        browser_label,
-        hints_text,
+        hints,
         hints_x,
         footer_title_max_w: title_max_w.max(0),
         footer_h: h.saturating_sub(layout.viewport_bottom).max(40) as u32,
     }
 }
 
-/// The header control under `(x, y)`. The codec pill is only a control when there is another codec to switch to.
-fn header_action_at(chrome: &ChromeLayout, x: i32, y: i32, codec_clickable: bool) -> Option<HeaderAction> {
+/// The top-bar control under `(x, y)`.
+fn header_action_at(chrome: &ChromeLayout, x: i32, y: i32) -> Option<HeaderAction> {
     let hit = |r: Rect| {
-        Rect::new(
-            r.x(),
-            r.y() - PILL_HIT_SLOP_Y,
-            r.width(),
-            r.height() + (PILL_HIT_SLOP_Y * 2) as u32,
-        )
-        .contains_point((x, y))
+        Rect::new(r.x(), r.y() - PILL_HIT_SLOP_Y, r.width(), r.height() + (PILL_HIT_SLOP_Y * 2) as u32).contains_point((x, y))
     };
-    if hit(chrome.quality_rect) {
-        Some(HeaderAction::Quality)
-    } else if codec_clickable && hit(chrome.codec_rect) {
-        Some(HeaderAction::Codec)
-    } else if hit(chrome.refresh_rect) {
-        Some(HeaderAction::Refresh)
-    } else if hit(chrome.browser_rect) {
-        Some(HeaderAction::Host(HostSetting::Browser))
-    } else if hit(chrome.monitors_rect) {
-        Some(HeaderAction::Host(HostSetting::MonitorsOff))
-    } else {
-        None
+    if hit(chrome.refresh_rect) {
+        return Some(HeaderAction::Refresh);
     }
+    if hit(chrome.settings_rect) {
+        return Some(HeaderAction::Settings);
+    }
+    if let Some(i) = chrome.filter_rects.iter().position(|r| hit(*r)) {
+        return Some(HeaderAction::Filter(FILTERS[i]));
+    }
+    if chrome.pc_rect.is_some_and(hit) {
+        return Some(HeaderAction::SwitchHost);
+    }
+    None
 }
 
 /// The card under `(x, y)` (canvas pixels) at the given scroll offset, if any.
@@ -746,26 +664,363 @@ enum DragState {
 /// A toast for the host settings: warnings in amber and up longer.
 fn settings_toast(text: String, warning: bool) -> (String, Instant, Duration, Color) {
     if warning {
-        (text, Instant::now(), LIBRARY_NOTICE_TOAST, Color::RGB(251, 191, 36))
+        (text, Instant::now(), LIBRARY_NOTICE_TOAST, theme::ACCENT_AMBER)
     } else {
-        (text, Instant::now(), Duration::from_secs(2), Color::RGB(56, 189, 248))
+        (text, Instant::now(), Duration::from_secs(2), theme::ACCENT_SKY)
     }
 }
 
-fn setting_accent(state: Option<bool>) -> Color {
-    match state {
-        Some(true) => Color::RGB(72, 232, 152),
-        Some(false) => Color::RGB(148, 163, 184),
-        None => Color::RGB(251, 191, 36),
+// ============================================================================
+// The Settings & PC Controls drawer
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrawerRow {
+    Quality,
+    Codec,
+    Bitrate,
+    Pacing,
+    Hud,
+    Browser,
+    MonitorsOff,
+    SwitchPc,
+    Refresh,
+}
+
+const DRAWER_ROWS: [DrawerRow; 9] = [
+    DrawerRow::Quality,
+    DrawerRow::Codec,
+    DrawerRow::Bitrate,
+    DrawerRow::Pacing,
+    DrawerRow::Hud,
+    DrawerRow::Browser,
+    DrawerRow::MonitorsOff,
+    DrawerRow::SwitchPc,
+    DrawerRow::Refresh,
+];
+
+impl DrawerRow {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Quality => "Quality Preset",
+            Self::Codec => "Video Codec",
+            Self::Bitrate => "Max Bitrate",
+            Self::Pacing => "Frame Pacing",
+            Self::Hud => "Performance HUD",
+            Self::Browser => "PC Browser / TV Client",
+            Self::MonitorsOff => "PC Monitors-Off Streaming",
+            Self::SwitchPc => "Switch or Pair Desktop PC",
+            Self::Refresh => "Refresh Library",
+        }
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            Self::Quality | Self::Codec | Self::Bitrate | Self::Pacing | Self::Hud => Icon::Gear,
+            Self::Browser => Icon::Wifi,
+            Self::MonitorsOff => Icon::Monitor,
+            Self::SwitchPc => Icon::Controller,
+            Self::Refresh => Icon::Refresh,
+        }
+    }
+
+    fn host_setting(self) -> Option<HostSetting> {
+        match self {
+            Self::Browser => Some(HostSetting::Browser),
+            Self::MonitorsOff => Some(HostSetting::MonitorsOff),
+            _ => None,
+        }
     }
 }
 
-fn quality_label(profile: &StreamProfile) -> String {
-    format!("{}P@{}HZ", profile.height, profile.fps)
+const PACING_ORDER: [PacingMode; 3] = [PacingMode::AdaptiveSmooth, PacingMode::UltraLowLag, PacingMode::Vsync];
+const HUD_ORDER: [HudMode; 3] = [HudMode::Compact, HudMode::Detailed, HudMode::Off];
+
+fn pacing_name(mode: PacingMode) -> &'static str {
+    match mode {
+        PacingMode::AdaptiveSmooth => "Adaptive Smooth",
+        PacingMode::UltraLowLag => "Ultra Low-Lag",
+        PacingMode::Vsync => "VSync",
+    }
 }
 
-/// Interactive Moonlight-style Steam Deck Game Launcher (Desktop + installed Steam games sorted by Last Played).
-/// `library_notice`, when given, is shown as an amber notice on entry (e.g. the Steam library could not be loaded).
+fn hud_name(mode: HudMode) -> &'static str {
+    match mode {
+        HudMode::Compact => "Compact",
+        HudMode::Detailed => "Detailed",
+        HudMode::Off => "Off",
+    }
+}
+
+/// The choices the drawer edits, apart from the host's settings.
+#[derive(Debug, Clone, PartialEq)]
+struct LauncherPrefs {
+    profile: StreamProfile,
+    preset_idx: usize,
+    /// The codecs this device decodes in hardware; never empty.
+    codecs: Vec<VideoCodec>,
+    pacing: PacingMode,
+    hud: HudMode,
+}
+
+/// What activating a drawer row asks of the launcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrawerEffect {
+    Nothing,
+    /// A choice changed; persisted ones are saved by the caller.
+    Changed(DrawerRow),
+    Host(HostSetting),
+    SwitchHost,
+    Refresh,
+}
+
+/// The next index of `n` from `i` by `dir`, wrapping (`dir == 0` steps forward).
+fn cycle(i: usize, n: usize, dir: i32) -> usize {
+    let step = if dir < 0 { -1 } else { 1 };
+    (i as i32 + step).rem_euclid(n.max(1) as i32) as usize
+}
+
+fn bitrate_step_idx(kbps: u32) -> usize {
+    BITRATE_STEPS_MBPS
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, m)| (i64::from(**m) * 1000 - i64::from(kbps)).abs())
+        .map_or(0, |(i, _)| i)
+}
+
+impl LauncherPrefs {
+    /// `dir` is -1 (left), +1 (right) or 0 (press: forward, wrapping). Left and right step a bitrate without
+    /// wrapping; actions (switch PC, refresh) happen only on a press.
+    fn activate(&mut self, row: DrawerRow, dir: i32) -> DrawerEffect {
+        match row {
+            DrawerRow::Quality => {
+                self.preset_idx = cycle(self.preset_idx, QUALITY_PRESETS.len(), dir);
+                if let Some(&(w, h, fps, _)) = QUALITY_PRESETS.get(self.preset_idx) {
+                    (self.profile.width, self.profile.height, self.profile.fps) = (w, h, fps);
+                }
+                DrawerEffect::Changed(row)
+            }
+            DrawerRow::Codec => {
+                if self.codecs.len() < 2 {
+                    return DrawerEffect::Nothing;
+                }
+                let cur = self.codecs.iter().position(|&c| c == self.profile.codec).unwrap_or(0);
+                self.profile.codec = self.codecs[cycle(cur, self.codecs.len(), dir)];
+                DrawerEffect::Changed(row)
+            }
+            DrawerRow::Bitrate => {
+                let cur = bitrate_step_idx(self.profile.max_bitrate_kbps);
+                let next = match dir {
+                    0 => cycle(cur, BITRATE_STEPS_MBPS.len(), 0),
+                    d if d < 0 => cur.saturating_sub(1),
+                    _ => (cur + 1).min(BITRATE_STEPS_MBPS.len() - 1),
+                };
+                let kbps = BITRATE_STEPS_MBPS[next] * 1000;
+                if kbps == self.profile.max_bitrate_kbps {
+                    return DrawerEffect::Nothing;
+                }
+                self.profile.max_bitrate_kbps = kbps;
+                DrawerEffect::Changed(row)
+            }
+            DrawerRow::Pacing => {
+                let cur = PACING_ORDER.iter().position(|&m| m == self.pacing).unwrap_or(0);
+                self.pacing = PACING_ORDER[cycle(cur, PACING_ORDER.len(), dir)];
+                DrawerEffect::Changed(row)
+            }
+            DrawerRow::Hud => {
+                let cur = HUD_ORDER.iter().position(|&m| m == self.hud).unwrap_or(0);
+                self.hud = HUD_ORDER[cycle(cur, HUD_ORDER.len(), dir)];
+                DrawerEffect::Changed(row)
+            }
+            DrawerRow::Browser | DrawerRow::MonitorsOff => {
+                row.host_setting().map_or(DrawerEffect::Nothing, DrawerEffect::Host)
+            }
+            DrawerRow::SwitchPc if dir == 0 => DrawerEffect::SwitchHost,
+            DrawerRow::Refresh if dir == 0 => DrawerEffect::Refresh,
+            DrawerRow::SwitchPc | DrawerRow::Refresh => DrawerEffect::Nothing,
+        }
+    }
+
+    /// What `row` shows on its right.
+    fn value(&self, row: DrawerRow, host: &HostSettings) -> String {
+        match row {
+            DrawerRow::Quality => QUALITY_PRESETS
+                .get(self.preset_idx)
+                .map_or_else(|| format!("{}p · {} Hz", self.profile.height, self.profile.fps), |p| p.3.to_string()),
+            DrawerRow::Codec => self.profile.codec.name().to_string(),
+            DrawerRow::Bitrate => format!("{} Mbps", self.profile.max_bitrate_kbps / 1000),
+            DrawerRow::Pacing => pacing_name(self.pacing).to_string(),
+            DrawerRow::Hud => hud_name(self.hud).to_string(),
+            DrawerRow::Browser | DrawerRow::MonitorsOff => {
+                let setting = row.host_setting().unwrap_or(HostSetting::Browser);
+                host_value_label(host.get(setting), host.pending == Some(setting)).to_string()
+            }
+            DrawerRow::SwitchPc | DrawerRow::Refresh => String::new(),
+        }
+    }
+}
+
+/// The drawer: open or not, its focused row, and how far it has slid in (0..=1).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Drawer {
+    open: bool,
+    focus: usize,
+    anim: f32,
+}
+
+impl Drawer {
+    fn closed() -> Self {
+        Self { open: false, focus: 0, anim: 0.0 }
+    }
+
+    fn toggle(&mut self) {
+        self.open = !self.open;
+    }
+
+    /// Moves the focus by `dy` rows, stopping at the ends.
+    fn move_focus(&mut self, dy: i32) {
+        self.focus = (self.focus as i32 + dy).clamp(0, DRAWER_ROWS.len() as i32 - 1) as usize;
+    }
+
+    /// Advances the slide by one frame; whether it is still moving.
+    fn animate(&mut self) -> bool {
+        let target = if self.open { 1.0 } else { 0.0 };
+        let gap = target - self.anim;
+        if gap.abs() < 0.01 {
+            self.anim = target;
+            return false;
+        }
+        self.anim += gap * 0.32;
+        true
+    }
+
+    fn visible(&self) -> bool {
+        self.open || self.anim > 0.0
+    }
+}
+
+/// The drawer panel at its open position, and its rows.
+#[derive(Debug, Clone, PartialEq)]
+struct DrawerLayout {
+    panel: Rect,
+    close: Rect,
+    rows: Vec<Rect>,
+}
+
+const DRAWER_HEADER_H: i32 = 68;
+
+fn drawer_layout(win_w: u32, win_h: u32) -> DrawerLayout {
+    let w = i32::try_from(win_w).unwrap_or(i32::MAX);
+    let h = i32::try_from(win_h).unwrap_or(i32::MAX);
+    let panel_w = (w * 36 / 100).clamp(340, 460).min(w - 24).max(200);
+    let panel = Rect::new(w - panel_w, 0, panel_w as u32, h.max(1) as u32);
+    let close = Rect::new(panel.right() - 20 - ICON_BUTTON, (DRAWER_HEADER_H - ICON_BUTTON) / 2, ICON_BUTTON as u32, ICON_BUTTON as u32);
+    let n = DRAWER_ROWS.len() as i32;
+    let gap = 4;
+    let row_h = ((h - DRAWER_HEADER_H - 16) / n - gap).clamp(36, 60);
+    let rows = (0..n)
+        .map(|i| Rect::new(panel.x() + 12, DRAWER_HEADER_H + i * (row_h + gap), (panel_w - 24).max(1) as u32, row_h as u32))
+        .collect();
+    DrawerLayout { panel, close, rows }
+}
+
+/// How far right the drawer is drawn for slide progress `anim`, eased.
+fn drawer_offset(layout: &DrawerLayout, anim: f32) -> i32 {
+    let t = anim.clamp(0.0, 1.0);
+    let eased = 1.0 - (1.0 - t).powi(3);
+    ((1.0 - eased) * layout.panel.width() as f32).round() as i32
+}
+
+/// What a click at `(x, y)` does with the drawer open (fully or sliding): a row, the close button, or (outside the
+/// panel) closing it. `None` for a click on the panel between rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrawerHit {
+    Row(usize),
+    Close,
+}
+
+fn drawer_hit(layout: &DrawerLayout, offset: i32, x: i32, y: i32) -> Option<DrawerHit> {
+    let x = x - offset;
+    if !layout.panel.contains_point((x, y)) || layout.close.contains_point((x, y)) {
+        return Some(DrawerHit::Close);
+    }
+    layout.rows.iter().position(|r| r.contains_point((x, y))).map(DrawerHit::Row)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_drawer(
+    canvas: &mut Canvas<Window>,
+    fonts: &mut FontCache<'_>,
+    drawer: &Drawer,
+    prefs: &LauncherPrefs,
+    host: &HostSettings,
+    host_name: &str,
+    hovered: Option<DrawerHit>,
+) {
+    let (w, h) = canvas.output_size().unwrap_or((1280, 800));
+    let l = drawer_layout(w, h);
+    let off = drawer_offset(&l, drawer.anim);
+    let shift = |r: Rect| Rect::new(r.x() + off, r.y(), r.width(), r.height());
+    // Dim the library behind it as it slides in.
+    canvas.set_blend_mode(BlendMode::Blend);
+    canvas.set_draw_color(Color::RGBA(0, 0, 0, (150.0 * drawer.anim.clamp(0.0, 1.0)) as u8));
+    let _ = canvas.fill_rect(Rect::new(0, 0, w, h));
+    let panel = shift(l.panel);
+    theme::fill_vertical_gradient(canvas, panel, Color::RGBA(18, 24, 37, 250), Color::RGBA(10, 14, 22, 252));
+    canvas.set_draw_color(theme::BORDER_SUBTLE);
+    let _ = canvas.fill_rect(Rect::new(panel.x(), 0, 1, h));
+    let (_, th) = measure_text("Settings", 22, true);
+    fonts.draw_text(canvas, panel.x() + 24, (DRAWER_HEADER_H - th) / 2 - 8, "Settings", 22, true, theme::TEXT_PRIMARY);
+    let sub = format!("Streaming from {host_name}");
+    fonts.draw_text_truncated(canvas, panel.x() + 24, DRAWER_HEADER_H / 2 + 6, &sub, 13, false, panel.width() as i32 - 100, theme::TEXT_MUTED);
+    theme::draw_icon_button(canvas, shift(l.close), Icon::Close, false, hovered == Some(DrawerHit::Close));
+    for (i, (&row, &rect)) in DRAWER_ROWS.iter().zip(&l.rows).enumerate() {
+        let r = shift(rect);
+        let focused = drawer.focus == i;
+        let hover = hovered == Some(DrawerHit::Row(i));
+        if focused {
+            theme::fill_rounded_rect(canvas, r, 12, Color::RGBA(56, 189, 248, 40));
+            theme::draw_rounded_rect(canvas, r, 12, theme::with_alpha(theme::BORDER_FOCUS, 200));
+        } else if hover {
+            theme::fill_rounded_rect(canvas, r, 12, Color::RGBA(255, 255, 255, 14));
+        }
+        let mid = r.y() + r.height() as i32 / 2;
+        let action_row = matches!(row, DrawerRow::SwitchPc | DrawerRow::Refresh);
+        let icon_color = if action_row { theme::ACCENT_SKY } else { theme::TEXT_MUTED };
+        theme::draw_icon(canvas, row.icon(), r.x() + 22, mid, 20, icon_color);
+        let title_px = if r.height() >= 48 { 16 } else { 15 };
+        let (_, tth) = measure_text(row.title(), title_px, true);
+        let value = prefs.value(row, host);
+        let right_w = match row.host_setting() {
+            Some(_) => theme::TOGGLE_W + 12,
+            None if value.is_empty() => 24,
+            None => measure_text(&value, 15, false).0 + 40,
+        };
+        let title_w = r.width() as i32 - 44 - right_w - 12;
+        fonts.draw_text_truncated(canvas, r.x() + 44, mid - tth / 2, row.title(), title_px, true, title_w, theme::TEXT_PRIMARY);
+        match row.host_setting() {
+            Some(setting) => {
+                let on = if host.pending == Some(setting) { None } else { host.get(setting) };
+                theme::draw_toggle_switch(canvas, r.right() - 12 - theme::TOGGLE_W, mid - theme::TOGGLE_H / 2, on, false);
+            }
+            None if action_row => theme::draw_icon(canvas, Icon::ArrowRight, r.right() - 20, mid, 16, theme::TEXT_SECONDARY),
+            None => {
+                let vw = measure_text(&value, 15, false).0;
+                let vx = r.right() - 30 - vw;
+                let (_, vh) = measure_text(&value, 15, false);
+                if focused {
+                    theme::draw_icon(canvas, Icon::ArrowLeft, vx - 12, mid, 12, theme::TEXT_SECONDARY);
+                }
+                fonts.draw_text(canvas, vx, mid - vh / 2, &value, 15, false, theme::ACCENT_SKY);
+                theme::draw_icon(canvas, Icon::ArrowRight, r.right() - 16, mid, 12, theme::TEXT_SECONDARY);
+            }
+        }
+    }
+}
+
+/// Interactive Steam Deck game launcher (Desktop + installed Steam games sorted by Last Played) with filter tabs and
+/// the Settings & PC Controls drawer. `library_notice`, when given, is shown as an amber notice on entry (e.g. the
+/// Steam library could not be loaded).
 #[allow(clippy::too_many_arguments)]
 pub fn run_launcher(
     app: &mut SdlApp,
@@ -774,19 +1029,19 @@ pub fn run_launcher(
     probe_rtt: Duration,
     psk: &str,
     catalog: &LauncherAppList,
-    mut profile: StreamProfile,
+    profile: StreamProfile,
     initial_selected_app_id: Option<u32>,
     library_notice: Option<&str>,
 ) -> Result<LauncherOutcome> {
     let path_label = net::classify_path(peer);
     let rtt_ms = probe_rtt.as_secs_f32() * 1000.0;
-    let conn_text = format!("{} {:.1}MS", path_label, rtt_ms);
+    let pc_label = format!("{} · {} {:.1} ms", catalog.host_name, path_label, rtt_ms);
     let conn_accent = if rtt_ms < 8.0 {
-        Color::RGB(72, 232, 152)
+        theme::ACCENT_EMERALD
     } else if rtt_ms < 30.0 {
-        Color::RGB(56, 189, 248)
+        theme::ACCENT_SKY
     } else {
-        Color::RGB(251, 191, 36)
+        theme::ACCENT_AMBER
     };
 
     // Start background cover-art loader (disk cache hits appear instantly; misses stream over UDP!)
@@ -798,36 +1053,32 @@ pub fn run_launcher(
         .map(|a| a.app_id)
         .collect();
     let cover_rx = net::spawn_cover_fetcher(peer, psk.to_string(), cover_ids, Arc::clone(&cover_stop));
-    // The host's settings, read at once on a thread of their own; `?` until the host answers (an older one never does).
+    // The host's settings, read at once on a thread of their own; unknown until the host answers (an older one never does).
     let settings_link = net::spawn_settings_link(peer, psk.to_string());
     let mut host = HostSettings::default();
 
     let texture_creator = app.canvas.texture_creator();
     let mut cover_textures: HashMap<u32, Texture<'_>> = HashMap::new();
+    let mut fonts = FontCache::new(&texture_creator);
 
-    let total_apps = catalog.apps.len();
+    let mut filter = LibraryFilter::All;
+    let mut view = filter_apps(&catalog.apps, filter);
     let mut selected: usize = initial_selected_app_id
-        .and_then(|aid| catalog.apps.iter().position(|a| a.app_id == aid))
+        .and_then(|aid| view.iter().position(|&i| catalog.apps.get(i).is_some_and(|a| a.app_id == aid)))
         .unwrap_or(0);
 
     // Scroll the initially selected game card into view (e.g., when returning from a game further down the grid).
     let mut last_size = app.canvas.output_size().unwrap_or((1280, 800));
     let mut last_layout = compute_grid_layout(last_size.0, last_size.1);
-    let init_scroll = if total_apps > 0 {
-        scroll_to_show(selected, &last_layout, 0.0, max_scroll_for(total_apps, &last_layout))
-    } else {
+    let init_scroll = if view.is_empty() {
         0.0
+    } else {
+        scroll_to_show(selected, &last_layout, 0.0, max_scroll_for(view.len(), &last_layout))
     };
     let mut scroll_y: f32 = init_scroll;
     let mut target_scroll_y: f32 = init_scroll;
 
-    let mut preset_idx = QUALITY_PRESETS
-        .iter()
-        .position(|&(w, h, f, _)| w == profile.width && h == profile.height && f == profile.fps)
-        .unwrap_or(0);
-    let mut quality_text = quality_label(&profile);
-
-    // Build list of hardware-supported codecs on this device so LB/RB only cycles working codecs!
+    // Build list of hardware-supported codecs on this device so the drawer only cycles working codecs!
     let mut supported_codecs: Vec<VideoCodec> = Vec::new();
     for c in [VideoCodec::Hevc10, VideoCodec::Hevc, VideoCodec::Av1, VideoCodec::H264] {
         let picked = decoder::pick_supported_codec(c);
@@ -838,16 +1089,20 @@ pub fn run_launcher(
     if supported_codecs.is_empty() {
         supported_codecs.push(profile.codec);
     }
-    let codec_clickable = supported_codecs.len() > 1;
+    let mut prefs = LauncherPrefs {
+        profile,
+        preset_idx: QUALITY_PRESETS
+            .iter()
+            .position(|&(w, h, f, _)| w == profile.width && h == profile.height && f == profile.fps)
+            .unwrap_or(0),
+        codecs: supported_codecs,
+        pacing: app.settings.pacing.as_deref().and_then(PacingMode::from_tag).unwrap_or(PacingMode::AdaptiveSmooth),
+        hud: app.settings.hud.as_deref().and_then(HudMode::from_label).unwrap_or(HudMode::Compact),
+    };
+    let mut drawer = Drawer::closed();
 
-    let toast_color = Color::RGB(56, 189, 248);
     let mut toast: Option<(String, Instant, Duration, Color)> = library_notice.map(|msg| {
-        (
-            msg.to_string(),
-            Instant::now(),
-            LIBRARY_NOTICE_TOAST,
-            Color::RGB(251, 191, 36),
-        )
+        (msg.to_string(), Instant::now(), LIBRARY_NOTICE_TOAST, theme::ACCENT_AMBER)
     });
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -874,7 +1129,7 @@ pub fn run_launcher(
     let mut b_armed = !wait_release;
     let mut x_armed = !wait_release;
     let mut y_armed = !wait_release;
-    let mut codec_armed = !wait_release;
+    let mut shoulder_armed = !wait_release;
     let mut view_tap = CleanTap::default();
     let mut menu_tap = CleanTap::default();
     let mut last_click: Option<(usize, Instant)> = None;
@@ -885,6 +1140,7 @@ pub fn run_launcher(
     let mut last_pointer: Option<(i32, i32)> = None;
     let mut hovered_card: Option<usize> = None;
     let mut hovered_action: Option<HeaderAction> = None;
+    let mut hovered_drawer: Option<DrawerHit> = None;
     let mut scrollbar_hot = false;
 
     let mut needs_redraw = true;
@@ -912,17 +1168,12 @@ pub fn run_launcher(
         let (win_w, win_h) = app.canvas.output_size().unwrap_or((1280, 800));
         let logical_size = app.canvas.window().size();
         let layout = compute_grid_layout(win_w, win_h);
+        let total_apps = view.len();
         let max_scroll = max_scroll_for(total_apps, &layout);
         let thumb_h = scrollbar_thumb_h(&layout, max_scroll);
-        let mut chrome = compute_chrome_layout(
-            win_w,
-            win_h,
-            &layout,
-            &quality_text,
-            profile.codec.name(),
-            &conn_text,
-            host,
-        );
+        let chrome = compute_chrome_layout(win_w, win_h, &layout, &pc_label);
+        let dlayout = drawer_layout(win_w, win_h);
+        let doffset = drawer_offset(&dlayout, drawer.anim);
 
         // After a resize the grid reflows: keep the selected card in view.
         if (win_w, win_h) != last_size {
@@ -936,16 +1187,18 @@ pub fn run_launcher(
         }
 
         let prev_selected = selected;
-        let prev_profile = profile;
         let mut move_delta: Option<(i32, i32)> = None;
         let mut jump_to: Option<usize> = None;
         let mut tapped_card: Option<usize> = None;
         let mut trigger_launch = false;
         let mut trigger_refresh = false;
-        let mut trigger_cycle_quality = false;
-        let mut trigger_cycle_codec = false;
+        let mut trigger_switch_host = false;
+        let mut trigger_drawer = false;
+        let mut close_drawer = false;
+        let mut drawer_press: Option<(usize, i32)> = None;
+        let mut quick_row: Option<DrawerRow> = None;
+        let mut set_filter: Option<LibraryFilter> = None;
         let mut trigger_quit = false;
-        let mut trigger_host: Option<HostSetting> = None;
         let in_viewport = |y: i32| (layout.viewport_top..=layout.viewport_bottom).contains(&y);
         let on_scrollbar = |x: i32, y: i32| {
             max_scroll > 1.0 && in_viewport(y) && x >= (win_w as i32).saturating_sub(SCROLLBAR_HIT_W)
@@ -980,46 +1233,54 @@ pub fn run_launcher(
                     keymod,
                     repeat,
                     ..
-                } => match sc {
-                    // Navigation may auto-repeat while held; actions fire once per press.
-                    Scancode::Left | Scancode::A => move_delta = Some((-1, 0)),
-                    Scancode::Right | Scancode::D => move_delta = Some((1, 0)),
-                    Scancode::Up | Scancode::W => move_delta = Some((0, -1)),
-                    Scancode::Down | Scancode::S => move_delta = Some((0, 1)),
-                    Scancode::PageUp => move_delta = Some((0, -PAGE_ROWS)),
-                    Scancode::PageDown => move_delta = Some((0, PAGE_ROWS)),
-                    _ if repeat => {}
-                    Scancode::Home => jump_to = Some(0),
-                    Scancode::End => jump_to = Some(total_apps.saturating_sub(1)),
-                    Scancode::Return | Scancode::KpEnter | Scancode::Space => {
-                        trigger_launch = true;
-                    }
-                    Scancode::R | Scancode::F5 => {
-                        trigger_refresh = true;
-                    }
-                    Scancode::Tab | Scancode::Y => {
-                        trigger_cycle_quality = true;
-                    }
-                    Scancode::C => {
-                        trigger_cycle_codec = true;
-                    }
-                    Scancode::B => trigger_host = Some(HostSetting::Browser),
-                    Scancode::V => trigger_host = Some(HostSetting::MonitorsOff),
-                    Scancode::Escape => {
+                } => {
+                    let ctrl = keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD);
+                    let shift = keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD);
+                    if sc == Scancode::Q && ctrl && shift {
                         trigger_quit = true;
+                    } else if drawer.open {
+                        match sc {
+                            Scancode::Up | Scancode::W => move_delta = Some((0, -1)),
+                            Scancode::Down | Scancode::S => move_delta = Some((0, 1)),
+                            Scancode::Left | Scancode::A => move_delta = Some((-1, 0)),
+                            Scancode::Right | Scancode::D => move_delta = Some((1, 0)),
+                            _ if repeat => {}
+                            Scancode::Return | Scancode::KpEnter | Scancode::Space => {
+                                drawer_press = Some((drawer.focus, 0));
+                            }
+                            Scancode::Escape | Scancode::M | Scancode::F2 => close_drawer = true,
+                            _ => {}
+                        }
+                    } else {
+                        match sc {
+                            // Navigation may auto-repeat while held; actions fire once per press.
+                            Scancode::Left | Scancode::A => move_delta = Some((-1, 0)),
+                            Scancode::Right | Scancode::D => move_delta = Some((1, 0)),
+                            Scancode::Up | Scancode::W => move_delta = Some((0, -1)),
+                            Scancode::Down | Scancode::S => move_delta = Some((0, 1)),
+                            Scancode::PageUp => move_delta = Some((0, -PAGE_ROWS)),
+                            Scancode::PageDown => move_delta = Some((0, PAGE_ROWS)),
+                            _ if repeat => {}
+                            Scancode::Home => jump_to = Some(0),
+                            Scancode::End => jump_to = Some(total_apps.saturating_sub(1)),
+                            Scancode::Return | Scancode::KpEnter | Scancode::Space => trigger_launch = true,
+                            Scancode::R | Scancode::F5 => trigger_refresh = true,
+                            Scancode::Y => quick_row = Some(DrawerRow::Quality),
+                            Scancode::C => quick_row = Some(DrawerRow::Codec),
+                            Scancode::B => quick_row = Some(DrawerRow::Browser),
+                            Scancode::V => quick_row = Some(DrawerRow::MonitorsOff),
+                            Scancode::Tab => set_filter = Some(filter.step(if shift { -1 } else { 1 })),
+                            Scancode::Num1 => set_filter = Some(LibraryFilter::All),
+                            Scancode::Num2 => set_filter = Some(LibraryFilter::Recent),
+                            Scancode::Num3 => set_filter = Some(LibraryFilter::Running),
+                            Scancode::M | Scancode::F2 => trigger_drawer = true,
+                            Scancode::P => trigger_switch_host = true,
+                            Scancode::Escape => trigger_quit = true,
+                            _ => {}
+                        }
                     }
-                    Scancode::Q
-                        if keymod.intersects(
-                            sdl2::keyboard::Mod::LCTRLMOD | sdl2::keyboard::Mod::RCTRLMOD,
-                        ) && keymod.intersects(
-                            sdl2::keyboard::Mod::LSHIFTMOD | sdl2::keyboard::Mod::RSHIFTMOD,
-                        ) =>
-                    {
-                        trigger_quit = true;
-                    }
-                    _ => {}
-                },
-                Event::MouseWheel { y, direction, .. } => {
+                }
+                Event::MouseWheel { y, direction, .. } if !drawer.open => {
                     let wheel_y = normalize_wheel_y(y, direction == MouseWheelDirection::Flipped);
                     target_scroll_y = (target_scroll_y - f32::from(wheel_y) * 90.0).clamp(0.0, max_scroll);
                     needs_redraw = true;
@@ -1063,12 +1324,18 @@ pub fn run_launcher(
                     let (x, y) = window_to_canvas(x, y, logical_size, (win_w, win_h));
                     last_pointer = Some((x, y));
                     needs_redraw = true;
-                    if y < layout.viewport_top {
-                        match header_action_at(&chrome, x, y, codec_clickable) {
-                            Some(HeaderAction::Quality) => trigger_cycle_quality = true,
-                            Some(HeaderAction::Codec) => trigger_cycle_codec = true,
+                    if drawer.open {
+                        match drawer_hit(&dlayout, doffset, x, y) {
+                            Some(DrawerHit::Close) => close_drawer = true,
+                            Some(DrawerHit::Row(i)) => drawer_press = Some((i, 0)),
+                            None => {}
+                        }
+                    } else if y < layout.viewport_top {
+                        match header_action_at(&chrome, x, y) {
                             Some(HeaderAction::Refresh) => trigger_refresh = true,
-                            Some(HeaderAction::Host(setting)) => trigger_host = Some(setting),
+                            Some(HeaderAction::Settings) => trigger_drawer = true,
+                            Some(HeaderAction::SwitchHost) => trigger_switch_host = true,
+                            Some(HeaderAction::Filter(f)) => set_filter = Some(f),
                             None => {}
                         }
                     } else if on_scrollbar(x, y) {
@@ -1134,8 +1401,8 @@ pub fn run_launcher(
                 trigger_quit = true;
             }
 
-            // View = browser client, Menu = monitors-off streaming: on release, and only pressed on their own. Followed
-            // every frame, so a press that began while waiting for buttons to be let go is never taken for a tap.
+            // View = Switch PC, Menu = Settings drawer: on release, and only pressed on their own. Followed every
+            // frame, so a press that began while waiting for buttons to be let go is never taken for a tap.
             let chord = buttons::LB | buttons::RB | buttons::START | buttons::BACK;
             let view_tapped = view_tap.update(gp.buttons, buttons::BACK, chord & !buttons::BACK);
             let menu_tapped = menu_tap.update(gp.buttons, buttons::START, chord & !buttons::START);
@@ -1147,7 +1414,7 @@ pub fn run_launcher(
                     b_armed = true;
                     x_armed = true;
                     y_armed = true;
-                    codec_armed = true;
+                    shoulder_armed = true;
                 }
             } else {
                 // D-Pad + Left Stick directional input
@@ -1171,8 +1438,8 @@ pub fn run_launcher(
                 let lt = gp.lt > TRIGGER_PRESSED;
                 let rt = gp.rt > TRIGGER_PRESSED;
                 let page_dir = match (lt, rt) {
-                    (true, false) => Some((0, -PAGE_ROWS)),
-                    (false, true) => Some((0, PAGE_ROWS)),
+                    (true, false) if !drawer.open => Some((0, -PAGE_ROWS)),
+                    (false, true) if !drawer.open => Some((0, PAGE_ROWS)),
                     _ => None,
                 };
 
@@ -1216,21 +1483,29 @@ pub fn run_launcher(
                     }
                 }
 
-                // A = Launch
+                // A = Launch (or the focused drawer row)
                 if (gp.buttons & buttons::A) != 0 {
                     if a_armed {
                         a_armed = false;
-                        trigger_launch = true;
+                        if drawer.open {
+                            drawer_press = Some((drawer.focus, 0));
+                        } else {
+                            trigger_launch = true;
+                        }
                     }
                 } else {
                     a_armed = true;
                 }
 
-                // B = Quit
+                // B = Quit (or close the drawer)
                 if (gp.buttons & buttons::B) != 0 {
                     if b_armed {
                         b_armed = false;
-                        trigger_quit = true;
+                        if drawer.open {
+                            close_drawer = true;
+                        } else {
+                            trigger_quit = true;
+                        }
                     }
                 } else {
                     b_armed = true;
@@ -1240,39 +1515,45 @@ pub fn run_launcher(
                 if (gp.buttons & buttons::X) != 0 {
                     if x_armed {
                         x_armed = false;
-                        trigger_refresh = true;
+                        if !drawer.open {
+                            trigger_refresh = true;
+                        }
                     }
                 } else {
                     x_armed = true;
                 }
 
-                // Y = Cycle resolution / FPS preset
+                // Y = Next quality preset
                 if (gp.buttons & buttons::Y) != 0 {
                     if y_armed {
                         y_armed = false;
-                        trigger_cycle_quality = true;
+                        if !drawer.open {
+                            quick_row = Some(DrawerRow::Quality);
+                        }
                     }
                 } else {
                     y_armed = true;
                 }
 
-                // LB / RB (alone) = Cycle hardware video codec (HEVC10 / HEVC / AV1 / H264)
+                // LB / RB (alone) = previous / next filter tab
                 let lb_only = (gp.buttons & buttons::LB) != 0 && (gp.buttons & buttons::RB) == 0;
                 let rb_only = (gp.buttons & buttons::RB) != 0 && (gp.buttons & buttons::LB) == 0;
                 if lb_only || rb_only {
-                    if codec_armed {
-                        codec_armed = false;
-                        trigger_cycle_codec = true;
+                    if shoulder_armed {
+                        shoulder_armed = false;
+                        if !drawer.open {
+                            set_filter = Some(filter.step(if lb_only { -1 } else { 1 }));
+                        }
                     }
-                } else {
-                    codec_armed = true;
+                } else if (gp.buttons & lb_rb) == 0 {
+                    shoulder_armed = true;
                 }
 
-                if view_tapped {
-                    trigger_host = Some(HostSetting::Browser);
+                if view_tapped && !drawer.open {
+                    trigger_switch_host = true;
                 }
                 if menu_tapped {
-                    trigger_host = Some(HostSetting::MonitorsOff);
+                    trigger_drawer = true;
                 }
             }
         }
@@ -1283,49 +1564,86 @@ pub fn run_launcher(
         if trigger_refresh {
             break LauncherOutcome::Refresh;
         }
-        if let Some(setting) = trigger_host {
-            let (request, (text, warning)) = host.press(setting);
-            if let Some(action) = request {
-                settings_link.request(action);
-            }
-            toast = Some(settings_toast(text, warning));
+        if trigger_switch_host {
+            break LauncherOutcome::SwitchHost;
         }
-        if trigger_cycle_codec && codec_clickable {
-            let cur_i = supported_codecs
-                .iter()
-                .position(|&c| c == profile.codec)
-                .unwrap_or(0);
-            if let Some(&next) = supported_codecs.get((cur_i + 1) % supported_codecs.len()) {
-                profile.codec = next;
-            }
-            let desc = match profile.codec {
-                VideoCodec::Hevc10 => "HEVC10 (10-BIT OLED ZERO-BANDING)",
-                VideoCodec::Hevc => "HEVC (8-BIT ULTRA LOW-LAG)",
-                VideoCodec::Av1 => "AV1 (NEXT-GEN COMPRESSION)",
-                VideoCodec::H264 => "H264 (LEGACY COMPAT)",
-            };
-            toast = Some((
-                format!("CODEC: {desc}"),
-                Instant::now(),
-                Duration::from_secs(2),
-                toast_color,
-            ));
+        if trigger_drawer {
+            drawer.toggle();
+            needs_redraw = true;
         }
-        if trigger_cycle_quality {
-            preset_idx = (preset_idx + 1) % QUALITY_PRESETS.len();
-            if let Some(&(pw, ph, pfps, plabel)) = QUALITY_PRESETS.get(preset_idx) {
-                profile.width = pw;
-                profile.height = ph;
-                profile.fps = pfps;
-                quality_text = quality_label(&profile);
-                toast = Some((
-                    format!("STREAM QUALITY: {plabel}"),
-                    Instant::now(),
-                    Duration::from_secs(2),
-                    toast_color,
-                ));
+        if close_drawer && drawer.open {
+            drawer.toggle();
+            needs_redraw = true;
+        }
+
+        // With the drawer open, up/down move between its rows and left/right change the focused one.
+        if drawer.open
+            && let Some((dx, dy)) = move_delta.take()
+        {
+            if dy != 0 {
+                drawer.move_focus(dy.signum());
+            } else if dx != 0 {
+                drawer_press = Some((drawer.focus, dx.signum()));
+            }
+            needs_redraw = true;
+        }
+        let pressed_row = match drawer_press {
+            Some((i, dir)) => {
+                drawer.focus = i.min(DRAWER_ROWS.len() - 1);
+                DRAWER_ROWS.get(i).map(|&row| (row, dir))
+            }
+            None => quick_row.map(|row| (row, 0)),
+        };
+        if let Some((row, dir)) = pressed_row {
+            needs_redraw = true;
+            match prefs.activate(row, dir) {
+                DrawerEffect::Nothing => {}
+                DrawerEffect::SwitchHost => break LauncherOutcome::SwitchHost,
+                DrawerEffect::Refresh => break LauncherOutcome::Refresh,
+                DrawerEffect::Host(setting) => {
+                    let (request, (text, warning)) = host.press(setting);
+                    if let Some(action) = request {
+                        settings_link.request(action);
+                    }
+                    toast = Some(settings_toast(text, warning));
+                }
+                DrawerEffect::Changed(row) => {
+                    // Bitrate, pacing and HUD are remembered in client.conf; quality and codec go with the PC's
+                    // profile on launch.
+                    match row {
+                        DrawerRow::Bitrate => app.settings.max_bitrate_kbps = Some(prefs.profile.max_bitrate_kbps),
+                        DrawerRow::Pacing => app.settings.pacing = Some(prefs.pacing.hud_tag().to_string()),
+                        DrawerRow::Hud => app.settings.hud = Some(prefs.hud.label().to_string()),
+                        _ => {}
+                    }
+                    if matches!(row, DrawerRow::Bitrate | DrawerRow::Pacing | DrawerRow::Hud) {
+                        app.settings.save();
+                    }
+                    if !drawer.open {
+                        toast = Some((
+                            format!("{}: {}", row.title(), prefs.value(row, &host)),
+                            Instant::now(),
+                            Duration::from_secs(2),
+                            theme::ACCENT_SKY,
+                        ));
+                    }
+                }
             }
         }
+
+        if let Some(f) = set_filter.filter(|f| *f != filter) {
+            let keep = view.get(selected).and_then(|&i| catalog.apps.get(i)).map(|a| a.app_id);
+            filter = f;
+            view = filter_apps(&catalog.apps, filter);
+            selected = keep.and_then(|id| view.iter().position(|&i| catalog.apps.get(i).is_some_and(|a| a.app_id == id))).unwrap_or(0);
+            let max = max_scroll_for(view.len(), &layout);
+            target_scroll_y = scroll_to_show(selected, &layout, 0.0, max);
+            scroll_y = target_scroll_y;
+            hovered_card = None;
+            needs_redraw = true;
+        }
+        let total_apps = view.len();
+        let max_scroll = max_scroll_for(total_apps, &layout);
 
         if let Some((dx, dy)) = move_delta
             && total_apps > 0
@@ -1349,25 +1667,22 @@ pub fn run_launcher(
             target_scroll_y = scroll_to_show(selected, &layout, target_scroll_y, max_scroll);
         }
 
-        if trigger_launch && let Some(chosen) = catalog.apps.get(selected) {
+        if trigger_launch
+            && !drawer.open
+            && let Some(chosen) = view.get(selected).and_then(|&i| catalog.apps.get(i))
+        {
             break LauncherOutcome::Launch {
                 app_id: chosen.app_id,
                 app_name: chosen.name.clone(),
-                profile,
+                profile: prefs.profile,
             };
         }
 
-        if selected != prev_selected || profile != prev_profile {
+        if selected != prev_selected {
             needs_redraw = true;
-            chrome = compute_chrome_layout(
-                win_w,
-                win_h,
-                &layout,
-                &quality_text,
-                profile.codec.name(),
-                &conn_text,
-                host,
-            );
+        }
+        if drawer.animate() {
+            needs_redraw = true;
         }
 
         // Clamp scroll bounds & interpolate smoothly
@@ -1385,28 +1700,28 @@ pub fn run_launcher(
         }
 
         // Hover follows the pointer and also the content scrolling under a still pointer.
-        let (new_card, new_action, new_scrollbar_hot) = match (last_pointer, drag) {
-            (_, DragState::Viewport { dragging: true, .. }) => (None, None, false),
+        let doffset = drawer_offset(&dlayout, drawer.anim);
+        let (new_card, new_action, new_scrollbar_hot, new_drawer) = match (last_pointer, drag) {
+            (Some((x, y)), _) if drawer.visible() => {
+                // The backdrop closes the drawer too, but only the close button lights up for it.
+                let on_close = dlayout.close.contains_point((x - doffset, y));
+                let hit = drawer_hit(&dlayout, doffset, x, y).filter(|h| *h != DrawerHit::Close || on_close);
+                (None, None, false, hit)
+            }
+            (_, DragState::Viewport { dragging: true, .. }) => (None, None, false, None),
             (Some((x, y)), d) => {
                 let on_bar = on_scrollbar(x, y);
-                let card = if on_bar {
-                    None
-                } else {
-                    card_at(x, y, &layout, scroll_y, total_apps)
-                };
-                let action = if y < layout.viewport_top {
-                    header_action_at(&chrome, x, y, codec_clickable)
-                } else {
-                    None
-                };
-                (card, action, d == DragState::Scrollbar || on_bar)
+                let card = if on_bar { None } else { card_at(x, y, &layout, scroll_y, total_apps) };
+                let action = if y < layout.viewport_top { header_action_at(&chrome, x, y) } else { None };
+                (card, action, d == DragState::Scrollbar || on_bar, None)
             }
-            (None, d) => (None, None, d == DragState::Scrollbar),
+            (None, d) => (None, None, d == DragState::Scrollbar, None),
         };
-        if (new_card, new_action, new_scrollbar_hot) != (hovered_card, hovered_action, scrollbar_hot) {
+        if (new_card, new_action, new_scrollbar_hot, new_drawer) != (hovered_card, hovered_action, scrollbar_hot, hovered_drawer) {
             hovered_card = new_card;
             hovered_action = new_action;
             scrollbar_hot = new_scrollbar_hot;
+            hovered_drawer = new_drawer;
             needs_redraw = true;
         }
 
@@ -1425,153 +1740,98 @@ pub fn run_launcher(
         needs_redraw = false;
 
         // ====================================================================
-        // RENDER SLEEK OLED LAUNCHER UI
+        // RENDER THE OLED LAUNCHER
         // ====================================================================
-        app.canvas.set_blend_mode(BlendMode::Blend);
-        app.canvas.set_draw_color(Color::RGB(9, 13, 22));
-        app.canvas.clear();
-
-        // Subtle atmospheric top radial glow strip
-        app.canvas.set_draw_color(Color::RGBA(30, 64, 115, 45));
-        let _ = app
-            .canvas
-            .fill_rect(Rect::new(0, layout.viewport_top, win_w, 120));
+        let canvas = &mut app.canvas;
+        canvas.set_blend_mode(BlendMode::Blend);
+        canvas.set_draw_color(theme::BG_BASE);
+        canvas.clear();
+        theme::fill_vertical_gradient(
+            canvas,
+            Rect::new(0, layout.viewport_top, win_w, 260),
+            Color::RGB(14, 26, 46),
+            theme::BG_BASE,
+        );
 
         // Clip cards strictly to scroll viewport so they never bleed into header/footer!
-        app.canvas.set_clip_rect(Some(Rect::new(
+        canvas.set_clip_rect(Some(Rect::new(
             0,
             layout.viewport_top,
             win_w,
             (layout.viewport_bottom - layout.viewport_top).max(1) as u32,
         )));
 
-        for (idx, item) in catalog.apps.iter().enumerate() {
-            let is_sel = idx == selected;
+        let card_radius = (layout.card_w / 14).clamp(10, 16);
+        for (idx, &app_idx) in view.iter().enumerate() {
+            let Some(item) = catalog.apps.get(app_idx) else { continue };
+            let is_sel = idx == selected && !drawer.open;
             let is_hover = !is_sel && hovered_card == Some(idx);
             let mut r = card_rect(idx, &layout, scroll_y);
             if r.y + r.h < layout.viewport_top - 20 || r.y > layout.viewport_bottom + 20 {
                 continue;
             }
             if is_sel {
-                r.y -= 5;
+                // The focused card lifts a little.
+                r.y -= 6;
             }
+            // The page behind the card, for its rounded corners.
+            let behind = theme::mix(Color::RGB(14, 26, 46), theme::BG_BASE, ((r.y - layout.viewport_top) as f32 / 260.0).clamp(0.0, 1.0));
 
-            // Soft drop shadow
-            app.canvas.set_draw_color(Color::RGBA(0, 0, 0, if is_sel { 170 } else { 105 }));
-            let _ = app.canvas.fill_rect(Rect::new(
-                r.x + 4,
-                r.y + 6,
-                r.w as u32,
-                r.h as u32,
-            ));
-
-            // Focused outer glow halo
+            theme::draw_shadow(canvas, r, card_radius, if is_sel { 200 } else { 120 });
             if is_sel {
-                app.canvas.set_draw_color(Color::RGBA(56, 189, 248, 70));
-                let _ = app.canvas.fill_rect(Rect::new(
-                    r.x - 6,
-                    r.y - 6,
-                    (r.w + 12) as u32,
-                    (r.h + 12) as u32,
-                ));
-                app.canvas.set_draw_color(Color::RGB(56, 189, 248));
-                let _ = app.canvas.fill_rect(Rect::new(
-                    r.x - 3,
-                    r.y - 3,
-                    (r.w + 6) as u32,
-                    (r.h + 6) as u32,
-                ));
+                theme::draw_focus_ring(canvas, r, card_radius);
             }
 
-            // Card Artwork (Desktop illustration / Steam Cover Art / Stylised Monogram fallback)
+            // Card Artwork (Desktop illustration / Steam Cover Art / monogram fallback)
             if item.app_id == 0 {
-                draw_desktop_art(&mut app.canvas, r);
+                draw_desktop_art(canvas, r);
             } else if let Some(tex) = cover_textures.get(&item.app_id) {
-                let _ = app.canvas.copy(tex, None, Some(r));
+                let _ = canvas.copy(tex, None, Some(r));
             } else {
-                draw_placeholder_art(&mut app.canvas, r, item);
+                draw_placeholder_art(canvas, &mut fonts, r, item);
             }
 
-            // Bottom dark glass caption gradient scrim
-            let scrim_h = 56;
-            let scrim_y = r.y + r.h - scrim_h;
-            app.canvas.set_draw_color(Color::RGBA(7, 11, 19, 145));
-            let _ = app
-                .canvas
-                .fill_rect(Rect::new(r.x, scrim_y - 12, r.w as u32, 12));
-            app.canvas.set_draw_color(Color::RGBA(7, 11, 19, 228));
-            let _ = app
-                .canvas
-                .fill_rect(Rect::new(r.x, scrim_y, r.w as u32, scrim_h as u32));
+            // Smooth caption scrim along the bottom.
+            let scrim_h = 78.min(r.h);
+            theme::fill_vertical_gradient(
+                canvas,
+                Rect::new(r.x, r.y + r.h - scrim_h, r.w as u32, scrim_h as u32),
+                Color::RGBA(6, 9, 15, 0),
+                Color::RGBA(6, 9, 15, 235),
+            );
+            theme::mask_corners(canvas, r, card_radius, behind);
+            if is_hover {
+                theme::draw_rounded_rect(canvas, r, card_radius, Color::RGBA(125, 211, 252, 220));
+            } else if !is_sel {
+                theme::draw_rounded_rect(canvas, r, card_radius, theme::BORDER_SUBTLE);
+            }
 
             // Card title + subtitle
-            let title_color = if is_sel || is_hover {
-                Color::RGB(255, 255, 255)
-            } else {
-                Color::RGB(220, 229, 242)
-            };
-            let title_scale = if r.w >= 210 { 2 } else { 1 };
-            let title_y = if title_scale == 2 { scrim_y + 10 } else { scrim_y + 12 };
-            draw_text_truncated(
-                &mut app.canvas,
-                r.x + 10,
-                title_y,
-                title_scale,
-                &item.name,
-                r.w - 20,
-                title_color,
-            );
-
+            let title_color = if is_sel || is_hover { theme::TEXT_PRIMARY } else { Color::RGB(222, 230, 242) };
+            let title_px = if r.w >= 210 { 17 } else { 15 };
+            let max_w = r.w - 24;
+            fonts.draw_text_truncated(canvas, r.x + 12, r.y + r.h - 50, &item.name, title_px, true, max_w, title_color);
             let sub = if item.app_id == 0 {
-                "STREAM PC DESKTOP".to_string()
+                "Stream your PC desktop".to_string()
             } else if item.is_running {
-                "PLAYING NOW".to_string()
+                "Playing now".to_string()
             } else {
                 format_last_played(item.last_played, now_unix)
             };
             let sub_color = if item.is_running {
-                Color::RGB(72, 232, 152)
+                theme::ACCENT_EMERALD
             } else if is_sel {
                 Color::RGB(125, 211, 252)
             } else {
-                Color::RGB(132, 149, 174)
+                theme::TEXT_MUTED
             };
-            draw_text_truncated(
-                &mut app.canvas,
-                r.x + 10,
-                r.y + r.h - 17,
-                1,
-                &sub,
-                r.w - 20,
-                sub_color,
-            );
+            fonts.draw_text_truncated(canvas, r.x + 12, r.y + r.h - 26, &sub, 13, false, max_w, sub_color);
 
-            // Live RUNNING pill badge on top-left if currently running on PC
+            // Live "Running" badge on top-left if currently running on PC
             if item.is_running {
-                let badge = "RUNNING";
-                let bw = text_width(badge, 1) + 14;
-                app.canvas.set_draw_color(Color::RGBA(16, 185, 129, 235));
-                let _ = app
-                    .canvas
-                    .fill_rect(Rect::new(r.x + 8, r.y + 8, bw as u32, 19));
-                draw_text(&mut app.canvas, r.x + 15, r.y + 14, 1, badge, Color::RGB(6, 20, 14));
-            }
-
-            if is_hover {
-                // Hovered (not selected): a soft sky glow, quieter than the selection halo.
-                app.canvas.set_draw_color(Color::RGBA(125, 211, 252, 110));
-                let _ = app.canvas.draw_rect(Rect::new(
-                    r.x - 2,
-                    r.y - 2,
-                    (r.w + 4) as u32,
-                    (r.h + 4) as u32,
-                ));
-                app.canvas.set_draw_color(Color::RGBA(125, 211, 252, 230));
-                let _ = app.canvas.draw_rect(r);
-            } else if !is_sel {
-                // Crisp hairline card border
-                app.canvas.set_draw_color(Color::RGBA(255, 255, 255, 34));
-                let _ = app.canvas.draw_rect(r);
+                let bw = theme::pill_width("Running", true);
+                let badge = Rect::new(r.x + 10, r.y + 10, bw.min(r.w - 20).max(1) as u32, 28);
+                theme::draw_pill(canvas, &mut fonts, badge, "Running", theme::ACCENT_EMERALD, true, PillStyle::Glass, false);
             }
         }
 
@@ -1585,182 +1845,84 @@ pub fn run_launcher(
                 (4, 10, 26, 190)
             };
             let bar_x = win_w as i32 - bar_inset;
-            app.canvas.set_draw_color(Color::RGBA(255, 255, 255, track_alpha));
-            let _ = app
-                .canvas
-                .fill_rect(Rect::new(bar_x, track_top, bar_w, track_h as u32));
-            app.canvas.set_draw_color(Color::RGBA(56, 189, 248, thumb_alpha));
-            let _ = app
-                .canvas
-                .fill_rect(Rect::new(bar_x, thumb_y, bar_w, thumb_h as u32));
+            theme::fill_rounded_rect(canvas, Rect::new(bar_x, track_top, bar_w, track_h as u32), bar_w as i32 / 2, Color::RGBA(255, 255, 255, track_alpha));
+            theme::fill_rounded_rect(canvas, Rect::new(bar_x, thumb_y, bar_w, thumb_h as u32), bar_w as i32 / 2, theme::with_alpha(theme::ACCENT_SKY, thumb_alpha));
         }
 
         // Clear clip rect for Header & Footer chrome
-        app.canvas.set_clip_rect(None);
+        canvas.set_clip_rect(None);
 
-        // --- TOP HEADER BAR ---
-        app.canvas.set_draw_color(Color::RGBA(13, 19, 32, 245));
-        let _ = app
-            .canvas
-            .fill_rect(Rect::new(0, 0, win_w, layout.viewport_top as u32));
-        app.canvas.set_draw_color(Color::RGBA(255, 255, 255, 28));
-        let _ = app.canvas.fill_rect(Rect::new(0, layout.viewport_top - 1, win_w, 1));
-
-        // Brand bar + Host name
-        app.canvas.set_draw_color(Color::RGB(56, 189, 248));
-        let _ = app.canvas.fill_rect(Rect::new(26, 18, 5, 30));
-        let brand_y = if chrome.brand_scale >= 3 { 22 } else { 26 };
-        draw_text(
-            &mut app.canvas,
-            BRAND_X,
-            brand_y,
-            chrome.brand_scale,
-            BRAND_TEXT,
-            Color::RGB(242, 247, 255),
-        );
-        if chrome.host_badge_max_w > 0 {
-            let host = catalog.host_name.to_ascii_uppercase();
-            let games = catalog.apps.len().saturating_sub(1);
-            let host_badge = if total_apps > 1 {
-                format!("{host}  |  {games} GAMES  ({}/{total_apps})", selected + 1)
-            } else {
-                format!("{host}  |  {games} GAMES")
-            };
-            draw_text_truncated(
-                &mut app.canvas,
-                chrome.host_badge_x,
-                29,
-                1,
-                &host_badge,
-                chrome.host_badge_max_w,
-                Color::RGB(148, 163, 184),
-            );
+        // --- TOP BAR ---
+        theme::fill_vertical_gradient(canvas, Rect::new(0, 0, win_w, HEADER_H as u32), Color::RGBA(16, 22, 35, 250), Color::RGBA(10, 14, 23, 250));
+        canvas.set_draw_color(theme::BORDER_SUBTLE);
+        let _ = canvas.fill_rect(Rect::new(0, HEADER_H - 1, win_w, 1));
+        theme::fill_rounded_rect(canvas, Rect::new(24, HEADER_H / 2 - 15, 6, 30), 3, theme::ACCENT_SKY);
+        if chrome.brand_px > 0 {
+            let (_, bh) = measure_text(BRAND_TEXT, chrome.brand_px, true);
+            fonts.draw_text(canvas, BRAND_X, (HEADER_H - bh) / 2, BRAND_TEXT, chrome.brand_px, true, theme::TEXT_PRIMARY);
         }
-
-        // Right header pills: the host's settings, Quality, Codec and Refresh are controls; the Live Path/RTT pill is
-        // status. A host setting is green when on, grey when off, and amber while the host has not said.
-        if let Some(r) = chrome.conn_rect {
-            draw_hud_pill(&mut app.canvas, r.x(), r.y(), 1, &conn_text, conn_accent);
+        if let Some(r) = chrome.pc_rect {
+            let hover = hovered_action == Some(HeaderAction::SwitchHost);
+            theme::draw_pill(canvas, &mut fonts, r, &pc_label, conn_accent, true, PillStyle::Glass, hover);
         }
-        let pills = [
-            (
-                HeaderAction::Quality,
-                chrome.quality_rect,
-                quality_text.as_str(),
-                Color::RGB(167, 139, 250),
-            ),
-            (
-                HeaderAction::Codec,
-                chrome.codec_rect,
-                profile.codec.name(),
-                Color::RGB(52, 211, 153),
-            ),
-            (
-                HeaderAction::Refresh,
-                chrome.refresh_rect,
-                REFRESH_LABEL,
-                Color::RGB(148, 163, 184),
-            ),
-            (
-                HeaderAction::Host(HostSetting::Browser),
-                chrome.browser_rect,
-                chrome.browser_label,
-                setting_accent(host.web),
-            ),
-            (
-                HeaderAction::Host(HostSetting::MonitorsOff),
-                chrome.monitors_rect,
-                chrome.monitors_label,
-                setting_accent(host.virtual_display),
-            ),
-        ];
-        for (action, r, label, accent) in pills {
-            draw_hud_pill(&mut app.canvas, r.x(), r.y(), 1, label, accent);
-            if hovered_action == Some(action) {
-                // High-contrast 2 px ring on the control under the pointer.
-                app.canvas.set_draw_color(Color::RGB(242, 247, 255));
-                for inset in 1..=2 {
-                    let _ = app.canvas.draw_rect(Rect::new(
-                        r.x() - inset,
-                        r.y() - inset,
-                        r.width() + (inset * 2) as u32,
-                        r.height() + (inset * 2) as u32,
-                    ));
-                }
-            }
+        for (i, r) in chrome.filter_rects.iter().enumerate() {
+            let f = FILTERS[i];
+            let style = if f == filter { PillStyle::Active } else { PillStyle::Glass };
+            let hover = hovered_action == Some(HeaderAction::Filter(f));
+            theme::draw_pill(canvas, &mut fonts, *r, f.label(), theme::ACCENT_SKY, false, style, hover);
         }
+        theme::draw_icon_button(canvas, chrome.settings_rect, Icon::Gear, drawer.open, hovered_action == Some(HeaderAction::Settings));
+        theme::draw_icon_button(canvas, chrome.refresh_rect, Icon::Refresh, false, hovered_action == Some(HeaderAction::Refresh));
 
-        // --- BOTTOM INFO & CONTROLS FOOTER ---
-        app.canvas.set_draw_color(Color::RGBA(13, 19, 32, 248));
-        let _ = app
-            .canvas
-            .fill_rect(Rect::new(0, layout.viewport_bottom, win_w, chrome.footer_h));
-        app.canvas.set_draw_color(Color::RGBA(255, 255, 255, 28));
-        let _ = app.canvas.fill_rect(Rect::new(0, layout.viewport_bottom, win_w, 1));
+        // --- FOOTER ---
+        canvas.set_draw_color(Color::RGBA(10, 14, 23, 248));
+        let _ = canvas.fill_rect(Rect::new(0, layout.viewport_bottom, win_w, chrome.footer_h));
+        canvas.set_draw_color(theme::BORDER_SUBTLE);
+        let _ = canvas.fill_rect(Rect::new(0, layout.viewport_bottom, win_w, 1));
 
-        if let Some(sel_app) = catalog.apps.get(selected)
+        if let Some(sel_app) = view.get(selected).and_then(|&i| catalog.apps.get(i))
             && chrome.footer_title_max_w > 0
         {
-            draw_text_truncated(
-                &mut app.canvas,
+            fonts.draw_text_truncated(
+                canvas,
                 FOOTER_TITLE_X,
-                layout.viewport_bottom + 12,
-                2,
+                layout.viewport_bottom + 9,
                 &sel_app.name,
+                19,
+                true,
                 chrome.footer_title_max_w,
-                Color::RGB(245, 249, 255),
+                theme::TEXT_PRIMARY,
             );
             let status_txt = if sel_app.app_id == 0 {
-                "CONNECT DIRECTLY TO YOUR PC DESKTOP".to_string()
+                "Connect directly to your PC desktop".to_string()
             } else if sel_app.is_running {
-                "GAME IS ALREADY RUNNING ON PC - PRESS A TO RESUME".to_string()
+                "Already running on the PC · press A to resume".to_string()
             } else if sel_app.last_played > 0 {
-                format!("LAST PLAYED: {}", format_last_played(sel_app.last_played, now_unix))
+                format!("Last played {}", format_last_played(sel_app.last_played, now_unix).to_lowercase())
             } else {
-                "INSTALLED STEAM GAME - PRESS A TO LAUNCH".to_string()
+                "Installed · press A to launch".to_string()
             };
-            draw_text_truncated(
-                &mut app.canvas,
-                FOOTER_TITLE_X,
-                layout.viewport_bottom + 34,
-                1,
-                &status_txt,
-                chrome.footer_title_max_w,
-                if sel_app.is_running {
-                    Color::RGB(72, 232, 152)
-                } else {
-                    Color::RGB(148, 163, 184)
-                },
-            );
+            let color = if sel_app.is_running { theme::ACCENT_EMERALD } else { theme::TEXT_MUTED };
+            fonts.draw_text_truncated(canvas, FOOTER_TITLE_X, layout.viewport_bottom + 36, &status_txt, 13, false, chrome.footer_title_max_w, color);
+        }
+        let mut hx = chrome.hints_x;
+        for (key, label) in chrome.hints {
+            hx += theme::draw_key_hint(canvas, &mut fonts, hx, layout.viewport_bottom + (FOOTER_H - 22) / 2, key, label) + HINT_GAP;
         }
 
-        draw_text(
-            &mut app.canvas,
-            chrome.hints_x,
-            layout.viewport_bottom + 24,
-            1,
-            chrome.hints_text,
-            Color::RGB(186, 202, 224),
-        );
+        if drawer.visible() {
+            draw_drawer(canvas, &mut fonts, &drawer, &prefs, &host, &catalog.host_name, hovered_drawer);
+        }
 
-        // Optional toast pill (e.g. quality preset switch, library notice); smaller text if it would not fit, cut
-        // with `..` if even that does not (a host's reason can be long).
+        // Optional toast pill (e.g. quality preset switch, library notice), cut to fit the window.
         if let Some((ref msg, _, _, accent)) = toast {
             let room = (win_w as i32).saturating_sub(40);
-            let (scale, fitted) = fit_pill_text(msg, 2, room);
-            let tw = hud_pill_size(&fitted, scale).0;
-            let tx = ((win_w as i32 - tw) / 2).max(20);
-            draw_hud_pill(
-                &mut app.canvas,
-                tx,
-                layout.viewport_top + 14,
-                scale,
-                &fitted,
-                accent,
-            );
+            let tw = theme::pill_width(msg, true).min(room);
+            let rect = Rect::new(((win_w as i32 - tw) / 2).max(20), layout.viewport_top + 14, tw.max(1) as u32, theme::PILL_H as u32);
+            theme::draw_pill(canvas, &mut fonts, rect, msg, accent, true, PillStyle::Glass, false);
         }
 
-        app.canvas.present();
+        canvas.present();
         std::thread::sleep(FRAME_DIRTY);
     };
 
@@ -1817,173 +1979,295 @@ mod tests {
         assert_eq!(window_to_canvas(10, 20, (0, 0), (0, 0)), (10, 20));
     }
 
-    /// What the host can have said: nothing yet, and every mix of on and off (the widest labels are both off).
-    const HOST_STATES: [HostSettings; 5] = [
-        HostSettings { web: None, virtual_display: None, pending: None },
-        HostSettings { web: Some(false), virtual_display: Some(false), pending: None },
-        HostSettings { web: Some(true), virtual_display: Some(false), pending: None },
-        HostSettings { web: Some(false), virtual_display: Some(true), pending: None },
-        HostSettings { web: Some(true), virtual_display: Some(true), pending: None },
-    ];
-
-    fn known(web: bool, virtual_display: bool) -> HostSettings {
-        HostSettings { web: Some(web), virtual_display: Some(virtual_display), pending: None }
-    }
-
-    fn assert_chrome_does_not_overlap(w: u32, h: u32, host: &str, conn: &str) {
-        for state in HOST_STATES {
-            assert_chrome_does_not_overlap_with(w, h, host, conn, state);
-        }
-    }
-
-    fn assert_chrome_does_not_overlap_with(w: u32, h: u32, host: &str, conn: &str, state: HostSettings) {
+    fn assert_chrome_does_not_overlap(w: u32, h: u32, pc_label: &str) {
         let layout = compute_grid_layout(w, h);
-        let c = compute_chrome_layout(w, h, &layout, "1080P@90HZ", "HEVC10", conn, state);
-        let ctx = format!("{w}x{h} conn={conn:?} host={state:?}");
-        // Each host pill is as wide as the label it shows.
-        assert_eq!(c.browser_rect.width() as i32, pill_width(c.browser_label), "{ctx}");
-        assert_eq!(c.monitors_rect.width() as i32, pill_width(c.monitors_label), "{ctx}");
-
-        // The brand ends before the badge starts; the badge (when shown) ends before the leftmost pill.
+        let c = compute_chrome_layout(w, h, &layout, pc_label);
+        let ctx = format!("{w}x{h} pc={pc_label:?}");
         let brand = (BRAND_X, c.brand_right);
-        assert!(c.brand_right < c.host_badge_x, "{ctx}: brand runs into host badge");
-        // The badge text is drawn truncated to host_badge_max_w, so this is its widest possible extent.
-        let badge_text_w = text_width(host, 1).min(c.host_badge_max_w);
-        let badge = (c.host_badge_x, c.host_badge_x + badge_text_w);
-        assert!(c.host_badge_max_w == 0 || c.host_badge_max_w >= HOST_BADGE_MIN_W, "{ctx}");
-
-        let mut pills = vec![
-            span(c.refresh_rect),
-            span(c.codec_rect),
-            span(c.quality_rect),
-            span(c.monitors_rect),
-            span(c.browser_rect),
-        ];
-        if let Some(r) = c.conn_rect {
-            pills.push(span(r));
+        let mut controls = vec![span(c.refresh_rect), span(c.settings_rect)];
+        controls.extend(c.filter_rects.iter().map(|r| span(*r)));
+        // Each filter tab is as wide as its label.
+        for (r, f) in c.filter_rects.iter().zip(FILTERS) {
+            assert_eq!(r.width() as i32, theme::pill_width(f.label(), false), "{ctx}");
         }
-        for (i, p) in pills.iter().enumerate() {
-            assert!(p.0 >= 0 && p.1 <= w as i32, "{ctx}: pill {p:?} leaves the window");
-            assert!(disjoint(brand, *p), "{ctx}: brand overlaps pill {p:?}");
-            if c.host_badge_max_w > 0 {
-                assert!(disjoint(badge, *p), "{ctx}: host badge overlaps pill {p:?}");
+        if let Some(pc) = c.pc_rect {
+            assert!(pc.width() as i32 >= PC_PILL_MIN_W, "{ctx}: unreadable PC pill");
+            assert!(pc.width() as i32 <= theme::pill_width(pc_label, true), "{ctx}: PC pill wider than its label");
+            assert!(pc.x() >= c.brand_right + HEADER_CLEARANCE, "{ctx}: brand runs into the PC pill");
+            controls.push(span(pc));
+        }
+        for (i, p) in controls.iter().enumerate() {
+            assert!(p.0 >= 0 && p.1 <= w as i32, "{ctx}: control {p:?} leaves the window");
+            if c.brand_px > 0 {
+                assert!(disjoint(brand, *p), "{ctx}: brand overlaps control {p:?}");
             }
-            for q in pills.iter().skip(i + 1) {
-                assert!(disjoint(*p, *q), "{ctx}: pills {p:?} and {q:?} overlap");
+            for q in controls.iter().skip(i + 1) {
+                assert!(disjoint(*p, *q), "{ctx}: controls {p:?} and {q:?} overlap");
             }
+        }
+        // Every control sits inside the top bar.
+        for r in [c.refresh_rect, c.settings_rect, c.filter_rects[0]] {
+            assert!(r.y() >= 0 && r.bottom() <= HEADER_H, "{ctx}");
         }
 
         // Footer: the title column ends before the hints start, and the hints stay inside the window.
-        let hints_w = text_width(c.hints_text, 1);
-        assert!(!c.hints_text.is_empty(), "{ctx}");
+        assert!(!c.hints.is_empty(), "{ctx}");
         assert!(c.footer_title_max_w > 0, "{ctx}: no room for the title");
-        assert!(
-            FOOTER_TITLE_X + c.footer_title_max_w < c.hints_x,
-            "{ctx}: footer title overlaps hints"
-        );
-        assert!(c.hints_x + hints_w <= w as i32, "{ctx}: hints leave the window");
+        assert!(FOOTER_TITLE_X + c.footer_title_max_w < c.hints_x, "{ctx}: footer title overlaps hints");
+        assert!(c.hints_x + hints_width(c.hints) <= w as i32, "{ctx}: hints leave the window");
     }
 
     #[test]
     fn chrome_never_overlaps_at_common_sizes_even_with_long_names() {
-        let long_host = "MY-EXTREMELY-LONG-GAMING-PC-HOSTNAME.LOCAL.EXAMPLE.ORG  |  1234 GAMES  (999/1235)";
+        let long_pc = "MY-EXTREMELY-LONG-GAMING-PC-HOSTNAME.LOCAL.EXAMPLE.ORG · TAILSCALE 9999.9 ms";
         for (w, h) in SIZES {
-            for conn in ["LAN 1.2MS", "TAILSCALE 9999.9MS"] {
-                assert_chrome_does_not_overlap(w, h, long_host, conn);
-                assert_chrome_does_not_overlap(w, h, "PC", conn);
-            }
+            assert_chrome_does_not_overlap(w, h, long_pc);
+            assert_chrome_does_not_overlap(w, h, "PC · LAN 1.2 ms");
         }
     }
 
     #[test]
     fn chrome_never_overlaps_across_the_supported_width_range() {
         for w in (640..=3840).step_by(16) {
-            assert_chrome_does_not_overlap(w, 800, "A-VERY-LONG-HOST-NAME-THAT-GOES-ON", "TAILSCALE 9999.9MS");
+            assert_chrome_does_not_overlap(w, 800, "A-Very-Long-Host-Name-That-Goes-On · TAILSCALE 9999.9 ms");
+            assert_chrome_does_not_overlap(w, 800, "Den PC · LAN 0.8 ms");
         }
     }
 
     #[test]
     fn chrome_uses_the_roomy_tier_on_wide_windows_and_compacts_on_narrow_ones() {
-        let off = known(false, false);
-        let wide =
-            compute_chrome_layout(1920, 1080, &compute_grid_layout(1920, 1080), "1080P@90HZ", "HEVC10", "LAN 1.2MS", off);
-        assert_eq!(wide.brand_scale, 3);
-        assert_eq!((wide.browser_label, wide.monitors_label), ("BROWSER: OFF", "MONITORS OFF: OFF"));
-        assert!(wide.conn_rect.is_some());
-        assert_eq!(wide.hints_text, FOOTER_HINTS[0]);
-        assert!(wide.host_badge_max_w > 300);
+        let label = "Den PC · LAN 1.2 ms";
+        let wide = compute_chrome_layout(1920, 1080, &compute_grid_layout(1920, 1080), label);
+        assert_eq!(wide.brand_px, 26);
+        assert_eq!(wide.pc_rect.unwrap().width() as i32, theme::pill_width(label, true), "the whole label fits");
+        assert_eq!(wide.hints, FOOTER_HINTS[0]);
 
-        let narrow = compute_chrome_layout(
-            640,
-            480,
-            &compute_grid_layout(640, 480),
-            "1080P@90HZ",
-            "HEVC10",
-            "TAILSCALE 9999.9MS",
-            off,
-        );
-        assert_eq!(narrow.brand_scale, 2);
-        assert_eq!((narrow.browser_label, narrow.monitors_label), ("WEB: OFF", "M-OFF: OFF"));
-        assert_ne!(narrow.hints_text, FOOTER_HINTS[0]);
-        // Too little room for a readable badge: hidden, not overlapping.
-        assert_eq!(narrow.host_badge_max_w, 0);
+        let deck = compute_chrome_layout(1280, 800, &compute_grid_layout(1280, 800), label);
+        assert!(deck.brand_px > 0 && deck.pc_rect.is_some(), "the Deck shows brand and PC pill");
+
+        let narrow = compute_chrome_layout(640, 480, &compute_grid_layout(640, 480), label);
+        assert_ne!(narrow.hints, FOOTER_HINTS[0]);
+        assert!(narrow.pc_rect.is_some(), "a short PC name still shows at 640 px");
+        // A long PC name at 640 px is cut to the room left, never pushed out.
+        let long = "A-Very-Long-Host-Name-That-Goes-On · TAILSCALE 9999.9 ms";
+        let cramped = compute_chrome_layout(640, 480, &compute_grid_layout(640, 480), long);
+        let pill = cramped.pc_rect.expect("the PC pill stays at 640 px");
+        assert!((pill.width() as i32) < theme::pill_width(long, true));
+        assert!(pill.right() + HEADER_CLEARANCE <= cramped.filter_rects[0].x());
     }
 
     #[test]
-    fn header_hit_test_finds_each_control_and_respects_codec_lock() {
-        let layout = compute_grid_layout(1280, 800);
-        let c = compute_chrome_layout(1280, 800, &layout, "1080P@90HZ", "HEVC10", "LAN 1.2MS", known(true, false));
+    fn header_hit_test_finds_each_control() {
+        let c = compute_chrome_layout(1280, 800, &compute_grid_layout(1280, 800), "Den PC · LAN 1.2 ms");
         let centre = |r: Rect| (r.x() + r.width() as i32 / 2, r.y() + r.height() as i32 / 2);
-
-        let (qx, qy) = centre(c.quality_rect);
-        assert_eq!(header_action_at(&c, qx, qy, true), Some(HeaderAction::Quality));
-        let (cx, cy) = centre(c.codec_rect);
-        assert_eq!(header_action_at(&c, cx, cy, true), Some(HeaderAction::Codec));
-        assert_eq!(header_action_at(&c, cx, cy, false), None);
         let (rx, ry) = centre(c.refresh_rect);
-        assert_eq!(header_action_at(&c, rx, ry, true), Some(HeaderAction::Refresh));
-        // The slop above the pill still hits it; the brand and the status pill do not.
-        assert_eq!(header_action_at(&c, rx, PILL_Y - PILL_HIT_SLOP_Y, true), Some(HeaderAction::Refresh));
-        assert_eq!(header_action_at(&c, rx, PILL_Y - PILL_HIT_SLOP_Y - 1, true), None);
-        assert_eq!(header_action_at(&c, BRAND_X + 5, 30, true), None);
-        let conn = c.conn_rect.expect("1280 px has room for the connection pill");
-        let (nx, ny) = centre(conn);
-        assert_eq!(header_action_at(&c, nx, ny, true), None);
+        assert_eq!(header_action_at(&c, rx, ry), Some(HeaderAction::Refresh));
+        let (sx, sy) = centre(c.settings_rect);
+        assert_eq!(header_action_at(&c, sx, sy), Some(HeaderAction::Settings));
+        for (r, f) in c.filter_rects.iter().zip(FILTERS) {
+            let (fx, fy) = centre(*r);
+            assert_eq!(header_action_at(&c, fx, fy), Some(HeaderAction::Filter(f)));
+            // The slop above the pill still hits it; the gap between tabs does not.
+            assert_eq!(header_action_at(&c, fx, r.y() - PILL_HIT_SLOP_Y), Some(HeaderAction::Filter(f)));
+            assert_eq!(header_action_at(&c, fx, r.y() - PILL_HIT_SLOP_Y - 1), None);
+        }
+        assert_eq!(header_action_at(&c, c.filter_rects[0].right() + FILTER_GAP / 2, sy), None);
+        let (px, py) = centre(c.pc_rect.expect("1280 px has room for the PC pill"));
+        assert_eq!(header_action_at(&c, px, py), Some(HeaderAction::SwitchHost));
+        assert_eq!(header_action_at(&c, BRAND_X + 5, 36), None);
     }
 
     #[test]
-    fn header_hit_test_finds_the_host_settings_at_every_width_and_state() {
+    fn header_hit_test_finds_every_control_at_every_width() {
         let centre = |r: Rect| (r.x() + r.width() as i32 / 2, r.y() + r.height() as i32 / 2);
         for w in (640..=3840).step_by(64) {
-            for state in HOST_STATES {
-                let c = compute_chrome_layout(w, 800, &compute_grid_layout(w, 800), "1080P@90HZ", "HEVC10", "LAN 1.2MS", state);
-                let browser = Some(HeaderAction::Host(HostSetting::Browser));
-                let monitors = Some(HeaderAction::Host(HostSetting::MonitorsOff));
-                let (bx, by) = centre(c.browser_rect);
-                assert_eq!(header_action_at(&c, bx, by, true), browser, "{w} {state:?}");
-                let (mx, my) = centre(c.monitors_rect);
-                assert_eq!(header_action_at(&c, mx, my, true), monitors, "{w} {state:?}");
-                // Both edges and the touch slop hit; the gap between the two pills does not.
-                let r = c.browser_rect;
-                assert_eq!(header_action_at(&c, r.x(), r.y() - PILL_HIT_SLOP_Y, true), browser);
-                assert_eq!(header_action_at(&c, r.x() + r.width() as i32 - 1, r.bottom() + PILL_HIT_SLOP_Y - 1, true), browser);
-                assert_eq!(header_action_at(&c, r.x() + r.width() as i32 + PILL_GAP / 2, by, true), None);
-                assert_eq!(header_action_at(&c, bx, r.bottom() + PILL_HIT_SLOP_Y, true), None);
+            let c = compute_chrome_layout(w, 800, &compute_grid_layout(w, 800), "Den PC · LAN 1.2 ms");
+            for (r, want) in [(c.refresh_rect, HeaderAction::Refresh), (c.settings_rect, HeaderAction::Settings)]
+                .into_iter()
+                .chain(c.filter_rects.iter().zip(FILTERS).map(|(r, f)| (*r, HeaderAction::Filter(f))))
+                .chain(c.pc_rect.map(|r| (r, HeaderAction::SwitchHost)))
+            {
+                let (x, y) = centre(r);
+                assert_eq!(header_action_at(&c, x, y), Some(want), "{w}");
             }
         }
     }
 
     #[test]
-    fn host_setting_labels_say_on_off_or_not_yet_known() {
-        for short in [false, true] {
-            for setting in [HostSetting::Browser, HostSetting::MonitorsOff] {
-                assert!(setting.label(Some(true), short).ends_with(": ON"));
-                assert!(setting.label(Some(false), short).ends_with(": OFF"));
-                assert!(setting.label(None, short).ends_with(": ?"));
-                assert!(pill_width(setting.label(Some(false), true)) < pill_width(setting.label(Some(false), false)));
+    fn header_hit_test_maps_hidpi_clicks() {
+        // A 2x display: the window is 1280x800 logical, the canvas 2560x1600.
+        let c = compute_chrome_layout(2560, 1600, &compute_grid_layout(2560, 1600), "Den PC · LAN 1.2 ms");
+        let r = c.settings_rect;
+        let logical = ((r.x() + r.width() as i32 / 2) / 2, (r.y() + r.height() as i32 / 2) / 2);
+        let (x, y) = window_to_canvas(logical.0, logical.1, (1280, 800), (2560, 1600));
+        assert_eq!(header_action_at(&c, x, y), Some(HeaderAction::Settings));
+        // Unmapped, the same click would miss.
+        assert_ne!(header_action_at(&c, logical.0, logical.1), Some(HeaderAction::Settings));
+    }
+
+    fn app(app_id: u32, name: &str, last_played: u64, is_running: bool) -> LauncherApp {
+        LauncherApp { app_id, name: name.into(), last_played, has_cover: false, is_running }
+    }
+
+    #[test]
+    fn filter_tabs_pick_all_recent_and_running_with_the_desktop_first() {
+        let mut apps = vec![app(0, "Desktop", 0, false)];
+        apps.push(app(10, "Old", 100, false));
+        apps.push(app(11, "Never", 0, false));
+        apps.push(app(12, "Newest", 900, true));
+        apps.push(app(13, "Middle", 500, false));
+        let names = |apps: &[LauncherApp], f| filter_apps(apps, f).into_iter().map(|i| apps[i].name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&apps, LibraryFilter::All), ["Desktop", "Old", "Never", "Newest", "Middle"]);
+        assert_eq!(names(&apps, LibraryFilter::Recent), ["Desktop", "Newest", "Middle", "Old"]);
+        assert_eq!(names(&apps, LibraryFilter::Running), ["Desktop", "Newest"]);
+        // Nothing running: the Desktop alone, never an empty grid.
+        apps[3].is_running = false;
+        assert_eq!(names(&apps, LibraryFilter::Running), ["Desktop"]);
+        // Recent is bounded.
+        let many: Vec<LauncherApp> = (1..=60).map(|i| app(i, "g", u64::from(i), false)).collect();
+        assert_eq!(filter_apps(&many, LibraryFilter::Recent).len(), RECENT_LIMIT);
+        assert_eq!(filter_apps(&many, LibraryFilter::Recent)[0], 59, "newest first");
+        // Tabs wrap both ways.
+        assert_eq!(LibraryFilter::All.step(-1), LibraryFilter::Running);
+        assert_eq!(LibraryFilter::Running.step(1), LibraryFilter::All);
+        assert_eq!(LibraryFilter::All.step(1), LibraryFilter::Recent);
+    }
+
+    fn prefs() -> LauncherPrefs {
+        LauncherPrefs {
+            profile: StreamProfile { width: 1920, height: 1080, fps: 90, codec: VideoCodec::Hevc10, max_bitrate_kbps: 65_000 },
+            preset_idx: 0,
+            codecs: vec![VideoCodec::Hevc10, VideoCodec::Hevc, VideoCodec::H264],
+            pacing: PacingMode::AdaptiveSmooth,
+            hud: HudMode::Compact,
+        }
+    }
+
+    #[test]
+    fn drawer_rows_change_their_settings_both_ways() {
+        let mut p = prefs();
+        let host = HostSettings::default();
+        assert_eq!(p.value(DrawerRow::Quality, &host), "1080p · 90 Hz");
+        assert_eq!(p.activate(DrawerRow::Quality, 0), DrawerEffect::Changed(DrawerRow::Quality));
+        assert_eq!((p.profile.width, p.profile.height, p.profile.fps), (1280, 800, 90));
+        assert_eq!(p.value(DrawerRow::Quality, &host), "800p · 90 Hz");
+        p.activate(DrawerRow::Quality, -1);
+        p.activate(DrawerRow::Quality, -1);
+        assert_eq!(p.value(DrawerRow::Quality, &host), "1080p · 60 Hz", "left wraps to the last preset");
+
+        p.activate(DrawerRow::Codec, 1);
+        assert_eq!(p.profile.codec, VideoCodec::Hevc);
+        p.activate(DrawerRow::Codec, -1);
+        p.activate(DrawerRow::Codec, -1);
+        assert_eq!(p.profile.codec, VideoCodec::H264);
+        let mut single = LauncherPrefs { codecs: vec![VideoCodec::H264], ..prefs() };
+        assert_eq!(single.activate(DrawerRow::Codec, 0), DrawerEffect::Nothing, "nothing to switch to");
+
+        assert_eq!(p.value(DrawerRow::Bitrate, &host), "65 Mbps");
+        p.activate(DrawerRow::Bitrate, 1);
+        assert_eq!(p.profile.max_bitrate_kbps, 85_000);
+        for _ in 0..20 {
+            p.activate(DrawerRow::Bitrate, 1);
+        }
+        assert_eq!(p.profile.max_bitrate_kbps, 120_000);
+        assert_eq!(p.activate(DrawerRow::Bitrate, 1), DrawerEffect::Nothing, "right stops at the top");
+        p.activate(DrawerRow::Bitrate, 0);
+        assert_eq!(p.profile.max_bitrate_kbps, 10_000, "a press wraps");
+        assert_eq!(p.activate(DrawerRow::Bitrate, -1), DrawerEffect::Nothing, "left stops at the bottom");
+        // A cap remembered between steps snaps to the nearest one.
+        let mut odd = LauncherPrefs { profile: StreamProfile { max_bitrate_kbps: 47_000, ..prefs().profile }, ..prefs() };
+        odd.activate(DrawerRow::Bitrate, 1);
+        assert_eq!(odd.profile.max_bitrate_kbps, 65_000);
+
+        assert_eq!(p.value(DrawerRow::Pacing, &host), "Adaptive Smooth");
+        p.activate(DrawerRow::Pacing, 0);
+        assert_eq!((p.pacing, p.value(DrawerRow::Pacing, &host).as_str()), (PacingMode::UltraLowLag, "Ultra Low-Lag"));
+        p.activate(DrawerRow::Pacing, 0);
+        assert_eq!(p.pacing, PacingMode::Vsync);
+        p.activate(DrawerRow::Hud, -1);
+        assert_eq!((p.hud, p.value(DrawerRow::Hud, &host).as_str()), (HudMode::Off, "Off"));
+        // What client.conf gets is what the stream reads back.
+        assert_eq!(PacingMode::from_tag(p.pacing.hud_tag()), Some(p.pacing));
+        assert_eq!(HudMode::from_label(p.hud.label()), Some(p.hud));
+    }
+
+    #[test]
+    fn drawer_actions_happen_only_on_a_press() {
+        let mut p = prefs();
+        assert_eq!(p.activate(DrawerRow::SwitchPc, 0), DrawerEffect::SwitchHost);
+        assert_eq!(p.activate(DrawerRow::Refresh, 0), DrawerEffect::Refresh);
+        assert_eq!(p.activate(DrawerRow::SwitchPc, 1), DrawerEffect::Nothing);
+        assert_eq!(p.activate(DrawerRow::Refresh, -1), DrawerEffect::Nothing);
+        assert_eq!(p.activate(DrawerRow::Browser, 1), DrawerEffect::Host(HostSetting::Browser));
+        assert_eq!(p.activate(DrawerRow::MonitorsOff, 0), DrawerEffect::Host(HostSetting::MonitorsOff));
+    }
+
+    #[test]
+    fn drawer_shows_what_the_host_says_and_follows_its_answers() {
+        let p = prefs();
+        let mut host = HostSettings::default();
+        assert_eq!(p.value(DrawerRow::Browser, &host), "Checking…");
+        host.apply(&SettingsEvent::State { web: true, virtual_display: false });
+        assert_eq!((p.value(DrawerRow::Browser, &host).as_str(), p.value(DrawerRow::MonitorsOff, &host).as_str()), ("On", "Off"));
+        let (request, _) = host.press(HostSetting::MonitorsOff);
+        assert_eq!(request, Some(SettingsAction::Virtual(true)));
+        assert_eq!(p.value(DrawerRow::MonitorsOff, &host), "Switching…");
+        host.apply(&SettingsEvent::Applied(SettingsAction::Virtual(true)));
+        host.apply(&SettingsEvent::State { web: true, virtual_display: true });
+        assert_eq!(p.value(DrawerRow::MonitorsOff, &host), "On");
+    }
+
+    #[test]
+    fn drawer_navigation_stops_at_the_ends_and_slides() {
+        let mut d = Drawer::closed();
+        assert!(!d.visible());
+        d.toggle();
+        let mut frames = 0;
+        while d.animate() {
+            frames += 1;
+            assert!(frames < 60, "the slide ends");
+        }
+        assert_eq!(d.anim, 1.0);
+        d.move_focus(-1);
+        assert_eq!(d.focus, 0);
+        for _ in 0..20 {
+            d.move_focus(1);
+        }
+        assert_eq!(d.focus, DRAWER_ROWS.len() - 1);
+        d.toggle();
+        assert!(d.visible(), "still sliding out");
+        while d.animate() {}
+        assert!(!d.visible());
+    }
+
+    #[test]
+    fn drawer_fits_every_window_and_its_rows_are_hit() {
+        for w in (640..=3840).step_by(128) {
+            for h in [480, 600, 800, 1080, 2160] {
+                let l = drawer_layout(w, h);
+                assert!(l.panel.x() >= 24 - 1 && l.panel.right() == w as i32, "{w}x{h}: {:?}", l.panel);
+                let mut prev_bottom = DRAWER_HEADER_H - 1;
+                for (i, r) in l.rows.iter().enumerate() {
+                    assert!(r.y() > prev_bottom && r.bottom() <= h as i32, "{w}x{h}: row {i} {r:?}");
+                    assert!(r.x() >= l.panel.x() && r.right() <= l.panel.right());
+                    prev_bottom = r.bottom();
+                    let c = r.center();
+                    assert_eq!(drawer_hit(&l, 0, c.x(), c.y()), Some(DrawerHit::Row(i)));
+                }
+                // The backdrop and the close button close it; the panel's header does not.
+                assert_eq!(drawer_hit(&l, 0, l.panel.x() - 5, 200), Some(DrawerHit::Close));
+                assert_eq!(drawer_hit(&l, 0, l.close.center().x(), l.close.center().y()), Some(DrawerHit::Close));
+                assert_eq!(drawer_hit(&l, 0, l.panel.x() + 30, 20), None);
             }
         }
-        assert_eq!(HostSetting::MonitorsOff.name(), "MONITORS-OFF STREAMING");
+        // While it slides, hits follow it.
+        let l = drawer_layout(1280, 800);
+        let off = drawer_offset(&l, 0.5);
+        assert!(off > 0 && off < l.panel.width() as i32);
+        let r = l.rows[2];
+        assert_eq!(drawer_hit(&l, off, r.x() + off + 5, r.center().y()), Some(DrawerHit::Row(2)));
+        assert_eq!(drawer_offset(&l, 1.0), 0);
+        assert_eq!(drawer_offset(&l, 0.0), l.panel.width() as i32);
     }
 
     #[test]
@@ -1996,24 +2280,33 @@ mod tests {
         assert_eq!(host.apply(&SettingsEvent::State { web: true, virtual_display: false }), None);
         let (request, (text, warning)) = host.press(HostSetting::Browser);
         assert_eq!(request, Some(SettingsAction::Web(false)));
-        assert_eq!((text.as_str(), warning), ("TURNING BROWSER CLIENT OFF...", false));
+        assert_eq!((text.as_str(), warning), ("Turning browser client off…", false));
         // A second press while that is under way sends nothing.
         assert_eq!(host.press(HostSetting::MonitorsOff).0, None);
         let done = host.apply(&SettingsEvent::Applied(SettingsAction::Web(false)));
-        assert_eq!(done, Some(("BROWSER CLIENT OFF".to_string(), false)));
+        assert_eq!(done, Some(("Browser client off".to_string(), false)));
         assert_eq!(host.press(HostSetting::MonitorsOff).0, Some(SettingsAction::Virtual(true)));
 
         let failed = host.apply(&SettingsEvent::Failed(SettingsAction::Virtual(true), "no virtual output".into()));
-        assert_eq!(failed, Some(("MONITORS-OFF STREAMING NOT CHANGED: NO VIRTUAL OUTPUT".to_string(), true)));
+        assert_eq!(failed, Some(("Monitors-off streaming not changed: no virtual output".to_string(), true)));
         assert_eq!(host.pending, None);
         host.press(HostSetting::MonitorsOff);
         let (text, warning) = host.apply(&SettingsEvent::NoAnswer(SettingsAction::Virtual(true))).unwrap();
-        assert!(warning && text.contains("NO ANSWER"), "{text}");
+        assert!(warning && text.contains("no answer"), "{text}");
         assert_eq!(host.pending, None);
     }
 
     #[test]
-    fn view_and_menu_switch_only_when_pressed_on_their_own() {
+    fn host_setting_values_say_on_off_or_not_yet_known() {
+        assert_eq!(host_value_label(Some(true), false), "On");
+        assert_eq!(host_value_label(Some(false), false), "Off");
+        assert_eq!(host_value_label(None, false), "Checking…");
+        assert_eq!(host_value_label(Some(true), true), "Switching…");
+        assert_eq!(HostSetting::MonitorsOff.name(), "Monitors-off streaming");
+    }
+
+    #[test]
+    fn view_and_menu_act_only_when_pressed_on_their_own() {
         let chord = buttons::LB | buttons::RB | buttons::START | buttons::BACK;
         let others = chord & !buttons::BACK;
         let run = |frames: &[u32]| {
@@ -2029,6 +2322,20 @@ mod tests {
         assert_eq!(run(&[buttons::BACK, buttons::BACK | buttons::START, chord, 0]), 0);
         assert_eq!(run(&[buttons::LB, buttons::LB | buttons::BACK, buttons::BACK, 0]), 0);
         assert_eq!(run(&[buttons::BACK, buttons::BACK | buttons::RB, buttons::BACK, 0, buttons::BACK, 0]), 1);
+    }
+
+    #[test]
+    fn last_played_reads_naturally() {
+        let now = 1_000_000;
+        assert_eq!(format_last_played(0, now), "Installed");
+        assert_eq!(format_last_played(now, now), "Just now");
+        assert_eq!(format_last_played(now - 30, now), "1m ago");
+        assert_eq!(format_last_played(now - 7200, now), "2h ago");
+        assert_eq!(format_last_played(now - 100_000, now), "Yesterday");
+        assert_eq!(format_last_played(now - 86_400 * 3, now), "3d ago");
+        assert_eq!(app_monogram("Portal 2"), "P2");
+        assert_eq!(app_monogram("half-life"), "HL");
+        assert_eq!(app_monogram("ōkami"), "ŌK");
     }
 
     #[test]
@@ -2048,6 +2355,15 @@ mod tests {
         let scroll = (layout.card_h + layout.gap_y) as f32;
         let second_row = layout.cols;
         assert_eq!(card_at(r0.x() + 5, r0.y() + 5, &layout, scroll, 20), Some(second_row));
+    }
+
+    #[test]
+    fn card_hit_test_maps_hidpi_taps() {
+        let layout = compute_grid_layout(2560, 1600);
+        let r = card_rect(3, &layout, 0.0);
+        let logical = ((r.x() + 20) / 2, (r.y() + 20) / 2);
+        let (x, y) = window_to_canvas(logical.0, logical.1, (1280, 800), (2560, 1600));
+        assert_eq!(card_at(x, y, &layout, 0.0, 10), Some(3));
     }
 
     #[test]
