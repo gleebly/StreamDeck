@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Deploy DeckStream client + self-contained Zen-2-safe hardware VA-API bundle to your Steam Deck OLED.
 # Usage:
-#   ./scripts/deploy-to-steamdeck.sh deck@steamdeck [--codec av1|hevc] [--native]
-#   --native streams at panel size instead of 1080p: slightly cheaper to decode, visibly softer.
+#   ./scripts/deploy-to-steamdeck.sh deck@steamdeck [--codec av1|hevc] [--native] [--pair-on-deck]
+#   --native       streams at panel size instead of 1080p: slightly cheaper to decode, visibly softer.
+#   --pair-on-deck installs without copying a shared PSK or host IP; pair directly from the Deck using a 6-digit PIN.
 set -euo pipefail
 
 if [[ $# -lt 1 ]]; then
-  echo "Usage: $0 <deck@host> [--lan-ip <IP>] [--remote-ip <IP>] [--ipv6 <IPv6>] [--codec av1|hevc] [--native]"
+  echo "Usage: $0 <deck@host> [--lan-ip <IP>] [--remote-ip <IP>] [--ipv6 <IPv6>] [--codec av1|hevc] [--native] [--pair-on-deck]"
   exit 1
 fi
 
@@ -20,6 +21,7 @@ IPV6_IP=""
 CODEC="hevc10"
 WIDTH=1920
 HEIGHT=1080
+PAIR_ON_DECK=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -28,6 +30,7 @@ while [[ $# -gt 0 ]]; do
     --ipv6) IPV6_IP="${2:?--ipv6 requires a value}"; shift 2 ;;
     --codec) CODEC="${2:?--codec requires a value}"; shift 2 ;;
     --native) WIDTH=1280; HEIGHT=800; shift ;;
+    --pair-on-deck) PAIR_ON_DECK=1; shift ;;
     --supersample) shift ;; # the default now
     *) echo "Unknown arg: $1"; exit 1 ;;
   esac
@@ -42,37 +45,41 @@ source "$SCRIPT_DIR/host-install.sh"
 echo "Building the client and the host (instant if nothing changed)..."
 (cd "$ROOT_DIR" && cargo build --release -p deckstream-client -p deckstream-host)
 
-if [[ ! -f "$PSK_FILE" ]]; then
-  echo "Generating pairing key at $PSK_FILE..."
-  mkdir -p "$(dirname "$PSK_FILE")"
-  head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$PSK_FILE"
-  echo "" >> "$PSK_FILE"
-  chmod 600 "$PSK_FILE"
-fi
-PSK="$(tr -d ' \r\n' < "$PSK_FILE")"
-
-# Auto-detect ALL host paths (LAN + Global IPv6 + Tailscale IPv4 & IPv6)
-# Note: Even if your ISP rotates your IPv6/IPv4 later, pinging Tailscale discovers your host's
-# fresh live direct endpoints automatically inside the Pong reply!
-if [[ -z "$LAN_IP" ]]; then
-  LAN_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -n1 || true)"
-fi
-if [[ -z "$REMOTE_IP" ]] && command -v tailscale >/dev/null 2>&1; then
-  REMOTE_IP="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
-  REMOTE_V6="$(tailscale ip -6 2>/dev/null | head -n1 || true)"
-fi
-if [[ -z "$IPV6_IP" ]]; then
-  IPV6_IP="$(ip -6 addr show scope global -deprecated -tentative 2>/dev/null | awk '/inet6/ && $2 !~ /^f[cd][0-9a-f][0-9a-f]:/ {sub(/\/.*/, "", $2); print $2; exit}' || true)"
-fi
-
-HOST_FLAGS=""
-[[ -n "$LAN_IP" ]] && HOST_FLAGS+=" --host $(printf '%q' "$LAN_IP")"
-[[ -n "$IPV6_IP" ]] && HOST_FLAGS+=" --host $(printf '%q' "[$IPV6_IP]:47998")"
-[[ -n "$REMOTE_IP" ]] && HOST_FLAGS+=" --host $(printf '%q' "$REMOTE_IP")"
-[[ -n "$REMOTE_V6" ]] && HOST_FLAGS+=" --host $(printf '%q' "[$REMOTE_V6]:47998")"
-[[ -n "$HOST_FLAGS" ]] || { echo "Error: could not detect any host IP (pass --lan-ip / --remote-ip / --ipv6)."; exit 1; }
-PSK_QUOTED="$(printf '%q' "$PSK")"
 CODEC_QUOTED="$(printf '%q' "$CODEC")"
+HOST_FLAGS=""
+PSK_QUOTED=""
+
+if [[ "$PAIR_ON_DECK" -eq 0 ]]; then
+  if [[ ! -f "$PSK_FILE" ]]; then
+    echo "Generating pairing key at $PSK_FILE..."
+    mkdir -p "$(dirname "$PSK_FILE")"
+    head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$PSK_FILE"
+    echo "" >> "$PSK_FILE"
+    chmod 600 "$PSK_FILE"
+  fi
+  PSK="$(tr -d ' \r\n' < "$PSK_FILE")"
+
+  # Auto-detect ALL host paths (LAN + Global IPv6 + Tailscale IPv4 & IPv6)
+  # Note: Even if your ISP rotates your IPv6/IPv4 later, pinging Tailscale discovers your host's
+  # fresh live direct endpoints automatically inside the Pong reply!
+  if [[ -z "$LAN_IP" ]]; then
+    LAN_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -n1 || true)"
+  fi
+  if [[ -z "$REMOTE_IP" ]] && command -v tailscale >/dev/null 2>&1; then
+    REMOTE_IP="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
+    REMOTE_V6="$(tailscale ip -6 2>/dev/null | head -n1 || true)"
+  fi
+  if [[ -z "$IPV6_IP" ]]; then
+    IPV6_IP="$(ip -6 addr show scope global -deprecated -tentative 2>/dev/null | awk '/inet6/ && $2 !~ /^f[cd][0-9a-f][0-9a-f]:/ {sub(/\/.*/, "", $2); print $2; exit}' || true)"
+  fi
+
+  [[ -n "$LAN_IP" ]] && HOST_FLAGS+=" --host $(printf '%q' "$LAN_IP")"
+  [[ -n "$IPV6_IP" ]] && HOST_FLAGS+=" --host $(printf '%q' "[$IPV6_IP]:47998")"
+  [[ -n "$REMOTE_IP" ]] && HOST_FLAGS+=" --host $(printf '%q' "$REMOTE_IP")"
+  [[ -n "$REMOTE_V6" ]] && HOST_FLAGS+=" --host $(printf '%q' "[$REMOTE_V6]:47998")"
+  [[ -n "$HOST_FLAGS" ]] || { echo "Error: could not detect any host IP (pass --lan-ip / --remote-ip / --ipv6)."; exit 1; }
+  PSK_QUOTED="$(printf '%q' "$PSK")"
+fi
 
 echo "Staging Zen-2-safe SteamOS bundle (client + complete isolated GStreamer 1.28 VA-API plugins)..."
 STAGE="$(mktemp -d /tmp/deckstream-bundle.XXXXXX)"
@@ -114,7 +121,30 @@ for plug in \
   fi
 done
 
-cat > "$STAGE/launch-deckstream.sh" <<EOF
+if [[ "$PAIR_ON_DECK" -eq 1 ]]; then
+  cat > "$STAGE/launch-deckstream.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+APP_DIR="\$HOME/Applications/deckstream"
+LOG="\$APP_DIR/client.log"
+# Keep the recent past, not everything
+if [[ -f "\$LOG" && \$(stat -c %s "\$LOG") -gt 4000000 ]]; then tail -c 1000000 "\$LOG" > "\$LOG.tmp" && mv "\$LOG.tmp" "\$LOG"; fi
+echo "=== DeckStream v4.0 launch (pair-on-deck) \$(date -u +%FT%TZ) ===" >> "\$LOG"
+
+# Keep Steam's old Scout runtime out of the way and isolate GStreamer 1.28 plugins completely
+# (audio uses native SDL2 + SteamOS's Zen 2 libopus.so.0 directly!)
+unset LD_PRELOAD SDL_VIDEODRIVER
+export LD_LIBRARY_PATH="\$APP_DIR/lib"
+export GST_PLUGIN_SYSTEM_PATH=""
+export GST_PLUGIN_PATH="\$APP_DIR/gst-plugins"
+export GST_REGISTRY_1_0="\$APP_DIR/gst-registry.bin"
+export RUST_LOG="\${RUST_LOG:-info}"
+
+# Omit --host/--psk so the client opens the LAN discovery & 6-digit PIN pairing screen (hosts.json persists pairs).
+exec "\$APP_DIR/deckstream-client" --codec $CODEC_QUOTED --width $WIDTH --height $HEIGHT --fps 90 --fullscreen >> "\$LOG" 2>&1
+EOF
+else
+  cat > "$STAGE/launch-deckstream.sh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 APP_DIR="\$HOME/Applications/deckstream"
@@ -140,11 +170,16 @@ exec "\$APP_DIR/deckstream-client" \\
   --width $WIDTH --height $HEIGHT --fps 90 \\
   --fullscreen >> "\$LOG" 2>&1
 EOF
+fi
 chmod +x "$STAGE/deckstream-client"
 chmod 700 "$STAGE/launch-deckstream.sh"
 
 echo "Deploying DeckStream v4.0 bundle ($(du -sh "$STAGE" | awk '{print $1}')) to $DECK_SSH (${WIDTH}x${HEIGHT}@90Hz ${CODEC^^})..."
-echo "  Endpoints to race:$HOST_FLAGS"
+if [[ "$PAIR_ON_DECK" -eq 1 ]]; then
+  echo "  Mode: pair-on-deck (no shared PSK copied; pair with a 6-digit PIN from the DeckStream Desktop App)"
+else
+  echo "  Endpoints to race:$HOST_FLAGS"
+fi
 
 ssh "${SSH_OPTS[@]}" "$DECK_SSH" "mkdir -p ~/Applications/deckstream && rm -rf ~/Applications/deckstream/lib ~/Applications/deckstream/gst-plugins ~/Applications/deckstream/gst-registry.bin"
 tar -C "$STAGE" -cf - . | ssh "${SSH_OPTS[@]}" "$DECK_SSH" "tar -C ~/Applications/deckstream -xf -"
@@ -186,8 +221,14 @@ ssh "${SSH_OPTS[@]}" "$DECK_SSH" '
 ' || true
 
 echo ""
-echo "Deployed v4.0! Controls in Gaming Mode:"
-echo "  Launcher            : D-Pad/Stick:Browse | A:Launch | Y:Quality | RB:Codec (HEVC10/HEVC/AV1) | X:Refresh | B:Quit"
+if [[ "$PAIR_ON_DECK" -eq 1 ]]; then
+  echo "Deployed v4.0 (pair-on-deck mode)!"
+  echo "  Next step: Open DeckStream on your Steam Deck, pick your PC, and enter the 6-digit PIN"
+  echo "  shown in the DeckStream Desktop App on your PC (or in the desktop notification)."
+else
+  echo "Deployed v4.0! Controls in Gaming Mode:"
+fi
+echo "  Launcher            : D-Pad/Stick:Browse | A:Launch | Y:Quality | RB:Filter | Menu:Settings | View:Switch PC"
 echo "  Back to Launcher    : hold LB + RB + A (in-stream)"
 echo "  Cycle HUD           : LB + RB + View (Compact -> Detailed -> Off)"
 echo "  Live Max Bitrate    : LB + RB + D-Pad Up / Down (5 / 10 / 15 / 25 / 40 / 65 / 85 / 100 / 120 Mbps)"

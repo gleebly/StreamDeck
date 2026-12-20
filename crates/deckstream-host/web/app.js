@@ -195,13 +195,23 @@
     }
   });
 
-  function deviceName() {
+  function autoDeviceName() {
     const ua = navigator.userAgent;
     const known = [['Web0S', 'LG TV'], ['Tizen', 'Samsung TV'], ['SMART-TV', 'Smart TV'], ['Android TV', 'Android TV'],
       ['BRAVIA', 'Sony TV'], ['CrKey', 'Chromecast'], ['AFT', 'Fire TV'], ['Android', 'Android'], ['iPhone', 'iPhone'],
       ['iPad', 'iPad'], ['Macintosh', 'Mac'], ['Windows', 'Windows'], ['Linux', 'Linux']];
     for (let i = 0; i < known.length; i++) if (ua.indexOf(known[i][0]) >= 0) return known[i][1] + ' browser';
     return 'browser';
+  }
+
+  function deviceNameOptions() {
+    const auto = autoDeviceName();
+    const presets = ['Living Room TV', 'Bedroom TV', 'Den TV', 'Tablet', 'Laptop'];
+    const opts = [[auto, auto]];
+    for (let i = 0; i < presets.length; i++) {
+      if (presets[i] !== auto) opts.push([presets[i], presets[i]]);
+    }
+    return opts;
   }
 
   async function pair() {
@@ -213,7 +223,7 @@
     pairing = true;
     setStatus('pairStatus', 'Checking the code…');
     try {
-      const res = await api('/api/pair', { code: code, name: deviceName() });
+      const res = await api('/api/pair', { code: code, name: SETTINGS.deviceName.value });
       store.set('token', res.token);
       setStatus('pairStatus', '');
       setStatus('homeStatus', 'Paired. Press OK to play.');
@@ -243,7 +253,9 @@
   // Each setting is a row (a button) with its value: left and right change it, OK steps forward. The same setting may
   // appear twice (on the start screen and in the menu's Quality page); every copy shows the one value.
   const TV_UA = /Web0S|webOS|Tizen|SMART-TV|SmartTV|Android TV|BRAVIA|CrKey|AFT[A-Z]|HbbTV|NetCast|VIDAA|Roku/i;
+  const DEVICE_NAME_OPTIONS = deviceNameOptions();
   const SETTINGS = {
+    deviceName: { value: DEVICE_NAME_OPTIONS[0][0], options: DEVICE_NAME_OPTIONS },
     resolution: { value: '1920x1080',
       options: [['1280x720', '720p'], ['1920x1080', '1080p'], ['2560x1440', '1440p'], ['3840x2160', '4K']] },
     fps: { value: '60', options: [['30', '30'], ['60', '60'], ['90', '90'], ['120', '120']] },

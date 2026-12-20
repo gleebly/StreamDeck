@@ -14,7 +14,31 @@ An ultra-low-latency, WAN-first game streaming host & client built specifically 
 
 ---
 
-## Quick Start
+## Consumer Quick Start (Recommended)
+
+### 1. Install the Desktop Companion App
+```bash
+./scripts/install-desktop-app.sh
+```
+This builds `deckstream-desktop`, installs it to `~/.local/bin`, and adds a **DeckStream** entry to your application menu (`--uninstall` removes it cleanly). From the desktop app you can:
+- **Start, stop, restart** the host service and toggle **Start on login**.
+- **Pair and manage devices** (Steam Decks, PCs, TVs, phones, and browsers) — see live incoming **6-digit PINs**, rename devices, or revoke access immediately (disconnecting any active stream).
+- **Change host settings** without editing files: friendly PC name, LAN auto-discovery, preferred monitor, monitors-off streaming resolution, codec/bitrate limits, browser/TV streaming port, audio, and input.
+- **Quick Connect & Diagnostics:** copy LAN/Tailscale addresses, scan a QR code for TVs/phones, verify VA-API hardware encoding and firewall ports, and inspect sanitized host logs.
+
+### 2. Sync a Steam Deck (no SSH key or shared PSK needed)
+Copy the Deck client bundle once in `pair-on-deck` mode:
+```bash
+./scripts/deploy-to-steamdeck.sh deck@steamdeck --pair-on-deck
+```
+Or launch `deckstream-client --fullscreen` directly with no `--host`/`--psk` flags. It automatically scans your LAN (with a controller-friendly on-screen keypad for manual/Tailscale addresses), shows a **6-digit PIN sync screen**, and saves each paired PC securely in `~/.config/deckstream/hosts.json`. From the redesigned OLED game launcher, press **Menu** to open the **Settings & PC Controls** drawer (quality, codec, bitrate, pacing, HUD, PC browser streaming, monitors-off streaming) or **View** to switch/pair PCs.
+
+### 3. Connect a TV, Phone, or Browser
+Open the QR code or `https://<PC's address>:47990` shown in the DeckStream Desktop App, pick a friendly label under **This device** (e.g. *Living Room TV*), and enter the 6-digit code shown in the desktop app or notification.
+
+---
+
+## Quick Start (CLI / Pre-Paired)
 
 ### 1. Build (Release)
 ```bash

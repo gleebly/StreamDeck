@@ -1305,8 +1305,21 @@ fn follow_outputs(
 
 /// Starts the browser server on `port` with this run's options.
 #[cfg(target_os = "linux")]
-fn start_web_server(args: &Args, run: &RunSettings, port: u16, source: web::WebSource) -> Result<web::WebServer> {
-    match web::start(web::WebOptions { port, local_only: args.local_only, source, audio: run.audio, input: run.input }) {
+fn start_web_server(
+    args: &Args,
+    run: &RunSettings,
+    port: u16,
+    source: web::WebSource,
+    host_name: Arc<Mutex<Option<String>>>,
+) -> Result<web::WebServer> {
+    match web::start(web::WebOptions {
+        port,
+        local_only: args.local_only,
+        source,
+        audio: run.audio,
+        input: run.input,
+        host_name,
+    }) {
         Ok(server) => {
             log::info!("Browser client     : https://<this PC>:{port} (TCP)");
             Ok(server)
@@ -1934,6 +1947,11 @@ async fn main() -> Result<()> {
         }
     };
 
+    // Shared friendly host name shown by both the Deck launcher and the browser client's `/api/status`.
+    #[cfg(target_os = "linux")]
+    let launcher_host_name = Arc::new(Mutex::new(host_config.host_name.clone()));
+    #[cfg(not(target_os = "linux"))]
+    let launcher_host_name = Arc::new(Mutex::new(None));
     #[cfg(target_os = "linux")]
     let kwin_source = kwin_source;
     #[cfg(target_os = "linux")]
@@ -1946,7 +1964,7 @@ async fn main() -> Result<()> {
         None
     } else {
         let source = web_source(kwin_source, &monitors_off.web_monitor, &video_source);
-        start_web_server(&args, &run, run.web_port, source).ok()
+        start_web_server(&args, &run, run.web_port, source, Arc::clone(&launcher_host_name)).ok()
     };
     // Paired browsers, also while the browser server is off.
     #[cfg(target_os = "linux")]
@@ -1980,11 +1998,6 @@ async fn main() -> Result<()> {
     };
     let mut steam_lib = steam::SteamLibrary::new();
     let initial_apps = steam_lib.build_app_list();
-    // The name the Deck's launcher shows, when host.conf sets one.
-    #[cfg(target_os = "linux")]
-    let launcher_host_name = Arc::new(Mutex::new(host_config.host_name.clone()));
-    #[cfg(not(target_os = "linux"))]
-    let launcher_host_name = Arc::new(Mutex::new(None));
     log::info!(
         "Steam Launcher ready on '{}': {} installed games (+ Desktop)",
         launcher_host_name.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or(initial_apps.host_name),
@@ -2032,7 +2045,7 @@ async fn main() -> Result<()> {
                     &mut web_server,
                     &mut web_stopping,
                     fallback_status(kwin_source, kwin_guard.as_ref()),
-                    || start_web_server(&args, &run, run.web_port, web_source),
+                    || start_web_server(&args, &run, run.web_port, web_source, Arc::clone(&launcher_host_name)),
                 );
                 // The client may have given up waiting; nothing more to do then.
                 let _ = reply.try_send(answer);
@@ -2069,7 +2082,7 @@ async fn main() -> Result<()> {
                         run: &run,
                         facts: &facts,
                     },
-                    &mut |port| start_web_server(&args, &run, port, source.clone()),
+                    &mut |port| start_web_server(&args, &run, port, source.clone(), Arc::clone(&launcher_host_name)),
                 );
                 if effects.kick_deck
                     && let Some(ended) = session.take()
@@ -2832,7 +2845,7 @@ async fn main() -> Result<()> {
                             &mut web_server,
                             &mut web_stopping,
                             fallback_status(kwin_source, kwin_guard.as_ref()),
-                            || start_web_server(&args, &run, run.web_port, web_source),
+                            || start_web_server(&args, &run, run.web_port, web_source, Arc::clone(&launcher_host_name)),
                         );
                         if command != control::ControlCommand::Status {
                             log::info!("{peer} changed a host setting from the launcher ({command:?}): {answer}");

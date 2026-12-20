@@ -11,8 +11,8 @@
      sits within 5% of an edge, where TVs may cut the picture (overscan). Old TV browsers (Chromium 68 and up) must
      read it too: no inset, clamp(), min(), flex gap or :focus-visible. */
   :root {
-    --bg: #0b0d12; --panel: #161a23; --raised: #1f2533; --line: #3a4356; --text: #f2f5fa; --dim: #b9c3d5;
-    --accent: #5aa9ff; --on: #8fe3a3; --bad: #ff8a80; --focus: #ffd166;
+    --bg: #0b0f1a; --panel: #131a29; --raised: #1b2438; --line: #2f3b54; --text: #f1f5f9; --dim: #94a3b8;
+    --accent: #38bdf8; --on: #34d399; --bad: #f87171; --focus: #ffd166;
   }
   * { box-sizing: border-box; }
   html { font-size: 18px; }
@@ -117,10 +117,14 @@
         <li>Choose <b>Show a code on the PC</b>.</li>
         <li>Enter its six digits with the remote's number keys, or with the keypad here (arrows and OK).</li>
       </ol>
-      <div class="list"><button id="askCode" class="primary big" type="button">Show a code on the PC</button></div>
+      <div class="list">
+        <button type="button" class="setting" data-setting="deviceName"><span class="name">This device<small>Shown in the DeckStream app on your PC</small></span>
+          <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span></button>
+        <button id="askCode" class="primary big" type="button">Show a code on the PC</button>
+      </div>
       <p class="status" id="pairStatus" role="status"></p>
-      <p class="note">The code appears as a notification on the PC (and in the Steam Deck's picture, while it
-        streams). It is also in <code>$XDG_RUNTIME_DIR/deckstream-web-code</code> on the PC.</p>
+      <p class="note">The code appears in the DeckStream desktop app and as a notification on the PC (and in the Steam
+        Deck's picture, while it streams). It is also in <code>$XDG_RUNTIME_DIR/deckstream-web-code</code> on the PC.</p>
     </div>
     <div>
       <div class="boxes" id="codeBoxes" aria-label="Code">

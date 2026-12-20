@@ -64,6 +64,8 @@ pub struct WebOptions {
     pub source: WebSource,
     pub audio: bool,
     pub input: bool,
+    /// Configured friendly host name (shared with the launcher); `None` falls back to the system hostname.
+    pub host_name: Arc<Mutex<Option<String>>>,
 }
 
 struct Server {
@@ -674,15 +676,25 @@ async fn route(server: &Arc<Server>, request: Request, peer: SocketAddr) -> Resp
         ("GET", "/favicon.ico") => {
             Response { status: 204, content_type: "text/plain", body: Vec::new(), location: None }
         }
-        ("GET", "/api/status") => Response::json(
-            200,
-            serde_json::json!({
-                "paired": paired,
-                "host": hostname(),
-                "input": server.opts.input,
-                "audio": server.opts.audio,
-            }),
-        ),
+        ("GET", "/api/status") => {
+            let host = server
+                .opts
+                .host_name
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(hostname);
+            Response::json(
+                200,
+                serde_json::json!({
+                    "paired": paired,
+                    "host": host,
+                    "input": server.opts.input,
+                    "audio": server.opts.audio,
+                }),
+            )
+        }
         ("POST", "/api/pair/request") => request_code(server, peer).await,
         ("POST", "/api/pair") => {
             let Ok(body) = serde_json::from_slice::<PairBody>(&request.body) else {
@@ -1061,6 +1073,7 @@ mod tests {
             source: WebSource::Fixed(crate::video::VideoSource::TestPattern),
             audio: false,
             input: false,
+            host_name: Arc::default(),
         };
         let first = start_in(opts(), &dir).unwrap();
         // It is serving: plain HTTP is sent on to HTTPS.
@@ -1153,6 +1166,7 @@ mod tests {
                 source: WebSource::Fixed(crate::video::VideoSource::TestPattern),
                 audio: false,
                 input: false,
+                host_name: Arc::default(),
             },
         });
         let peer: SocketAddr = "192.168.5.30:50000".parse().unwrap();
@@ -1177,6 +1191,52 @@ mod tests {
         status.path = "/api/status".into();
         let body = String::from_utf8(route(&server, status, peer).await.body).unwrap();
         assert!(!body.contains(&code), "{body}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn status_reports_configured_host_name_live() {
+        let dir = std::env::temp_dir().join(format!("deckstream-web-hostname-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let host_name = Arc::new(Mutex::new(None));
+        let server = Arc::new(Server {
+            tls: tls::acceptor(&dir).unwrap(),
+            connections: Arc::new(ConnectionLimits::new(MAX_CONNECTIONS, MAX_CONNECTIONS_PER_PEER)),
+            pairing: Mutex::default(),
+            clients: auth::Clients::new(dir.join("web-clients")),
+            session: Mutex::new(None),
+            session_info: Mutex::new(None),
+            next_id: AtomicU64::new(1),
+            opts: WebOptions {
+                port: 0,
+                local_only: true,
+                source: WebSource::Fixed(crate::video::VideoSource::TestPattern),
+                audio: false,
+                input: false,
+                host_name: Arc::clone(&host_name),
+            },
+        });
+        let peer: SocketAddr = "192.168.5.30:50000".parse().unwrap();
+        let fetch_host = || {
+            let server = Arc::clone(&server);
+            async move {
+                let mut status = request("GET", Some("pc:47990"), None, None);
+                status.path = "/api/status".into();
+                let resp = route(&server, status, peer).await;
+                assert_eq!(resp.status, 200);
+                let json: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+                json["host"].as_str().unwrap().to_string()
+            }
+        };
+
+        let fallback = hostname();
+        assert_eq!(fetch_host().await, fallback);
+        *host_name.lock().unwrap() = Some("Living Room PC".into());
+        assert_eq!(fetch_host().await, "Living Room PC");
+        *host_name.lock().unwrap() = Some("   ".into());
+        assert_eq!(fetch_host().await, fallback);
+        *host_name.lock().unwrap() = None;
+        assert_eq!(fetch_host().await, fallback);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
