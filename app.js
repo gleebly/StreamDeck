@@ -65,7 +65,7 @@
     });
   };
 
-  // Hero deckstream-netsim profile diff switcher (exact README.md Witcher 3 65 Mbps 20 s figures)
+  // Hero Wi-Fi stress test switcher (exact README.md Witcher 3 65 Mbps 20 s figures)
   const PROFILES = {
     step: {
       gapBefore: '595-1028 ms',
@@ -77,7 +77,7 @@
       rateBefore: '15-18 Mbps',
       rateNow: '26-32 Mbps',
       rateTone: 'improved',
-      note: 'Witcher 3 clip: walking away (800p vs 1080p).'
+      note: 'Walking into a weaker Wi-Fi spot during The Witcher 3: near-1-second freezes drop to zero.'
     },
     lossy: {
       gapBefore: '48-57 ms',
@@ -89,7 +89,7 @@
       rateBefore: '6-7 Mbps',
       rateNow: '64 Mbps',
       rateTone: 'improved',
-      note: 'Witcher 3 clip: random loss holds 64 Mbps.'
+      note: 'Spotty Wi-Fi with random hiccups: holds full video speed instead of crashing down to blurry quality.'
     },
     nextroom: {
       gapBefore: '82-133 ms',
@@ -101,7 +101,7 @@
       rateBefore: '25-26 Mbps',
       rateNow: '43-49 Mbps',
       rateTone: 'improved',
-      note: 'Witcher 3 clip: one wall away (800p vs 1080p).'
+      note: 'One wall away from the router: sharper 1080p picture at nearly double the video speed.'
     },
     far: {
       gapBefore: '102-284 ms',
@@ -113,7 +113,7 @@
       rateBefore: '6 Mbps',
       rateNow: '13-15 Mbps',
       rateTone: 'improved',
-      note: 'Witcher 3 clip: far room radio stalls remain.'
+      note: 'Far corner of the house: shorter pauses and double the speed, though router dropouts still show.'
     },
     near: {
       gapBefore: '21-28 ms',
@@ -125,7 +125,7 @@
       rateBefore: '65 Mbps',
       rateNow: '66 Mbps',
       rateTone: 'same',
-      note: 'Witcher 3 clip: close range baseline.'
+      note: 'Same room as the router: full video speed with zero freezes.'
     }
   };
 
@@ -143,7 +143,7 @@
     }
   };
 
-  const profileList = document.querySelector('[aria-label="Wi-Fi simulation profiles"]');
+  const profileList = document.querySelector('[aria-label="Wi-Fi test scenarios"]');
   const profilePanel = document.getElementById('profile-panel');
   if (profileList && profilePanel) {
     const field = (name) => document.querySelector(`[data-field="${name}"]`);
@@ -171,7 +171,7 @@
   }
 
   // Screens switcher
-  const screenTabs = document.querySelector('[aria-label="DeckStream screens"]');
+  const screenTabs = document.querySelector('[aria-label="StreamDeck screens"]');
   if (screenTabs) {
     const panels = Array.from(document.querySelectorAll('.screen-panel'));
     wireTablist(screenTabs, (tab) => {
@@ -182,7 +182,7 @@
     });
   }
 
-  // Steam Deck HUD pacing & bitrate interactive preview controls
+  // Steam Deck overlay interactive preview controls
   const hudModeReadout = document.getElementById('hud-mode-readout');
   const hudCapReadout = document.getElementById('hud-cap-readout');
   const hudLive = document.getElementById('hud-live');
@@ -194,7 +194,7 @@
       });
       const mode = btn.dataset.pacing;
       if (hudModeReadout) hudModeReadout.textContent = mode;
-      if (hudLive) hudLive.textContent = `Pacing set to ${mode}.`;
+      if (hudLive) hudLive.textContent = `Smoothness mode set to ${mode}.`;
     });
   });
 
@@ -205,7 +205,7 @@
       });
       const cap = btn.dataset.cap;
       if (hudCapReadout) hudCapReadout.textContent = cap;
-      if (hudLive) hudLive.textContent = `Bitrate cap set to ${cap}.`;
+      if (hudLive) hudLive.textContent = `Max stream speed set to ${cap}.`;
     });
   });
 

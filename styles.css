@@ -450,6 +450,11 @@
   color: var(--color-cool);
 }
 
+.diff-cell--plain {
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+
 .instrument__meta-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -484,6 +489,11 @@
 
 .strip-cell__val--person {
   color: var(--color-accent);
+}
+
+.strip-cell__val--plain {
+  font-size: var(--text-sm);
+  font-weight: 500;
 }
 
 .instrument__caption-row {
@@ -886,7 +896,27 @@
   margin-block-start: auto;
   padding-block-start: var(--space-sm);
   color: var(--color-cool);
-  font-size: var(--text-xs);
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+
+.crate-cell dd a,
+.table-note a,
+.side-grid__head a,
+.code-panel__note a {
+  color: var(--color-ink);
+  text-decoration-color: var(--color-rule-2);
+  transition: color var(--dur-micro) var(--ease-out), text-decoration-color var(--dur-micro) var(--ease-out);
+}
+
+@media (hover: hover) {
+  .crate-cell dd a:hover,
+  .table-note a:hover,
+  .side-grid__head a:hover,
+  .code-panel__note a:hover {
+    color: var(--color-accent);
+    text-decoration-color: var(--color-accent);
+  }
 }
 
 /* FAQ (Conversational Disclosures) */
@@ -1259,6 +1289,11 @@
     font-size: var(--text-xs);
   }
 
+  .seg-tab {
+    padding-inline: var(--space-xs);
+    font-size: var(--text-xs);
+  }
+
   .diff-row {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   }
@@ -1293,28 +1328,28 @@
   }
 
   .hero .diff-row__before::before {
-    content: "Before 800p";
+    content: "Old (800p)";
     display: block;
     font-family: var(--font-body);
     color: var(--color-muted);
   }
 
   .hero .diff-row__after::before {
-    content: "Now 1080p";
+    content: "Now (1080p)";
     display: block;
     font-family: var(--font-body);
     color: var(--color-muted);
   }
 
   .virtual-action::before {
-    content: "Host action";
+    content: "What StreamDeck does";
     display: block;
     font-family: var(--font-body);
     color: var(--color-muted);
   }
 
   .virtual-output::before {
-    content: "Stream output";
+    content: "What you see";
     display: block;
     font-family: var(--font-body);
     color: var(--color-muted);
