@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="color-scheme" content="dark">
+<title>DeckStream</title>
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<svg class="sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="i-logo" viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="4" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M10 9.5v5l4.5-2.5z" fill="currentColor"/></symbol>
+  <symbol id="i-overview" viewBox="0 0 24 24"><path d="M4 4h7v7H4zM13 4h7v4h-7zM13 10h7v10h-7zM4 13h7v7H4z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></symbol>
+  <symbol id="i-devices" viewBox="0 0 24 24"><rect x="2.5" y="7" width="13" height="9" rx="3" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="6" cy="11.5" r="1.3" fill="currentColor"/><circle cx="12" cy="11.5" r="1.3" fill="currentColor"/><rect x="17.5" y="4" width="4" height="16" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.8"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h4M12 17h8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="16" cy="7" r="2.2" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="10" cy="17" r="2.2" fill="none" stroke="currentColor" stroke-width="1.8"/></symbol>
+  <symbol id="i-diagnostics" viewBox="0 0 24 24"><path d="M3 12h4l2-5 4 10 2-5h6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-deck" viewBox="0 0 24 24"><rect x="2" y="7" width="20" height="10" rx="4" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="8" y="9.5" width="8" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="5" cy="12" r="1.1" fill="currentColor"/><circle cx="19" cy="12" r="1.1" fill="currentColor"/></symbol>
+  <symbol id="i-desktop" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M9 20h6M12 16v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+  <symbol id="i-tv" viewBox="0 0 24 24"><rect x="2.5" y="5" width="19" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M8 20h8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" fill="none" stroke="currentColor" stroke-width="1.8"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-warn" viewBox="0 0 24 24"><path d="M12 3.5l9.5 16.5h-19z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M12 10v4.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="17.3" r="1.1" fill="currentColor"/></symbol>
+  <symbol id="i-fail" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M9 9l6 6M15 9l-6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 11v6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="7.8" r="1.1" fill="currentColor"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5" fill="none" stroke="currentColor" stroke-width="1.8"/></symbol>
+</svg>
+
+<a class="skip-link" href="#main">Skip to content</a>
+
+<div class="shell">
+  <aside class="sidebar" aria-label="DeckStream">
+    <div class="brand">
+      <svg class="icon brand-icon" aria-hidden="true" focusable="false"><use href="#i-logo"/></svg>
+      <span class="brand-name">DeckStream</span>
+    </div>
+    <nav aria-label="Sections">
+      <ul class="nav-list">
+        <li><button type="button" class="nav-item" data-tab="overview" aria-current="page"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-overview"/></svg><span>Overview</span></button></li>
+        <li><button type="button" class="nav-item" data-tab="devices"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-devices"/></svg><span>Devices &amp; Sync</span><span class="nav-badge" id="nav-badge" hidden></span></button></li>
+        <li><button type="button" class="nav-item" data-tab="settings"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-settings"/></svg><span>Settings</span></button></li>
+        <li><button type="button" class="nav-item" data-tab="diagnostics"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-diagnostics"/></svg><span>Diagnostics</span></button></li>
+      </ul>
+    </nav>
+    <div class="host-pill" id="host-pill" data-state="unknown">
+      <span class="dot" aria-hidden="true"></span>
+      <span class="host-pill-text"><span class="host-pill-label">Host</span> <span id="host-pill-text">Checking…</span></span>
+    </div>
+  </aside>
+
+  <main id="main" tabindex="-1">
+    <div class="sr-only" id="announcer" role="status" aria-live="polite"></div>
+    <div id="pairing-alerts" class="pairing-alerts"></div>
+    <div id="error-banner" class="banner banner-error" role="alert" hidden>
+      <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-fail"/></svg>
+      <p id="error-text"></p>
+      <button type="button" class="btn btn-ghost btn-small" id="btn-error-dismiss">Dismiss</button>
+    </div>
+
+    <!-- Overview -->
+    <section class="tab" id="tab-overview" aria-labelledby="h-overview">
+      <header class="page-head">
+        <h1 id="h-overview" tabindex="-1">Overview</h1>
+        <p class="sub">Your PC's streaming host at a glance.</p>
+      </header>
+      <div class="grid">
+        <article class="card hero" aria-labelledby="h-host">
+          <div class="card-head">
+            <h2 id="h-host">Host status</h2>
+            <span class="status-badge" id="host-badge" data-state="unknown">Checking…</span>
+          </div>
+          <dl class="facts">
+            <div><dt>Host name</dt><dd id="ov-name">—</dd></div>
+            <div><dt>Uptime</dt><dd id="ov-uptime">—</dd></div>
+            <div><dt>Display</dt><dd id="ov-display">—</dd></div>
+            <div><dt>Version</dt><dd id="ov-version">—</dd></div>
+          </dl>
+          <p class="note" id="host-note" hidden></p>
+          <div class="actions">
+            <button type="button" class="btn btn-primary" id="btn-start">Start</button>
+            <button type="button" class="btn" id="btn-stop">Stop</button>
+            <button type="button" class="btn" id="btn-restart">Restart</button>
+          </div>
+          <div class="switch-row">
+            <label for="sw-autostart-ov"><span class="switch-title">Start on login</span><span class="switch-desc">Have the host ready whenever you sign in.</span></label>
+            <input type="checkbox" role="switch" class="switch" id="sw-autostart-ov">
+          </div>
+        </article>
+
+        <article class="card" aria-labelledby="h-streams">
+          <div class="card-head"><h2 id="h-streams">Active streams</h2></div>
+          <div id="streams" class="streams"></div>
+        </article>
+
+        <article class="card wide" aria-labelledby="h-connect">
+          <div class="card-head"><h2 id="h-connect">Quick connect</h2></div>
+          <div class="connect">
+            <div class="connect-info">
+              <h3 class="label">This PC</h3>
+              <p class="big-name" id="qc-name">—</p>
+              <h3 class="label">Addresses for your Steam Deck</h3>
+              <ul class="endpoint-list" id="qc-endpoints"></ul>
+              <h3 class="label" id="qc-url-label">Browser / TV link</h3>
+              <div class="url-row">
+                <code class="url" id="qc-url">—</code>
+                <button type="button" class="btn btn-small" id="btn-copy-url" aria-describedby="qc-url-label"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-copy"/></svg><span>Copy</span></button>
+              </div>
+              <p class="note" id="qc-web-note" hidden></p>
+            </div>
+            <figure class="qr-box">
+              <img id="qc-qr" class="qr" alt="QR code for the browser and TV link" width="176" height="176" hidden>
+              <figcaption id="qc-qr-caption">Scan with a phone or TV to open the browser client.</figcaption>
+            </figure>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- Devices & Sync -->
+    <section class="tab" id="tab-devices" aria-labelledby="h-devices" hidden>
+      <header class="page-head page-head-row">
+        <div>
+          <h1 id="h-devices" tabindex="-1">Devices &amp; Sync</h1>
+          <p class="sub">Steam Decks, PCs, TVs and browsers that may stream from this PC.</p>
+        </div>
+        <button type="button" class="btn btn-primary btn-large" id="btn-sync"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plus"/></svg><span>Sync new device</span></button>
+      </header>
+      <article class="card" aria-labelledby="h-paired">
+        <div class="card-head"><h2 id="h-paired">Paired devices</h2><span class="count" id="paired-count"></span></div>
+        <p class="inline-error" id="devices-error" role="alert" hidden></p>
+        <ul class="device-list" id="device-list"></ul>
+        <div class="empty" id="devices-empty" hidden>
+          <p class="empty-title">No devices paired yet</p>
+          <p>Press <strong>Sync new device</strong> to add your Steam Deck, TV or phone.</p>
+        </div>
+      </article>
+    </section>
+
+    <!-- Settings -->
+    <section class="tab" id="tab-settings" aria-labelledby="h-settings" hidden>
+      <header class="page-head">
+        <h1 id="h-settings" tabindex="-1">Settings</h1>
+        <p class="sub" id="settings-sub">Changes are saved to the host.</p>
+      </header>
+      <div class="banner banner-warn" id="restart-banner" hidden>
+        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-warn"/></svg>
+        <div class="banner-body">
+          <p class="banner-title">Restart the host to apply</p>
+          <p id="restart-text"></p>
+          <p id="cli-text" hidden></p>
+        </div>
+        <button type="button" class="btn btn-warn" id="btn-restart-apply">Restart host</button>
+        <button type="button" class="btn btn-ghost btn-small" id="btn-restart-dismiss">Later</button>
+      </div>
+      <form id="settings-form" class="settings" novalidate>
+        <section class="card" role="group" aria-labelledby="set-group-1">
+          <h2 id="set-group-1">General</h2>
+          <div class="field">
+            <label for="set-host-name">Host name</label>
+            <input type="text" id="set-host-name" maxlength="48" autocomplete="off" spellcheck="false" aria-describedby="set-host-name-help set-host-name-err">
+            <p class="help" id="set-host-name-help">What your Deck and TV call this PC. Leave empty to use the system name.</p>
+            <p class="field-error" id="set-host-name-err" hidden></p>
+          </div>
+          <div class="switch-row">
+            <label for="sw-autostart"><span class="switch-title">Start host on login</span><span class="switch-desc">Applies right away.</span></label>
+            <input type="checkbox" role="switch" class="switch" id="sw-autostart">
+          </div>
+          <div class="switch-row">
+            <label for="set-discoverable"><span class="switch-title">Allow LAN auto-discovery</span><span class="switch-desc">Decks on your network find this PC without typing an address.</span></label>
+            <input type="checkbox" role="switch" class="switch" id="set-discoverable" data-field="discoverable">
+          </div>
+        </section>
+
+        <section class="card" role="group" aria-labelledby="set-group-2">
+          <h2 id="set-group-2">Display &amp; capture</h2>
+          <div class="field">
+            <label for="set-monitor">Preferred monitor</label>
+            <select id="set-monitor" data-field="monitor"></select>
+          </div>
+          <div class="switch-row">
+            <label for="set-virtual"><span class="switch-title">Monitors-off streaming</span><span class="switch-desc">With every monitor off, stream a virtual display instead.</span></label>
+            <input type="checkbox" role="switch" class="switch" id="set-virtual" data-field="virtual_display">
+          </div>
+          <div class="field">
+            <label for="set-virtual-size">Virtual display resolution</label>
+            <select id="set-virtual-size" data-field="virtual_size">
+              <option value="1280x800">1280 × 800 (Steam Deck)</option>
+              <option value="1920x1080">1920 × 1080</option>
+              <option value="1920x1200">1920 × 1200</option>
+              <option value="2560x1440">2560 × 1440</option>
+            </select>
+          </div>
+        </section>
+
+        <section class="card" role="group" aria-labelledby="set-group-3">
+          <h2 id="set-group-3">Streaming quality</h2>
+          <div class="field">
+            <label for="set-codec">Preferred codec</label>
+            <select id="set-codec" data-field="codec">
+              <option value="hevc10">HEVC 10-bit</option>
+              <option value="hevc">HEVC</option>
+              <option value="av1">AV1</option>
+              <option value="h264">H.264</option>
+            </select>
+          </div>
+          <div class="field">
+            <div class="range-head"><label for="set-max-bitrate">Maximum bitrate</label><output id="out-max-bitrate" for="set-max-bitrate"></output></div>
+            <input type="range" id="set-max-bitrate" min="10" max="200" step="5" data-field="max_bitrate_kbps">
+          </div>
+          <div class="field">
+            <div class="range-head"><label for="set-min-bitrate">Minimum bitrate</label><output id="out-min-bitrate" for="set-min-bitrate"></output></div>
+            <input type="range" id="set-min-bitrate" min="1" max="25" step="1" data-field="min_bitrate_kbps" aria-describedby="set-bitrate-err">
+            <p class="field-error" id="set-bitrate-err" hidden></p>
+          </div>
+        </section>
+
+        <section class="card" role="group" aria-labelledby="set-group-4">
+          <h2 id="set-group-4">Browser / TV client</h2>
+          <div class="switch-row">
+            <label for="set-web"><span class="switch-title">Enable browser / TV streaming</span><span class="switch-desc">Starts or stops at once while the host runs.</span></label>
+            <input type="checkbox" role="switch" class="switch" id="set-web" data-field="web_enabled">
+          </div>
+          <div class="field">
+            <label for="set-web-port">Web port</label>
+            <input type="number" id="set-web-port" min="1024" max="65535" step="1" inputmode="numeric" data-field="web_port" aria-describedby="set-web-port-help set-web-port-err">
+            <p class="help" id="set-web-port-help">1024 to 65535. The default is 47990.</p>
+            <p class="field-error" id="set-web-port-err" hidden></p>
+          </div>
+        </section>
+
+        <section class="card" role="group" aria-labelledby="set-group-5">
+          <h2 id="set-group-5">Audio &amp; controls</h2>
+          <div class="switch-row">
+            <label for="set-audio"><span class="switch-title">Stream PC audio</span><span class="switch-desc">Send this PC's sound to the device.</span></label>
+            <input type="checkbox" role="switch" class="switch" id="set-audio" data-field="audio_enabled">
+          </div>
+          <div class="switch-row">
+            <label for="set-input"><span class="switch-title">Allow remote controller, mouse and keyboard</span><span class="switch-desc">Let the device control this PC.</span></label>
+            <input type="checkbox" role="switch" class="switch" id="set-input" data-field="input_enabled">
+          </div>
+        </section>
+
+        <div class="save-bar" id="save-bar" hidden>
+          <p id="save-status" role="status">You have unsaved changes.</p>
+          <button type="button" class="btn btn-ghost" id="btn-discard">Discard</button>
+          <button type="submit" class="btn btn-primary" id="btn-save">Save changes</button>
+        </div>
+      </form>
+    </section>
+
+    <!-- Diagnostics -->
+    <section class="tab" id="tab-diagnostics" aria-labelledby="h-diagnostics" hidden>
+      <header class="page-head page-head-row">
+        <div>
+          <h1 id="h-diagnostics" tabindex="-1">Diagnostics</h1>
+          <p class="sub">Is this PC ready to stream?</p>
+        </div>
+        <button type="button" class="btn" id="btn-run-checks">Run checks again</button>
+      </header>
+      <p class="sub" id="checks-status" role="status"></p>
+      <ul class="check-list" id="check-list" aria-labelledby="h-diagnostics"></ul>
+      <article class="card" aria-labelledby="h-log">
+        <div class="card-head card-head-wrap">
+          <h2 id="h-log">Host log</h2>
+          <div class="log-tools">
+            <label class="inline-label" for="log-lines">Lines</label>
+            <select id="log-lines">
+              <option value="100">100</option>
+              <option value="200" selected>200</option>
+              <option value="500">500</option>
+            </select>
+            <label class="check-label"><input type="checkbox" id="log-follow"> Follow</label>
+            <button type="button" class="btn btn-small" id="btn-log-refresh">Refresh</button>
+            <button type="button" class="btn btn-small" id="btn-log-copy"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-copy"/></svg><span>Copy</span></button>
+          </div>
+        </div>
+        <p class="help" id="log-path"></p>
+        <pre class="log" id="log-view" tabindex="0" aria-label="Host log, newest last"></pre>
+      </article>
+    </section>
+  </main>
+</div>
+
+<dialog id="dlg-sync" class="dialog dialog-wide" aria-labelledby="sync-title">
+  <div class="dialog-head">
+    <h2 id="sync-title">Sync a new device</h2>
+  </div>
+  <div class="tablist" role="tablist" aria-label="Kind of device">
+    <button type="button" role="tab" class="tab-btn" id="sync-tab-deck" aria-selected="true" aria-controls="sync-panel-deck"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-deck"/></svg><span>Steam Deck / PC client</span></button>
+    <button type="button" role="tab" class="tab-btn" id="sync-tab-tv" aria-selected="false" aria-controls="sync-panel-tv" tabindex="-1"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-tv"/></svg><span>TV / phone / browser</span></button>
+  </div>
+  <div role="tabpanel" class="tab-panel" id="sync-panel-deck" aria-labelledby="sync-tab-deck" tabindex="0">
+    <ol class="steps">
+      <li><span class="step-title">Open DeckStream on your Steam Deck</span><span>Choose <strong>Switch or Pair Desktop PC</strong>.</span></li>
+      <li><span class="step-title">Pick this PC</span><span>It is listed under <strong>Available PCs on Your Network</strong> as <strong id="sync-host-name">this PC</strong>. Not there? Choose <strong>Enter Address</strong> and type one of the addresses below.</span></li>
+      <li><span class="step-title">Type the PIN</span><span>A 6-digit PIN appears here. Enter it on the Deck. No SSH or passwords needed.</span></li>
+    </ol>
+    <ul class="endpoint-list" id="sync-deck-addrs"></ul>
+    <div class="pin-watch" id="sync-deck-watch" aria-live="polite"></div>
+  </div>
+  <div role="tabpanel" class="tab-panel" id="sync-panel-tv" aria-labelledby="sync-tab-tv" tabindex="0" hidden>
+    <div class="connect">
+      <div class="connect-info">
+        <p>On the TV, phone or another computer at home, open this link in the browser:</p>
+        <div class="url-row">
+          <code class="url" id="sync-url">—</code>
+          <button type="button" class="btn btn-small" id="btn-copy-sync-url"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-copy"/></svg><span>Copy</span></button>
+        </div>
+        <p class="note"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-lock"/></svg> The first time, the browser warns about the certificate: DeckStream makes its own. Continue to the site once; the PIN below proves it is your PC.</p>
+        <p class="note" id="sync-web-note" hidden></p>
+      </div>
+      <figure class="qr-box">
+        <img id="sync-qr" class="qr qr-large" alt="QR code for the browser and TV link" width="220" height="220" hidden>
+        <figcaption>Scan with a phone camera.</figcaption>
+      </figure>
+    </div>
+    <div class="pin-watch" id="sync-tv-watch" aria-live="polite"></div>
+  </div>
+  <div class="dialog-actions">
+    <button type="button" class="btn btn-primary" id="btn-sync-done">Done</button>
+  </div>
+</dialog>
+
+<dialog id="dlg-rename" class="dialog" aria-labelledby="rename-title">
+  <form id="rename-form" novalidate>
+    <div class="dialog-head"><h2 id="rename-title">Rename device</h2></div>
+    <div class="field">
+      <label for="rename-input">Name</label>
+      <input type="text" id="rename-input" maxlength="48" autocomplete="off" spellcheck="false" aria-describedby="rename-err">
+      <p class="field-error" id="rename-err" hidden></p>
+    </div>
+    <div class="dialog-actions">
+      <button type="button" class="btn btn-ghost" id="btn-rename-cancel">Cancel</button>
+      <button type="submit" class="btn btn-primary" id="btn-rename-save">Save name</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="dlg-confirm" class="dialog" aria-labelledby="confirm-title" aria-describedby="confirm-text">
+  <div class="dialog-head"><h2 id="confirm-title">Remove device?</h2></div>
+  <p id="confirm-text"></p>
+  <p class="field-error" id="confirm-err" role="alert" hidden></p>
+  <div class="dialog-actions">
+    <button type="button" class="btn btn-ghost" id="btn-confirm-cancel">Cancel</button>
+    <button type="button" class="btn btn-danger" id="btn-confirm-ok">Remove device</button>
+  </div>
+</dialog>
+</body>
+</html>
