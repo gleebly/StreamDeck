@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 600" role="img" aria-label="Stylized twilight mountain valley game scene">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0d1b2a"/>
+      <stop offset="48%" stop-color="#1b3a4b"/>
+      <stop offset="82%" stop-color="#2c6e73"/>
+      <stop offset="100%" stop-color="#f2a65a"/>
+    </linearGradient>
+    <radialGradient id="sunGlow" cx="68%" cy="46%" r="36%">
+      <stop offset="0%" stop-color="#ffd28a" stop-opacity="0.95"/>
+      <stop offset="35%" stop-color="#f59e42" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#f59e42" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="water" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#204e59"/>
+      <stop offset="50%" stop-color="#122b38"/>
+      <stop offset="100%" stop-color="#0a1620"/>
+    </linearGradient>
+    <linearGradient id="sunReflect" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffd28a" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#f59e42" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="ridgeFar" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#254c5a"/>
+      <stop offset="100%" stop-color="#18323e"/>
+    </linearGradient>
+    <linearGradient id="ridgeMid" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#152b36"/>
+      <stop offset="100%" stop-color="#0d1c24"/>
+    </linearGradient>
+    <linearGradient id="ridgeNear" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0b151c"/>
+      <stop offset="100%" stop-color="#060c11"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="960" height="600" fill="url(#sky)"/>
+  <rect width="960" height="600" fill="url(#sunGlow)"/>
+
+  <!-- Stars -->
+  <g fill="#e6f7f5" opacity="0.75">
+    <circle cx="112" cy="78" r="2"/>
+    <circle cx="215" cy="126" r="1.5"/>
+    <circle cx="308" cy="64" r="2.2"/>
+    <circle cx="436" cy="96" r="1.5"/>
+    <circle cx="520" cy="54" r="1.8"/>
+    <circle cx="774" cy="86" r="2"/>
+    <circle cx="848" cy="134" r="1.5"/>
+    <circle cx="164" cy="176" r="1.3"/>
+    <circle cx="388" cy="148" r="1.3"/>
+  </g>
+
+  <!-- Glowing horizon sun -->
+  <circle cx="654" cy="274" r="64" fill="#ffe2a8" opacity="0.95"/>
+  <circle cx="654" cy="274" r="96" fill="#f5a524" opacity="0.18"/>
+
+  <!-- Soft drifting clouds -->
+  <g fill="#f7d6a5" opacity="0.22">
+    <rect x="86" y="196" width="164" height="14" rx="7"/>
+    <rect x="134" y="216" width="110" height="10" rx="5"/>
+    <rect x="690" y="176" width="176" height="12" rx="6"/>
+    <rect x="424" y="224" width="132" height="10" rx="5"/>
+  </g>
+
+  <!-- Distant mountain range -->
+  <path d="M0 368 L138 256 L262 326 L418 228 L552 316 L694 252 L834 314 L960 264 L960 412 L0 412 Z" fill="url(#ridgeFar)"/>
+
+  <!-- Mid mountain range -->
+  <path d="M0 402 L112 316 L248 378 L382 288 L526 382 L630 338 L784 392 L960 326 L960 442 L0 442 Z" fill="url(#ridgeMid)"/>
+
+  <!-- Lake -->
+  <rect x="0" y="408" width="960" height="192" fill="url(#water)"/>
+
+  <!-- Sun shimmer on water -->
+  <g fill="url(#sunReflect)">
+    <rect x="588" y="422" width="132" height="7" rx="3.5"/>
+    <rect x="606" y="440" width="96" height="6" rx="3"/>
+    <rect x="618" y="458" width="72" height="5" rx="2.5"/>
+    <rect x="628" y="476" width="52" height="4" rx="2"/>
+    <rect x="636" y="492" width="36" height="3.5" rx="1.75"/>
+  </g>
+
+  <!-- Foreground dark cliffs & pine silhouettes -->
+  <path d="M0 434 L168 454 L274 516 L210 600 L0 600 Z" fill="url(#ridgeNear)"/>
+  <path d="M960 442 L790 472 L696 544 L760 600 L960 600 Z" fill="url(#ridgeNear)"/>
+
+  <!-- Minimal stylized pines on left cliff -->
+  <g fill="#071017">
+    <polygon points="62,382 42,456 82,456"/>
+    <polygon points="104,404 88,464 120,464"/>
+    <polygon points="142,422 128,472 156,472"/>
+    <polygon points="884,394 864,468 904,468"/>
+    <polygon points="842,418 826,476 858,476"/>
+  </g>
+
+  <!-- Subtle glowing campfire / beacon point for RPG vibe -->
+  <circle cx="188" cy="480" r="14" fill="#f5a524" opacity="0.28"/>
+  <circle cx="188" cy="480" r="4.5" fill="#ffd98a"/>
+</svg>
