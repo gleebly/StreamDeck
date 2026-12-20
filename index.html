@@ -1,0 +1,506 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>DeckStream</title>
+  <meta name="description" content="Ultra-low-latency Rust game streaming from Linux AMD VA-API hosts to Steam Deck OLED and TV browsers over choppy Wi-Fi.">
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible+Mono:wght@400;500&family=Host+Grotesk:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="./styles.css">
+  <script src="./app.js" defer></script>
+</head>
+<body id="top">
+  <a class="skip" href="#main">Skip to content</a>
+
+  <div class="status-banner" role="region" aria-label="Project status">
+    <div class="container status-banner__inner">
+      <p class="status-banner__text">Active development. MIT&nbsp;licensed.</p>
+      <a class="status-banner__link" href="https://github.com/gleebly/deckstream/commits/main">View commits</a>
+    </div>
+  </div>
+
+  <header class="site-nav">
+    <div class="container site-nav__inner">
+      <a class="wordmark" href="#top" aria-label="DeckStream home">
+        <svg class="wordmark__mark" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+          <rect x="2" y="13" width="4" height="9" rx="1" fill="currentColor"></rect>
+          <rect x="10" y="8" width="4" height="14" rx="1" fill="currentColor"></rect>
+          <rect x="18" y="3" width="4" height="19" rx="1" class="wordmark__bar-accent"></rect>
+        </svg>
+        <span>DeckStream</span>
+      </a>
+
+      <nav class="site-nav__links" aria-label="Primary">
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#screens">Screens</a>
+        <a href="#platforms">Platforms</a>
+        <a href="#questions">Questions</a>
+      </nav>
+
+      <div class="site-nav__actions">
+        <a class="btn btn--quiet btn--nav" href="https://github.com/gleebly/deckstream">GitHub</a>
+        <button class="btn btn--quiet btn--nav site-nav__toggle" type="button" aria-expanded="false" aria-controls="mobile-nav">Menu</button>
+      </div>
+    </div>
+
+    <nav id="mobile-nav" class="mobile-nav" aria-label="Mobile navigation" hidden>
+      <div class="container mobile-nav__inner">
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#screens">Screens</a>
+        <a href="#platforms">Platforms</a>
+        <a href="#questions">Questions</a>
+        <a href="https://github.com/gleebly/deckstream">GitHub</a>
+      </div>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="container hero__grid">
+        <div class="hero__copy">
+          <h1 id="hero-title">Can 90&nbsp;Hz survive choppy Wi-Fi?</h1>
+          <p class="lead">DeckStream streams Linux AMD games to Steam Deck OLED without bufferbloat.</p>
+          <div class="hero__actions">
+            <a class="btn btn--primary" href="https://github.com/gleebly/deckstream">Build from GitHub</a>
+            <a class="btn btn--quiet" href="#benchmarks">Read the benchmarks</a>
+          </div>
+        </div>
+
+        <figure class="hero__visual" data-slot="hero" data-kind="product" data-alt="DeckStream live 90 Hz stream on Steam Deck OLED with telemetry HUD active">
+          <div class="panels instrument" aria-label="deckstream-netsim before and after Wi-Fi simulation comparison">
+            <div class="instrument__head">
+              <span class="instrument__title">deckstream-netsim</span>
+              <span class="measured instrument__meta">65&nbsp;Mbps cap, 20&nbsp;s run</span>
+            </div>
+
+            <div class="instrument__tabs" role="tablist" aria-label="Wi-Fi simulation profiles">
+              <button class="seg-tab" type="button" role="tab" id="profile-tab-step" aria-selected="true" aria-controls="profile-panel" data-profile="step">step</button>
+              <button class="seg-tab" type="button" role="tab" id="profile-tab-lossy" aria-selected="false" aria-controls="profile-panel" data-profile="lossy" tabindex="-1">lossy</button>
+              <button class="seg-tab" type="button" role="tab" id="profile-tab-nextroom" aria-selected="false" aria-controls="profile-panel" data-profile="nextroom" tabindex="-1">nextroom</button>
+              <button class="seg-tab" type="button" role="tab" id="profile-tab-far" aria-selected="false" aria-controls="profile-panel" data-profile="far" tabindex="-1">far</button>
+              <button class="seg-tab" type="button" role="tab" id="profile-tab-near" aria-selected="false" aria-controls="profile-panel" data-profile="near" tabindex="-1">near</button>
+            </div>
+
+            <div class="instrument__body" id="profile-panel" role="tabpanel" aria-labelledby="profile-tab-step">
+              <div class="diff-row diff-row--head">
+                <span class="diff-cell diff-cell--head">Metric</span>
+                <span class="diff-cell diff-cell--head">Before 800p</span>
+                <span class="diff-cell diff-cell--head">Now 1080p</span>
+              </div>
+
+              <div class="diff-row">
+                <span class="diff-cell diff-row__label">Longest gap</span>
+                <span class="diff-cell diff-cell--old measured diff-row__before"><span class="diff-val" data-field="gap-before">595-1028 ms</span></span>
+                <span class="diff-cell diff-cell--new measured diff-row__after"><span class="diff-val" data-field="gap-now">44-45 ms</span></span>
+              </div>
+
+              <div class="diff-row">
+                <span class="diff-cell diff-row__label">Freezes (&gt;50&nbsp;ms)</span>
+                <span class="diff-cell diff-cell--old measured diff-row__before"><span class="diff-val" data-field="freeze-before">3-4</span></span>
+                <span class="diff-cell diff-cell--new measured diff-row__after"><span class="diff-val" data-field="freeze-now">0</span></span>
+              </div>
+
+              <div class="diff-row">
+                <span class="diff-cell diff-row__label">Bitrate</span>
+                <span class="diff-cell diff-cell--old measured diff-row__before"><span class="diff-val" data-field="rate-before">15-18 Mbps</span></span>
+                <span class="diff-cell diff-cell--new measured diff-row__after"><span class="diff-val" data-field="rate-now">26-32 Mbps</span></span>
+              </div>
+
+              <div class="diff-row">
+                <span class="diff-cell diff-row__label">Encoder</span>
+                <span class="diff-cell measured diff-cell--neutral">800p HEVC</span>
+                <span class="diff-cell measured diff-cell--neutral">1080p Main10</span>
+              </div>
+
+              <div class="diff-row">
+                <span class="diff-cell diff-row__label">Recovery</span>
+                <span class="diff-cell measured diff-cell--neutral">Drop</span>
+                <span class="diff-cell measured diff-cell--cool">FEC + NACK</span>
+              </div>
+            </div>
+
+            <div class="instrument__meta-grid">
+              <div class="strip-cell">
+                <span class="strip-cell__label">Priority</span>
+                <span class="measured strip-cell__val strip-cell__val--cool">DSCP af41</span>
+              </div>
+              <div class="strip-cell">
+                <span class="strip-cell__label">Paths</span>
+                <span class="measured strip-cell__val strip-cell__val--cool">LAN, IPv6, Tailscale</span>
+              </div>
+              <div class="strip-cell">
+                <span class="strip-cell__label">Input</span>
+                <span class="measured strip-cell__val strip-cell__val--cool">ChaCha20-Poly1305</span>
+              </div>
+            </div>
+
+            <div class="instrument__caption-row">
+              <span class="strip-cell__label">Notes</span>
+              <p class="instrument__note" data-field="profile-note">Witcher 3 clip: walking away (800p vs 1080p).</p>
+            </div>
+          </div>
+          <figcaption class="visually-hidden">Interactive comparison of deckstream-netsim Wi-Fi simulation runs comparing the original 1280x800 build with the current 1920x1080 build.</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section id="benchmarks" class="band band--deep" aria-labelledby="benchmarks-title">
+      <div class="container">
+        <div class="split-head">
+          <h2 id="benchmarks-title">Where did netsim cut packet stalls?</h2>
+          <p class="lead">Loopback Wi-Fi, router RTT, and Opus replay tests.</p>
+        </div>
+
+        <div class="panels reading-panel">
+          <div class="reading-panel__main">
+            <span class="reading-panel__label">Step worst gap (1080p)</span>
+            <span class="measured reading-panel__prev">595-1028 ms</span>
+            <span class="reading-panel__value">44-45&nbsp;ms</span>
+          </div>
+          <dl class="reading-panel__meta">
+            <div class="meta-row">
+              <dt>Profile</dt>
+              <dd class="measured meta-val--cool">step, 65 Mbps cap</dd>
+            </div>
+            <div class="meta-row">
+              <dt>DSCP af41</dt>
+              <dd class="measured meta-val--cool">6 ms RTT (max 22 ms vs 211 ms)</dd>
+            </div>
+            <div class="meta-row">
+              <dt>AudioBuffer</dt>
+              <dd class="measured">32 ms, 0 clicks/min (was 51 ms, 7)</dd>
+            </div>
+          </dl>
+        </div>
+
+        <div class="table-wrap">
+          <table class="bench-table">
+            <caption class="visually-hidden">Witcher 3 simulation results, 65 Mbps cap, 20 s per run.</caption>
+            <thead>
+              <tr>
+                <th scope="col">Profile</th>
+                <th scope="col">Before Mbps</th>
+                <th scope="col">Now Mbps</th>
+                <th scope="col">Before freezes</th>
+                <th scope="col">Now freezes</th>
+                <th scope="col">Before gap ms</th>
+                <th scope="col">Now gap ms</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">near</th>
+                <td class="measured" data-label="Before Mbps">65</td>
+                <td class="measured" data-label="Now Mbps">66</td>
+                <td class="measured" data-label="Before freezes">0</td>
+                <td class="measured" data-label="Now freezes">0</td>
+                <td class="measured" data-label="Before gap ms">21-28</td>
+                <td class="measured" data-label="Now gap ms">22-24</td>
+              </tr>
+              <tr>
+                <th scope="row">nextroom</th>
+                <td class="measured" data-label="Before Mbps">25-26</td>
+                <td class="measured cell-ok" data-label="Now Mbps">43-49</td>
+                <td class="measured" data-label="Before freezes">3-4</td>
+                <td class="measured" data-label="Now freezes">0-5</td>
+                <td class="measured" data-label="Before gap ms">82-133</td>
+                <td class="measured cell-ok" data-label="Now gap ms">48-123</td>
+              </tr>
+              <tr>
+                <th scope="row">far</th>
+                <td class="measured" data-label="Before Mbps">6</td>
+                <td class="measured cell-ok" data-label="Now Mbps">13-15</td>
+                <td class="measured" data-label="Before freezes">25-27</td>
+                <td class="measured" data-label="Now freezes">25-30</td>
+                <td class="measured" data-label="Before gap ms">102-284</td>
+                <td class="measured cell-ok" data-label="Now gap ms">71-139</td>
+              </tr>
+              <tr>
+                <th scope="row">lossy</th>
+                <td class="measured" data-label="Before Mbps">6-7</td>
+                <td class="measured cell-ok" data-label="Now Mbps">64</td>
+                <td class="measured" data-label="Before freezes">0-1</td>
+                <td class="measured" data-label="Now freezes">0-3</td>
+                <td class="measured" data-label="Before gap ms">48-57</td>
+                <td class="measured" data-label="Now gap ms">43-63</td>
+              </tr>
+              <tr>
+                <th scope="row">step</th>
+                <td class="measured" data-label="Before Mbps">15-18</td>
+                <td class="measured cell-ok" data-label="Now Mbps">26-32</td>
+                <td class="measured" data-label="Before freezes">3-4</td>
+                <td class="measured cell-ok" data-label="Now freezes">0</td>
+                <td class="measured" data-label="Before gap ms">595-1028</td>
+                <td class="measured cell-ok" data-label="Now gap ms">44-45</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="table-note">Witcher 3 clip, 20&nbsp;s loopback runs. Not measured on Deck hardware.</p>
+      </div>
+    </section>
+
+    <section id="screens" class="section section--screens" aria-labelledby="screens-title">
+      <div class="container">
+        <div class="split-head">
+          <h2 id="screens-title">Which screens run Deck and TV?</h2>
+          <p class="lead">Steam Deck HUD, TV browser, and monitors-off capture.</p>
+        </div>
+
+        <div class="switcher">
+          <div class="switcher__tabs" role="tablist" aria-label="DeckStream screens">
+            <button class="switch-tab" type="button" role="tab" id="screen-tab-deck" aria-selected="true" aria-controls="screen-panel-deck">Steam Deck</button>
+            <button class="switch-tab" type="button" role="tab" id="screen-tab-tv" aria-selected="false" aria-controls="screen-panel-tv" tabindex="-1">TV browser</button>
+            <button class="switch-tab" type="button" role="tab" id="screen-tab-virtual" aria-selected="false" aria-controls="screen-panel-virtual" tabindex="-1">Monitors off</button>
+          </div>
+
+          <figure class="screen-panel" id="screen-panel-deck" role="tabpanel" aria-labelledby="screen-tab-deck" data-slot="screen-deck" data-kind="product" data-alt="DeckStream telemetry HUD overlay during a 90 Hz Steam Deck OLED session">
+            <div class="panels screen-surface">
+              <div class="screen-surface__bar">
+                <span class="screen-surface__title">Telemetry HUD</span>
+                <span class="measured strip-cell__val--cool" id="hud-mode-readout">Adaptive Smooth</span>
+              </div>
+
+              <div class="hud-readout">
+                <div class="strip-cell">
+                  <span class="strip-cell__label">Game</span>
+                  <span class="measured hud-val">90 fps</span>
+                </div>
+                <div class="strip-cell">
+                  <span class="strip-cell__label">Stream</span>
+                  <span class="measured hud-val strip-cell__val--cool">HEVC Main10</span>
+                </div>
+                <div class="strip-cell">
+                  <span class="strip-cell__label">RTT</span>
+                  <span class="measured hud-val strip-cell__val--cool">6.0 ms</span>
+                </div>
+                <div class="strip-cell">
+                  <span class="strip-cell__label">Operator cap</span>
+                  <span class="measured hud-val strip-cell__val--person" id="hud-cap-readout">65 Mbps</span>
+                </div>
+              </div>
+
+              <div class="screen-controls">
+                <div class="control-group">
+                  <span class="strip-cell__label">Pacing</span>
+                  <div class="control-row control-row--pacing" role="group" aria-label="Pacing mode">
+                    <button class="chip-btn" type="button" data-pacing="Adaptive Smooth" aria-pressed="true">Adaptive Smooth</button>
+                    <button class="chip-btn" type="button" data-pacing="VSync" aria-pressed="false">VSync</button>
+                    <button class="chip-btn" type="button" data-pacing="Ultra Low-Lag" aria-pressed="false">Ultra Low-Lag</button>
+                  </div>
+                </div>
+
+                <div class="control-group">
+                  <span class="strip-cell__label">Bitrate cap</span>
+                  <div class="control-row control-row--caps" role="group" aria-label="Bitrate cap presets">
+                    <button class="chip-btn" type="button" data-cap="25 Mbps" aria-pressed="false">25M</button>
+                    <button class="chip-btn" type="button" data-cap="40 Mbps" aria-pressed="false">40M</button>
+                    <button class="chip-btn" type="button" data-cap="65 Mbps" aria-pressed="true">65M</button>
+                    <button class="chip-btn" type="button" data-cap="85 Mbps" aria-pressed="false">85M</button>
+                    <button class="chip-btn" type="button" data-cap="120 Mbps" aria-pressed="false">120M</button>
+                  </div>
+                </div>
+              </div>
+              <p class="visually-hidden" id="hud-live" role="status"></p>
+            </div>
+            <figcaption class="screen-caption">Zero-copy VA-API to OpenGL Lanczos, P010 BT.709 sRGB, kernel uinput.</figcaption>
+          </figure>
+
+          <figure class="screen-panel" id="screen-panel-tv" role="tabpanel" aria-labelledby="screen-tab-tv" hidden data-slot="screen-tv" data-kind="product" data-alt="DeckStream TV browser pairing screen with six-digit code and controller options">
+            <div class="panels screen-surface">
+              <div class="screen-surface__bar">
+                <span class="screen-surface__title">Browser pairing</span>
+                <span class="measured strip-cell__val--cool">HTTPS 47990</span>
+              </div>
+
+              <div class="tv-grid">
+                <div class="strip-cell">
+                  <span class="strip-cell__label">Sample code</span>
+                  <div class="pin-row measured" aria-label="Sample code 4 8 2 9 1 6">
+                    <span>4</span><span>8</span><span>2</span><span>9</span><span>1</span><span>6</span>
+                  </div>
+                </div>
+
+                <div class="strip-cell">
+                  <span class="strip-cell__label">Codec</span>
+                  <span class="measured strip-cell__val--cool">AV1 or H.264 High</span>
+                  <span class="measured strip-cell__val">WebRTC Opus</span>
+                </div>
+              </div>
+
+              <div class="instrument__meta-grid">
+                <div class="strip-cell">
+                  <span class="strip-cell__label">Deck input</span>
+                  <span class="tv-mode">Deck controller</span>
+                </div>
+                <div class="strip-cell">
+                  <span class="strip-cell__label">TV input</span>
+                  <span class="tv-mode">TV gamepad</span>
+                </div>
+                <div class="strip-cell">
+                  <span class="strip-cell__label">Desktop input</span>
+                  <span class="tv-mode">Keyboard/mouse</span>
+                </div>
+              </div>
+            </div>
+            <figcaption class="screen-caption">Runs beside a Deck stream with remote focus.</figcaption>
+          </figure>
+
+          <figure class="screen-panel" id="screen-panel-virtual" role="tabpanel" aria-labelledby="screen-tab-virtual" hidden data-slot="screen-virtual" data-kind="product" data-alt="DeckStream KWin virtual display lifecycle when physical monitors are powered off">
+            <div class="panels screen-surface">
+              <div class="screen-surface__bar">
+                <span class="screen-surface__title">Virtual display</span>
+                <span class="measured strip-cell__val--cool">virtual_display=on</span>
+              </div>
+
+              <div class="diff-row diff-row--head">
+                <span class="diff-cell diff-cell--head">State</span>
+                <span class="diff-cell diff-cell--head">Host action</span>
+                <span class="diff-cell diff-cell--head">Stream output</span>
+              </div>
+              <div class="diff-row">
+                <span class="diff-cell diff-row__label">Monitor on</span>
+                <span class="diff-cell measured diff-cell--neutral virtual-action">Physical capture</span>
+                <span class="diff-cell measured diff-cell--neutral virtual-output">Idle</span>
+              </div>
+              <div class="diff-row">
+                <span class="diff-cell diff-row__label">Monitors off</span>
+                <span class="diff-cell measured diff-cell--neutral virtual-action">KWin fallback</span>
+                <span class="diff-cell measured diff-cell--cool virtual-output">1280x800 output</span>
+              </div>
+              <div class="diff-row">
+                <span class="diff-cell diff-row__label">Wake (2&nbsp;s)</span>
+                <span class="diff-cell measured diff-cell--neutral virtual-action">Close virtual</span>
+                <span class="diff-cell measured diff-cell--cool virtual-output">Physical</span>
+              </div>
+            </div>
+            <figcaption class="screen-caption">Added only while streaming with every monitor off.</figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <section id="platforms" class="section section--platforms" aria-labelledby="platforms-title">
+      <div class="container">
+        <div class="split-head">
+          <h2 id="platforms-title">Which four crates ship the stream?</h2>
+          <p class="lead">Rust workspace from GPU capture to 90&nbsp;Hz decode.</p>
+        </div>
+
+        <dl class="panels crate-panels">
+          <div class="crate-cell crate-cell--wide">
+            <dt>deckstream-host</dt>
+            <dd>KWin DMABuf capture, VA-API Main10 HEVC, Opus, TCP&nbsp;47990, UDP&nbsp;47998.</dd>
+            <dd class="measured crate-cell__role">Linux AMD host</dd>
+          </div>
+          <div class="crate-cell">
+            <dt>deckstream-proto</dt>
+            <dd>FramePacer, Reed-Solomon FEC, queue ABR, AEAD input.</dd>
+            <dd class="measured crate-cell__role">Shared protocol</dd>
+          </div>
+          <div class="crate-cell">
+            <dt>deckstream-netsim</dt>
+            <dd>Loopback Wi-Fi model for bench.py stall runs.</dd>
+            <dd class="measured crate-cell__role">Wi-Fi simulator</dd>
+          </div>
+          <div class="crate-cell crate-cell--wide">
+            <dt>deckstream-client</dt>
+            <dd>90&nbsp;Hz OpenGL Lanczos decode and LAN, IPv6, Tailscale racing.</dd>
+            <dd class="measured crate-cell__role">Steam Deck OLED</dd>
+          </div>
+        </dl>
+      </div>
+    </section>
+
+    <section id="questions" class="section section--faq" aria-labelledby="questions-title">
+      <div class="container side-grid">
+        <div class="side-grid__head">
+          <h2 id="questions-title">How does DeckStream handle bad Wi-Fi?</h2>
+          <p class="lead">Plain answers during active development.</p>
+        </div>
+
+        <div class="faq-list">
+          <details class="faq-item" open>
+            <summary><h3>Why not Moonlight?</h3></summary>
+            <div class="faq-answer">
+              <p>Queue ABR, FramePacer, and FEC avoid keyframe freezes.</p>
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary><h3>Why build from source?</h3></summary>
+            <div class="faq-answer">
+              <p>Host and client deploy together with matching protocol versions.</p>
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary><h3>Does CGNAT work?</h3></summary>
+            <div class="faq-answer">
+              <p>Yes: probes LAN, IPv6/IPv4, and Tailscale together.</p>
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary><h3>Can keys get stuck?</h3></summary>
+            <div class="faq-answer">
+              <p>No: inputs clear after 0.7&nbsp;s of silence.</p>
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <section id="install" class="band band--raised" aria-labelledby="install-title">
+      <div class="container install-grid">
+        <div class="install-grid__copy">
+          <h2 id="install-title">Deploy DeckStream to your Steam Deck?</h2>
+          <p class="lead">Compile release binaries and deploy over SSH.</p>
+          <div class="install-grid__actions">
+            <a class="btn btn--quiet" href="https://github.com/gleebly/deckstream">Open gleebly/deckstream</a>
+            <button class="btn btn--quiet" type="button" id="copy-commands">Copy commands</button>
+          </div>
+          <p class="copy-status" id="copy-status" role="status"></p>
+        </div>
+
+        <figure class="install-grid__code" data-slot="build-screen" data-kind="product" data-alt="Terminal output showing DeckStream Cargo release build and Steam Deck deployment script">
+          <div class="panels code-panel">
+            <div class="code-panel__head">
+              <span>Build and deploy</span>
+              <span class="measured strip-cell__val--cool">Cargo</span>
+            </div>
+            <pre class="code-panel__body"><code id="build-commands">git clone https://github.com/gleebly/deckstream.git && cd deckstream
+cargo build --release
+./scripts/deploy-to-steamdeck.sh deck@steamdeck</code></pre>
+            <p class="code-panel__note">Needs Rust, GStreamer VA-API, and SDL2.</p>
+          </div>
+        </figure>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <p class="site-footer__statement">Linux AMD hosts to Steam Deck OLED over choppy Wi-Fi.</p>
+      <div class="site-footer__bar">
+        <nav class="site-footer__links" aria-label="Footer">
+          <a href="https://github.com/gleebly/deckstream">GitHub</a>
+          <a href="#benchmarks">Benchmarks</a>
+          <a href="#screens">Screens</a>
+          <a href="#platforms">Platforms</a>
+          <a href="#questions">Questions</a>
+          <a href="./LICENSE">MIT License</a>
+        </nav>
+        <p class="site-footer__legal">DeckStream, MIT, 2026 gleebly.</p>
+      </div>
+    </div>
+  </footer>
+
+  <script>window.hallmarkSlots = (m) => { for (const [k, v] of Object.entries(m)) { const s = document.querySelector(`[data-slot="${k}"]`); if (!s) continue; const im = new Image(); im.src = typeof v === 'string' ? v : v.src; im.alt = (typeof v === 'object' && v.alt) || s.dataset.alt || ''; s.querySelectorAll(':scope > img').forEach((o) => o.remove()); s.prepend(im); } };
+document.querySelectorAll('[data-slot] img').forEach((i) => { if (i.complete && !i.naturalWidth) i.remove(); else i.addEventListener('error', () => i.remove(), { once: true }); });</script>
+</body>
+</html>
