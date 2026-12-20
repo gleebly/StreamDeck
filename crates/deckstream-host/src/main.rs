@@ -12,6 +12,8 @@ mod kwin_capture;
 mod log_file;
 mod network;
 #[cfg(target_os = "linux")]
+mod pairing;
+#[cfg(target_os = "linux")]
 mod portal;
 mod rate_gate;
 #[cfg(target_os = "linux")]
@@ -302,6 +304,9 @@ fn bind_dual_stack_udp(port: u16, local_only: bool) -> Result<UdpSocket> {
             let _ = s.set_send_buffer_size(2 * 1024 * 1024);
             let _ = s.set_recv_buffer_size(4 * 1024 * 1024);
             mark_for_wifi_priority(&s);
+            // LAN discovery requests may arrive as IPv4 broadcasts. (No IPv4 multicast group: joining one on this
+            // IPv6 socket fails with EINVAL on Linux.)
+            let _ = s.set_broadcast(true);
             // Without SO_REUSEADDR: two hosts on one port would both start, and only one of them would get the Deck's packets.
             match s.bind(&addr.into()) {
                 Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => bail!(
@@ -320,6 +325,7 @@ fn bind_dual_stack_udp(port: u16, local_only: bool) -> Result<UdpSocket> {
             let _ = s.set_send_buffer_size(2 * 1024 * 1024);
             let _ = s.set_recv_buffer_size(4 * 1024 * 1024);
             mark_for_wifi_priority(&s);
+            let _ = s.set_broadcast(true);
             let ip = if local_only {
                 Ipv4Addr::LOCALHOST
             } else {
@@ -1429,6 +1435,23 @@ fn device_seen(devices: &mut devices::DeviceStore, auth: &devices::AuthMatch, pe
     }
 }
 
+/// Shows a pairing notice on the PC: the terminal (a code, when there is one) and a desktop notification, sent from a
+/// task of its own so that a slow notification daemon never holds up the main loop. Never the log.
+#[cfg(target_os = "linux")]
+fn show_pairing_notice(notice: pairing::Notice) {
+    if let pairing::Notice::Code { code, device_name, ip } = &notice
+        && std::io::IsTerminal::is_terminal(&std::io::stderr())
+    {
+        eprintln!("Device pairing code: {code}  (asked by {device_name} at {ip})");
+    }
+    let (summary, body) = notice.text();
+    tokio::spawn(async move {
+        if let Err(e) = web::notify(summary, &body).await {
+            log::warn!("Native pairing: no desktop notification ({e:#}); the control socket lists waiting codes");
+        }
+    });
+}
+
 /// The Deck's session as the control socket shows it.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -1498,6 +1521,8 @@ struct JsonContext<'a> {
     /// The paired browsers' file, for while the browser server is off.
     web_clients: &'a web::Clients,
     identity: &'a devices::HostIdentity,
+    /// Native pairing codes waiting (`pairing::NativePairing`).
+    native_pairing: &'a mut pairing::NativePairing,
     run: &'a RunSettings,
     facts: &'a RuntimeFacts,
 }
@@ -1536,9 +1561,28 @@ impl JsonContext<'_> {
                 "virtual_fallback_active": self.facts.fallback == display::Status::Active,
                 "deck_session": self.deck_session(),
                 "web_session": self.web_session(),
-                "pending_pairings": web.map(web::WebServer::pending_pairings).unwrap_or_default(),
+                "pending_pairings": self.pending_pairings(),
             },
         })
+    }
+
+    /// Codes waiting for browsers (`"kind":"browser"`) and native devices (`"kind":"native"`, with the device's name
+    /// and kind). For the local control socket only: whoever reads a code could pair from that address.
+    fn pending_pairings(&self) -> Vec<serde_json::Value> {
+        let tagged = |value: serde_json::Result<serde_json::Value>, kind: &str| {
+            let mut value = value.unwrap_or_default();
+            if let Some(map) = value.as_object_mut() {
+                map.insert("kind".into(), kind.into());
+            }
+            value
+        };
+        let browser = self.web_server.as_ref().map(web::WebServer::pending_pairings).unwrap_or_default();
+        let native = self.native_pairing.pending(Instant::now());
+        browser
+            .iter()
+            .map(|p| tagged(serde_json::to_value(p), "browser"))
+            .chain(native.iter().map(|p| tagged(serde_json::to_value(p), "native")))
+            .collect()
     }
 
     fn browser_clients(&self) -> Vec<web::BrowserDevice> {
@@ -1655,8 +1699,13 @@ fn handle_json_control(
         }
         JsonControlReq::CancelPairing { kind, peer_ip } => match peer_ip.trim().parse::<std::net::IpAddr>() {
             Err(_) => json_err("peer_ip is not an IP address"),
-            // Native devices have no pairing codes yet.
-            Ok(_) if kind == DeviceKindParam::Native => json_ok(serde_json::json!({ "cancelled": false })),
+            Ok(ip) if kind == DeviceKindParam::Native => {
+                let cancelled = ctx.native_pairing.cancel(ip);
+                if cancelled {
+                    log::info!("Cancelled the native pairing code for {ip} from the control socket");
+                }
+                json_ok(serde_json::json!({ "cancelled": cancelled }))
+            }
             Ok(ip) => {
                 let cancelled = ctx.web_server.as_ref().is_some_and(|web| web.cancel_pairing(ip));
                 json_ok(serde_json::json!({ "cancelled": cancelled }))
@@ -1953,6 +2002,9 @@ async fn main() -> Result<()> {
     let mut seen_hello_nonces = NonceHistory::default();
     #[cfg(target_os = "linux")]
     let mut settings_gate = remote_settings::RemoteSettings::new(Instant::now());
+    // LAN discovery and native pairing (`pairing`).
+    #[cfg(target_os = "linux")]
+    let mut lan_pairing = pairing::LanPairing::new(Instant::now());
     let mut told_mismatch: Option<Instant> = None;
 
     log::info!("Ready for Steam Deck / Windows DeckStream connections (LAN + Remote IPv6/Tailscale/UPnP)...");
@@ -2013,6 +2065,7 @@ async fn main() -> Result<()> {
                         devices: &mut device_store,
                         web_clients: &web_clients,
                         identity: &identity,
+                        native_pairing: &mut lan_pairing.native,
                         run: &run,
                         facts: &facts,
                     },
@@ -2798,6 +2851,32 @@ async fn main() -> Result<()> {
                 let _ = socket.send_to(&encode_settings_reply(&auth.key, &reply), peer);
             }
 
+            // Unauthenticated by nature: `pairing` gates them to local addresses and limits the rate of replies.
+            #[cfg(target_os = "linux")]
+            PacketType::DiscoverReq | PacketType::PairInit | PacketType::PairConfirm => {
+                let host_name = host_config.effective_host_name();
+                let endpoints = host_endpoints.snapshot();
+                let host = pairing::LanHost {
+                    discoverable: host_config.discoverable,
+                    identity: &identity,
+                    host_name: &host_name,
+                    udp_port: args.port,
+                    web_port: web_server.as_ref().map_or(run.web_port, web::WebServer::port),
+                    web_enabled: web_server.is_some(),
+                    streaming: session.is_some() || web_server.as_ref().is_some_and(|w| w.is_streaming()),
+                    endpoints: &endpoints,
+                };
+                let answer = lan_pairing.handle(ptype, body, peer, &host, &mut device_store, Instant::now());
+                if let Some(reply) = answer.reply
+                    && let Err(e) = socket.send_to(&reply, peer)
+                {
+                    log::debug!("Could not answer {ptype:?} from {peer}: {e}");
+                }
+                if let Some(notice) = answer.notice {
+                    show_pairing_notice(notice);
+                }
+            }
+
             PacketType::InputEncrypted => {
                 if let Some(ref mut s) = session
                     && s.session_id == pkt_sid
@@ -3449,6 +3528,7 @@ mod tests {
         devices: devices::DeviceStore,
         clients: crate::web::Clients,
         identity: devices::HostIdentity,
+        lan: crate::pairing::LanPairing,
         run: RunSettings,
     }
 
@@ -3468,6 +3548,7 @@ mod tests {
             };
             Self {
                 identity: devices::HostIdentity::load_or_create_at(&dir.join("host-id")).unwrap(),
+                lan: crate::pairing::LanPairing::new(Instant::now()),
                 devices: devices::DeviceStore::load_from(dir.join("devices.json")),
                 clients: crate::web::Clients::new(dir.join("web-clients")),
                 dir,
@@ -3490,6 +3571,7 @@ mod tests {
                     devices: &mut self.devices,
                     web_clients: &self.clients,
                     identity: &self.identity,
+                    native_pairing: &mut self.lan.native,
                     run: &self.run,
                     facts,
                 },
@@ -3607,6 +3689,7 @@ mod tests {
                 devices: &mut f.devices,
                 web_clients: &f.clients,
                 identity: &f.identity,
+                native_pairing: &mut f.lan.native,
                 run: &f.run,
                 facts: &facts,
             },
@@ -3842,5 +3925,201 @@ mod tests {
         let (pins, args) = parse(&["deckstream-host", "--max-bitrate", "3000"]);
         let run = RunSettings::with_config(&args, pins, &conf);
         assert_eq!((run.max_bitrate, run.min_bitrate), (3_000, 3_000));
+    }
+
+    #[test]
+    fn json_lists_and_cancels_native_pairing_codes() {
+        use deckstream_proto::packet::{PairDeviceKind, PairInit};
+        use deckstream_proto::pairing::PairKeypair;
+        let mut f = Fixture::new("native-pending");
+        let init = PairInit {
+            client_nonce: [1; 16],
+            client_pubkey: PairKeypair::generate().unwrap().public_bytes(),
+            device_kind: PairDeviceKind::SteamDeck,
+            device_name: "Living room Deck".into(),
+        };
+        let peer: std::net::IpAddr = "::ffff:192.168.5.30".parse().unwrap();
+        let code = f.lan.native.init(peer, &init, f.identity.host_id_bytes(), Instant::now()).unwrap().code;
+        let (state, _) = f.ask(r#"{"op":"get_state"}"#, &facts(None));
+        let pending = state["data"]["runtime"]["pending_pairings"].as_array().unwrap().clone();
+        assert_eq!(pending.len(), 1, "{state}");
+        assert_eq!(pending[0]["kind"], "native");
+        assert_eq!(pending[0]["peer_ip"], "192.168.5.30");
+        assert_eq!(pending[0]["code"], code.as_str(), "the code is for the local control socket");
+        assert_eq!(pending[0]["device_name"], "Living room Deck");
+        assert_eq!(pending[0]["device_kind"], "steam_deck");
+        assert!(pending[0]["expires_in_secs"].as_u64().is_some_and(|s| s > 0 && s <= 300));
+
+        let (answer, _) = f.ask(r#"{"op":"cancel_pairing","kind":"browser","peer_ip":"192.168.5.30"}"#, &facts(None));
+        assert_eq!(answer["data"]["cancelled"], false, "a browser cancel leaves native codes alone");
+        let (answer, _) = f.ask(r#"{"op":"cancel_pairing","kind":"native","peer_ip":"192.168.5.30"}"#, &facts(None));
+        assert_eq!(answer["data"]["cancelled"], true);
+        let (answer, _) = f.ask(r#"{"op":"cancel_pairing","kind":"native","peer_ip":"192.168.5.30"}"#, &facts(None));
+        assert_eq!(answer["data"]["cancelled"], false, "already gone");
+        let (state, _) = f.ask(r#"{"op":"get_state"}"#, &facts(None));
+        assert_eq!(state["data"]["runtime"]["pending_pairings"], serde_json::json!([]));
+    }
+
+    /// Takes one packet off `host` and answers it as the main loop does, with the fixture's settings and devices.
+    fn lan_step(f: &mut Fixture, host: &UdpSocket) -> Option<crate::pairing::Notice> {
+        let mut buf = [0u8; 2048];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (n, peer) = loop {
+            match host.recv_from(&mut buf) {
+                Ok(got) => break got,
+                Err(_) if Instant::now() < deadline => continue,
+                Err(e) => panic!("no packet for the host: {e}"),
+            }
+        };
+        let (ptype, _, body) = parse_header(&buf[..n]).unwrap();
+        let endpoints = [SocketAddr::from(([192, 168, 5, 13], 47998))];
+        let lan_host = crate::pairing::LanHost {
+            discoverable: f.config.discoverable,
+            identity: &f.identity,
+            host_name: "Den PC",
+            udp_port: 47998,
+            web_port: f.config.web_port,
+            web_enabled: false,
+            streaming: false,
+            endpoints: &endpoints,
+        };
+        let answer = f.lan.handle(ptype, body, peer, &lan_host, &mut f.devices, Instant::now());
+        if let Some(reply) = answer.reply {
+            host.send_to(&reply, peer).unwrap();
+        }
+        answer.notice
+    }
+
+    /// The body of the next packet the client gets, of type `want`; `None` when nothing comes.
+    fn client_gets(client: &UdpSocket, want: PacketType) -> Option<Vec<u8>> {
+        let mut buf = [0u8; 2048];
+        let n = client.recv(&mut buf).ok()?;
+        let (ptype, sid, body) = parse_header(&buf[..n]).unwrap();
+        assert_eq!((ptype, sid), (want, 0));
+        Some(body.to_vec())
+    }
+
+    #[test]
+    fn a_device_discovers_pairs_authenticates_and_is_revoked_over_loopback() {
+        use crate::pairing::Notice;
+        use deckstream_proto::crypto::handshake_tag;
+        use deckstream_proto::packet::*;
+        use deckstream_proto::pairing::{
+            PairKeypair, PairTranscriptParams, decrypt_pair_bundle, derive_pair_keys,
+        };
+        let mut f = Fixture::new("lan-loopback");
+        let host = bind_dual_stack_udp(0, true).unwrap();
+        let host_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, host.local_addr().unwrap().port()));
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+
+        // Discovery, then off and on again through the control socket: the setting applies to the next request.
+        client.send_to(&encode_discover_req(&[5; 16]), host_addr).unwrap();
+        assert!(lan_step(&mut f, &host).is_none());
+        let reply = decode_discover_reply(&client_gets(&client, PacketType::DiscoverReply).unwrap()).unwrap();
+        assert_eq!((reply.nonce, reply.host_id, reply.host_name.as_str()), ([5; 16], f.identity.host_id_bytes(), "Den PC"));
+        assert_ne!(reply.flags & DISCOVER_FLAG_PAIRING_AVAILABLE, 0);
+        let (answer, _) = f.ask(r#"{"op":"update_config","patch":{"discoverable":false}}"#, &facts(None));
+        assert_eq!(answer["ok"], true, "{answer}");
+        client.send_to(&encode_discover_req(&[6; 16]), host_addr).unwrap();
+        lan_step(&mut f, &host);
+        assert!(client_gets(&client, PacketType::DiscoverReply).is_none(), "not discoverable");
+        f.ask(r#"{"op":"update_config","patch":{"discoverable":true}}"#, &facts(None));
+        client.send_to(&encode_discover_req(&[7; 16]), host_addr).unwrap();
+        lan_step(&mut f, &host);
+        assert!(client_gets(&client, PacketType::DiscoverReply).is_some(), "discoverable again");
+
+        // PairInit: the PC shows a code, the client gets the host's half of the exchange.
+        let keypair = PairKeypair::generate().unwrap();
+        let client_pubkey = keypair.public_bytes();
+        let nonce = [9u8; 16];
+        let init = PairInit {
+            client_nonce: nonce,
+            client_pubkey,
+            device_kind: PairDeviceKind::SteamDeck,
+            device_name: "Steam Deck".into(),
+        };
+        client.send_to(&encode_pair_init(&init), host_addr).unwrap();
+        let Some(Notice::Code { code, device_name, ip }) = lan_step(&mut f, &host) else { panic!("no code shown") };
+        assert_eq!((device_name.as_str(), ip), ("Steam Deck", std::net::IpAddr::from(Ipv4Addr::LOCALHOST)));
+        let ch = decode_pair_challenge(&client_gets(&client, PacketType::PairChallenge).unwrap()).unwrap();
+        assert_eq!((ch.status, ch.client_nonce, ch.host_id), (PairChallengeStatus::Ok, nonce, f.identity.host_id_bytes()));
+        let (state, _) = f.ask(r#"{"op":"get_state"}"#, &facts(None));
+        assert_eq!(state["data"]["runtime"]["pending_pairings"][0]["kind"], "native");
+
+        let transcript = PairTranscriptParams {
+            client_nonce: nonce,
+            host_id: ch.host_id,
+            client_pubkey,
+            host_pubkey: ch.host_pubkey,
+            salt: ch.salt,
+        }
+        .transcript_hash();
+        let secret = keypair.agree(&ch.host_pubkey).unwrap();
+
+        // A wrong code costs a try and pairs nothing.
+        let wrong = if code == "000000" { "000001" } else { "000000" };
+        let bad_keys = derive_pair_keys(&secret, wrong, &transcript).unwrap();
+        let confirm = PairConfirm { client_nonce: nonce, client_proof: bad_keys.client_proof(&transcript) };
+        client.send_to(&encode_pair_confirm(&confirm), host_addr).unwrap();
+        assert!(lan_step(&mut f, &host).is_none());
+        let res = decode_pair_result(&client_gets(&client, PacketType::PairResult).unwrap()).unwrap();
+        assert_eq!((res.status, res.tries_left, res.encrypted_bundle.len()), (PairResultStatus::WrongCode, 4, 0));
+        assert!(f.devices.list_devices().is_empty());
+
+        // The right code pairs, and the bundle opens only with the client's keys.
+        let keys = derive_pair_keys(&secret, &code, &transcript).unwrap();
+        let confirm = PairConfirm { client_nonce: nonce, client_proof: keys.client_proof(&transcript) };
+        client.send_to(&encode_pair_confirm(&confirm), host_addr).unwrap();
+        assert!(matches!(lan_step(&mut f, &host), Some(Notice::Paired { .. })));
+        let res = decode_pair_result(&client_gets(&client, PacketType::PairResult).unwrap()).unwrap();
+        assert_eq!(res.status, PairResultStatus::Paired);
+        assert!(decrypt_pair_bundle(&bad_keys, &transcript, &res.encrypted_bundle).is_err());
+        let bundle = decrypt_pair_bundle(&keys, &transcript, &res.encrypted_bundle).unwrap();
+        assert_eq!((bundle.host_id.as_str(), bundle.host_name.as_str()), (f.identity.host_id.as_str(), "Den PC"));
+        assert_eq!(bundle.endpoints, [SocketAddr::from(([192, 168, 5, 13], 47998))]);
+        let stored = f.devices.get(&bundle.device_id).unwrap();
+        assert_eq!((stored.name.as_str(), stored.kind), ("Steam Deck", devices::DeviceKind::SteamDeck));
+        let client_addr = client.local_addr().unwrap();
+        assert_eq!(stored.last_addr, Some(SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), client_addr.port())).to_string()));
+        let (state, _) = f.ask(r#"{"op":"get_state"}"#, &facts(None));
+        assert_eq!(state["data"]["runtime"]["pending_pairings"], serde_json::json!([]), "the code is used up");
+
+        // A Hello signed with the new key authenticates as that device, over the same socket.
+        let hello = |n: u8| HelloPayload {
+            width: 1280,
+            height: 800,
+            fps: 90,
+            preferred_codec: VideoCodec::Hevc10,
+            max_bitrate_kbps: 50_000,
+            nonce: [n; 16],
+            auth_tag: handshake_tag(&bundle.device_key, "HELLO", &[n; 16], b""),
+        };
+        let authenticate = |f: &Fixture, n: u8| {
+            client.send_to(&encode_hello(&hello(n)), host_addr).unwrap();
+            let mut buf = [0u8; 256];
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let len = loop {
+                match host.recv_from(&mut buf) {
+                    Ok((len, _)) => break len,
+                    Err(_) if Instant::now() < deadline => continue,
+                    Err(e) => panic!("no Hello: {e}"),
+                }
+            };
+            let (ptype, _, body) = parse_header(&buf[..len]).unwrap();
+            assert_eq!(ptype, PacketType::Hello);
+            let h = decode_hello(body).unwrap();
+            authenticate_tag(&f.devices, "legacy-psk", "HELLO", &h.nonce, b"", &h.auth_tag)
+        };
+        let auth = authenticate(&f, 1).expect("the new key authenticates");
+        assert_eq!((auth.device_id.as_deref(), auth.device_name.as_str()), (Some(bundle.device_id.as_str()), "Steam Deck"));
+
+        // Removed from the control socket: the key stops working at once.
+        let (answer, _) =
+            f.ask(&format!(r#"{{"op":"remove_device","kind":"native","id":"{}"}}"#, bundle.device_id), &facts(None));
+        assert_eq!(answer["data"]["removed"], true, "{answer}");
+        assert!(authenticate(&f, 2).is_none(), "a revoked key is refused");
+        let text = std::fs::read_to_string(f.dir.join("devices.json")).unwrap();
+        assert!(!text.contains(&bundle.device_key));
     }
 }

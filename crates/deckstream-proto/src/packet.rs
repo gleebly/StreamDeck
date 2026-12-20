@@ -71,6 +71,18 @@ pub enum PacketType {
     SettingsReq = 21,
     /// Host -> Client authenticated answer to `SettingsReq`: the settings as they are now.
     SettingsReply = 22,
+    /// Client -> Host (unicast or LAN broadcast): is a DeckStream host here?
+    DiscoverReq = 23,
+    /// Host -> Client: who this host is and where it can be reached.
+    DiscoverReply = 24,
+    /// Client -> Host: a new device asks to pair, with its ephemeral X25519 public key.
+    PairInit = 25,
+    /// Host -> Client: the host's ephemeral key and salt; the PC now shows a six-digit code.
+    PairChallenge = 26,
+    /// Client -> Host: proof that the client knows the code and shares the X25519 secret.
+    PairConfirm = 27,
+    /// Host -> Client: the outcome, with the device's new key encrypted under the pairing keys.
+    PairResult = 28,
 }
 
 impl PacketType {
@@ -98,6 +110,12 @@ impl PacketType {
             20 => Ok(Self::LaunchAppAck),
             21 => Ok(Self::SettingsReq),
             22 => Ok(Self::SettingsReply),
+            23 => Ok(Self::DiscoverReq),
+            24 => Ok(Self::DiscoverReply),
+            25 => Ok(Self::PairInit),
+            26 => Ok(Self::PairChallenge),
+            27 => Ok(Self::PairConfirm),
+            28 => Ok(Self::PairResult),
             _ => bail!("unknown packet type: {v}"),
         }
     }
@@ -366,20 +384,26 @@ pub fn encode_pong_with_endpoints(
     buf.extend_from_slice(&echo_time_us.to_le_bytes());
     buf.push(count as u8);
     for ep in endpoints.iter().take(count) {
-        match ep {
-            std::net::SocketAddr::V4(v4) => {
-                buf.push(4);
-                buf.extend_from_slice(&v4.ip().octets());
-                buf.extend_from_slice(&v4.port().to_le_bytes());
-            }
-            std::net::SocketAddr::V6(v6) => {
-                buf.push(6);
-                buf.extend_from_slice(&v6.ip().octets());
-                buf.extend_from_slice(&v6.port().to_le_bytes());
-            }
-        }
+        put_endpoint(&mut buf, ep);
     }
     buf
+}
+
+/// One endpoint as `Pong` (and the discovery and pairing packets) carry it: `4 | ip[4] | port` or `6 | ip[16] | port`,
+/// the port little-endian.
+pub(crate) fn put_endpoint(buf: &mut Vec<u8>, ep: &std::net::SocketAddr) {
+    match ep {
+        std::net::SocketAddr::V4(v4) => {
+            buf.push(4);
+            buf.extend_from_slice(&v4.ip().octets());
+            buf.extend_from_slice(&v4.port().to_le_bytes());
+        }
+        std::net::SocketAddr::V6(v6) => {
+            buf.push(6);
+            buf.extend_from_slice(&v6.ip().octets());
+            buf.extend_from_slice(&v6.port().to_le_bytes());
+        }
+    }
 }
 
 /// Reply during a stream, with the rate at which the game produces new pictures (0: unknown).
@@ -1176,6 +1200,410 @@ pub fn decode_settings_reply(psk: &str, body: &[u8]) -> Result<SettingsReply> {
     })
 }
 
+// ============================================================================
+// LAN discovery and native pairing
+// ============================================================================
+//
+// Sent before a device has a key, so nothing here is tagged: discovery only says what anyone on the network could
+// learn by asking, and pairing protects itself (an ephemeral X25519 exchange, a transcript hash over both keys and
+// nonces, and a six-digit code shown on the PC; see `crate::pairing`). Hosts before these types ignore them.
+//
+// Every decoder takes exactly one well-formed body: strings are a length byte and UTF-8 no longer than the limit,
+// endpoint lists at most `MAX_DISCOVER_ENDPOINTS` long in the `Pong` encoding, and nothing may follow the last field.
+//
+//   DiscoverReq   nonce[16]
+//   DiscoverReply nonce[16] | host_id[16] | udp_port u16 | web_port u16 | flags u8 | host_name | endpoints
+//   PairInit      client_nonce[16] | client_pubkey[32] | device_kind u8 | device_name
+//   PairChallenge client_nonce[16] | status u8 | retry_after_secs u32 | host_id[16] | host_pubkey[32] | salt[16]
+//                 | host_name | message
+//   PairConfirm   client_nonce[16] | client_proof[32]
+//   PairResult    client_nonce[16] | status u8 | tries_left u8 | retry_after_secs u32 | message
+//                 | bundle_len u16 | encrypted_bundle
+
+pub const DISCOVER_FLAG_WEB_ENABLED: u8 = 1 << 0;
+pub const DISCOVER_FLAG_STREAMING: u8 = 1 << 1;
+pub const DISCOVER_FLAG_PAIRING_AVAILABLE: u8 = 1 << 2;
+/// Longest host name in a discovery reply or challenge, in bytes of UTF-8.
+pub const MAX_DISCOVER_HOST_NAME: usize = 64;
+pub const MAX_DISCOVER_ENDPOINTS: usize = 6;
+/// Longest device name a client may send, in bytes of UTF-8.
+pub const MAX_PAIR_DEVICE_NAME: usize = 48;
+/// Longest message in a challenge or result, in bytes of UTF-8.
+pub const MAX_PAIR_MESSAGE: usize = 160;
+/// Longest encrypted bundle in a result.
+pub const MAX_PAIR_BUNDLE: usize = 1024;
+
+/// Reads a body front to back, failing on anything short, too long or left over.
+pub(crate) struct Reader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    pub(crate) fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let end = self.pos.checked_add(n).context("length overflow")?;
+        let Some(bytes) = self.buf.get(self.pos..end) else {
+            bail!("truncated: need {n} bytes at offset {}, have {}", self.pos, self.buf.len());
+        };
+        self.pos = end;
+        Ok(bytes)
+    }
+
+    pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        Ok(self.take(N)?.try_into()?)
+    }
+
+    pub(crate) fn u8(&mut self) -> Result<u8> {
+        Ok(self.array::<1>()?[0])
+    }
+
+    pub(crate) fn u16(&mut self) -> Result<u16> {
+        Ok(u16::from_le_bytes(self.array()?))
+    }
+
+    pub(crate) fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.array()?))
+    }
+
+    /// A length byte and that much UTF-8, at most `max` bytes.
+    pub(crate) fn short_str(&mut self, max: usize, what: &str) -> Result<String> {
+        let len = usize::from(self.u8()?);
+        if len > max {
+            bail!("{what} of {len} bytes, at most {max}");
+        }
+        let bytes = self.take(len)?;
+        Ok(std::str::from_utf8(bytes).with_context(|| format!("{what} is not UTF-8"))?.to_string())
+    }
+
+    /// A count byte and that many endpoints in the `Pong` encoding, at most `MAX_DISCOVER_ENDPOINTS`.
+    pub(crate) fn endpoints(&mut self) -> Result<Vec<std::net::SocketAddr>> {
+        let count = usize::from(self.u8()?);
+        if count > MAX_DISCOVER_ENDPOINTS {
+            bail!("{count} endpoints, at most {MAX_DISCOVER_ENDPOINTS}");
+        }
+        let mut eps = Vec::with_capacity(count);
+        for _ in 0..count {
+            let ep = match self.u8()? {
+                4 => {
+                    let ip = std::net::Ipv4Addr::from(self.array::<4>()?);
+                    std::net::SocketAddr::from((ip, self.u16()?))
+                }
+                6 => {
+                    let ip = std::net::Ipv6Addr::from(self.array::<16>()?);
+                    std::net::SocketAddr::from((ip, self.u16()?))
+                }
+                other => bail!("unknown endpoint family {other}"),
+            };
+            eps.push(ep);
+        }
+        Ok(eps)
+    }
+
+    /// Fails when bytes are left over.
+    pub(crate) fn finish(self) -> Result<()> {
+        if self.pos != self.buf.len() {
+            bail!("{} unexpected bytes after the last field", self.buf.len() - self.pos);
+        }
+        Ok(())
+    }
+}
+
+/// `s` cut to `max` bytes on a character boundary, behind its length byte. `max` is at most 255.
+pub(crate) fn put_short_str(buf: &mut Vec<u8>, s: &str, max: usize) {
+    let cut = &s[..s.floor_char_boundary(max.min(u8::MAX as usize))];
+    buf.push(cut.len() as u8);
+    buf.extend_from_slice(cut.as_bytes());
+}
+
+/// The first `MAX_DISCOVER_ENDPOINTS` of `eps`, behind their count byte.
+pub(crate) fn put_endpoints(buf: &mut Vec<u8>, eps: &[std::net::SocketAddr]) {
+    let count = eps.len().min(MAX_DISCOVER_ENDPOINTS);
+    buf.push(count as u8);
+    eps.iter().take(count).for_each(|ep| put_endpoint(buf, ep));
+}
+
+pub fn encode_discover_req(nonce: &[u8; 16]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_LEN + 16);
+    write_header(&mut buf, PacketType::DiscoverReq, 0);
+    buf.extend_from_slice(nonce);
+    buf
+}
+
+pub fn decode_discover_req(body: &[u8]) -> Result<[u8; 16]> {
+    let mut r = Reader::new(body);
+    let nonce = r.array()?;
+    r.finish()?;
+    Ok(nonce)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoverReply {
+    /// The request's.
+    pub nonce: [u8; 16],
+    pub host_id: [u8; 16],
+    pub udp_port: u16,
+    pub web_port: u16,
+    pub flags: u8,
+    /// Cut to `MAX_DISCOVER_HOST_NAME` bytes on a character boundary when sent.
+    pub host_name: String,
+    /// The first `MAX_DISCOVER_ENDPOINTS` are sent.
+    pub endpoints: Vec<std::net::SocketAddr>,
+}
+
+pub fn encode_discover_reply(reply: &DiscoverReply) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_LEN + 38 + 65 + 1 + MAX_DISCOVER_ENDPOINTS * 19);
+    write_header(&mut buf, PacketType::DiscoverReply, 0);
+    buf.extend_from_slice(&reply.nonce);
+    buf.extend_from_slice(&reply.host_id);
+    buf.extend_from_slice(&reply.udp_port.to_le_bytes());
+    buf.extend_from_slice(&reply.web_port.to_le_bytes());
+    buf.push(reply.flags);
+    put_short_str(&mut buf, &reply.host_name, MAX_DISCOVER_HOST_NAME);
+    put_endpoints(&mut buf, &reply.endpoints);
+    buf
+}
+
+pub fn decode_discover_reply(body: &[u8]) -> Result<DiscoverReply> {
+    let mut r = Reader::new(body);
+    let reply = DiscoverReply {
+        nonce: r.array()?,
+        host_id: r.array()?,
+        udp_port: r.u16()?,
+        web_port: r.u16()?,
+        flags: r.u8()?,
+        host_name: r.short_str(MAX_DISCOVER_HOST_NAME, "host name")?,
+        endpoints: r.endpoints()?,
+    };
+    r.finish()?;
+    Ok(reply)
+}
+
+/// What kind of device asks to pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PairDeviceKind {
+    SteamDeck = 0,
+    Desktop = 1,
+    Other = 2,
+}
+
+impl PairDeviceKind {
+    pub fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            0 => Ok(Self::SteamDeck),
+            1 => Ok(Self::Desktop),
+            2 => Ok(Self::Other),
+            _ => bail!("unknown device kind {v}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairInit {
+    pub client_nonce: [u8; 16],
+    pub client_pubkey: [u8; 32],
+    pub device_kind: PairDeviceKind,
+    /// Cut to `MAX_PAIR_DEVICE_NAME` bytes on a character boundary when sent.
+    pub device_name: String,
+}
+
+pub fn encode_pair_init(init: &PairInit) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_LEN + 50 + MAX_PAIR_DEVICE_NAME);
+    write_header(&mut buf, PacketType::PairInit, 0);
+    buf.extend_from_slice(&init.client_nonce);
+    buf.extend_from_slice(&init.client_pubkey);
+    buf.push(init.device_kind as u8);
+    put_short_str(&mut buf, &init.device_name, MAX_PAIR_DEVICE_NAME);
+    buf
+}
+
+pub fn decode_pair_init(body: &[u8]) -> Result<PairInit> {
+    let mut r = Reader::new(body);
+    let init = PairInit {
+        client_nonce: r.array()?,
+        client_pubkey: r.array()?,
+        device_kind: PairDeviceKind::from_u8(r.u8()?)?,
+        device_name: r.short_str(MAX_PAIR_DEVICE_NAME, "device name")?,
+    };
+    r.finish()?;
+    Ok(init)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PairChallengeStatus {
+    /// The PC shows a code; `host_pubkey` and `salt` are set.
+    Ok = 0,
+    /// Too many wrong codes lately; try again after `retry_after_secs`.
+    Locked = 1,
+    /// Asked again too soon; try again after `retry_after_secs`.
+    TooSoon = 2,
+    /// Other devices are pairing.
+    Busy = 3,
+    /// Pairing is not open to this address.
+    Disabled = 4,
+    /// The request was refused (a bad name or key).
+    BadRequest = 5,
+}
+
+impl PairChallengeStatus {
+    pub fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            0 => Ok(Self::Ok),
+            1 => Ok(Self::Locked),
+            2 => Ok(Self::TooSoon),
+            3 => Ok(Self::Busy),
+            4 => Ok(Self::Disabled),
+            5 => Ok(Self::BadRequest),
+            _ => bail!("unknown pairing challenge status {v}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairChallenge {
+    /// The `PairInit`'s.
+    pub client_nonce: [u8; 16],
+    pub status: PairChallengeStatus,
+    pub retry_after_secs: u32,
+    pub host_id: [u8; 16],
+    /// Zeros unless `status` is `Ok`.
+    pub host_pubkey: [u8; 32],
+    /// Zeros unless `status` is `Ok`.
+    pub salt: [u8; 16],
+    /// Cut to `MAX_DISCOVER_HOST_NAME` bytes on a character boundary when sent.
+    pub host_name: String,
+    /// Cut to `MAX_PAIR_MESSAGE` bytes on a character boundary when sent.
+    pub message: String,
+}
+
+pub fn encode_pair_challenge(ch: &PairChallenge) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_LEN + 85 + 1 + MAX_DISCOVER_HOST_NAME + 1 + MAX_PAIR_MESSAGE);
+    write_header(&mut buf, PacketType::PairChallenge, 0);
+    buf.extend_from_slice(&ch.client_nonce);
+    buf.push(ch.status as u8);
+    buf.extend_from_slice(&ch.retry_after_secs.to_le_bytes());
+    buf.extend_from_slice(&ch.host_id);
+    buf.extend_from_slice(&ch.host_pubkey);
+    buf.extend_from_slice(&ch.salt);
+    put_short_str(&mut buf, &ch.host_name, MAX_DISCOVER_HOST_NAME);
+    put_short_str(&mut buf, &ch.message, MAX_PAIR_MESSAGE);
+    buf
+}
+
+pub fn decode_pair_challenge(body: &[u8]) -> Result<PairChallenge> {
+    let mut r = Reader::new(body);
+    let ch = PairChallenge {
+        client_nonce: r.array()?,
+        status: PairChallengeStatus::from_u8(r.u8()?)?,
+        retry_after_secs: r.u32()?,
+        host_id: r.array()?,
+        host_pubkey: r.array()?,
+        salt: r.array()?,
+        host_name: r.short_str(MAX_DISCOVER_HOST_NAME, "host name")?,
+        message: r.short_str(MAX_PAIR_MESSAGE, "message")?,
+    };
+    r.finish()?;
+    Ok(ch)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairConfirm {
+    pub client_nonce: [u8; 16],
+    pub client_proof: [u8; 32],
+}
+
+pub fn encode_pair_confirm(confirm: &PairConfirm) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_LEN + 48);
+    write_header(&mut buf, PacketType::PairConfirm, 0);
+    buf.extend_from_slice(&confirm.client_nonce);
+    buf.extend_from_slice(&confirm.client_proof);
+    buf
+}
+
+pub fn decode_pair_confirm(body: &[u8]) -> Result<PairConfirm> {
+    let mut r = Reader::new(body);
+    let confirm = PairConfirm { client_nonce: r.array()?, client_proof: r.array()? };
+    r.finish()?;
+    Ok(confirm)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PairResultStatus {
+    /// Paired: `encrypted_bundle` holds the device's key.
+    Paired = 0,
+    WrongCode = 1,
+    /// No code is waiting for this device: start again with `PairInit`.
+    NoCode = 2,
+    Locked = 3,
+    Error = 4,
+}
+
+impl PairResultStatus {
+    pub fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            0 => Ok(Self::Paired),
+            1 => Ok(Self::WrongCode),
+            2 => Ok(Self::NoCode),
+            3 => Ok(Self::Locked),
+            4 => Ok(Self::Error),
+            _ => bail!("unknown pairing result status {v}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairResult {
+    /// The `PairConfirm`'s.
+    pub client_nonce: [u8; 16],
+    pub status: PairResultStatus,
+    pub tries_left: u8,
+    pub retry_after_secs: u32,
+    /// Cut to `MAX_PAIR_MESSAGE` bytes on a character boundary when sent.
+    pub message: String,
+    /// At most `MAX_PAIR_BUNDLE` bytes; empty unless `status` is `Paired`.
+    pub encrypted_bundle: Vec<u8>,
+}
+
+/// Fails only for a bundle over `MAX_PAIR_BUNDLE` bytes, which is never cut.
+pub fn encode_pair_result(res: &PairResult) -> Result<Vec<u8>> {
+    if res.encrypted_bundle.len() > MAX_PAIR_BUNDLE {
+        bail!("pairing bundle of {} bytes, at most {MAX_PAIR_BUNDLE}", res.encrypted_bundle.len());
+    }
+    let mut buf = Vec::with_capacity(HEADER_LEN + 22 + 1 + MAX_PAIR_MESSAGE + 2 + res.encrypted_bundle.len());
+    write_header(&mut buf, PacketType::PairResult, 0);
+    buf.extend_from_slice(&res.client_nonce);
+    buf.push(res.status as u8);
+    buf.push(res.tries_left);
+    buf.extend_from_slice(&res.retry_after_secs.to_le_bytes());
+    put_short_str(&mut buf, &res.message, MAX_PAIR_MESSAGE);
+    // At most MAX_PAIR_BUNDLE (1024), checked above.
+    buf.extend_from_slice(&(res.encrypted_bundle.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&res.encrypted_bundle);
+    Ok(buf)
+}
+
+pub fn decode_pair_result(body: &[u8]) -> Result<PairResult> {
+    let mut r = Reader::new(body);
+    let client_nonce = r.array()?;
+    let status = PairResultStatus::from_u8(r.u8()?)?;
+    let tries_left = r.u8()?;
+    let retry_after_secs = r.u32()?;
+    let message = r.short_str(MAX_PAIR_MESSAGE, "message")?;
+    let bundle_len = usize::from(r.u16()?);
+    if bundle_len > MAX_PAIR_BUNDLE {
+        bail!("pairing bundle of {bundle_len} bytes, at most {MAX_PAIR_BUNDLE}");
+    }
+    let encrypted_bundle = r.take(bundle_len)?.to_vec();
+    r.finish()?;
+    Ok(PairResult { client_nonce, status, tries_left, retry_after_secs, message, encrypted_bundle })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1577,6 +2005,207 @@ mod tests {
         assert_eq!(PacketType::from_u8(20).unwrap(), PacketType::LaunchAppAck);
         assert_eq!(PacketType::from_u8(21).unwrap(), PacketType::SettingsReq);
         assert_eq!(PacketType::from_u8(22).unwrap(), PacketType::SettingsReply);
-        assert!(PacketType::from_u8(23).is_err());
+        assert_eq!(PacketType::from_u8(23).unwrap(), PacketType::DiscoverReq);
+        assert!(PacketType::from_u8(29).is_err());
+    }
+
+    /// The body of `pkt`, checking its header.
+    fn lan_body(pkt: &[u8], expected: PacketType) -> &[u8] {
+        let (pt, sid, body) = parse_header(pkt).unwrap();
+        assert_eq!((pt, sid), (expected, 0));
+        body
+    }
+
+    /// Every shorter cut of `body`, and `body` with a byte more, is refused by `decode`.
+    fn refuses_cuts_and_extras<T>(body: &[u8], decode: impl Fn(&[u8]) -> Result<T>) {
+        for len in 0..body.len() {
+            assert!(decode(&body[..len]).is_err(), "cut to {len} of {} bytes accepted", body.len());
+        }
+        assert!(decode(&[body, &[0]].concat()).is_err(), "a trailing byte accepted");
+    }
+
+    fn sample_endpoints() -> Vec<SocketAddr> {
+        vec![
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 5, 13), 47998)),
+            SocketAddr::V6(SocketAddrV6::new("2403:581b:8899::1".parse::<Ipv6Addr>().unwrap(), 47998, 0, 0)),
+        ]
+    }
+
+    #[test]
+    fn discovery_packets_round_trip_and_refuse_malformed_bodies() {
+        let req = encode_discover_req(&[7; 16]);
+        assert_eq!(req.len(), HEADER_LEN + 16);
+        let body = lan_body(&req, PacketType::DiscoverReq);
+        assert_eq!(decode_discover_req(body).unwrap(), [7; 16]);
+        refuses_cuts_and_extras(body, decode_discover_req);
+
+        let reply = DiscoverReply {
+            nonce: [7; 16],
+            host_id: [8; 16],
+            udp_port: 47998,
+            web_port: 47990,
+            flags: DISCOVER_FLAG_WEB_ENABLED | DISCOVER_FLAG_PAIRING_AVAILABLE,
+            host_name: "Den PC".into(),
+            endpoints: sample_endpoints(),
+        };
+        let pkt = encode_discover_reply(&reply);
+        let body = lan_body(&pkt, PacketType::DiscoverReply);
+        assert_eq!(decode_discover_reply(body).unwrap(), reply);
+        refuses_cuts_and_extras(body, decode_discover_reply);
+
+        // A long name is cut on a character boundary, endpoints past six are left out.
+        let long = DiscoverReply {
+            host_name: "é".repeat(40),
+            endpoints: vec![sample_endpoints()[0]; MAX_DISCOVER_ENDPOINTS + 3],
+            ..reply.clone()
+        };
+        let back = decode_discover_reply(lan_body(&encode_discover_reply(&long), PacketType::DiscoverReply)).unwrap();
+        assert_eq!(back.host_name, "é".repeat(MAX_DISCOVER_HOST_NAME / 2));
+        assert_eq!(back.endpoints.len(), MAX_DISCOVER_ENDPOINTS);
+
+        // Hand-built bodies over the limits, an unknown address family, and a name that is not UTF-8.
+        let head = |name: &[u8]| {
+            let mut b = vec![0u8; 16 + 16 + 2 + 2 + 1];
+            b.push(name.len() as u8);
+            b.extend_from_slice(name);
+            b
+        };
+        let mut long_name = head(&[b'a'; MAX_DISCOVER_HOST_NAME + 1]);
+        long_name.push(0);
+        assert!(decode_discover_reply(&long_name).is_err());
+        let mut bad_utf8 = head(&[0xC3, 0x28]);
+        bad_utf8.push(0);
+        assert!(decode_discover_reply(&bad_utf8).is_err());
+        let mut seven = head(b"pc");
+        seven.push(7);
+        for _ in 0..7 {
+            seven.extend_from_slice(&[4, 10, 0, 0, 1, 0x7e, 0xbb]);
+        }
+        assert!(decode_discover_reply(&seven).is_err(), "more than six endpoints");
+        let mut family = head(b"pc");
+        family.extend_from_slice(&[1, 5, 10, 0, 0, 1, 0x7e, 0xbb]);
+        assert!(decode_discover_reply(&family).is_err(), "unknown family");
+    }
+
+    #[test]
+    fn pair_init_and_confirm_round_trip_and_refuse_malformed_bodies() {
+        for kind in [PairDeviceKind::SteamDeck, PairDeviceKind::Desktop, PairDeviceKind::Other] {
+            let init = PairInit { client_nonce: [1; 16], client_pubkey: [2; 32], device_kind: kind, device_name: "Deck".into() };
+            let pkt = encode_pair_init(&init);
+            let body = lan_body(&pkt, PacketType::PairInit);
+            assert_eq!(decode_pair_init(body).unwrap(), init);
+            refuses_cuts_and_extras(body, decode_pair_init);
+        }
+        let init = PairInit {
+            client_nonce: [1; 16],
+            client_pubkey: [2; 32],
+            device_kind: PairDeviceKind::Other,
+            device_name: "あ".repeat(20),
+        };
+        let back = decode_pair_init(lan_body(&encode_pair_init(&init), PacketType::PairInit)).unwrap();
+        assert_eq!(back.device_name, "あ".repeat(MAX_PAIR_DEVICE_NAME / 3));
+        let mut body = vec![0u8; 16 + 32];
+        body.push(3);
+        body.push(0);
+        assert!(decode_pair_init(&body).is_err(), "unknown device kind");
+        let mut body = vec![0u8; 16 + 32 + 1];
+        body.push((MAX_PAIR_DEVICE_NAME + 1) as u8);
+        body.extend(std::iter::repeat_n(b'a', MAX_PAIR_DEVICE_NAME + 1));
+        assert!(decode_pair_init(&body).is_err(), "name over the limit");
+
+        let confirm = PairConfirm { client_nonce: [3; 16], client_proof: [4; 32] };
+        let pkt = encode_pair_confirm(&confirm);
+        assert_eq!(pkt.len(), HEADER_LEN + 48);
+        let body = lan_body(&pkt, PacketType::PairConfirm);
+        assert_eq!(decode_pair_confirm(body).unwrap(), confirm);
+        refuses_cuts_and_extras(body, decode_pair_confirm);
+    }
+
+    #[test]
+    fn pair_challenge_and_result_round_trip_and_refuse_malformed_bodies() {
+        use PairChallengeStatus as C;
+        for status in [C::Ok, C::Locked, C::TooSoon, C::Busy, C::Disabled, C::BadRequest] {
+            let ch = PairChallenge {
+                client_nonce: [1; 16],
+                status,
+                retry_after_secs: 90,
+                host_id: [2; 16],
+                host_pubkey: [3; 32],
+                salt: [4; 16],
+                host_name: "Den PC".into(),
+                message: "Enter the code shown on the PC".into(),
+            };
+            let pkt = encode_pair_challenge(&ch);
+            let body = lan_body(&pkt, PacketType::PairChallenge);
+            assert_eq!(decode_pair_challenge(body).unwrap(), ch);
+            refuses_cuts_and_extras(body, decode_pair_challenge);
+        }
+        let mut body = lan_body(
+            &encode_pair_challenge(&PairChallenge {
+                client_nonce: [1; 16],
+                status: C::Ok,
+                retry_after_secs: 0,
+                host_id: [0; 16],
+                host_pubkey: [0; 32],
+                salt: [0; 16],
+                host_name: String::new(),
+                message: "x".repeat(MAX_PAIR_MESSAGE + 50),
+            }),
+            PacketType::PairChallenge,
+        )
+        .to_vec();
+        assert_eq!(decode_pair_challenge(&body).unwrap().message.len(), MAX_PAIR_MESSAGE, "cut when sent");
+        body[16] = 6;
+        assert!(decode_pair_challenge(&body).is_err(), "unknown status");
+
+        use PairResultStatus as R;
+        for (status, bundle) in [(R::Paired, vec![9u8; 300]), (R::WrongCode, vec![]), (R::NoCode, vec![]), (R::Locked, vec![]), (R::Error, vec![])] {
+            let res = PairResult {
+                client_nonce: [5; 16],
+                status,
+                tries_left: 3,
+                retry_after_secs: 600,
+                message: "Wrong code".into(),
+                encrypted_bundle: bundle,
+            };
+            let pkt = encode_pair_result(&res).unwrap();
+            let body = lan_body(&pkt, PacketType::PairResult);
+            assert_eq!(decode_pair_result(body).unwrap(), res);
+            refuses_cuts_and_extras(body, decode_pair_result);
+        }
+        let largest = PairResult {
+            client_nonce: [5; 16],
+            status: R::Paired,
+            tries_left: 0,
+            retry_after_secs: 0,
+            message: String::new(),
+            encrypted_bundle: vec![1; MAX_PAIR_BUNDLE],
+        };
+        assert!(encode_pair_result(&largest).is_ok());
+        let over = PairResult { encrypted_bundle: vec![1; MAX_PAIR_BUNDLE + 1], ..largest };
+        assert!(encode_pair_result(&over).is_err());
+        // A stated bundle length past the limit is refused even when the bytes are there.
+        let mut body = vec![0u8; 16 + 1 + 1 + 4 + 1];
+        body.extend_from_slice(&((MAX_PAIR_BUNDLE + 1) as u16).to_le_bytes());
+        body.extend(std::iter::repeat_n(0, MAX_PAIR_BUNDLE + 1));
+        assert!(decode_pair_result(&body).is_err());
+        let mut body = vec![0u8; 16];
+        body.extend_from_slice(&[5, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(decode_pair_result(&body).is_err(), "unknown status");
+    }
+
+    #[test]
+    fn lan_types_are_new_numbers() {
+        for (n, t) in [
+            (23, PacketType::DiscoverReq),
+            (24, PacketType::DiscoverReply),
+            (25, PacketType::PairInit),
+            (26, PacketType::PairChallenge),
+            (27, PacketType::PairConfirm),
+            (28, PacketType::PairResult),
+        ] {
+            assert_eq!(PacketType::from_u8(n).unwrap(), t);
+            assert_eq!(t as u8, n);
+        }
     }
 }

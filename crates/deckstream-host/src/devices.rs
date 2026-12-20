@@ -86,7 +86,6 @@ fn is_lower_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-#[cfg(test)]
 fn now_unix() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -107,6 +106,18 @@ pub struct HostIdentity {
 }
 
 impl HostIdentity {
+    /// The id as the 16 bytes its hex stands for, as discovery and pairing packets carry it. The id is checked to be
+    /// 32 lowercase hex characters when it is loaded or made; anything else would read as zeros.
+    pub fn host_id_bytes(&self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        if is_lower_hex(&self.host_id, 32) {
+            for (byte, pair) in out.iter_mut().zip(self.host_id.as_bytes().as_chunks::<2>().0) {
+                *byte = std::str::from_utf8(pair).ok().and_then(|h| u8::from_str_radix(h, 16).ok()).unwrap_or(0);
+            }
+        }
+        out
+    }
+
     /// `~/.config/deckstream/host-id`, made on first use.
     pub fn load_or_create() -> Result<Self> {
         Self::load_or_create_at(&config_dir().join("host-id"))
@@ -311,9 +322,8 @@ impl DeviceStore {
         }
     }
 
-    /// Pairs a new device and returns it with its key, which only it gets to see. Native pairing (the step that hands
-    /// a new device its key) comes in a later iteration; until then only the tests pair devices.
-    #[cfg(test)]
+    /// Pairs a new device and returns it with its key, which only it gets to see (native pairing hands it over, sealed
+    /// under that exchange's keys; see `crate::pairing`).
     pub fn add_device(&mut self, name: &str, kind: DeviceKind, addr: Option<&str>) -> Result<(NativeDeviceInfo, String)> {
         let name = valid_name(name)?;
         if self.devices.len() >= MAX_NATIVE_DEVICES {
@@ -414,6 +424,8 @@ mod tests {
         assert!(is_lower_hex(&first.host_id, 32), "{}", first.host_id);
         assert_eq!(mode(&path), 0o600);
         assert_eq!(HostIdentity::load_or_create_at(&path).unwrap(), first, "stable across restarts");
+        let hex: String = first.host_id_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, first.host_id, "the bytes are what the hex stands for");
         // Junk in the file is replaced by a new id.
         std::fs::write(&path, "not an id\n").unwrap();
         let second = HostIdentity::load_or_create_at(&path).unwrap();

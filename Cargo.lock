@@ -424,6 +424,7 @@ dependencies = [
  "log",
  "rand",
  "reed-solomon-erasure",
+ "ring",
  "serde",
 ]
 

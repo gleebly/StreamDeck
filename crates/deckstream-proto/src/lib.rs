@@ -3,6 +3,7 @@ pub mod crypto;
 pub mod fec;
 pub mod pacer;
 pub mod packet;
+pub mod pairing;
 pub mod wifi;
 
 pub const DEFAULT_PORT: u16 = 47998;

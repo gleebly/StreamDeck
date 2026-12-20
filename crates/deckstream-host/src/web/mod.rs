@@ -388,7 +388,7 @@ impl Drop for ConnectionPermit {
 }
 
 /// Private and link-local IPv4 and IPv6, loopback, and Tailscale's 100.64.0.0/10 and fd7a:115c:a1e0::/48 (inside fc00::/7).
-fn is_local_peer(ip: IpAddr) -> bool {
+pub(crate) fn is_local_peer(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(a) => {
             let [first, second, ..] = a.octets();
@@ -806,7 +806,7 @@ async fn announce_code(code: &str, peer: SocketAddr) {
     }
 }
 
-async fn notify(summary: &str, body: &str) -> Result<()> {
+pub(crate) async fn notify(summary: &str, body: &str) -> Result<()> {
     // A notification daemon that hangs must not hold the browser's connection (and its place) for long.
     tokio::time::timeout(Duration::from_secs(5), notify_now(summary, body)).await.context("timed out")?
 }
