@@ -57,7 +57,7 @@
         <a href="#compare">Compare</a>
         <a href="#setup">Setup</a>
         <a href="#questions">FAQ</a>
-        <a href="https://github.com/gleebly/deckstream#readme">README</a>
+        <a href="https://github.com/gleebly/StreamDeck#readme">README</a>
       </nav>
 
       <div class="topbar__actions">
@@ -75,7 +75,7 @@
       <a href="#compare">Compare</a>
       <a href="#setup">Setup</a>
       <a href="#questions">FAQ</a>
-      <a href="https://github.com/gleebly/deckstream#readme">GitHub README</a>
+      <a href="https://github.com/gleebly/StreamDeck#readme">GitHub README</a>
       <a class="mobile-menu__cta" href="#setup">Get StreamDeck</a>
     </nav>
   </header>
@@ -97,7 +97,7 @@
 
         <div class="hero__actions">
           <a class="btn btn--accent" href="#setup">Get StreamDeck <svg width="18" height="18" class="icon icon--sm" aria-hidden="true"><use href="#icon-arrow"/></svg></a>
-          <a class="btn btn--ghost" href="https://github.com/gleebly/deckstream#readme">Read the GitHub README <svg width="16" height="16" class="icon icon--xs" aria-hidden="true"><use href="#icon-external"/></svg></a>
+          <a class="btn btn--ghost" href="https://github.com/gleebly/StreamDeck#readme">Read the GitHub README <svg width="16" height="16" class="icon icon--xs" aria-hidden="true"><use href="#icon-external"/></svg></a>
         </div>
       </div>
 
@@ -348,7 +348,7 @@
         <div class="section-center">
           <p class="kicker">How it compares</p>
           <h2 id="compare-title">StreamDeck vs. other platforms.</h2>
-          <p class="section-sub">What everyday streaming feels like across real home networks. Full technical benchmarks live in the <a class="inline-link" href="https://github.com/gleebly/deckstream#readme">GitHub README</a>.</p>
+          <p class="section-sub">What everyday streaming feels like across real home networks. Full technical benchmarks live in the <a class="inline-link" href="https://github.com/gleebly/StreamDeck#readme">GitHub README</a>.</p>
         </div>
 
         <div class="compare-table" role="table" aria-label="StreamDeck compared to other game streaming platforms">
@@ -405,39 +405,39 @@
       <div class="section-center">
         <p class="kicker">Get started</p>
         <h2 id="setup-title">Up and streaming in three steps.</h2>
-        <p class="section-sub">StreamDeck is in active development and currently built from source on Linux. The code currently lives in the <strong>deckstream</strong> repo on GitHub.</p>
+        <p class="section-sub">StreamDeck is in active development and built from source on Linux with a desktop companion app and one-command Steam Deck deploy.</p>
       </div>
 
       <ol class="steps-row">
         <li class="step-card">
           <span class="step-card__num">01</span>
-          <h3>Build on your Linux PC</h3>
-          <p>Clone the repository and compile the host and client together. Built and tested with Linux AMD graphics.</p>
+          <h3>Install on your Linux PC</h3>
+          <p>Clone the repository and install the StreamDeck Desktop App to manage the host, change settings, and approve pairing PINs. Built and tested with Linux AMD graphics.</p>
         </li>
         <li class="step-card">
           <span class="step-card__num">02</span>
           <h3>Send to your Steam Deck</h3>
-          <p>Run the included deploy script to copy StreamDeck straight to your Deck and install the background host on your PC.</p>
+          <p>Run the deploy script to build and copy StreamDeck straight to your Deck and install the matching host on your PC.</p>
         </li>
         <li class="step-card">
           <span class="step-card__num">03</span>
-          <h3>Launch from Gaming Mode</h3>
-          <p>Add StreamDeck as a Non-Steam Game, press play, or toggle TV browser and monitors-off mode right from the launcher.</p>
+          <h3>Launch &amp; pair in Gaming Mode</h3>
+          <p>Add StreamDeck as a Non-Steam Game, enter the 6-digit PIN shown in the desktop app, and start playing from your Deck or any TV browser.</p>
         </li>
       </ol>
 
       <div class="install-panel">
         <div class="terminal-box">
           <div class="terminal-box__bar">
-            <span>Build &amp; deploy from source</span>
+            <span>Install &amp; deploy from source</span>
             <button class="copy-btn" type="button" id="copy-commands">
               <svg width="15" height="15" class="icon icon--xs" aria-hidden="true"><use href="#icon-copy"/></svg>
               <span>Copy</span>
             </button>
           </div>
-          <pre class="terminal-box__code"><code id="build-commands">git clone https://github.com/gleebly/deckstream.git && cd deckstream
-cargo build --release
-./scripts/deploy-to-steamdeck.sh deck@&lt;your-deck-ip&gt;</code></pre>
+          <pre class="terminal-box__code"><code id="build-commands">git clone https://github.com/gleebly/StreamDeck.git &amp;&amp; cd StreamDeck
+./scripts/install-desktop-app.sh
+./scripts/deploy-to-steamdeck.sh deck@&lt;your-deck-ip&gt; --pair-on-deck</code></pre>
           <p class="terminal-box__note">Replace <code>&lt;your-deck-ip&gt;</code> with your Steam Deck’s IP address (or <code>steamdeck.local</code>) with SSH enabled. Needs Rust, GStreamer, and SDL2.</p>
           <p class="copy-status" id="copy-status" role="status"></p>
         </div>
@@ -446,8 +446,8 @@ cargo build --release
           <h3>Want the deep technical details?</h3>
           <p>The GitHub README covers everything under the hood: Wi-Fi stress-test benchmarks, SteamOS Wi-Fi power-saving tips, TV browser pairing, firewall ports, and codecs.</p>
           <div class="install-aside__actions">
-            <a class="btn btn--accent" href="https://github.com/gleebly/deckstream#readme">Open GitHub README <svg width="16" height="16" class="icon icon--xs" aria-hidden="true"><use href="#icon-external"/></svg></a>
-            <a class="btn btn--ghost" href="https://github.com/gleebly/deckstream">
+            <a class="btn btn--accent" href="https://github.com/gleebly/StreamDeck#readme">Open GitHub README <svg width="16" height="16" class="icon icon--xs" aria-hidden="true"><use href="#icon-external"/></svg></a>
+            <a class="btn btn--ghost" href="https://github.com/gleebly/StreamDeck">
               <svg width="18" height="18" class="icon icon--sm" aria-hidden="true"><use href="#icon-github"/></svg>
               View repository
             </a>
@@ -486,8 +486,8 @@ cargo build --release
           </details>
 
           <details>
-            <summary>Why does the GitHub link still say “deckstream”? <span class="faq-plus" aria-hidden="true">+</span></summary>
-            <p>The project is transitioning to the name StreamDeck, and the main repository is still at <code>gleebly/deckstream</code> while active work continues. All links and build commands on this page point to the live repository so everything works right now.</p>
+            <summary>What do I need to run StreamDeck? <span class="faq-plus" aria-hidden="true">+</span></summary>
+            <p>StreamDeck is currently built for Linux PCs with AMD graphics and a Steam Deck (plus any smart TV, phone, or computer with a modern web browser). Check the <a class="inline-link" href="https://github.com/gleebly/StreamDeck#readme">GitHub README</a> for required packages and setup tips.</p>
           </details>
         </div>
       </div>
@@ -514,8 +514,8 @@ cargo build --release
         <a href="#compare">Compare</a>
         <a href="#setup">Setup</a>
         <a href="#questions">FAQ</a>
-        <a href="https://github.com/gleebly/deckstream">GitHub</a>
-        <a href="https://github.com/gleebly/deckstream#readme">README</a>
+        <a href="https://github.com/gleebly/StreamDeck">GitHub</a>
+        <a href="https://github.com/gleebly/StreamDeck#readme">README</a>
         <a href="./LICENSE">License</a>
       </nav>
     </div>
