@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cross-compile StreamDeck v4.0 (Client + Host) for Windows x64 (MSVC) and build a
+# Cross-compile StreamDeck (Client + Host) for Windows x64 (MSVC) and build a
 # 100% self-contained, zero-install portable folder + zip in dist/streamdeck-windows-x64(.zip).
 set -euo pipefail
 
@@ -229,8 +229,8 @@ pause
 EOF
 
 cat > "$OUT_DIR/README-WINDOWS.txt" <<EOF
-StreamDeck v4.0 — Portable Windows x64 Edition (Client + Host)
-==============================================================
+StreamDeck — Portable Windows x64 Edition (Client + Host)
+=========================================================
 
 ZERO INSTALL REQUIRED! Unzip anywhere and double-click:
 
@@ -250,7 +250,7 @@ ZERO INSTALL REQUIRED! Unzip anywhere and double-click:
 
 CONTROLS:
   Launcher   : Arrows / WASD / D-Pad / Stick = Browse | Enter / A / Click = Launch
-               Tab / Y = Quality Preset | C / RB = Codec (HEVC10/HEVC/AV1) | R / X = Refresh | Esc / B = Quit
+               Y = Quality Preset | LB/RB / Tab = Filter | C = Codec | R / X = Refresh | M / Menu = Settings | P / View = Switch PC | Esc / B = Quit
   In-Stream  : Ctrl+Shift+L or hold LB+RB+A = Return to Game Launcher
                F3 or LB+RB+View            = Cycle HUD (Compact -> Detailed -> Off)
                LB+RB+Up / Down             = Max Bitrate (5..120 Mbps)

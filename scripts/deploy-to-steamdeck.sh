@@ -129,7 +129,7 @@ APP_DIR="\$HOME/Applications/streamdeck"
 LOG="\$APP_DIR/client.log"
 # Keep the recent past, not everything
 if [[ -f "\$LOG" && \$(stat -c %s "\$LOG") -gt 4000000 ]]; then tail -c 1000000 "\$LOG" > "\$LOG.tmp" && mv "\$LOG.tmp" "\$LOG"; fi
-echo "=== StreamDeck v4.0 launch (pair-on-deck) \$(date -u +%FT%TZ) ===" >> "\$LOG"
+echo "=== StreamDeck launch (pair-on-deck) \$(date -u +%FT%TZ) ===" >> "\$LOG"
 
 # Keep Steam's old Scout runtime out of the way and isolate GStreamer 1.28 plugins completely
 # (audio uses native SDL2 + SteamOS's Zen 2 libopus.so.0 directly!)
@@ -151,7 +151,7 @@ APP_DIR="\$HOME/Applications/streamdeck"
 LOG="\$APP_DIR/client.log"
 # Keep the recent past, not everything
 if [[ -f "\$LOG" && \$(stat -c %s "\$LOG") -gt 4000000 ]]; then tail -c 1000000 "\$LOG" > "\$LOG.tmp" && mv "\$LOG.tmp" "\$LOG"; fi
-echo "=== StreamDeck v4.0 launch \$(date -u +%FT%TZ) ===" >> "\$LOG"
+echo "=== StreamDeck launch \$(date -u +%FT%TZ) ===" >> "\$LOG"
 
 # Keep Steam's old Scout runtime out of the way and isolate GStreamer 1.28 plugins completely
 # (audio uses native SDL2 + SteamOS's Zen 2 libopus.so.0 directly!)
@@ -174,7 +174,7 @@ fi
 chmod +x "$STAGE/streamdeck-client"
 chmod 700 "$STAGE/launch-streamdeck.sh"
 
-echo "Deploying StreamDeck v4.0 bundle ($(du -sh "$STAGE" | awk '{print $1}')) to $DECK_SSH (${WIDTH}x${HEIGHT}@90Hz ${CODEC^^})..."
+echo "Deploying StreamDeck bundle ($(du -sh "$STAGE" | awk '{print $1}')) to $DECK_SSH (${WIDTH}x${HEIGHT}@90Hz ${CODEC^^})..."
 if [[ "$PAIR_ON_DECK" -eq 1 ]]; then
   echo "  Mode: pair-on-deck (no shared PSK copied; pair with a 6-digit PIN from the StreamDeck Desktop App)"
 else
@@ -222,13 +222,13 @@ ssh "${SSH_OPTS[@]}" "$DECK_SSH" '
 
 echo ""
 if [[ "$PAIR_ON_DECK" -eq 1 ]]; then
-  echo "Deployed v4.0 (pair-on-deck mode)!"
+  echo "Deployed StreamDeck (pair-on-deck mode)!"
   echo "  Next step: Open StreamDeck on your Steam Deck, pick your PC, and enter the 6-digit PIN"
   echo "  shown in the StreamDeck Desktop App on your PC (or in the desktop notification)."
 else
-  echo "Deployed v4.0! Controls in Gaming Mode:"
+  echo "Deployed StreamDeck! Controls in Gaming Mode:"
 fi
-echo "  Launcher            : D-Pad/Stick:Browse | A:Launch | Y:Quality | RB:Filter | Menu:Settings | View:Switch PC"
+echo "  Launcher            : D-Pad/Stick:Browse | A:Launch | Y:Quality | LB/RB:Filter | X:Refresh | Menu:Settings | View:Switch PC"
 echo "  Back to Launcher    : hold LB + RB + A (in-stream)"
 echo "  Cycle HUD           : LB + RB + View (Compact -> Detailed -> Off)"
 echo "  Live Max Bitrate    : LB + RB + D-Pad Up / Down (5 / 10 / 15 / 25 / 40 / 65 / 85 / 100 / 120 Mbps)"
