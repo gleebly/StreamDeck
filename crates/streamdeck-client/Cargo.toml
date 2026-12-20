@@ -1,0 +1,27 @@
+[package]
+name = "streamdeck-client"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+# Pure-Rust TrueType rasterizer for the UI text (no FreeType / SDL2_ttf C libraries).
+ab_glyph = "0.2"
+anyhow.workspace = true
+clap.workspace = true
+streamdeck-proto = { path = "../streamdeck-proto" }
+env_logger.workspace = true
+glow = "0.16"
+gstreamer.workspace = true
+gstreamer-app.workspace = true
+gstreamer-video.workspace = true
+image.workspace = true
+libc = "0.2"
+log.workspace = true
+rand.workspace = true
+sdl2 = { version = "0.37", default-features = false }
+serde.workspace = true
+serde_json = "1"
+socket2 = { version = "0.5", features = ["all"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gstreamer-allocators.workspace = true

@@ -16,7 +16,7 @@
 set -euo pipefail
 export LC_ALL=C
 
-SUFFIX=" (DeckStream)"
+SUFFIX=" (StreamDeck)"
 IFACE="$(nmcli -t -f DEVICE,TYPE,STATE dev | awk -F: '$2=="wifi" && $3 ~ /^connected/ {print $1; exit}')"
 [[ -n "$IFACE" ]] || { echo "This machine is not on Wi-Fi; nothing to do."; exit 0; }
 ACTIVE="$(nmcli -g GENERAL.CONNECTION dev show "$IFACE")"

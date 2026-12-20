@@ -584,98 +584,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "deckstream-client"
-version = "0.1.0"
-dependencies = [
- "ab_glyph",
- "anyhow",
- "clap",
- "deckstream-proto",
- "env_logger",
- "glow",
- "gstreamer",
- "gstreamer-allocators",
- "gstreamer-app",
- "gstreamer-video",
- "image",
- "libc",
- "log",
- "rand",
- "sdl2",
- "serde",
- "serde_json",
- "socket2 0.5.10",
-]
-
-[[package]]
-name = "deckstream-desktop"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "env_logger",
- "http",
- "libc",
- "log",
- "serde",
- "serde_json",
- "tao",
- "wry",
-]
-
-[[package]]
-name = "deckstream-host"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "clap",
- "deckstream-proto",
- "env_logger",
- "gstreamer",
- "gstreamer-app",
- "gstreamer-sdp",
- "gstreamer-video",
- "gstreamer-webrtc",
- "httparse",
- "image",
- "libc",
- "log",
- "rand",
- "rcgen",
- "rustls",
- "serde",
- "serde_json",
- "socket2 0.5.10",
- "tokio",
- "tokio-rustls",
- "zbus",
-]
-
-[[package]]
-name = "deckstream-netsim"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "libc",
-]
-
-[[package]]
-name = "deckstream-proto"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "chacha20poly1305",
- "log",
- "rand",
- "reed-solomon-erasure",
- "ring",
- "serde",
-]
-
-[[package]]
 name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3258,6 +3166,98 @@ name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
+
+[[package]]
+name = "streamdeck-client"
+version = "0.1.0"
+dependencies = [
+ "ab_glyph",
+ "anyhow",
+ "clap",
+ "env_logger",
+ "glow",
+ "gstreamer",
+ "gstreamer-allocators",
+ "gstreamer-app",
+ "gstreamer-video",
+ "image",
+ "libc",
+ "log",
+ "rand",
+ "sdl2",
+ "serde",
+ "serde_json",
+ "socket2 0.5.10",
+ "streamdeck-proto",
+]
+
+[[package]]
+name = "streamdeck-desktop"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "env_logger",
+ "http",
+ "libc",
+ "log",
+ "serde",
+ "serde_json",
+ "tao",
+ "wry",
+]
+
+[[package]]
+name = "streamdeck-host"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "env_logger",
+ "gstreamer",
+ "gstreamer-app",
+ "gstreamer-sdp",
+ "gstreamer-video",
+ "gstreamer-webrtc",
+ "httparse",
+ "image",
+ "libc",
+ "log",
+ "rand",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "socket2 0.5.10",
+ "streamdeck-proto",
+ "tokio",
+ "tokio-rustls",
+ "zbus",
+]
+
+[[package]]
+name = "streamdeck-netsim"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "libc",
+]
+
+[[package]]
+name = "streamdeck-proto"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "chacha20poly1305",
+ "log",
+ "rand",
+ "reed-solomon-erasure",
+ "ring",
+ "serde",
+]
 
 [[package]]
 name = "string_cache"

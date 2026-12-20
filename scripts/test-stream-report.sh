@@ -19,7 +19,7 @@ refuse() {
 }
 
 out="$("$report" --since 15:20 --until 15:45 "$sample")" || { echo "FAIL  the report exited with $?"; exit 1; }
-expect "range in the title" '^DeckStream host log, 2026-12-18 15:20 to 15:45 UTC, buckets of 5 min$' "$out"
+expect "range in the title" '^StreamDeck host log, 2026-12-18 15:20 to 15:45 UTC, buckets of 5 min$' "$out"
 # Before the stall: queue a few ms, nothing held back.
 expect "deck before the stall" '^15:20 deck +5 +47 +65 +61 +59 +5 +0/1 +20 +0/0$' "$out"
 expect "old browser format" '^ +web +5 +16\.6 +49 +1 +1520 +46 +0\.0$' "$out"
@@ -48,7 +48,7 @@ expect "empty range" '^no quality lines between 2026-12-18 10:00 and 11:00 UTC$'
 expect "no events either" '^events: none$' "$out"
 
 out="$("$report" "$sample")"
-expect "default: the last session" '^DeckStream host log, 2026-12-18 15:35 to 15:36 UTC \(the last session\)' "$out"
+expect "default: the last session" '^StreamDeck host log, 2026-12-18 15:35 to 15:36 UTC \(the last session\)' "$out"
 expect "default: its rows" '^15:35 deck +2 ' "$out"
 
 if "$report" --every 2x "$sample" >/dev/null 2>&1; then echo "FAIL  --every 2x accepted"; failures=$((failures + 1)); else echo "ok    bad --every refused"; fi

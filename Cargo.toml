@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/deckstream-proto",
-    "crates/deckstream-host",
-    "crates/deckstream-client",
-    "crates/deckstream-netsim",
-    "crates/deckstream-desktop",
+    "crates/streamdeck-proto",
+    "crates/streamdeck-host",
+    "crates/streamdeck-client",
+    "crates/streamdeck-netsim",
+    "crates/streamdeck-desktop",
 ]
 
 [workspace.package]

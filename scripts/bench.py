@@ -3,7 +3,7 @@
 
   scripts/bench.py --clip game.y4m [--profiles near,nextroom,far,lossy,step] [--secs 20] [--runs 1]
 
-Any clip ffmpeg can read works. Uses its own ports and key, so a running deckstream-host is not disturbed.
+Any clip ffmpeg can read works. Uses its own ports and key, so a running streamdeck-host is not disturbed.
 """
 import argparse, os, re, statistics, subprocess, sys, time
 
@@ -17,7 +17,7 @@ def run(a, profile, seed, port):
     src = (f"fdsrc fd=0 blocksize={width * height * 3 // 2} ! rawvideoparse format=nv12 width={width} "
            f"height={height} framerate={a.source_fps}/1 colorimetry=bt709 ! identity sync=true")
     base_log = os.environ.get("BENCH_LOG", "debug")
-    host_log_level = base_log if "debug" in base_log or "trace" in base_log else f"{base_log},deckstream_host::video=debug"
+    host_log_level = base_log if "debug" in base_log or "trace" in base_log else f"{base_log},streamdeck_host::video=debug"
     env = dict(os.environ, RUST_LOG=base_log)
     host_env = dict(os.environ, RUST_LOG=host_log_level)
     host_log_path = os.path.join(a.out, f"{profile}-{seed}.host.log")
@@ -29,17 +29,17 @@ def run(a, profile, seed, port):
              "-pix_fmt", "nv12", "-f", "rawvideo", "-"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         host = subprocess.Popen(
-            [f"{BIN}/deckstream-host", "--port", str(port), "--source", "test", "--test-source", src,
+            [f"{BIN}/streamdeck-host", "--port", str(port), "--source", "test", "--test-source", src,
              "--psk", PSK, "--no-input", "--local-only", *a.host_arg],
             stdin=feeder.stdout, stdout=host_log, stderr=subprocess.STDOUT, env=host_env)
         feeder.stdout.close()
         time.sleep(1.2)
         sim = subprocess.Popen(
-            [f"{BIN}/deckstream-netsim", "--listen", str(port + 1), "--host-port", str(port),
+            [f"{BIN}/streamdeck-netsim", "--listen", str(port + 1), "--host-port", str(port),
              "--profile", profile, "--seed", str(seed), "--secs", str(a.secs + 1)],
             stdout=subprocess.PIPE, text=True)
         time.sleep(0.2)
-        cmd = [f"{BIN}/deckstream-client", "--host", f"127.0.0.1:{port + 1}", "--psk", PSK, "--codec", a.codec,
+        cmd = [f"{BIN}/streamdeck-client", "--host", f"127.0.0.1:{port + 1}", "--psk", PSK, "--codec", a.codec,
                "--width", a.size.split("x")[0], "--height", a.size.split("x")[1],
                "--fps", str(a.source_fps),
                "--max-bitrate", str(a.max_bitrate), "--headless-bench", str(a.secs)]
@@ -93,7 +93,7 @@ def main():
     p.add_argument("--max-bitrate", type=int, default=65000)
     p.add_argument("--host-arg", action="append", default=[])
     p.add_argument("--dump", action="store_true", help="keep the delivered stream + per-frame CSV in --out")
-    p.add_argument("--out", default="/tmp/deckstream-bench")
+    p.add_argument("--out", default="/tmp/streamdeck-bench")
     p.add_argument("--port", type=int, default=48700)
     p.add_argument("-v", "--verbose", action="store_true")
     a = p.parse_args()

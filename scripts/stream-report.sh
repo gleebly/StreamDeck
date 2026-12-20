@@ -35,7 +35,7 @@ while (($#)); do
     *) [[ -z "$log" ]] || { echo "only one log, please" >&2; exit 2; }; log="$1"; shift ;;
   esac
 done
-log="${log:-$DECKSTREAM_HOST_LOG}"
+log="${log:-$STREAMDECK_HOST_LOG}"
 [[ -r "$log" ]] || { echo "cannot read $log" >&2; exit 1; }
 
 if [[ "$every_arg" =~ ^([0-9]+)([smh]?)$ ]]; then
@@ -176,9 +176,9 @@ BEGIN { ts_re = "^\\[[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9]
     add("deck", "target", num("target [0-9.]+M")); add("deck", "low", num("low [0-9.]+M"))
     add("deck", "queue", num("queue [0-9.]+ ms")); add("deck", "silent", num("[0-9]+ silent"))
     add("deck", "gpu", num("GPU [0-9.]+ ms")); add("deck", "held", num("[0-9]+ held back"))
-  } else if (msg ~ /^=== DeckStream Host ===/) event("host", "host started")
+  } else if (msg ~ /^=== StreamDeck Host ===/) event("host", "host started")
   else if (msg ~ /^Shutdown signal received/) event("host", "host stopping")
-  else if (msg ~ /^(Authenticated client|Client .* (disconnected|timed out))|different DeckStream build/) event("deck", msg)
+  else if (msg ~ /^(Authenticated client|Client .* (disconnected|timed out))|different StreamDeck build/) event("deck", msg)
   else if (msg ~ /^Browser (stream [0-9]+ (for|ends:) |server: )/) event("web", msg)
   else if (msg ~ /^Launching Steam game|is already running|Video pipeline stalled|self-healed/) event("host", msg)
   else if (line ~ /^\[[^ ]+ (WARN|ERROR) /) event("host", msg)
@@ -211,7 +211,7 @@ function day_line(e,   d) {
 END {
   multiday = ymd(since_s) != ymd(until_s - 1)
   from = ymd(since_s) " " hm(since_s); to = (multiday ? ymd(until_s) " " : "") hm(until_s) " UTC"
-  printf "DeckStream host log, %s to %s%s, buckets of %s\n", from, to, note != "" ? " (" note ")" : "", \
+  printf "StreamDeck host log, %s to %s%s, buckets of %s\n", from, to, note != "" ? " (" note ")" : "", \
     every % 3600 == 0 ? every / 3600 " h" : every % 60 == 0 ? every / 60 " min" : every " s"
   if (!quality) printf "\nno quality lines between %s and %s\n", from, to
   else {

@@ -1,27 +1,27 @@
 #!/usr/bin/env bash
 # Sets up your CachyOS host for effortless Home + Off-Network Remote streaming:
-# 1. Installs & enables systemd --user service so deckstream-host runs automatically on login.
+# 1. Installs & enables systemd --user service so streamdeck-host runs automatically on login.
 # 2. Checks UFW firewall for UDP 47998 (required for direct remote IPv6/IPv4 + Tailscale).
 # 3. Verifies Tailscale + Global IPv6 + eero UPnP readiness.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT_DIR/scripts/host-install.sh"
-# The installed copy (see host-install.sh), so that building DeckStream does not change the host the next login starts.
-HOST_BIN="$DECKSTREAM_INSTALLED_HOST"
+# The installed copy (see host-install.sh), so that building StreamDeck does not change the host the next login starts.
+HOST_BIN="$STREAMDECK_INSTALLED_HOST"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-UNIT_FILE="$UNIT_DIR/deckstream-host.service"
+UNIT_FILE="$UNIT_DIR/streamdeck-host.service"
 
 if [[ ! -x "$HOST_BIN" ]]; then
-  echo "Building release deckstream-host..."
-  (cd "$ROOT_DIR" && cargo build --release -p deckstream-host)
-  install_host "$ROOT_DIR/target/release/deckstream-host"
+  echo "Building release streamdeck-host..."
+  (cd "$ROOT_DIR" && cargo build --release -p streamdeck-host)
+  install_host "$ROOT_DIR/target/release/streamdeck-host"
 fi
 
 mkdir -p "$UNIT_DIR"
 cat > "$UNIT_FILE" <<EOF
 [Unit]
-Description=DeckStream Ultra-Low-Latency Game Stream Host (VA-API AV1/HEVC)
+Description=StreamDeck Ultra-Low-Latency Game Stream Host (VA-API AV1/HEVC)
 After=graphical-session.target pipewire.service network-online.target
 
 [Service]
@@ -63,11 +63,11 @@ if systemctl is-active --quiet ufw 2>/dev/null; then
   echo ""
   echo "[ACTION NEEDED] UFW firewall is ACTIVE!"
   echo "  Make sure UDP 47998 is allowed for both LAN, IPv6, and Tailscale:"
-  echo "    sudo ufw allow 47998/udp comment 'DeckStream'"
-  echo "    sudo ufw allow in on tailscale0 to any port 47998 proto udp comment 'DeckStream Tailscale'"
+  echo "    sudo ufw allow 47998/udp comment 'StreamDeck'"
+  echo "    sudo ufw allow in on tailscale0 to any port 47998 proto udp comment 'StreamDeck Tailscale'"
 fi
 
 echo ""
 echo "To enable zero-popup auto-start on KDE login (captures your main monitor automatically!):"
-echo "  systemctl --user enable --now deckstream-host.service"
-echo "  journalctl --user -u deckstream-host.service -f"
+echo "  systemctl --user enable --now streamdeck-host.service"
+echo "  journalctl --user -u streamdeck-host.service -f"

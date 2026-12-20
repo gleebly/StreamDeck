@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Cross-compile DeckStream v4.0 (Client + Host) for Windows x64 (MSVC) and build a
-# 100% self-contained, zero-install portable folder + zip in dist/deckstream-windows-x64(.zip).
+# Cross-compile StreamDeck v4.0 (Client + Host) for Windows x64 (MSVC) and build a
+# 100% self-contained, zero-install portable folder + zip in dist/streamdeck-windows-x64(.zip).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-SDK="${DECKSTREAM_WIN_SDK:-$HOME/.cache/deckstream-win-sdk}"
+SDK="${STREAMDECK_WIN_SDK:-$HOME/.cache/streamdeck-win-sdk}"
 GST="$SDK/sysroot/PFiles64/gstreamer/1.0/msvc_x86_64"
 SDL="$SDK/sdl2/SDL2-2.32.4/lib/x64"
 PC_DIR="$SDK/pkgconfig-cross"
-OUT_DIR="$ROOT_DIR/dist/deckstream-windows-x64"
-ZIP_PATH="$ROOT_DIR/dist/deckstream-windows-x64.zip"
+OUT_DIR="$ROOT_DIR/dist/streamdeck-windows-x64"
+ZIP_PATH="$ROOT_DIR/dist/streamdeck-windows-x64.zip"
 
 if [[ ! -d "$GST/lib/pkgconfig" || ! -f "$SDL/SDL2.lib" ]]; then
   echo "ERROR: Windows MSVC SDK not found in $SDK." >&2
@@ -28,15 +28,15 @@ export PKG_CONFIG_PATH="$PC_DIR"
 export PKG_CONFIG_LIBDIR="$PC_DIR"
 export RUSTFLAGS="-L native=$SDL -L native=$GST/lib"
 
-echo "=== 1. Cross-compiling deckstream-client.exe & deckstream-host.exe (x86_64-pc-windows-msvc) ==="
+echo "=== 1. Cross-compiling streamdeck-client.exe & streamdeck-host.exe (x86_64-pc-windows-msvc) ==="
 (cd "$ROOT_DIR" && cargo xwin build --release --target x86_64-pc-windows-msvc --workspace)
 
 echo "=== 2. Staging portable Windows x64 bundle in $OUT_DIR ==="
 rm -rf "$OUT_DIR" "$ZIP_PATH"
 mkdir -p "$OUT_DIR/gst-plugins"
 
-cp "$ROOT_DIR/target/x86_64-pc-windows-msvc/release/deckstream-client.exe" "$OUT_DIR/"
-cp "$ROOT_DIR/target/x86_64-pc-windows-msvc/release/deckstream-host.exe" "$OUT_DIR/"
+cp "$ROOT_DIR/target/x86_64-pc-windows-msvc/release/streamdeck-client.exe" "$OUT_DIR/"
+cp "$ROOT_DIR/target/x86_64-pc-windows-msvc/release/streamdeck-host.exe" "$OUT_DIR/"
 cp "$SDL/SDL2.dll" "$OUT_DIR/"
 cp "$GST/bin/opus-0.dll" "$OUT_DIR/"
 
@@ -170,7 +170,7 @@ else:
 PY
 
 echo "=== 4. Generating ready-to-click Windows .bat launchers ==="
-PSK_FILE="$HOME/.config/deckstream/psk"
+PSK_FILE="$HOME/.config/streamdeck/psk"
 PSK=""
 [[ -f "$PSK_FILE" ]] && PSK="$(tr -d ' \r\n' < "$PSK_FILE")"
 
@@ -185,7 +185,7 @@ HOST_ARGS=""
 [[ -n "$TS_V4" ]] && HOST_ARGS+=" --host $TS_V4"
 [[ -n "$TS_V6" ]] && HOST_ARGS+=" --host [$TS_V6]:47998"
 
-cat > "$OUT_DIR/Start-DeckStream-Client.bat" <<EOF
+cat > "$OUT_DIR/Start-StreamDeck-Client.bat" <<EOF
 @echo off
 setlocal
 set "APP_DIR=%~dp0"
@@ -195,11 +195,11 @@ set "GST_PLUGIN_PATH=%APP_DIR%gst-plugins"
 set "GST_REGISTRY_1_0=%APP_DIR%gst-registry.bin"
 set "RUST_LOG=info"
 
-"%APP_DIR%deckstream-client.exe"$HOST_ARGS --psk "$PSK" --codec hevc10 --width 1920 --height 1080 --fps 90 --max-bitrate 85000 --fullscreen
+"%APP_DIR%streamdeck-client.exe"$HOST_ARGS --psk "$PSK" --codec hevc10 --width 1920 --height 1080 --fps 90 --max-bitrate 85000 --fullscreen
 if errorlevel 1 pause
 EOF
 
-cat > "$OUT_DIR/Start-DeckStream-Client-Windowed.bat" <<EOF
+cat > "$OUT_DIR/Start-StreamDeck-Client-Windowed.bat" <<EOF
 @echo off
 setlocal
 set "APP_DIR=%~dp0"
@@ -209,11 +209,11 @@ set "GST_PLUGIN_PATH=%APP_DIR%gst-plugins"
 set "GST_REGISTRY_1_0=%APP_DIR%gst-registry.bin"
 set "RUST_LOG=info"
 
-"%APP_DIR%deckstream-client.exe"$HOST_ARGS --psk "$PSK" --codec hevc10 --width 1920 --height 1080 --fps 90 --max-bitrate 85000
+"%APP_DIR%streamdeck-client.exe"$HOST_ARGS --psk "$PSK" --codec hevc10 --width 1920 --height 1080 --fps 90 --max-bitrate 85000
 if errorlevel 1 pause
 EOF
 
-cat > "$OUT_DIR/Start-DeckStream-Host.bat" <<EOF
+cat > "$OUT_DIR/Start-StreamDeck-Host.bat" <<EOF
 @echo off
 setlocal
 set "APP_DIR=%~dp0"
@@ -223,29 +223,29 @@ set "GST_PLUGIN_PATH=%APP_DIR%gst-plugins"
 set "GST_REGISTRY_1_0=%APP_DIR%gst-registry-host.bin"
 set "RUST_LOG=info"
 
-echo Starting DeckStream Windows Host (DXGI + WASAPI2 + Steam Launcher)...
-"%APP_DIR%deckstream-host.exe"
+echo Starting StreamDeck Windows Host (DXGI + WASAPI2 + Steam Launcher)...
+"%APP_DIR%streamdeck-host.exe"
 pause
 EOF
 
 cat > "$OUT_DIR/README-WINDOWS.txt" <<EOF
-DeckStream v4.0 — Portable Windows x64 Edition (Client + Host)
+StreamDeck v4.0 — Portable Windows x64 Edition (Client + Host)
 ==============================================================
 
 ZERO INSTALL REQUIRED! Unzip anywhere and double-click:
 
 1) STREAM FROM YOUR LINUX PC TO WINDOWS (Client Mode):
-   - Double-click: Start-DeckStream-Client.bat (Fullscreen)
-                or Start-DeckStream-Client-Windowed.bat (Windowed)
+   - Double-click: Start-StreamDeck-Client.bat (Fullscreen)
+                or Start-StreamDeck-Client-Windowed.bat (Windowed)
    - Pre-configured with your PC's LAN, IPv6, Tailscale endpoints & PSK!
    - Opens the Moonlight-style Steam Game Launcher (Desktop + Steam + Non-Steam games).
 
 2) STREAM FROM THIS WINDOWS PC TO STEAM DECK / WINDOWS (Host Mode):
-   - Double-click: Start-DeckStream-Host.bat
+   - Double-click: Start-StreamDeck-Host.bat
    - Uses DXGI Desktop Duplication + AMD AMF / NVIDIA NVENC / Intel QSV / Media Foundation
      + WASAPI2 loopback audio + Steam library & non-Steam shortcuts!
    - Optional for virtual Xbox 360 controller when hosting from Windows:
-     Install ViGEmBus and place ViGEmClient.dll beside deckstream-host.exe.
+     Install ViGEmBus and place ViGEmClient.dll beside streamdeck-host.exe.
    - Allow UDP port 47998 in Windows Defender Firewall when prompted.
 
 CONTROLS:
@@ -270,8 +270,8 @@ for pat in ("*.bat", "*.txt"):
 PY
 
 echo "=== 5. Creating portable ZIP archive ==="
-(cd "$ROOT_DIR/dist" && 7z a -tzip -mx=5 "$ZIP_PATH" deckstream-windows-x64 >/dev/null)
+(cd "$ROOT_DIR/dist" && 7z a -tzip -mx=5 "$ZIP_PATH" streamdeck-windows-x64 >/dev/null)
 echo ""
 echo "DONE! Windows x64 portable bundle ready:"
 du -sh "$OUT_DIR" "$ZIP_PATH"
-ls -lh "$OUT_DIR/deckstream-client.exe" "$OUT_DIR/deckstream-host.exe"
+ls -lh "$OUT_DIR/streamdeck-client.exe" "$OUT_DIR/streamdeck-host.exe"

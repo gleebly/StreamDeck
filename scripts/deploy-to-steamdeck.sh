@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploy DeckStream client + self-contained Zen-2-safe hardware VA-API bundle to your Steam Deck OLED.
+# Deploy StreamDeck client + self-contained Zen-2-safe hardware VA-API bundle to your Steam Deck OLED.
 # Usage:
 #   ./scripts/deploy-to-steamdeck.sh deck@steamdeck [--codec av1|hevc] [--native] [--pair-on-deck]
 #   --native       streams at panel size instead of 1080p: slightly cheaper to decode, visibly softer.
@@ -38,12 +38,12 @@ done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-BIN="$ROOT_DIR/target/release/deckstream-client"
-PSK_FILE="$HOME/.config/deckstream/psk"
+BIN="$ROOT_DIR/target/release/streamdeck-client"
+PSK_FILE="$HOME/.config/streamdeck/psk"
 source "$SCRIPT_DIR/host-install.sh"
 
 echo "Building the client and the host (instant if nothing changed)..."
-(cd "$ROOT_DIR" && cargo build --release -p deckstream-client -p deckstream-host)
+(cd "$ROOT_DIR" && cargo build --release -p streamdeck-client -p streamdeck-host)
 
 CODEC_QUOTED="$(printf '%q' "$CODEC")"
 HOST_FLAGS=""
@@ -82,13 +82,13 @@ if [[ "$PAIR_ON_DECK" -eq 0 ]]; then
 fi
 
 echo "Staging Zen-2-safe SteamOS bundle (client + complete isolated GStreamer 1.28 VA-API plugins)..."
-STAGE="$(mktemp -d /tmp/deckstream-bundle.XXXXXX)"
+STAGE="$(mktemp -d /tmp/streamdeck-bundle.XXXXXX)"
 CTL="$STAGE/ssh.sock"
 SSH_OPTS=(-o ControlMaster=auto -o "ControlPath=$CTL" -o ControlPersist=30)
 trap 'ssh -o "ControlPath=$CTL" -O exit "$DECK_SSH" 2>/dev/null || true; rm -rf "$STAGE"' EXIT
 
 mkdir -p "$STAGE/lib" "$STAGE/gst-plugins"
-cp "$BIN" "$STAGE/deckstream-client"
+cp "$BIN" "$STAGE/streamdeck-client"
 
 # Include ALL 11 GStreamer 1.28 libs required by libgstva.so & libgstvideoparsersbad.so
 # (including libgstpbutils/audio/tag — all verified 0 AVX-512 instructions!).
@@ -122,14 +122,14 @@ for plug in \
 done
 
 if [[ "$PAIR_ON_DECK" -eq 1 ]]; then
-  cat > "$STAGE/launch-deckstream.sh" <<EOF
+  cat > "$STAGE/launch-streamdeck.sh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-APP_DIR="\$HOME/Applications/deckstream"
+APP_DIR="\$HOME/Applications/streamdeck"
 LOG="\$APP_DIR/client.log"
 # Keep the recent past, not everything
 if [[ -f "\$LOG" && \$(stat -c %s "\$LOG") -gt 4000000 ]]; then tail -c 1000000 "\$LOG" > "\$LOG.tmp" && mv "\$LOG.tmp" "\$LOG"; fi
-echo "=== DeckStream v4.0 launch (pair-on-deck) \$(date -u +%FT%TZ) ===" >> "\$LOG"
+echo "=== StreamDeck v4.0 launch (pair-on-deck) \$(date -u +%FT%TZ) ===" >> "\$LOG"
 
 # Keep Steam's old Scout runtime out of the way and isolate GStreamer 1.28 plugins completely
 # (audio uses native SDL2 + SteamOS's Zen 2 libopus.so.0 directly!)
@@ -141,17 +141,17 @@ export GST_REGISTRY_1_0="\$APP_DIR/gst-registry.bin"
 export RUST_LOG="\${RUST_LOG:-info}"
 
 # Omit --host/--psk so the client opens the LAN discovery & 6-digit PIN pairing screen (hosts.json persists pairs).
-exec "\$APP_DIR/deckstream-client" --codec $CODEC_QUOTED --width $WIDTH --height $HEIGHT --fps 90 --fullscreen >> "\$LOG" 2>&1
+exec "\$APP_DIR/streamdeck-client" --codec $CODEC_QUOTED --width $WIDTH --height $HEIGHT --fps 90 --fullscreen >> "\$LOG" 2>&1
 EOF
 else
-  cat > "$STAGE/launch-deckstream.sh" <<EOF
+  cat > "$STAGE/launch-streamdeck.sh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-APP_DIR="\$HOME/Applications/deckstream"
+APP_DIR="\$HOME/Applications/streamdeck"
 LOG="\$APP_DIR/client.log"
 # Keep the recent past, not everything
 if [[ -f "\$LOG" && \$(stat -c %s "\$LOG") -gt 4000000 ]]; then tail -c 1000000 "\$LOG" > "\$LOG.tmp" && mv "\$LOG.tmp" "\$LOG"; fi
-echo "=== DeckStream v4.0 launch \$(date -u +%FT%TZ) ===" >> "\$LOG"
+echo "=== StreamDeck v4.0 launch \$(date -u +%FT%TZ) ===" >> "\$LOG"
 
 # Keep Steam's old Scout runtime out of the way and isolate GStreamer 1.28 plugins completely
 # (audio uses native SDL2 + SteamOS's Zen 2 libopus.so.0 directly!)
@@ -162,8 +162,8 @@ export GST_PLUGIN_PATH="\$APP_DIR/gst-plugins"
 export GST_REGISTRY_1_0="\$APP_DIR/gst-registry.bin"
 export RUST_LOG="\${RUST_LOG:-info}"
 
-# Omit --max-bitrate so the client's saved cap in ~/.config/deckstream/client.conf persists (default 65 Mbps).
-exec "\$APP_DIR/deckstream-client" \\
+# Omit --max-bitrate so the client's saved cap in ~/.config/streamdeck/client.conf persists (default 65 Mbps).
+exec "\$APP_DIR/streamdeck-client" \\
   $HOST_FLAGS \\
   --psk $PSK_QUOTED \\
   --codec $CODEC_QUOTED \\
@@ -171,41 +171,41 @@ exec "\$APP_DIR/deckstream-client" \\
   --fullscreen >> "\$LOG" 2>&1
 EOF
 fi
-chmod +x "$STAGE/deckstream-client"
-chmod 700 "$STAGE/launch-deckstream.sh"
+chmod +x "$STAGE/streamdeck-client"
+chmod 700 "$STAGE/launch-streamdeck.sh"
 
-echo "Deploying DeckStream v4.0 bundle ($(du -sh "$STAGE" | awk '{print $1}')) to $DECK_SSH (${WIDTH}x${HEIGHT}@90Hz ${CODEC^^})..."
+echo "Deploying StreamDeck v4.0 bundle ($(du -sh "$STAGE" | awk '{print $1}')) to $DECK_SSH (${WIDTH}x${HEIGHT}@90Hz ${CODEC^^})..."
 if [[ "$PAIR_ON_DECK" -eq 1 ]]; then
-  echo "  Mode: pair-on-deck (no shared PSK copied; pair with a 6-digit PIN from the DeckStream Desktop App)"
+  echo "  Mode: pair-on-deck (no shared PSK copied; pair with a 6-digit PIN from the StreamDeck Desktop App)"
 else
   echo "  Endpoints to race:$HOST_FLAGS"
 fi
 
-ssh "${SSH_OPTS[@]}" "$DECK_SSH" "mkdir -p ~/Applications/deckstream && rm -rf ~/Applications/deckstream/lib ~/Applications/deckstream/gst-plugins ~/Applications/deckstream/gst-registry.bin"
-tar -C "$STAGE" -cf - . | ssh "${SSH_OPTS[@]}" "$DECK_SSH" "tar -C ~/Applications/deckstream -xf -"
+ssh "${SSH_OPTS[@]}" "$DECK_SSH" "mkdir -p ~/Applications/streamdeck && rm -rf ~/Applications/streamdeck/lib ~/Applications/streamdeck/gst-plugins ~/Applications/streamdeck/gst-registry.bin"
+tar -C "$STAGE" -cf - . | ssh "${SSH_OPTS[@]}" "$DECK_SSH" "tar -C ~/Applications/streamdeck -xf -"
 
 # The PC's host from the same build. Only now, with the Deck's client in place: a host that is newer than the Deck
 # can lock it out.
-install_host "$ROOT_DIR/target/release/deckstream-host"
+install_host "$ROOT_DIR/target/release/streamdeck-host"
 echo ""
-if ! systemctl --user is-active --quiet deckstream-host 2>/dev/null; then
-  echo "Installed the matching host as $DECKSTREAM_INSTALLED_HOST. If a host runs in a terminal, restart it."
-elif ! systemctl --user cat deckstream-host 2>/dev/null | grep -q "^ExecStart=\"$DECKSTREAM_INSTALLED_HOST\""; then
+if ! systemctl --user is-active --quiet streamdeck-host 2>/dev/null; then
+  echo "Installed the matching host as $STREAMDECK_INSTALLED_HOST. If a host runs in a terminal, restart it."
+elif ! systemctl --user cat streamdeck-host 2>/dev/null | grep -q "^ExecStart=\"$STREAMDECK_INSTALLED_HOST\""; then
   echo "The PC's login service still runs target/release: run ./scripts/host-autostart.sh once."
 elif someone_is_streaming; then
   echo "Someone is streaming, so the PC keeps its host for now. When they are done:"
-  echo "  systemctl --user restart deckstream-host"
+  echo "  systemctl --user restart streamdeck-host"
 else
-  systemctl --user restart deckstream-host
+  systemctl --user restart streamdeck-host
   echo "Restarted the PC's host on the same build."
 fi
 
 echo ""
 echo "Verifying isolated hardware VA-API decoders, symbols, native libopus & Wi-Fi power save on Steam Deck..."
 ssh "${SSH_OPTS[@]}" "$DECK_SSH" '
-  APP="$HOME/Applications/deckstream"
+  APP="$HOME/Applications/streamdeck"
   echo "--- Missing shared libs check ---"
-  LD_LIBRARY_PATH="$APP/lib" ldd "$APP/gst-plugins/"*.so "$APP/deckstream-client" 2>/dev/null | grep "not found" || echo "  ALL shared libraries resolved cleanly!"
+  LD_LIBRARY_PATH="$APP/lib" ldd "$APP/gst-plugins/"*.so "$APP/streamdeck-client" 2>/dev/null | grep "not found" || echo "  ALL shared libraries resolved cleanly!"
   echo "--- Hardware VA-API plugins ---"
   LD_LIBRARY_PATH="$APP/lib" GST_PLUGIN_SYSTEM_PATH="" GST_PLUGIN_PATH="$APP/gst-plugins" GST_REGISTRY_1_0="$APP/gst-registry.bin" \
     gst-inspect-1.0 2>/dev/null | grep -E "vaav1dec|vah265dec|vah264dec|vapostproc|av1parse|h265parse" || echo "  WARNING: gst-inspect-1.0 missing or VA-API plugins did not register!"
@@ -223,8 +223,8 @@ ssh "${SSH_OPTS[@]}" "$DECK_SSH" '
 echo ""
 if [[ "$PAIR_ON_DECK" -eq 1 ]]; then
   echo "Deployed v4.0 (pair-on-deck mode)!"
-  echo "  Next step: Open DeckStream on your Steam Deck, pick your PC, and enter the 6-digit PIN"
-  echo "  shown in the DeckStream Desktop App on your PC (or in the desktop notification)."
+  echo "  Next step: Open StreamDeck on your Steam Deck, pick your PC, and enter the 6-digit PIN"
+  echo "  shown in the StreamDeck Desktop App on your PC (or in the desktop notification)."
 else
   echo "Deployed v4.0! Controls in Gaming Mode:"
 fi

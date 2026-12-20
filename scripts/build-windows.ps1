@@ -1,8 +1,8 @@
 <#
 .SYNOPSIS
-    Native Windows x64 build & portable bundle script for DeckStream (Client + Host).
+    Native Windows x64 build & portable bundle script for StreamDeck (Client + Host).
 .DESCRIPTION
-    Builds deckstream-client.exe and deckstream-host.exe natively on Windows using MSVC,
+    Builds streamdeck-client.exe and streamdeck-host.exe natively on Windows using MSVC,
     assuming Rust MSVC toolchain, GStreamer MSVC x64 (Runtime + Devel), and SDL2 VC dev are installed.
 .EXAMPLE
     .\scripts\build-windows.ps1 -GstRoot "C:\gstreamer\1.0\msvc_x86_64" -Sdl2Root "C:\SDL2-2.32.4"
@@ -30,15 +30,15 @@ if ($Sdl2Root -and (Test-Path "$Sdl2Root\lib\x64")) {
 
 Push-Location $RepoRoot
 try {
-    Write-Host "Building DeckStream Windows x64 release binaries..." -ForegroundColor Cyan
+    Write-Host "Building StreamDeck Windows x64 release binaries..." -ForegroundColor Cyan
     cargo build --release --workspace
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 
-    $OutDir = Join-Path $RepoRoot "dist\deckstream-windows-x64"
+    $OutDir = Join-Path $RepoRoot "dist\streamdeck-windows-x64"
     New-Item -ItemType Directory -Force -Path $OutDir, "$OutDir\gst-plugins" | Out-Null
 
-    Copy-Item "target\release\deckstream-client.exe" $OutDir -Force
-    Copy-Item "target\release\deckstream-host.exe" $OutDir -Force
+    Copy-Item "target\release\streamdeck-client.exe" $OutDir -Force
+    Copy-Item "target\release\streamdeck-host.exe" $OutDir -Force
     if ($Sdl2Root -and (Test-Path "$Sdl2Root\lib\x64\SDL2.dll")) {
         Copy-Item "$Sdl2Root\lib\x64\SDL2.dll" $OutDir -Force
     }
