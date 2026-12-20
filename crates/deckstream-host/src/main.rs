@@ -3,6 +3,7 @@ mod audio;
 mod config;
 #[cfg(target_os = "linux")]
 mod control;
+mod devices;
 #[cfg(target_os = "linux")]
 mod display;
 mod input;
@@ -25,7 +26,7 @@ mod vram_guard;
 mod web;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum, parser::ValueSource};
 use deckstream_proto::{
     DEFAULT_PORT, MAX_SHARD_PAYLOAD, VIDEO_SHARD_OVERHEAD,
     abr::AbrController,
@@ -147,6 +148,95 @@ struct Args {
     #[cfg(target_os = "linux")]
     #[arg(long)]
     no_web: bool,
+}
+
+/// Which settings the command line gave for this run: those win over host.conf.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CliPins {
+    max_bitrate: bool,
+    min_bitrate: bool,
+    web_port: bool,
+    audio: bool,
+    input: bool,
+    monitor: bool,
+}
+
+impl CliPins {
+    fn from_matches(matches: &clap::ArgMatches) -> Self {
+        let given = |id: &str| matches!(matches.value_source(id), Some(ValueSource::CommandLine));
+        Self {
+            max_bitrate: given("max_bitrate"),
+            min_bitrate: given("min_bitrate"),
+            web_port: cfg!(target_os = "linux") && given("web_port"),
+            audio: given("no_audio"),
+            input: given("no_input"),
+            monitor: given("monitor"),
+        }
+    }
+}
+
+/// What this run uses: the command line where it gave a setting, host.conf (Linux) otherwise.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RunSettings {
+    max_bitrate: u32,
+    min_bitrate: u32,
+    #[cfg(target_os = "linux")]
+    web_port: u16,
+    audio: bool,
+    input: bool,
+    /// The monitor the Deck sees when it is on; `None`: KWin's main one.
+    monitor: Option<String>,
+    pins: CliPins,
+}
+
+impl RunSettings {
+    /// The command line alone.
+    fn from_args(args: &Args, pins: CliPins) -> Self {
+        Self {
+            max_bitrate: args.max_bitrate,
+            min_bitrate: args.min_bitrate,
+            #[cfg(target_os = "linux")]
+            web_port: args.web_port,
+            audio: !args.no_audio,
+            input: !args.no_input,
+            monitor: args.monitor.clone(),
+            pins,
+        }
+    }
+
+    /// The command line where it gave a setting, `config` otherwise.
+    #[cfg(target_os = "linux")]
+    fn with_config(args: &Args, pins: CliPins, config: &config::HostConfig) -> Self {
+        let mut run = Self::from_args(args, pins);
+        if !pins.audio {
+            run.audio = config.audio_enabled;
+        }
+        if !pins.input {
+            run.input = config.input_enabled;
+        }
+        run.follow(config);
+        run
+    }
+
+    /// Takes the settings that can change while the host runs from `config`, unless the command line gave them.
+    /// Sound and input start with the host, so they wait for a restart.
+    #[cfg(target_os = "linux")]
+    fn follow(&mut self, config: &config::HostConfig) {
+        if !self.pins.max_bitrate {
+            self.max_bitrate = config.max_bitrate_kbps;
+        }
+        if !self.pins.min_bitrate {
+            self.min_bitrate = config.min_bitrate_kbps;
+        }
+        // A floor from one place over a ceiling from the other: the ceiling holds.
+        self.min_bitrate = self.min_bitrate.min(self.max_bitrate);
+        if !self.pins.web_port {
+            self.web_port = config.web_port;
+        }
+        if !self.pins.monitor {
+            self.monitor = config.monitor.clone();
+        }
+    }
 }
 
 fn load_or_create_psk(cli_psk: Option<String>) -> Result<String> {
@@ -371,24 +461,27 @@ impl Every {
 enum LauncherJob {
     AppList { peer: SocketAddr, nonce: [u8; 16] },
     CoverArt { peer: SocketAddr, app_id: u32, want_chunk: u16 },
-    Launch { peer: SocketAddr, app_id: u32, nonce: [u8; 16] },
+    /// `reply_key`: the key the request was signed with (the device's own, or the shared PSK), to sign the ack.
+    Launch { peer: SocketAddr, app_id: u32, nonce: [u8; 16], reply_key: String },
 }
 
 /// Room for a burst of cover requests from the launcher grid; beyond it requests are dropped and the client asks again.
 const LAUNCHER_QUEUE: usize = 32;
 
-/// Serves launcher jobs on their own thread until every sender is gone.
+/// Serves launcher jobs on their own thread until every sender is gone. `host_name`: the name set in host.conf,
+/// which the catalog carries instead of the system's while it is set.
 fn spawn_launcher(
     mut steam_lib: steam::SteamLibrary,
     socket: Arc<UdpSocket>,
-    psk: String,
+    host_name: Arc<Mutex<Option<String>>>,
 ) -> Result<(mpsc::SyncSender<LauncherJob>, std::thread::JoinHandle<()>)> {
     let (tx, rx) = mpsc::sync_channel::<LauncherJob>(LAUNCHER_QUEUE);
     let handle = std::thread::Builder::new()
         .name("ds-launcher".into())
         .spawn(move || {
             for job in rx {
-                serve_launcher_job(&mut steam_lib, &socket, &psk, job);
+                let name = host_name.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                serve_launcher_job(&mut steam_lib, &socket, name.as_deref(), job);
             }
             log::debug!("Launcher thread exited");
         })
@@ -396,10 +489,18 @@ fn spawn_launcher(
     Ok((tx, handle))
 }
 
-fn serve_launcher_job(steam_lib: &mut steam::SteamLibrary, socket: &UdpSocket, psk: &str, job: LauncherJob) {
+fn serve_launcher_job(
+    steam_lib: &mut steam::SteamLibrary,
+    socket: &UdpSocket,
+    host_name: Option<&str>,
+    job: LauncherJob,
+) {
     match job {
         LauncherJob::AppList { peer, nonce } => {
-            let list = steam_lib.build_app_list();
+            let mut list = steam_lib.build_app_list();
+            if let Some(name) = host_name {
+                list.host_name = name.to_string();
+            }
             let payload = list.encode();
             let total_chunks = payload.len().div_ceil(LAUNCHER_CHUNK_SIZE).max(1) as u16;
             for (idx, chunk) in payload.chunks(LAUNCHER_CHUNK_SIZE).enumerate() {
@@ -443,7 +544,7 @@ fn serve_launcher_job(steam_lib: &mut steam::SteamLibrary, socket: &UdpSocket, p
                 let _ = socket.send_to(&pkt, peer);
             }
         }
-        LauncherJob::Launch { peer, app_id, nonce } => {
+        LauncherJob::Launch { peer, app_id, nonce, reply_key } => {
             let (ok, msg) = match steam_lib.launch_app(app_id, nonce) {
                 Ok(m) => (true, m),
                 Err(e) => {
@@ -451,7 +552,7 @@ fn serve_launcher_job(steam_lib: &mut steam::SteamLibrary, socket: &UdpSocket, p
                     (false, format!("Launch failed: {e}"))
                 }
             };
-            let ack_tag = handshake_tag(psk, "LAUNCH_ACK", &nonce, &app_id.to_le_bytes());
+            let ack_tag = handshake_tag(&reply_key, "LAUNCH_ACK", &nonce, &app_id.to_le_bytes());
             let ack = encode_launch_app_ack(app_id, ok, &nonce, &ack_tag, &msg);
             let _ = socket.send_to(&ack, peer);
         }
@@ -626,6 +727,13 @@ where
 
 struct ActiveSession {
     session_id: u32,
+    /// The paired device the session is for; `None`: a client on the shared PSK.
+    device_id: Option<String>,
+    device_name: String,
+    started_at_unix: u64,
+    /// From the client's latest feedback.
+    last_rtt_us: u32,
+    last_loss_permille: u16,
     client_nonce: [u8; 16],
     welcome_packet: Vec<u8>,
     client_addr: Arc<Mutex<SocketAddr>>,
@@ -1012,8 +1120,8 @@ fn web_source(
 /// The output browsers capture next to `kwin`: a virtual display of ours by its name, else `--monitor` (or the main
 /// one).
 #[cfg(target_os = "linux")]
-fn web_monitor_for(args: &Args, kwin: Option<&kwin_capture::KwinCapture>) -> Option<String> {
-    kwin.filter(|k| k.virtual_output).map(|k| k.output_name.clone()).or_else(|| args.monitor.clone())
+fn web_monitor_for(pinned: Option<&str>, kwin: Option<&kwin_capture::KwinCapture>) -> Option<String> {
+    kwin.filter(|k| k.virtual_output).map(|k| k.output_name.clone()).or_else(|| pinned.map(str::to_owned))
 }
 
 /// KWin's main output now.
@@ -1045,8 +1153,8 @@ fn make_primary_in_background(output: &str) -> Result<()> {
 
 /// The Deck's KWin capture at start: the monitor, or none yet when KWin lists no monitor (see `display::Start`).
 #[cfg(target_os = "linux")]
-fn open_deck_capture(args: &Args) -> Result<display::Start<kwin_capture::KwinCapture>> {
-    display::open_at_start(args.monitor.as_deref(), kwin_capture::open_kwin_screencast, || {
+fn open_deck_capture(pinned: Option<&str>) -> Result<display::Start<kwin_capture::KwinCapture>> {
+    display::open_at_start(pinned, kwin_capture::open_kwin_screencast, || {
         kwin_capture::list_outputs().map(|list| list.names)
     })
 }
@@ -1078,7 +1186,7 @@ struct MonitorsOff {
 
 #[cfg(target_os = "linux")]
 impl MonitorsOff {
-    fn new(args: &Args, kwin_source: bool, kwin_guard: Option<&kwin_capture::KwinCapture>) -> Self {
+    fn new(pinned: Option<&str>, kwin_source: bool, kwin_guard: Option<&kwin_capture::KwinCapture>) -> Self {
         let watch = if kwin_source {
             display::OutputWatch::start(kwin_capture::list_outputs)
                 .inspect_err(|e| log::warn!("Monitors-off streaming unavailable: {e:#}"))
@@ -1092,7 +1200,7 @@ impl MonitorsOff {
             check: Every::new(Duration::from_millis(100), Instant::now()),
             // Started without a capture (no monitor): nothing closed, nothing to announce.
             was_closed: kwin_guard.is_none(),
-            web_monitor: Arc::new(Mutex::new(web_monitor_for(args, kwin_guard))),
+            web_monitor: Arc::new(Mutex::new(web_monitor_for(pinned, kwin_guard))),
             leaving: None,
         }
     }
@@ -1115,7 +1223,7 @@ impl MonitorsOff {
 #[cfg(target_os = "linux")]
 fn follow_outputs(
     m: &mut MonitorsOff,
-    args: &Args,
+    pinned: Option<&str>,
     config: &config::HostConfig,
     streaming: bool,
     kwin_guard: &mut Option<kwin_capture::KwinCapture>,
@@ -1139,7 +1247,7 @@ fn follow_outputs(
     let view = display::View {
         outputs: latest.as_ref().map(|(at, list)| (*at, list.names.as_slice())),
         order: latest.as_ref().map_or(&[], |(_, list)| list.order.as_slice()),
-        pinned: args.monitor.as_deref(),
+        pinned,
         showing,
         fallback_on: config.virtual_display,
         streaming,
@@ -1149,7 +1257,7 @@ fn follow_outputs(
     let result = display::carry_out(
         &action,
         kwin_guard.as_ref(),
-        args.monitor.as_deref(),
+        pinned,
         config.virtual_size,
         kwin_capture::open_kwin_screencast,
         kwin_main_output,
@@ -1165,7 +1273,7 @@ fn follow_outputs(
                 new_kwin.node_id
             );
             *video_source = video::VideoSource::PipeWireNode(new_kwin.node_id);
-            *m.web_monitor.lock().unwrap_or_else(|p| p.into_inner()) = web_monitor_for(args, Some(&new_kwin));
+            *m.web_monitor.lock().unwrap_or_else(|p| p.into_inner()) = web_monitor_for(pinned, Some(&new_kwin));
             if !new_kwin.virtual_output
                 && let Some(name) = leaving
             {
@@ -1178,7 +1286,7 @@ fn follow_outputs(
         Ok(Some(display::Change::Drop)) => {
             log::info!("Monitors-off streaming: the virtual display goes, with no monitor to show instead");
             *kwin_guard = None;
-            *m.web_monitor.lock().unwrap_or_else(|p| p.into_inner()) = args.monitor.clone();
+            *m.web_monitor.lock().unwrap_or_else(|p| p.into_inner()) = pinned.map(str::to_owned);
             false
         }
         Ok(None) => false,
@@ -1189,18 +1297,12 @@ fn follow_outputs(
     }
 }
 
-/// Starts the browser server with this run's options.
+/// Starts the browser server on `port` with this run's options.
 #[cfg(target_os = "linux")]
-fn start_web_server(args: &Args, source: web::WebSource) -> Result<web::WebServer> {
-    match web::start(web::WebOptions {
-        port: args.web_port,
-        local_only: args.local_only,
-        source,
-        audio: !args.no_audio,
-        input: !args.no_input,
-    }) {
+fn start_web_server(args: &Args, run: &RunSettings, port: u16, source: web::WebSource) -> Result<web::WebServer> {
+    match web::start(web::WebOptions { port, local_only: args.local_only, source, audio: run.audio, input: run.input }) {
         Ok(server) => {
-            log::info!("Browser client     : https://<this PC>:{} (TCP)", args.web_port);
+            log::info!("Browser client     : https://<this PC>:{port} (TCP)");
             Ok(server)
         }
         Err(e) => {
@@ -1223,13 +1325,6 @@ fn handle_control(
     start_web: impl FnOnce() -> Result<web::WebServer>,
 ) -> String {
     use control::ControlCommand;
-    let finish_stopping = |stopping: &mut Option<std::thread::JoinHandle<()>>| {
-        if let Some(thread) = stopping.take()
-            && thread.join().is_err()
-        {
-            log::error!("Browser server stop thread panicked");
-        }
-    };
     // What runs, not what is saved: --no-web or a port that was taken can leave the two apart.
     let status = |config: &config::HostConfig, web_server: &Option<web::WebServer>| {
         let on_off = |on: bool| if on { "on" } else { "off" };
@@ -1242,20 +1337,14 @@ fn handle_control(
         ControlCommand::Web(switch) => {
             let want = switch.apply(web_server.is_some());
             if want && web_server.is_none() {
-                finish_stopping(web_stopping);
+                finish_web_stopping(web_stopping);
                 match start_web() {
                     Ok(server) => *web_server = Some(server),
                     Err(e) => return format!("err the browser server did not start: {e:#}"),
                 }
                 log::info!("Browser client turned on from the control socket");
             } else if !want && let Some(server) = web_server.take() {
-                finish_stopping(web_stopping);
-                let stopping = std::thread::Builder::new().name("ds-web-stop".into()).spawn(move || drop(server));
-                match stopping {
-                    Ok(thread) => *web_stopping = Some(thread),
-                    // A failed spawn drops the closure, and the server in it, right here on the main loop.
-                    Err(e) => log::warn!("Stopped the browser server on the main loop ({e})"),
-                }
+                stop_web_in_background(server, web_stopping);
                 log::info!("Browser client turned off from the control socket");
             }
             config.web_enabled = want;
@@ -1280,14 +1369,388 @@ fn handle_control(
     }
 }
 
+/// Waits for a browser server that is being stopped, so that its port is free.
+#[cfg(target_os = "linux")]
+fn finish_web_stopping(stopping: &mut Option<std::thread::JoinHandle<()>>) {
+    if let Some(thread) = stopping.take()
+        && thread.join().is_err()
+    {
+        log::error!("Browser server stop thread panicked");
+    }
+}
+
+/// Stops `server` on a thread of its own (ending a stream can take a moment), after any stop still running.
+#[cfg(target_os = "linux")]
+fn stop_web_in_background(server: web::WebServer, stopping: &mut Option<std::thread::JoinHandle<()>>) {
+    finish_web_stopping(stopping);
+    match std::thread::Builder::new().name("ds-web-stop".into()).spawn(move || drop(server)) {
+        Ok(thread) => *stopping = Some(thread),
+        // A failed spawn drops the closure, and the server in it, right here on the main loop.
+        Err(e) => log::warn!("Stopped the browser server on the main loop ({e})"),
+    }
+}
+
+/// Which paired device (or the shared PSK) signed a handshake-tagged request.
+fn authenticate_tag(
+    devices: &devices::DeviceStore,
+    psk: &str,
+    domain: &str,
+    nonce: &[u8; 16],
+    extra: &[u8],
+    tag: &[u8; 16],
+) -> Option<devices::AuthMatch> {
+    devices.authenticate(psk, |key| verify_handshake_tag(key, domain, nonce, extra, tag))
+}
+
+/// A launcher's settings request and who signed it, or why it was turned away.
+#[cfg(target_os = "linux")]
+fn authenticate_settings(
+    devices: &devices::DeviceStore,
+    psk: &str,
+    body: &[u8],
+) -> Result<(SettingsRequest, devices::AuthMatch)> {
+    match devices.authenticate(psk, |key| decode_settings_req(key, body).is_ok()) {
+        Some(auth) => Ok((decode_settings_req(&auth.key, body)?, auth)),
+        // The shared PSK's error says what was wrong (a bad length, or a bad tag).
+        None => Err(decode_settings_req(psk, body).err().unwrap_or_else(|| anyhow::anyhow!("settings request with a bad tag"))),
+    }
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Notes that a paired device was heard from; written to disk at most once a minute.
+fn device_seen(devices: &mut devices::DeviceStore, auth: &devices::AuthMatch, peer: SocketAddr) {
+    if let Some(id) = &auth.device_id
+        && let Err(e) = devices.touch_last_seen(id, Some(&peer.to_string()), now_unix())
+    {
+        log::warn!("Could not note when device {id} was last seen: {e:#}");
+    }
+}
+
+/// The Deck's session as the control socket shows it.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+struct DeckSessionInfo {
+    device_id: Option<String>,
+    device_name: String,
+    peer: String,
+    width: u16,
+    height: u16,
+    fps: u16,
+    codec: String,
+    started_at_unix: u64,
+    bitrate_kbps: u32,
+    rtt_ms: f32,
+    loss_pct: f32,
+}
+
+#[cfg(target_os = "linux")]
+impl ActiveSession {
+    fn info(&self) -> DeckSessionInfo {
+        DeckSessionInfo {
+            device_id: self.device_id.clone(),
+            device_name: self.device_name.clone(),
+            peer: self.client_addr.lock().unwrap_or_else(|e| e.into_inner()).to_string(),
+            width: self.width,
+            height: self.height,
+            fps: self.fps,
+            codec: self.codec.name().to_string(),
+            started_at_unix: self.started_at_unix,
+            bitrate_kbps: self.abr.lock().unwrap_or_else(|e| e.into_inner()).decision(Instant::now()).target_bitrate_kbps,
+            rtt_ms: self.last_rtt_us as f32 / 1000.0,
+            loss_pct: f32::from(self.last_loss_permille) / 10.0,
+        }
+    }
+}
+
+/// What the main loop knows that a JSON request may report, gathered as one arrives.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone)]
+struct RuntimeFacts {
+    udp_port: u16,
+    uptime_secs: u64,
+    endpoints: Vec<String>,
+    monitors: Vec<String>,
+    active_monitor: Option<String>,
+    fallback: display::Status,
+    deck_session: Option<DeckSessionInfo>,
+}
+
+/// What a JSON request changed that is the main loop's to carry out.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct JsonEffects {
+    /// End the Deck's session (its device was removed, or a disconnect was asked for).
+    kick_deck: bool,
+    /// The settings changed: the run follows them (`RunSettings::follow`) and the launcher takes the new name.
+    config_changed: bool,
+}
+
+/// Everything a JSON request works on.
+#[cfg(target_os = "linux")]
+struct JsonContext<'a> {
+    config: &'a mut config::HostConfig,
+    web_server: &'a mut Option<web::WebServer>,
+    web_stopping: &'a mut Option<std::thread::JoinHandle<()>>,
+    devices: &'a mut devices::DeviceStore,
+    /// The paired browsers' file, for while the browser server is off.
+    web_clients: &'a web::Clients,
+    identity: &'a devices::HostIdentity,
+    run: &'a RunSettings,
+    facts: &'a RuntimeFacts,
+}
+
+#[cfg(target_os = "linux")]
+impl JsonContext<'_> {
+    fn web_session(&self) -> Option<web::ActiveWebSessionInfo> {
+        self.web_server.as_ref().and_then(web::WebServer::active_session_info)
+    }
+
+    /// The Deck's session, by the device's current name.
+    fn deck_session(&self) -> Option<DeckSessionInfo> {
+        let mut info = self.facts.deck_session.clone()?;
+        if let Some(device) = info.device_id.as_deref().and_then(|id| self.devices.get(id)) {
+            info.device_name = device.name;
+        }
+        Some(info)
+    }
+
+    fn state(&self) -> serde_json::Value {
+        let web = self.web_server.as_ref();
+        serde_json::json!({
+            "host_id": self.identity.host_id,
+            "host_name": self.config.host_name,
+            "effective_host_name": self.config.effective_host_name(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "uptime_secs": self.facts.uptime_secs,
+            "udp_port": self.facts.udp_port,
+            "config": self.config,
+            "runtime": {
+                "web_running": web.is_some(),
+                "web_port": web.map(web::WebServer::port),
+                "endpoints": self.facts.endpoints,
+                "monitors": self.facts.monitors,
+                "active_monitor": self.facts.active_monitor,
+                "virtual_fallback_active": self.facts.fallback == display::Status::Active,
+                "deck_session": self.deck_session(),
+                "web_session": self.web_session(),
+                "pending_pairings": web.map(web::WebServer::pending_pairings).unwrap_or_default(),
+            },
+        })
+    }
+
+    fn browser_clients(&self) -> Vec<web::BrowserDevice> {
+        match self.web_server.as_ref() {
+            Some(web) => web.list_clients(),
+            None => self.web_clients.list_clients(),
+        }
+    }
+}
+
+/// Carries out one JSON request from the control socket and gives its one-line answer, and what the main loop has to
+/// do about it. `start_web` starts the browser server on a port.
+#[cfg(target_os = "linux")]
+fn handle_json_control(
+    request: control::JsonControlReq,
+    ctx: &mut JsonContext<'_>,
+    start_web: &mut dyn FnMut(u16) -> Result<web::WebServer>,
+) -> (String, JsonEffects) {
+    use control::{DeviceKindParam, DisconnectTarget, JsonControlReq, json_err, json_ok};
+    let mut effects = JsonEffects::default();
+    let answer = match request {
+        JsonControlReq::GetState {} => json_ok(ctx.state()),
+        JsonControlReq::UpdateConfig { patch } => match update_config(&patch, ctx, start_web) {
+            Ok((restart_required, cli_overridden)) => {
+                effects.config_changed = true;
+                json_ok(serde_json::json!({
+                    "state": ctx.state(),
+                    "restart_required_fields": restart_required,
+                    "cli_overridden_fields": cli_overridden,
+                }))
+            }
+            Err(e) => json_err(e),
+        },
+        JsonControlReq::ListDevices {} => {
+            let deck = ctx.facts.deck_session.as_ref().and_then(|s| s.device_id.clone());
+            let browser = ctx.web_session().map(|s| s.client_hash);
+            let with_connected = |value: serde_json::Result<serde_json::Value>, connected: bool| {
+                let mut value = value.unwrap_or_default();
+                if let Some(map) = value.as_object_mut() {
+                    map.insert("connected".into(), connected.into());
+                }
+                value
+            };
+            let native: Vec<_> = ctx
+                .devices
+                .list_devices()
+                .iter()
+                .map(|d| with_connected(serde_json::to_value(d), deck.as_deref() == Some(d.id.as_str())))
+                .collect();
+            let browsers: Vec<_> = ctx
+                .browser_clients()
+                .iter()
+                .map(|b| with_connected(serde_json::to_value(b), browser.as_deref() == Some(b.hash.as_str())))
+                .collect();
+            json_ok(serde_json::json!({ "native": native, "browser": browsers }))
+        }
+        JsonControlReq::RenameDevice { kind, id, name } => {
+            let renamed = match kind {
+                DeviceKindParam::Native => ctx.devices.rename_device(&id, &name),
+                DeviceKindParam::Browser => match ctx.web_server.as_ref() {
+                    Some(web) => web.rename_client(&id, &name),
+                    None => ctx.web_clients.rename_client(&id, &name),
+                },
+            };
+            match renamed {
+                Ok(renamed) => {
+                    if renamed {
+                        log::info!("Renamed the paired {kind:?} device {id} from the control socket");
+                    }
+                    json_ok(serde_json::json!({ "renamed": renamed }))
+                }
+                Err(e) => json_err(format!("{e:#}")),
+            }
+        }
+        JsonControlReq::RemoveDevice { kind, id } => {
+            let removed = match kind {
+                DeviceKindParam::Native => ctx.devices.remove_device(&id),
+                DeviceKindParam::Browser => match ctx.web_server.as_ref() {
+                    Some(web) => web.remove_client(&id),
+                    None => ctx.web_clients.remove_client(&id),
+                },
+            };
+            match removed {
+                Ok(removed) => {
+                    // Its key or token no longer works; a session it has running ends now, not when it next asks.
+                    let disconnected = removed
+                        && match kind {
+                            DeviceKindParam::Native => {
+                                let deck = ctx.facts.deck_session.as_ref().and_then(|s| s.device_id.as_deref());
+                                effects.kick_deck = deck == Some(id.as_str());
+                                effects.kick_deck
+                            }
+                            DeviceKindParam::Browser => {
+                                ctx.web_server.as_ref().is_some_and(|web| web.disconnect_if_client(&id))
+                            }
+                        };
+                    if removed {
+                        log::info!("Unpaired the {kind:?} device {id} from the control socket (session ended: {disconnected})");
+                    }
+                    json_ok(serde_json::json!({ "removed": removed, "disconnected": disconnected }))
+                }
+                Err(e) => json_err(format!("{e:#}")),
+            }
+        }
+        JsonControlReq::DisconnectSession { target } => {
+            let (deck, browser) = match target {
+                DisconnectTarget::Deck => (true, false),
+                DisconnectTarget::Browser => (false, true),
+                DisconnectTarget::All => (true, true),
+            };
+            effects.kick_deck = deck && ctx.facts.deck_session.is_some();
+            let browser = browser && ctx.web_server.as_ref().is_some_and(web::WebServer::disconnect_session);
+            json_ok(serde_json::json!({ "deck": effects.kick_deck, "browser": browser }))
+        }
+        JsonControlReq::CancelPairing { kind, peer_ip } => match peer_ip.trim().parse::<std::net::IpAddr>() {
+            Err(_) => json_err("peer_ip is not an IP address"),
+            // Native devices have no pairing codes yet.
+            Ok(_) if kind == DeviceKindParam::Native => json_ok(serde_json::json!({ "cancelled": false })),
+            Ok(ip) => {
+                let cancelled = ctx.web_server.as_ref().is_some_and(|web| web.cancel_pairing(ip));
+                json_ok(serde_json::json!({ "cancelled": cancelled }))
+            }
+        },
+    };
+    (answer, effects)
+}
+
+/// `update_config`: checks the whole patch, saves it, then carries it out. Nothing changes when the patch is bad, the
+/// file cannot be written, or the browser server it turns on does not start. Gives the changed settings that wait for
+/// a restart, and those the command line overrides for this run.
+#[cfg(target_os = "linux")]
+fn update_config(
+    patch: &config::ConfigPatch,
+    ctx: &mut JsonContext<'_>,
+    start_web: &mut dyn FnMut(u16) -> Result<web::WebServer>,
+) -> Result<(Vec<&'static str>, Vec<&'static str>), String> {
+    let next = ctx.config.with_patch(patch)?;
+    next.save().map_err(|e| format!("{e:#}"))?;
+    let pins = ctx.run.pins;
+    let port = if pins.web_port { ctx.run.web_port } else { next.web_port };
+    let mut restart_required = Vec::new();
+    // What runs follows `web_enabled` only when the patch sets it: --no-web, or a port that was taken at start, can
+    // leave the saved setting and what runs apart, and an unrelated change must not start the server.
+    let want_web = patch.web_enabled.unwrap_or(ctx.web_server.is_some());
+    match (want_web, ctx.web_server.take()) {
+        (true, None) => {
+            finish_web_stopping(ctx.web_stopping);
+            match start_web(port) {
+                Ok(server) => *ctx.web_server = Some(server),
+                Err(e) => {
+                    if let Err(undo) = ctx.config.save() {
+                        log::warn!("Could not put the host settings back: {undo:#}");
+                    }
+                    return Err(format!("the browser server did not start: {e:#}"));
+                }
+            }
+        }
+        (true, Some(running)) if running.port() != port => {
+            // The new port first, so that the browser client stays where it is when that one is taken.
+            match start_web(port) {
+                Ok(server) => {
+                    stop_web_in_background(running, ctx.web_stopping);
+                    *ctx.web_server = Some(server);
+                }
+                Err(e) => {
+                    log::warn!("The browser client stays on port {}: {e:#}", running.port());
+                    *ctx.web_server = Some(running);
+                    restart_required.push("web_port");
+                }
+            }
+        }
+        (true, running) => *ctx.web_server = running,
+        (false, Some(running)) => stop_web_in_background(running, ctx.web_stopping),
+        (false, None) => {}
+    }
+    if !pins.audio && next.audio_enabled != ctx.run.audio {
+        restart_required.push("audio_enabled");
+    }
+    if !pins.input && next.input_enabled != ctx.run.input {
+        restart_required.push("input_enabled");
+    }
+    let given = [
+        (pins.max_bitrate && patch.max_bitrate_kbps.is_some(), "max_bitrate_kbps"),
+        (pins.min_bitrate && patch.min_bitrate_kbps.is_some(), "min_bitrate_kbps"),
+        (pins.web_port && patch.web_port.is_some(), "web_port"),
+        (pins.audio && patch.audio_enabled.is_some(), "audio_enabled"),
+        (pins.input && patch.input_enabled.is_some(), "input_enabled"),
+        (pins.monitor && patch.monitor.is_some(), "monitor"),
+    ];
+    let cli_overridden = given.iter().filter(|(pinned, _)| *pinned).map(|&(_, name)| name).collect();
+    log::info!("Host settings changed from the control socket");
+    *ctx.config = next;
+    Ok((restart_required, cli_overridden))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args = Args::parse();
-    if args.min_bitrate > args.max_bitrate {
+    let matches = Args::command().get_matches();
+    let args = Args::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let pins = CliPins::from_matches(&matches);
+    #[cfg(target_os = "linux")]
+    let mut host_config = config::HostConfig::load();
+    // The command line wins where it gave a setting; host.conf has the rest.
+    #[cfg(target_os = "linux")]
+    let mut run = RunSettings::with_config(&args, pins, &host_config);
+    #[cfg(not(target_os = "linux"))]
+    let run = RunSettings::from_args(&args, pins);
+    if run.min_bitrate > run.max_bitrate {
         bail!(
             "--min-bitrate ({}) must not exceed --max-bitrate ({})",
-            args.min_bitrate,
-            args.max_bitrate
+            run.min_bitrate,
+            run.max_bitrate
         );
     }
     #[cfg(target_os = "windows")]
@@ -1307,6 +1770,9 @@ async fn main() -> Result<()> {
     }
 
     let psk = load_or_create_psk(args.psk.clone())?;
+    // Each paired device's own key; clients on the shared PSK keep working.
+    let mut device_store = devices::DeviceStore::load();
+    let identity = devices::HostIdentity::load_or_create()?;
 
     log::info!("=== DeckStream Host ===");
     log::info!(
@@ -1319,9 +1785,11 @@ async fn main() -> Result<()> {
     }
     log::info!(
         "Bitrate envelope   : {} - {} kbps (live ABR + Adaptive FEC)",
-        args.min_bitrate,
-        args.max_bitrate
+        run.min_bitrate,
+        run.max_bitrate
     );
+    log::info!("Host id            : {}", identity.host_id);
+    log::info!("Paired devices     : {} with keys of their own", device_store.list_devices().len());
 
     // Prepare capture source up front (Linux: zero-popup KWin / Portal; Windows: DXGI Desktop Duplication!)
     #[cfg(target_os = "linux")]
@@ -1339,8 +1807,6 @@ async fn main() -> Result<()> {
         }
     };
 
-    #[cfg(target_os = "linux")]
-    let mut host_config = config::HostConfig::load();
     // Captures through KWin itself (auto or kwin), so monitors-off streaming can act; also with no capture yet.
     #[cfg(target_os = "linux")]
     let mut kwin_source = false;
@@ -1349,7 +1815,7 @@ async fn main() -> Result<()> {
     let no_capture_yet = video::VideoSource::TestPattern;
     #[cfg(target_os = "linux")]
     let mut video_source = match args.source {
-        SourceMode::Auto => match open_deck_capture(&args) {
+        SourceMode::Auto => match open_deck_capture(run.monitor.as_deref()) {
             Ok(display::Start::Capture(kwin)) => {
                 let node_id = kwin.node_id;
                 log::info!(
@@ -1374,7 +1840,7 @@ async fn main() -> Result<()> {
         },
         SourceMode::Kwin => {
             kwin_source = true;
-            match open_deck_capture(&args)? {
+            match open_deck_capture(run.monitor.as_deref())? {
                 display::Start::Capture(kwin) => {
                     let node_id = kwin.node_id;
                     kwin_guard = Some(kwin);
@@ -1407,7 +1873,7 @@ async fn main() -> Result<()> {
         },
     };
 
-    let mut virtual_input = if args.no_input {
+    let mut virtual_input = if !run.input {
         None
     } else {
         match input::VirtualInput::new() {
@@ -1422,7 +1888,7 @@ async fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     let kwin_source = kwin_source;
     #[cfg(target_os = "linux")]
-    let mut monitors_off = MonitorsOff::new(&args, kwin_source, kwin_guard.as_ref());
+    let mut monitors_off = MonitorsOff::new(run.monitor.as_deref(), kwin_source, kwin_guard.as_ref());
     #[cfg(target_os = "linux")]
     let mut web_server = if args.no_web || !host_config.web_enabled {
         if !args.no_web {
@@ -1430,25 +1896,30 @@ async fn main() -> Result<()> {
         }
         None
     } else {
-        start_web_server(&args, web_source(kwin_source, &monitors_off.web_monitor, &video_source)).ok()
+        let source = web_source(kwin_source, &monitors_off.web_monitor, &video_source);
+        start_web_server(&args, &run, run.web_port, source).ok()
     };
+    // Paired browsers, also while the browser server is off.
+    #[cfg(target_os = "linux")]
+    let web_clients = web::clients();
     // A browser server being stopped on a thread of its own, so the main loop does not wait on it.
     #[cfg(target_os = "linux")]
     let mut web_stopping: Option<std::thread::JoinHandle<()>> = None;
     // Benchmarks and tests (--local-only) leave the user's runtime socket alone.
     #[cfg(target_os = "linux")]
-    let (control_server, control_rx) = if args.local_only {
-        (None, None)
+    let (control_server, control_rx, json_rx) = if args.local_only {
+        (None, None, None)
     } else {
         let (tx, rx) = std::sync::mpsc::sync_channel::<control::ControlRequest>(control::QUEUE);
-        match control::ControlServer::start(control::default_socket_path(), tx) {
+        let (json_tx, json_rx) = std::sync::mpsc::sync_channel::<control::JsonControlRequest>(control::QUEUE);
+        match control::ControlServer::start_with_json(control::default_socket_path(), tx, Some(json_tx)) {
             Ok(server) => {
                 log::info!("Control socket     : {}", server.path().display());
-                (Some(server), Some(rx))
+                (Some(server), Some(rx), Some(json_rx))
             }
             Err(e) => {
                 log::warn!("Control socket unavailable: {e:#}");
-                (None, None)
+                (None, None, None)
             }
         }
     };
@@ -1460,12 +1931,18 @@ async fn main() -> Result<()> {
     };
     let mut steam_lib = steam::SteamLibrary::new();
     let initial_apps = steam_lib.build_app_list();
+    // The name the Deck's launcher shows, when host.conf sets one.
+    #[cfg(target_os = "linux")]
+    let launcher_host_name = Arc::new(Mutex::new(host_config.host_name.clone()));
+    #[cfg(not(target_os = "linux"))]
+    let launcher_host_name = Arc::new(Mutex::new(None));
     log::info!(
         "Steam Launcher ready on '{}': {} installed games (+ Desktop)",
-        initial_apps.host_name,
+        launcher_host_name.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or(initial_apps.host_name),
         initial_apps.apps.len().saturating_sub(1)
     );
-    let (launcher, launcher_thread) = spawn_launcher(steam_lib, Arc::clone(&socket), psk.clone())?;
+    let (launcher, launcher_thread) =
+        spawn_launcher(steam_lib, Arc::clone(&socket), Arc::clone(&launcher_host_name))?;
     let epoch = Instant::now();
     // Each packet wakes the loop; the checks below need far less often than that.
     // A game's force feedback upload waits for this poll in ioctl(EVIOCSFF), on the game's own thread.
@@ -1503,9 +1980,61 @@ async fn main() -> Result<()> {
                     &mut web_server,
                     &mut web_stopping,
                     fallback_status(kwin_source, kwin_guard.as_ref()),
-                    || start_web_server(&args, web_source),
+                    || start_web_server(&args, &run, run.web_port, web_source),
                 );
                 // The client may have given up waiting; nothing more to do then.
+                let _ = reply.try_send(answer);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(ref rx) = json_rx {
+            while let Ok((request, reply)) = rx.try_recv() {
+                let facts = RuntimeFacts {
+                    udp_port: args.port,
+                    uptime_secs: epoch.elapsed().as_secs(),
+                    endpoints: host_endpoints.snapshot().iter().map(ToString::to_string).collect(),
+                    monitors: monitors_off
+                        .watch
+                        .as_ref()
+                        .and_then(|w| w.latest())
+                        .map(|(_, list)| list.names.clone())
+                        .unwrap_or_default(),
+                    active_monitor: kwin_guard.as_ref().map(|k| k.output_name.clone()),
+                    fallback: fallback_status(kwin_source, kwin_guard.as_ref()),
+                    deck_session: session.as_ref().map(ActiveSession::info),
+                };
+                let source = web_source(kwin_source, &monitors_off.web_monitor, &video_source);
+                let (answer, effects) = handle_json_control(
+                    request,
+                    &mut JsonContext {
+                        config: &mut host_config,
+                        web_server: &mut web_server,
+                        web_stopping: &mut web_stopping,
+                        devices: &mut device_store,
+                        web_clients: &web_clients,
+                        identity: &identity,
+                        run: &run,
+                        facts: &facts,
+                    },
+                    &mut |port| start_web_server(&args, &run, port, source.clone()),
+                );
+                if effects.kick_deck
+                    && let Some(ended) = session.take()
+                {
+                    log::info!("Ended the session of {} from the control socket", ended.device_name);
+                    drop(ended);
+                    if let Some(ref mut inp) = virtual_input {
+                        inp.reset_all();
+                    }
+                }
+                if effects.config_changed {
+                    run.follow(&host_config);
+                    *launcher_host_name.lock().unwrap_or_else(|e| e.into_inner()) = host_config.host_name.clone();
+                    // Browsers capture the new monitor from their next stream; the Deck's capture moves to it at the
+                    // next change of outputs (`follow_outputs` reads the pin each time).
+                    *monitors_off.web_monitor.lock().unwrap_or_else(|p| p.into_inner()) =
+                        web_monitor_for(run.monitor.as_deref(), kwin_guard.as_ref());
+                }
                 let _ = reply.try_send(answer);
             }
         }
@@ -1515,7 +2044,8 @@ async fn main() -> Result<()> {
         #[cfg(target_os = "linux")]
         if kwin_source && monitors_off.check.due(Instant::now()) {
             let streaming = session.is_some() || web_server.as_ref().is_some_and(|w| w.is_streaming());
-            if follow_outputs(&mut monitors_off, &args, &host_config, streaming, &mut kwin_guard, &mut video_source) {
+            let pinned = run.monitor.as_deref();
+            if follow_outputs(&mut monitors_off, pinned, &host_config, streaming, &mut kwin_guard, &mut video_source) {
                 kwin_reopened = true;
                 // The new output may lie elsewhere on the desktop: touches follow it.
                 update_pointer_area(&mut virtual_input, &kwin_guard);
@@ -1646,8 +2176,9 @@ async fn main() -> Result<()> {
             && s.last_activity.elapsed() > Duration::from_secs(8)
         {
             log::info!(
-                "Client {} timed out (sleep/disconnect) — pausing encoder until reconnect",
-                *s.client_addr.lock().unwrap()
+                "Client {} ({}) timed out (sleep/disconnect) — pausing encoder until reconnect",
+                *s.client_addr.lock().unwrap(),
+                s.device_name
             );
             s.stop();
             if let Some(ref mut inp) = virtual_input {
@@ -1736,10 +2267,12 @@ async fn main() -> Result<()> {
                         continue;
                     }
                 };
-                if !verify_handshake_tag(&psk, "HELLO", &hello.nonce, b"", &hello.auth_tag) {
-                    log::warn!("Rejected unauthorized Hello from {peer} (bad PSK)");
+                let Some(auth) =
+                    authenticate_tag(&device_store, &psk, "HELLO", &hello.nonce, b"", &hello.auth_tag)
+                else {
+                    log::warn!("Rejected unauthorized Hello from {peer} (no paired key)");
                     continue;
-                }
+                };
 
                 // A retry of the Hello that started this session gets its Welcome again, but only at the address
                 // that sent the Hello: a copy from anywhere else must not take the stream.
@@ -1772,7 +2305,8 @@ async fn main() -> Result<()> {
                 // With every monitor off, the virtual display is made now, so the encoder starts at its size.
                 #[cfg(target_os = "linux")]
                 if kwin_source {
-                    follow_outputs(&mut monitors_off, &args, &host_config, true, &mut kwin_guard, &mut video_source);
+                    let pinned = run.monitor.as_deref();
+                    follow_outputs(&mut monitors_off, pinned, &host_config, true, &mut kwin_guard, &mut video_source);
                     if kwin_guard.is_none() {
                         log::warn!(
                             "No picture for {peer}: no monitor, and no virtual display (monitors-off streaming {})",
@@ -1791,22 +2325,22 @@ async fn main() -> Result<()> {
                 };
                 let fps = hello.fps.clamp(30, 120);
                 let mut codec = hello.preferred_codec;
-                let max_br = hello.max_bitrate_kbps.min(args.max_bitrate).max(args.min_bitrate);
+                let max_br = hello.max_bitrate_kbps.min(run.max_bitrate).max(run.min_bitrate);
                 // Start cleanly at <=24 Mbps so next-room Wi-Fi never floods on frame 1;
                 // fast LAN/Wired ramps up to full max_br smoothly in ~2s!
-                let init_cap = 24_000u64.clamp(args.min_bitrate as u64, max_br as u64);
+                let init_cap = 24_000u64.clamp(run.min_bitrate as u64, max_br as u64);
                 let init_br = ((max_br as u64 * 50) / 100)
-                    .clamp(args.min_bitrate as u64, init_cap) as u32;
+                    .clamp(run.min_bitrate as u64, init_cap) as u32;
                 let session_id: u32 = rand::random::<u32>().max(1);
                 let server_nonce: [u8; 16] = rand::random();
                 let mut welcome_extra = [0u8; 20];
                 welcome_extra[..4].copy_from_slice(&session_id.to_le_bytes());
                 welcome_extra[4..20].copy_from_slice(&hello.nonce);
-                let auth_tag = handshake_tag(&psk, "WELCOME", &server_nonce, &welcome_extra);
+                let auth_tag = handshake_tag(&auth.key, "WELCOME", &server_nonce, &welcome_extra);
 
                 let (frame_tx, frame_rx) = video::frame_channel();
                 let frame_id_counter = Arc::new(std::sync::atomic::AtomicU32::new(1));
-                let abr = Arc::new(Mutex::new(AbrController::new(init_br, args.min_bitrate, max_br, fps)));
+                let abr = Arc::new(Mutex::new(AbrController::new(init_br, run.min_bitrate, max_br, fps)));
                 let encoder = match video::VideoEncoder::start(
                     &video_source,
                     codec,
@@ -1847,11 +2381,13 @@ async fn main() -> Result<()> {
                 };
 
                 log::info!(
-                    "Authenticated client {peer}: session={session_id} {width}x{height}@{fps}Hz codec={} max={}kbps init={}kbps",
+                    "Authenticated client {peer} ({}): session={session_id} {width}x{height}@{fps}Hz codec={} max={}kbps init={}kbps",
+                    auth.device_name,
                     codec.name(),
                     max_br,
                     init_br
                 );
+                device_seen(&mut device_store, &auth, peer);
 
                 // Asked anew each time: monitors may have been moved around since the last session.
                 #[cfg(target_os = "linux")]
@@ -1980,7 +2516,7 @@ async fn main() -> Result<()> {
                 // Spawn low-latency 10ms 160kbps Opus audio sender thread with RFC-2198 previous-frame piggyback
                 let mut audio_tx_opt = None;
                 let mut audio_thread = None;
-                let audio_enc = if !args.no_audio {
+                let audio_enc = if run.audio {
                     let (audio_tx, audio_rx) = mpsc::sync_channel::<Vec<u8>>(16);
                     // The sender runs even when capture cannot start yet: the audio watchdog keeps retrying, and
                     // the pipeline it starts sends into this same channel.
@@ -2051,11 +2587,16 @@ async fn main() -> Result<()> {
 
                 session = Some(ActiveSession {
                     session_id,
+                    device_id: auth.device_id,
+                    device_name: auth.device_name,
+                    started_at_unix: now_unix(),
+                    last_rtt_us: 0,
+                    last_loss_permille: 0,
                     client_nonce: hello.nonce,
                     welcome_packet,
                     client_addr: client_addr_shared,
                     cipher: InputCipher::new_with_nonces(
-                        &psk,
+                        &auth.key,
                         session_id,
                         Some(&hello.nonce),
                         Some(&server_nonce),
@@ -2095,6 +2636,8 @@ async fn main() -> Result<()> {
                     && let Ok(fb) = decode_feedback(body)
                 {
                     s.last_activity = Instant::now();
+                    s.last_rtt_us = fb.rtt_us;
+                    s.last_loss_permille = fb.loss_permille;
                     web::rate::note_deck_feedback(fb.queue_min_us);
                     let decision = s.abr.lock().unwrap().on_feedback(&fb, Instant::now());
                     s.encoder
@@ -2160,7 +2703,7 @@ async fn main() -> Result<()> {
                     && let Ok(new_cap) = decode_set_bitrate_cap(body)
                 {
                     s.last_activity = Instant::now();
-                    let clamped = new_cap.clamp(args.min_bitrate, args.max_bitrate);
+                    let clamped = new_cap.clamp(run.min_bitrate, run.max_bitrate);
                     let decision = {
                         let mut abr = s.abr.lock().unwrap();
                         abr.set_max_bitrate_kbps(clamped);
@@ -2177,24 +2720,20 @@ async fn main() -> Result<()> {
             // Authenticated here, so that only the paired client's requests take a place in the launcher's queue.
             PacketType::AppListReq => {
                 if let Ok((nonce, auth_tag)) = decode_app_list_req(body) {
-                    if !verify_handshake_tag(&psk, "APPLIST", &nonce, b"", &auth_tag) {
-                        log::warn!("Rejected unauthorized AppListReq from {peer} (bad PSK)");
+                    let Some(auth) = authenticate_tag(&device_store, &psk, "APPLIST", &nonce, b"", &auth_tag) else {
+                        log::warn!("Rejected unauthorized AppListReq from {peer} (no paired key)");
                         continue;
-                    }
+                    };
+                    device_seen(&mut device_store, &auth, peer);
                     queue_launcher_job(&launcher, LauncherJob::AppList { peer, nonce }, peer);
                 }
             }
 
             PacketType::CoverArtReq => {
                 if let Ok((app_id, want_chunk, nonce, auth_tag)) = decode_cover_art_req(body) {
-                    if !verify_handshake_tag(
-                        &psk,
-                        "COVERART",
-                        &nonce,
-                        &app_id.to_le_bytes(),
-                        &auth_tag,
-                    ) {
-                        log::warn!("Rejected unauthorized CoverArtReq from {peer} (bad PSK)");
+                    let extra = app_id.to_le_bytes();
+                    if authenticate_tag(&device_store, &psk, "COVERART", &nonce, &extra, &auth_tag).is_none() {
+                        log::warn!("Rejected unauthorized CoverArtReq from {peer} (no paired key)");
                         continue;
                     }
                     queue_launcher_job(&launcher, LauncherJob::CoverArt { peer, app_id, want_chunk }, peer);
@@ -2203,17 +2742,14 @@ async fn main() -> Result<()> {
 
             PacketType::LaunchApp => {
                 if let Ok((app_id, nonce, auth_tag)) = decode_launch_app(body) {
-                    if !verify_handshake_tag(
-                        &psk,
-                        "LAUNCH",
-                        &nonce,
-                        &app_id.to_le_bytes(),
-                        &auth_tag,
-                    ) {
-                        log::warn!("Rejected unauthorized LaunchApp from {peer} (bad PSK)");
+                    let extra = app_id.to_le_bytes();
+                    let Some(auth) = authenticate_tag(&device_store, &psk, "LAUNCH", &nonce, &extra, &auth_tag) else {
+                        log::warn!("Rejected unauthorized LaunchApp from {peer} (no paired key)");
                         continue;
-                    }
-                    queue_launcher_job(&launcher, LauncherJob::Launch { peer, app_id, nonce }, peer);
+                    };
+                    device_seen(&mut device_store, &auth, peer);
+                    let job = LauncherJob::Launch { peer, app_id, nonce, reply_key: auth.key };
+                    queue_launcher_job(&launcher, job, peer);
                 }
             }
 
@@ -2221,13 +2757,14 @@ async fn main() -> Result<()> {
             #[cfg(target_os = "linux")]
             PacketType::SettingsReq => {
                 let now = Instant::now();
-                let req = match decode_settings_req(&psk, body) {
-                    Ok(req) => req,
+                let (req, auth) = match authenticate_settings(&device_store, &psk, body) {
+                    Ok(found) => found,
                     Err(e) => {
                         settings_gate.turn_away(peer, &e, now);
                         continue;
                     }
                 };
+                device_seen(&mut device_store, &auth, peer);
                 let answer = match settings_gate.check(&req, now) {
                     remote_settings::Verdict::Drop(why) => {
                         settings_gate.turn_away(peer, &why, now);
@@ -2242,7 +2779,7 @@ async fn main() -> Result<()> {
                             &mut web_server,
                             &mut web_stopping,
                             fallback_status(kwin_source, kwin_guard.as_ref()),
-                            || start_web_server(&args, web_source),
+                            || start_web_server(&args, &run, run.web_port, web_source),
                         );
                         if command != control::ControlCommand::Status {
                             log::info!("{peer} changed a host setting from the launcher ({command:?}): {answer}");
@@ -2258,7 +2795,7 @@ async fn main() -> Result<()> {
                     web_server.is_some(),
                     host_config.virtual_display,
                 );
-                let _ = socket.send_to(&encode_settings_reply(&psk, &reply), peer);
+                let _ = socket.send_to(&encode_settings_reply(&auth.key, &reply), peer);
             }
 
             PacketType::InputEncrypted => {
@@ -2325,7 +2862,10 @@ mod tests {
         fit_stream_size, from_session_client, heal_in_background, input_is_current, open_input, queue_launcher_job,
         spawn_launcher,
     };
-    use super::{config, control, display, handle_control};
+    use super::{
+        CliPins, DeckSessionInfo, JsonContext, JsonEffects, RunSettings, RuntimeFacts, authenticate_settings,
+        authenticate_tag, config, control, devices, display, handle_control, handle_json_control,
+    };
     use deckstream_proto::crypto::InputCipher;
     use deckstream_proto::packet::{
         GamepadState, HeldInput, InputEvent, PacketType, decode_app_list_chunk, parse_header,
@@ -2708,7 +3248,7 @@ mod tests {
         let deck = UdpSocket::bind("127.0.0.1:0").unwrap();
         deck.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let (launcher, thread) =
-            spawn_launcher(crate::steam::SteamLibrary::new(), Arc::clone(&host), "psk".into()).unwrap();
+            spawn_launcher(crate::steam::SteamLibrary::new(), Arc::clone(&host), Arc::default()).unwrap();
         let nonce = [7u8; 16];
         let peer = deck.local_addr().unwrap();
         queue_launcher_job(&launcher, LauncherJob::AppList { peer, nonce }, peer);
@@ -2870,5 +3410,437 @@ mod tests {
         assert!(config.virtual_display);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "web=off\nvirtual_display=on\nvirtual_size=1920x1080\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn deck_session(device_id: Option<&str>) -> DeckSessionInfo {
+        DeckSessionInfo {
+            device_id: device_id.map(str::to_owned),
+            device_name: "Deck".into(),
+            peer: "[::ffff:192.168.5.20]:40000".into(),
+            width: 1280,
+            height: 800,
+            fps: 90,
+            codec: "HEVC Main10".into(),
+            started_at_unix: 1,
+            bitrate_kbps: 24_000,
+            rtt_ms: 3.5,
+            loss_pct: 0.1,
+        }
+    }
+
+    fn facts(deck: Option<DeckSessionInfo>) -> RuntimeFacts {
+        RuntimeFacts {
+            udp_port: 47989,
+            uptime_secs: 42,
+            endpoints: vec!["192.168.5.13:47989".into()],
+            monitors: vec!["DP-2".into()],
+            active_monitor: Some("DP-2".into()),
+            fallback: display::Status::Ready,
+            deck_session: deck,
+        }
+    }
+
+    /// A host's settings, devices and paired browsers in a directory of their own.
+    struct Fixture {
+        dir: std::path::PathBuf,
+        config: config::HostConfig,
+        web: Option<crate::web::WebServer>,
+        stopping: Option<std::thread::JoinHandle<()>>,
+        devices: devices::DeviceStore,
+        clients: crate::web::Clients,
+        identity: devices::HostIdentity,
+        run: RunSettings,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("deckstream-json-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let config = config::HostConfig::load_from(dir.join("host.conf"));
+            let run = RunSettings {
+                max_bitrate: config.max_bitrate_kbps,
+                min_bitrate: config.min_bitrate_kbps,
+                web_port: config.web_port,
+                audio: true,
+                input: true,
+                monitor: None,
+                pins: CliPins::default(),
+            };
+            Self {
+                identity: devices::HostIdentity::load_or_create_at(&dir.join("host-id")).unwrap(),
+                devices: devices::DeviceStore::load_from(dir.join("devices.json")),
+                clients: crate::web::Clients::new(dir.join("web-clients")),
+                dir,
+                config,
+                web: None,
+                stopping: None,
+                run,
+            }
+        }
+
+        fn ask(&mut self, json: &str, facts: &RuntimeFacts) -> (serde_json::Value, JsonEffects) {
+            let request: control::JsonControlReq = serde_json::from_str(json).unwrap();
+            let mut never = |_: u16| -> anyhow::Result<crate::web::WebServer> { panic!("nothing asked for a browser server") };
+            let (answer, effects) = handle_json_control(
+                request,
+                &mut JsonContext {
+                    config: &mut self.config,
+                    web_server: &mut self.web,
+                    web_stopping: &mut self.stopping,
+                    devices: &mut self.devices,
+                    web_clients: &self.clients,
+                    identity: &self.identity,
+                    run: &self.run,
+                    facts,
+                },
+                &mut never,
+            );
+            assert!(!answer.contains('\n'), "one line: {answer}");
+            (serde_json::from_str(&answer).unwrap(), effects)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn json_get_state_reports_the_host_without_secrets() {
+        let mut f = Fixture::new("state");
+        let (_, key) = f.devices.add_device("Deck", devices::DeviceKind::SteamDeck, None).unwrap();
+        let id = f.devices.list_devices()[0].id.clone();
+        let (state, effects) = f.ask(r#"{"op":"get_state"}"#, &facts(Some(deck_session(Some(&id)))));
+        assert_eq!(effects, JsonEffects::default());
+        assert_eq!(state["ok"], true);
+        let data = &state["data"];
+        assert_eq!(data["host_id"], f.identity.host_id.as_str());
+        assert_eq!(data["host_name"], serde_json::Value::Null);
+        assert_eq!(data["effective_host_name"], crate::steam::read_hostname().as_str());
+        assert_eq!(data["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!((data["uptime_secs"].as_u64(), data["udp_port"].as_u64()), (Some(42), Some(47989)));
+        assert_eq!(data["config"]["web_port"], 47990);
+        let runtime = &data["runtime"];
+        assert_eq!(runtime["web_running"], false);
+        assert_eq!(runtime["web_port"], serde_json::Value::Null);
+        assert_eq!(runtime["monitors"], serde_json::json!(["DP-2"]));
+        assert_eq!(runtime["virtual_fallback_active"], false);
+        assert_eq!(runtime["deck_session"]["device_id"], id.as_str());
+        assert_eq!(runtime["deck_session"]["device_name"], "Deck");
+        assert_eq!(runtime["web_session"], serde_json::Value::Null);
+        assert_eq!(runtime["pending_pairings"], serde_json::json!([]));
+        let text = state.to_string();
+        assert!(!text.contains(&key) && !text.contains("\"key\""), "{text}");
+    }
+
+    #[test]
+    fn json_update_config_applies_whole_patches_and_refuses_bad_ones_untouched() {
+        let mut f = Fixture::new("update");
+        let file = f.dir.join("host.conf");
+        let (answer, effects) = f.ask(
+            r#"{"op":"update_config","patch":{"host_name":"Den PC","monitor":"HDMI-A-1","max_bitrate_kbps":80000,"min_bitrate_kbps":4000,"virtual_display":false,"web_port":48000}}"#,
+            &facts(None),
+        );
+        assert_eq!(answer["ok"], true, "{answer}");
+        assert!(effects.config_changed && !effects.kick_deck);
+        assert_eq!(answer["data"]["restart_required_fields"], serde_json::json!([]));
+        assert_eq!(answer["data"]["state"]["effective_host_name"], "Den PC");
+        assert_eq!(f.config.monitor.as_deref(), Some("HDMI-A-1"));
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(config::HostConfig::load_from(file.clone()), f.config, "saved as applied: {saved}");
+        // The run follows the new limits, the port and the monitor; the command line would win.
+        let mut run = f.run.clone();
+        run.follow(&f.config);
+        assert_eq!((run.max_bitrate, run.min_bitrate, run.web_port, run.monitor.as_deref()), (80_000, 4_000, 48000, Some("HDMI-A-1")));
+        let mut pinned = RunSettings { pins: CliPins { max_bitrate: true, monitor: true, ..CliPins::default() }, ..f.run.clone() };
+        pinned.follow(&f.config);
+        assert_eq!((pinned.max_bitrate, pinned.monitor), (120_000, None));
+
+        for bad in [
+            r#"{"op":"update_config","patch":{"host_name":"ok","web_port":80}}"#,
+            r#"{"op":"update_config","patch":{"min_bitrate_kbps":50000,"max_bitrate_kbps":40000}}"#,
+            r#"{"op":"update_config","patch":{"codec":"vp9"}}"#,
+            r#"{"op":"update_config","patch":{"monitor":"DP 1; reboot"}}"#,
+        ] {
+            let before = (f.config.clone(), std::fs::read_to_string(&file).unwrap());
+            let (answer, effects) = f.ask(bad, &facts(None));
+            assert_eq!(answer["ok"], false, "{bad}");
+            assert!(answer["error"].as_str().is_some_and(|e| !e.is_empty()));
+            assert!(!effects.config_changed);
+            assert_eq!((f.config.clone(), std::fs::read_to_string(&file).unwrap()), before, "nothing changed: {bad}");
+        }
+
+        // Sound and input start with the host; changing them says so.
+        let (answer, _) = f.ask(r#"{"op":"update_config","patch":{"audio_enabled":false}}"#, &facts(None));
+        assert_eq!(answer["data"]["restart_required_fields"], serde_json::json!(["audio_enabled"]));
+        f.run.pins.input = true;
+        let (answer, _) = f.ask(r#"{"op":"update_config","patch":{"input_enabled":false}}"#, &facts(None));
+        assert_eq!(answer["data"]["cli_overridden_fields"], serde_json::json!(["input_enabled"]));
+        // Input is the command line's for this run; sound still waits for the restart asked for above.
+        assert_eq!(answer["data"]["restart_required_fields"], serde_json::json!(["audio_enabled"]));
+        let (answer, _) = f.ask(r#"{"op":"update_config","patch":{"audio_enabled":true}}"#, &facts(None));
+        assert_eq!(answer["data"]["restart_required_fields"], serde_json::json!([]), "back to what runs");
+    }
+
+    #[test]
+    fn json_update_config_that_cannot_start_the_browser_server_changes_nothing() {
+        let mut f = Fixture::new("update-web");
+        f.config.web_enabled = false;
+        f.config.save().unwrap();
+        let file = f.dir.join("host.conf");
+        let before = std::fs::read_to_string(&file).unwrap();
+        let request: control::JsonControlReq =
+            serde_json::from_str(r#"{"op":"update_config","patch":{"web_enabled":true,"web_port":48001}}"#).unwrap();
+        let mut ports = Vec::new();
+        let mut fails = |port: u16| -> anyhow::Result<crate::web::WebServer> {
+            ports.push(port);
+            anyhow::bail!("TCP port {port} for the browser stream is taken")
+        };
+        let facts = facts(None);
+        let (answer, effects) = handle_json_control(
+            request,
+            &mut JsonContext {
+                config: &mut f.config,
+                web_server: &mut f.web,
+                web_stopping: &mut f.stopping,
+                devices: &mut f.devices,
+                web_clients: &f.clients,
+                identity: &f.identity,
+                run: &f.run,
+                facts: &facts,
+            },
+            &mut fails,
+        );
+        assert_eq!(ports, [48001], "started on the new port");
+        assert!(answer.contains("the browser server did not start: TCP port 48001"), "{answer}");
+        assert!(!effects.config_changed);
+        assert!(!f.config.web_enabled && f.config.web_port == 47990);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before, "the file is put back");
+    }
+
+    #[test]
+    fn json_device_requests_list_rename_and_remove_both_kinds() {
+        let mut f = Fixture::new("devices");
+        let (deck, deck_key) = f.devices.add_device("Deck", devices::DeviceKind::SteamDeck, None).unwrap();
+        let (laptop, _) = f.devices.add_device("Laptop", devices::DeviceKind::Desktop, None).unwrap();
+        let token = f.clients.add("TV").unwrap();
+        let tv = f.clients.list_clients()[0].clone();
+        let playing = facts(Some(deck_session(Some(&deck.id))));
+
+        let (list, _) = f.ask(r#"{"op":"list_devices"}"#, &playing);
+        let native = list["data"]["native"].as_array().unwrap();
+        assert_eq!(native.len(), 2);
+        assert_eq!((native[0]["id"].as_str(), native[0]["connected"].as_bool()), (Some(deck.id.as_str()), Some(true)));
+        assert_eq!(native[1]["connected"], false);
+        assert_eq!(native[0]["kind"], "steam_deck");
+        assert_eq!(list["data"]["browser"][0]["id"], tv.id.as_str());
+        assert_eq!(list["data"]["browser"][0]["connected"], false);
+        let text = list.to_string();
+        assert!(!text.contains(&deck_key) && !text.contains(&token) && !text.contains("\"key\""), "{text}");
+
+        let rename = |kind: &str, id: &str, name: &str| {
+            format!(r#"{{"op":"rename_device","kind":"{kind}","id":"{id}","name":"{name}"}}"#)
+        };
+        let (answer, _) = f.ask(&rename("native", &laptop.id, "Work laptop"), &playing);
+        assert_eq!(answer["data"]["renamed"], true);
+        assert_eq!(f.devices.get(&laptop.id).unwrap().name, "Work laptop");
+        let (answer, _) = f.ask(&rename("native", "0000000000000000", "Nobody"), &playing);
+        assert_eq!(answer["data"]["renamed"], false);
+        let (answer, _) = f.ask(&rename("native", &laptop.id, ""), &playing);
+        assert_eq!(answer["ok"], false);
+        assert_eq!(f.devices.get(&laptop.id).unwrap().name, "Work laptop", "a bad name changes nothing");
+        // Browsers, with the browser server off: straight in the file.
+        let (answer, _) = f.ask(&rename("browser", &tv.id, "Bedroom TV"), &playing);
+        assert_eq!(answer["data"]["renamed"], true);
+        assert_eq!(f.clients.identify(&token).unwrap().1, "Bedroom TV");
+
+        // Removing a device that is not streaming ends nothing.
+        let (answer, effects) = f.ask(&format!(r#"{{"op":"remove_device","kind":"native","id":"{}"}}"#, laptop.id), &playing);
+        assert_eq!((answer["data"]["removed"].as_bool(), answer["data"]["disconnected"].as_bool()), (Some(true), Some(false)));
+        assert!(!effects.kick_deck);
+        let (answer, _) = f.ask(&format!(r#"{{"op":"remove_device","kind":"browser","id":"{}"}}"#, tv.hash), &playing);
+        assert_eq!(answer["data"]["removed"], true);
+        assert!(f.clients.identify(&token).is_none(), "its token no longer works");
+        let (answer, _) = f.ask(&format!(r#"{{"op":"remove_device","kind":"browser","id":"{}"}}"#, tv.hash), &playing);
+        assert_eq!(answer["data"]["removed"], false);
+    }
+
+    #[test]
+    fn json_removing_the_streaming_device_ends_its_session_and_revokes_its_key() {
+        let mut f = Fixture::new("kick");
+        let (deck, deck_key) = f.devices.add_device("Deck", devices::DeviceKind::SteamDeck, None).unwrap();
+        let playing = facts(Some(deck_session(Some(&deck.id))));
+        let (answer, effects) = f.ask(&format!(r#"{{"op":"remove_device","kind":"native","id":"{}"}}"#, deck.id), &playing);
+        assert_eq!((answer["data"]["removed"].as_bool(), answer["data"]["disconnected"].as_bool()), (Some(true), Some(true)));
+        assert!(effects.kick_deck, "the main loop ends the session now");
+        let nonce = [9u8; 16];
+        let tag = deckstream_proto::crypto::handshake_tag(&deck_key, "HELLO", &nonce, b"");
+        assert!(authenticate_tag(&f.devices, "legacy", "HELLO", &nonce, b"", &tag).is_none(), "its next Hello fails");
+        assert!(devices::DeviceStore::load_from(f.dir.join("devices.json")).list_devices().is_empty());
+
+        // A client on the shared PSK has no device to remove.
+        let legacy = facts(Some(deck_session(None)));
+        let (_, effects) = f.ask(r#"{"op":"remove_device","kind":"native","id":"ffffffffffffffff"}"#, &legacy);
+        assert!(!effects.kick_deck);
+    }
+
+    #[test]
+    fn json_disconnect_and_cancel_pairing() {
+        let mut f = Fixture::new("disconnect");
+        let (answer, effects) = f.ask(r#"{"op":"disconnect_session","target":"deck"}"#, &facts(None));
+        assert_eq!((answer["data"]["deck"].as_bool(), effects.kick_deck), (Some(false), false), "nothing to end");
+        let playing = facts(Some(deck_session(None)));
+        let (answer, effects) = f.ask(r#"{"op":"disconnect_session","target":"all"}"#, &playing);
+        assert_eq!((answer["data"]["deck"].as_bool(), answer["data"]["browser"].as_bool()), (Some(true), Some(false)));
+        assert!(effects.kick_deck);
+        let (_, effects) = f.ask(r#"{"op":"disconnect_session","target":"browser"}"#, &playing);
+        assert!(!effects.kick_deck, "only the browser was asked for");
+
+        let (answer, _) = f.ask(r#"{"op":"cancel_pairing","kind":"native","peer_ip":"192.168.5.30"}"#, &playing);
+        assert_eq!(answer["data"]["cancelled"], false);
+        let (answer, _) = f.ask(r#"{"op":"cancel_pairing","kind":"browser","peer_ip":"192.168.5.30"}"#, &playing);
+        assert_eq!(answer["data"]["cancelled"], false, "no browser server");
+        let (answer, _) = f.ask(r#"{"op":"cancel_pairing","kind":"browser","peer_ip":"not-an-ip"}"#, &playing);
+        assert_eq!(answer["ok"], false);
+    }
+
+    #[test]
+    fn each_device_signs_with_its_own_key_and_the_psk_still_works() {
+        use deckstream_proto::crypto::{handshake_tag, verify_handshake_tag};
+        let mut store = devices::DeviceStore::default();
+        let (deck, deck_key) = store.add_device("Deck", devices::DeviceKind::SteamDeck, None).unwrap();
+        let (_, laptop_key) = store.add_device("Laptop", devices::DeviceKind::Desktop, None).unwrap();
+        let psk = "0123456789abcdef01234567";
+        let nonce = [3u8; 16];
+
+        // Hello: the Welcome is signed with the key that signed the Hello.
+        let hello = handshake_tag(&deck_key, "HELLO", &nonce, b"");
+        let auth = authenticate_tag(&store, psk, "HELLO", &nonce, b"", &hello).unwrap();
+        assert_eq!(auth.device_id.as_deref(), Some(deck.id.as_str()));
+        let welcome = handshake_tag(&auth.key, "WELCOME", &[4; 16], b"extra");
+        assert!(verify_handshake_tag(&deck_key, "WELCOME", &[4; 16], b"extra", &welcome));
+        assert!(!verify_handshake_tag(psk, "WELCOME", &[4; 16], b"extra", &welcome));
+        assert!(!verify_handshake_tag(&laptop_key, "WELCOME", &[4; 16], b"extra", &welcome));
+        // The shared PSK, as every Deck paired before used it.
+        let legacy = authenticate_tag(&store, psk, "HELLO", &nonce, b"", &handshake_tag(psk, "HELLO", &nonce, b"")).unwrap();
+        assert_eq!((legacy.device_id, legacy.key.as_str()), (None, psk));
+        assert!(authenticate_tag(&store, psk, "HELLO", &nonce, b"", &handshake_tag("other", "HELLO", &nonce, b"")).is_none());
+        // A tag from another domain does not pass.
+        assert!(authenticate_tag(&store, psk, "LAUNCH", &nonce, b"", &hello).is_none());
+
+        // Settings: the request and its reply under the device's key.
+        use deckstream_proto::packet::{
+            SettingsAction, SettingsReply, SettingsRequest, decode_settings_reply, encode_settings_reply,
+            encode_settings_req, parse_header,
+        };
+        let req = SettingsRequest { action: SettingsAction::Web(true), challenge: [1; 16], nonce: [2; 16] };
+        let packet = encode_settings_req(&laptop_key, &req);
+        let (_, _, body) = parse_header(&packet).unwrap();
+        let (got, auth) = authenticate_settings(&store, psk, body).unwrap();
+        assert_eq!((got, auth.device_name.as_str()), (req, "Laptop"));
+        let reply = SettingsReply {
+            nonce: req.nonce,
+            web: true,
+            virtual_display: true,
+            failed: false,
+            stale: false,
+            challenge: [5; 16],
+            reason: String::new(),
+        };
+        let reply_packet = encode_settings_reply(&auth.key, &reply);
+        let (_, _, reply_body) = parse_header(&reply_packet).unwrap();
+        assert!(decode_settings_reply(&laptop_key, reply_body).is_ok());
+        assert!(decode_settings_reply(psk, reply_body).is_err());
+        let forged = encode_settings_req("someone else", &req);
+        let (_, _, forged_body) = parse_header(&forged).unwrap();
+        let why = authenticate_settings(&store, psk, forged_body).unwrap_err().to_string();
+        assert!(why.contains("bad tag"), "{why}");
+        assert!(authenticate_settings(&store, psk, &forged_body[1..]).is_err(), "a cut request");
+    }
+
+    #[test]
+    fn launch_acks_are_signed_with_the_requesting_devices_key() {
+        use deckstream_proto::crypto::verify_handshake_tag;
+        use deckstream_proto::packet::decode_launch_app_ack;
+        let host = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let deck = UdpSocket::bind("127.0.0.1:0").unwrap();
+        deck.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let name = Arc::new(std::sync::Mutex::new(Some("Den PC".to_string())));
+        let (launcher, thread) =
+            spawn_launcher(crate::steam::SteamLibrary::new(), Arc::clone(&host), Arc::clone(&name)).unwrap();
+        let peer = deck.local_addr().unwrap();
+        let key = "ab".repeat(32);
+        // App 0 is the desktop: nothing is started.
+        let nonce = [6u8; 16];
+        queue_launcher_job(&launcher, LauncherJob::Launch { peer, app_id: 0, nonce, reply_key: key.clone() }, peer);
+        let mut buf = [0u8; 2048];
+        let n = deck.recv(&mut buf).expect("the ack arrives");
+        let (ptype, _, body) = parse_header(&buf[..n]).unwrap();
+        assert!(matches!(ptype, PacketType::LaunchAppAck));
+        let (app_id, ok, ack_nonce, ack_tag, _) = decode_launch_app_ack(body).unwrap();
+        assert_eq!((app_id, ok, ack_nonce), (0, true, nonce));
+        assert!(verify_handshake_tag(&key, "LAUNCH_ACK", &nonce, &0u32.to_le_bytes(), &ack_tag));
+        assert!(!verify_handshake_tag("psk", "LAUNCH_ACK", &nonce, &0u32.to_le_bytes(), &ack_tag));
+
+        // The catalog carries the name set for the host.
+        queue_launcher_job(&launcher, LauncherJob::AppList { peer, nonce }, peer);
+        let mut catalog = Vec::new();
+        loop {
+            let n = deck.recv(&mut buf).expect("the catalog arrives");
+            let (_, _, body) = parse_header(&buf[..n]).unwrap();
+            let (_, idx, total, chunk) = decode_app_list_chunk(body).unwrap();
+            assert_eq!(usize::from(idx), catalog.len() / super::LAUNCHER_CHUNK_SIZE, "in order on loopback");
+            catalog.extend_from_slice(chunk);
+            if idx + 1 == total {
+                break;
+            }
+        }
+        let list = deckstream_proto::packet::LauncherAppList::decode(&catalog).unwrap();
+        assert_eq!(list.host_name, "Den PC");
+        drop(launcher);
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn the_command_line_wins_over_host_conf_only_where_given() {
+        use clap::{CommandFactory, FromArgMatches};
+        let parse = |argv: &[&str]| {
+            let matches = super::Args::command().try_get_matches_from(argv).unwrap();
+            let args = super::Args::from_arg_matches(&matches).unwrap();
+            (CliPins::from_matches(&matches), args)
+        };
+        let mut conf = config::HostConfig::default();
+        conf.max_bitrate_kbps = 80_000;
+        conf.min_bitrate_kbps = 4_000;
+        conf.web_port = 48000;
+        conf.monitor = Some("HDMI-A-1".into());
+        conf.audio_enabled = false;
+
+        let (pins, args) = parse(&["deckstream-host"]);
+        assert_eq!(pins, CliPins::default(), "defaults are not the command line");
+        let run = RunSettings::with_config(&args, pins, &conf);
+        assert_eq!((run.max_bitrate, run.min_bitrate, run.web_port), (80_000, 4_000, 48000));
+        assert_eq!((run.monitor.as_deref(), run.audio, run.input), (Some("HDMI-A-1"), false, true));
+
+        let (pins, args) = parse(&[
+            "deckstream-host",
+            "--max-bitrate",
+            "50000",
+            "--web-port",
+            "49000",
+            "--monitor",
+            "DP-2",
+            "--no-input",
+        ]);
+        assert!(pins.max_bitrate && pins.web_port && pins.monitor && pins.input && !pins.min_bitrate && !pins.audio);
+        let run = RunSettings::with_config(&args, pins, &conf);
+        assert_eq!((run.max_bitrate, run.min_bitrate, run.web_port), (50_000, 4_000, 49000));
+        assert_eq!((run.monitor.as_deref(), run.audio, run.input), (Some("DP-2"), false, false));
+
+        // A floor from host.conf over a ceiling from the command line: the ceiling holds.
+        let (pins, args) = parse(&["deckstream-host", "--max-bitrate", "3000"]);
+        let run = RunSettings::with_config(&args, pins, &conf);
+        assert_eq!((run.max_bitrate, run.min_bitrate), (3_000, 3_000));
     }
 }

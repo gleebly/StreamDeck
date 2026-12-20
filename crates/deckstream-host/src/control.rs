@@ -8,9 +8,24 @@
 //! ok web=on virtual=off      (or: err <reason>)
 //! ```
 //!
+//! A line starting with `json ` is a JSON request instead (`JsonControlReq`, up to 16 KiB), for the desktop app; its
+//! answer is one line of JSON, `{"ok":true,"data":...}` or `{"ok":false,"error":"<reason>"}`:
+//!
+//! ```text
+//! json {"op":"get_state"}
+//! json {"op":"update_config","patch":{"web_port":48000}}
+//! json {"op":"list_devices"}
+//! json {"op":"rename_device","kind":"native","id":"<id>","name":"Living room Deck"}
+//! json {"op":"remove_device","kind":"browser","id":"<id or hash>"}
+//! json {"op":"disconnect_session","target":"deck"|"browser"|"all"}
+//! json {"op":"cancel_pairing","kind":"browser","peer_ip":"192.168.5.30"}
+//! ```
+//!
 //! The socket is read on a thread of its own; the main loop picks commands up without waiting and answers each.
 
+use crate::config::ConfigPatch;
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -22,6 +37,11 @@ use std::time::Duration;
 
 /// The longest command line taken; every real one is a few bytes.
 const MAX_LINE: usize = 256;
+/// The longest `json ` line taken.
+pub const MAX_JSON_LINE: usize = 16_384;
+const JSON_PREFIX: &[u8] = b"json ";
+/// At most this much of what a client sent past its line is read away before closing (see `serve_client`).
+const MAX_DRAIN: usize = 64 * 1024;
 /// How long a client has to send its line and to take the answer.
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long the main loop has to answer.
@@ -57,6 +77,57 @@ pub enum ControlCommand {
 
 /// A command and where its one-line answer goes.
 pub type ControlRequest = (ControlCommand, SyncSender<String>);
+
+/// Which kind of paired device a JSON request is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceKindParam {
+    Native,
+    Browser,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisconnectTarget {
+    Deck,
+    Browser,
+    All,
+}
+
+/// A request after `json ` on the control socket. Requests without fields are written `GetState {}` rather than
+/// `GetState`: serde lets unknown fields through on a unit variant, and a typo has to be refused.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum JsonControlReq {
+    GetState {},
+    UpdateConfig { patch: ConfigPatch },
+    ListDevices {},
+    RenameDevice { kind: DeviceKindParam, id: String, name: String },
+    RemoveDevice { kind: DeviceKindParam, id: String },
+    DisconnectSession { target: DisconnectTarget },
+    CancelPairing { kind: DeviceKindParam, peer_ip: String },
+}
+
+/// A JSON request and where its one-line answer goes.
+pub type JsonControlRequest = (JsonControlReq, SyncSender<String>);
+
+/// `{"ok":true,"data":...}`, on one line.
+pub fn json_ok(data: serde_json::Value) -> String {
+    serde_json::json!({ "ok": true, "data": data }).to_string()
+}
+
+/// `{"ok":false,"error":"..."}`, on one line.
+pub fn json_err(error: impl std::fmt::Display) -> String {
+    serde_json::json!({ "ok": false, "error": error.to_string() }).to_string()
+}
+
+/// One line from a client.
+#[derive(Debug, PartialEq, Eq)]
+enum Line {
+    Text(String),
+    /// What follows `json `.
+    Json(String),
+}
 
 pub fn parse_command(line: &str) -> Result<ControlCommand, &'static str> {
     let mut words = line.split_ascii_whitespace();
@@ -124,7 +195,18 @@ impl ControlServer {
     ///
     /// The caller must already hold the host's single-instance lock (the UDP port), so that a socket found at
     /// `path` cannot belong to a running host.
+    /// Without JSON requests. The host itself uses `start_with_json`.
+    #[cfg(test)]
     pub fn start(path: PathBuf, commands: SyncSender<ControlRequest>) -> Result<Self> {
+        Self::start_with_json(path, commands, None)
+    }
+
+    /// `start`, with `json ` requests going to `json`; without it they are refused.
+    pub fn start_with_json(
+        path: PathBuf,
+        commands: SyncSender<ControlRequest>,
+        json: Option<SyncSender<JsonControlRequest>>,
+    ) -> Result<Self> {
         match std::fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_socket() => std::fs::remove_file(&path)
                 .with_context(|| format!("removing the stale control socket {}", path.display()))?,
@@ -145,7 +227,7 @@ impl ControlServer {
         let stopping = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
             .name("ds-ctl".into())
-            .spawn(move || accept_loop(&listener, &commands, &stopping))
+            .spawn(move || accept_loop(&listener, &commands, json.as_ref(), &stopping))
             .context("starting the control socket thread");
         let thread = match thread {
             Ok(t) => t,
@@ -178,12 +260,17 @@ impl Drop for ControlServer {
     }
 }
 
-fn accept_loop(listener: &UnixListener, commands: &SyncSender<ControlRequest>, stop: &AtomicBool) {
+fn accept_loop(
+    listener: &UnixListener,
+    commands: &SyncSender<ControlRequest>,
+    json: Option<&SyncSender<JsonControlRequest>>,
+    stop: &AtomicBool,
+) {
     let me = current_uid();
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
-                if let Err(e) = serve_client(stream, commands, me) {
+                if let Err(e) = serve_client(stream, commands, json, me) {
                     log::debug!("Control socket: {e:#}");
                 }
             }
@@ -198,7 +285,12 @@ fn accept_loop(listener: &UnixListener, commands: &SyncSender<ControlRequest>, s
 
 /// Reads one line, has the main loop answer it, and writes the answer back. Clients are taken one at a time, each
 /// within a few seconds, so a stuck one holds up the others only briefly.
-fn serve_client(stream: UnixStream, commands: &SyncSender<ControlRequest>, me: u32) -> Result<()> {
+fn serve_client(
+    stream: UnixStream,
+    commands: &SyncSender<ControlRequest>,
+    json: Option<&SyncSender<JsonControlRequest>>,
+    me: u32,
+) -> Result<()> {
     let uid = peer_uid(&stream).context("reading the peer's credentials")?;
     if uid != me {
         log::warn!("Control socket: refused a connection from uid {uid}");
@@ -208,11 +300,17 @@ fn serve_client(stream: UnixStream, commands: &SyncSender<ControlRequest>, me: u
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let reply = match read_line(&stream) {
-        Ok(line) => match parse_command(&line) {
-            Ok(command) => ask_main_loop(command, commands),
+        Ok(Line::Text(line)) => match parse_command(&line) {
+            Ok(command) => ask_main_loop(command, commands, |why| format!("err {why}")),
             Err(why) => format!("err {why}"),
         },
-        Err(why) => format!("err {why}"),
+        Ok(Line::Json(body)) => match (json, serde_json::from_str::<JsonControlReq>(&body)) {
+            (None, _) => json_err("json requests are not available"),
+            (Some(json), Ok(request)) => ask_main_loop(request, json, |why| json_err(why)),
+            (Some(_), Err(e)) => json_err(format!("bad request: {e}")),
+        },
+        Err((why, true)) => json_err(why),
+        Err((why, false)) => format!("err {why}"),
     };
     let mut writer = &stream;
     writer.write_all(reply.as_bytes())?;
@@ -220,45 +318,89 @@ fn serve_client(stream: UnixStream, commands: &SyncSender<ControlRequest>, me: u
     // Linux resets a Unix stream closed with bytes still unread, and the client then loses the answer (a line too
     // long, say). Whatever has already arrived, up to a bound, is discarded first; nothing is waited for.
     stream.set_nonblocking(true)?;
-    let mut rest = [0u8; 1024];
-    let _ = (&stream).read(&mut rest);
+    let mut rest = [0u8; 4096];
+    let mut drained = 0;
+    while drained < MAX_DRAIN {
+        match (&stream).read(&mut rest) {
+            Ok(n) if n > 0 => drained += n,
+            _ => break,
+        }
+    }
     Ok(())
 }
 
-/// One line of at most `MAX_LINE` bytes, without its line ending.
-fn read_line(stream: &UnixStream) -> Result<String, &'static str> {
+/// The longest line `start` may be the beginning of: a JSON one while it still reads like `json `.
+fn line_cap(start: &[u8]) -> usize {
+    if JSON_PREFIX.starts_with(&start[..start.len().min(JSON_PREFIX.len())]) { MAX_JSON_LINE } else { MAX_LINE }
+}
+
+/// One line without its line ending: a command of at most `MAX_LINE` bytes, or `json ` and a request of at most
+/// `MAX_JSON_LINE` bytes in all. Reading stops as soon as the line is too long for what it is. An error says whether
+/// the line was a JSON one, so that the answer can be too.
+fn read_line(stream: &UnixStream) -> Result<Line, (&'static str, bool)> {
     let mut buf = Vec::with_capacity(64);
-    let read = BufReader::new(stream.take(MAX_LINE as u64 + 1)).read_until(b'\n', &mut buf);
-    match read {
-        Ok(_) => {}
-        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => return Err("timed out"),
-        Err(_) => return Err("read failed"),
+    let mut reader = BufReader::new(stream.take(MAX_JSON_LINE as u64 + 1));
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(available) => available,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => {
+                let json = buf.starts_with(JSON_PREFIX);
+                return Err(match e.kind() {
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut => ("timed out", json),
+                    _ => ("read failed", json),
+                });
+            }
+        };
+        if available.is_empty() {
+            break;
+        }
+        let (used, done) = match available.iter().position(|&b| b == b'\n') {
+            Some(end) => (end + 1, true),
+            None => (available.len(), false),
+        };
+        buf.extend_from_slice(&available[..used]);
+        reader.consume(used);
+        if done || buf.len() > line_cap(&buf) {
+            break;
+        }
     }
+    let json = buf.starts_with(JSON_PREFIX);
+    let cap = if json { MAX_JSON_LINE } else { MAX_LINE };
     if buf.last() == Some(&b'\n') {
         buf.pop();
-    } else if buf.len() > MAX_LINE {
-        return Err("line too long");
+    } else if buf.len() > cap {
+        return Err(("line too long", json));
     }
     if buf.last() == Some(&b'\r') {
         buf.pop();
     }
-    if buf.len() > MAX_LINE {
-        return Err("line too long");
+    if buf.len() > cap {
+        return Err(("line too long", json));
     }
-    String::from_utf8(buf).map_err(|_| "not text")
+    let text = String::from_utf8(buf).map_err(|_| ("not text", json))?;
+    Ok(match text.strip_prefix("json ") {
+        Some(body) => Line::Json(body.to_string()),
+        None => Line::Text(text),
+    })
 }
 
-fn ask_main_loop(command: ControlCommand, commands: &SyncSender<ControlRequest>) -> String {
+/// Hands `request` to the main loop and waits for its answer; `err` words a failure the way the line expects.
+fn ask_main_loop<R>(
+    request: R,
+    commands: &SyncSender<(R, SyncSender<String>)>,
+    err: impl Fn(&str) -> String,
+) -> String {
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-    match commands.try_send((command, reply_tx)) {
+    match commands.try_send((request, reply_tx)) {
         Ok(()) => {}
-        Err(TrySendError::Full(_)) => return "err busy, try again".into(),
-        Err(TrySendError::Disconnected(_)) => return "err the host is stopping".into(),
+        Err(TrySendError::Full(_)) => return err("busy, try again"),
+        Err(TrySendError::Disconnected(_)) => return err("the host is stopping"),
     }
     match reply_rx.recv_timeout(REPLY_TIMEOUT) {
         Ok(reply) => reply,
-        Err(RecvTimeoutError::Timeout) => "err the host did not answer in time".into(),
-        Err(RecvTimeoutError::Disconnected) => "err the host dropped the command".into(),
+        Err(RecvTimeoutError::Timeout) => err("the host did not answer in time"),
+        Err(RecvTimeoutError::Disconnected) => err("the host dropped the command"),
     }
 }
 
@@ -383,5 +525,127 @@ mod tests {
         assert!(ControlServer::start(path.clone(), tx).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep me");
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn parses_every_json_request() {
+        use JsonControlReq::*;
+        let parse = |s: &str| serde_json::from_str::<JsonControlReq>(s);
+        assert_eq!(parse(r#"{"op":"get_state"}"#).unwrap(), GetState {});
+        assert_eq!(parse(r#"{"op":"list_devices"}"#).unwrap(), ListDevices {});
+        assert_eq!(
+            parse(r#"{"op":"update_config","patch":{"web_port":48000,"monitor":"DP-2"}}"#).unwrap(),
+            UpdateConfig {
+                patch: ConfigPatch { web_port: Some(48000), monitor: Some("DP-2".into()), ..ConfigPatch::default() }
+            }
+        );
+        assert_eq!(
+            parse(r#"{"op":"rename_device","kind":"native","id":"ab","name":"Deck"}"#).unwrap(),
+            RenameDevice { kind: DeviceKindParam::Native, id: "ab".into(), name: "Deck".into() }
+        );
+        assert_eq!(
+            parse(r#"{"op":"remove_device","kind":"browser","id":"cd"}"#).unwrap(),
+            RemoveDevice { kind: DeviceKindParam::Browser, id: "cd".into() }
+        );
+        for (target, want) in [("deck", DisconnectTarget::Deck), ("browser", DisconnectTarget::Browser), ("all", DisconnectTarget::All)] {
+            assert_eq!(
+                parse(&format!(r#"{{"op":"disconnect_session","target":"{target}"}}"#)).unwrap(),
+                DisconnectSession { target: want }
+            );
+        }
+        assert_eq!(
+            parse(r#"{"op":"cancel_pairing","kind":"browser","peer_ip":"192.168.5.30"}"#).unwrap(),
+            CancelPairing { kind: DeviceKindParam::Browser, peer_ip: "192.168.5.30".into() }
+        );
+        for bad in [
+            "",
+            "{",
+            "[]",
+            r#"{"op":"reboot"}"#,
+            r#"{"op":"GetState"}"#,
+            r#"{"op":"get_state","extra":1}"#,
+            r#"{"op":"list_devices","kind":"native"}"#,
+            r#"{"op":"remove_device","kind":"usb","id":"cd"}"#,
+            r#"{"op":"remove_device","kind":"native"}"#,
+            r#"{"op":"disconnect_session","target":"everyone"}"#,
+            r#"{"op":"update_config","patch":{"web_port":"48000"}}"#,
+            r#"{"op":"update_config","patch":{"unknown":true}}"#,
+            r#"{"op":"update_config","patch":{"web_port":70000}}"#,
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn json_answers_are_one_line() {
+        assert_eq!(json_ok(serde_json::json!({"a":"x\ny"})), r#"{"data":{"a":"x\ny"},"ok":true}"#);
+        let err = json_err("line\ntoo long");
+        assert!(!err.contains('\n'), "{err}");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&err).unwrap()["ok"], false);
+    }
+
+    #[test]
+    fn answers_json_requests_over_a_live_socket() {
+        let path = temp_socket("json");
+        let (tx, rx) = mpsc::sync_channel::<ControlRequest>(QUEUE);
+        let (json_tx, json_rx) = mpsc::sync_channel::<JsonControlRequest>(QUEUE);
+        let server = ControlServer::start_with_json(path.clone(), tx, Some(json_tx)).unwrap();
+        let text_loop = std::thread::spawn(move || {
+            while let Ok((_, reply)) = rx.recv() {
+                let _ = reply.send("ok web=on virtual=on".into());
+            }
+        });
+        let json_loop = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            while let Ok((request, reply)) = json_rx.recv() {
+                let _ = reply.send(json_ok(serde_json::json!({ "op": format!("{request:?}") })));
+                seen.push(request);
+            }
+            seen
+        });
+
+        // The text commands are as they were.
+        assert_eq!(send(&path, b"status\n"), "ok web=on virtual=on\n");
+        assert_eq!(send(&path, &[b'a'; MAX_LINE + 10]), "err line too long\n");
+        let mut long_text = vec![b's'; MAX_LINE + 1];
+        long_text.push(b'\n');
+        assert_eq!(send(&path, &long_text), "err line too long\n", "the text cap holds with a newline too");
+
+        let answer = send(&path, b"json {\"op\":\"get_state\"}\n");
+        let answer: serde_json::Value = serde_json::from_str(answer.trim_end()).unwrap();
+        assert_eq!((answer["ok"].as_bool(), answer["data"]["op"].as_str()), (Some(true), Some("GetState")));
+        assert!(send(&path, b"json {\"op\":\"get_state\",\"x\":1}\n").starts_with(r#"{"error":"bad request: "#));
+
+        // Far longer than a text command may be, within the JSON cap.
+        let name = "n".repeat(4000);
+        let long = format!("json {{\"op\":\"rename_device\",\"kind\":\"native\",\"id\":\"x\",\"name\":\"{name}\"}}\r\n");
+        assert!(long.len() > MAX_LINE && long.len() < MAX_JSON_LINE);
+        assert!(send(&path, long.as_bytes()).starts_with(r#"{"data":{"op":"RenameDevice"#));
+
+        let bad = send(&path, b"json {\"op\":\"reboot\"}\n");
+        let bad: serde_json::Value = serde_json::from_str(bad.trim_end()).unwrap();
+        assert_eq!(bad["ok"], false);
+        assert!(bad["error"].as_str().unwrap().starts_with("bad request: unknown variant `reboot`"), "{bad}");
+        assert!(send(&path, b"json {not json\n").starts_with(r#"{"error":"bad request: "#));
+
+        let mut too_long = b"json ".to_vec();
+        too_long.extend(std::iter::repeat_n(b' ', MAX_JSON_LINE));
+        too_long.push(b'\n');
+        assert_eq!(send(&path, &too_long), "{\"error\":\"line too long\",\"ok\":false}\n");
+        assert_eq!(send(&path, b"json \xff\n"), "{\"error\":\"not text\",\"ok\":false}\n");
+
+        drop(server);
+        text_loop.join().unwrap();
+        let seen = json_loop.join().unwrap();
+        assert_eq!(seen.len(), 2, "only well-formed requests reach the main loop: {seen:?}");
+    }
+
+    #[test]
+    fn json_requests_are_refused_without_a_json_channel() {
+        let path = temp_socket("nojson");
+        let (tx, _rx) = mpsc::sync_channel::<ControlRequest>(QUEUE);
+        let server = ControlServer::start(path.clone(), tx).unwrap();
+        assert_eq!(send(&path, b"json {\"op\":\"get_state\"}\n"), "{\"error\":\"json requests are not available\",\"ok\":false}\n");
+        drop(server);
     }
 }

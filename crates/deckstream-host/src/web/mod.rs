@@ -18,10 +18,11 @@ pub mod rate;
 mod session;
 mod tls;
 
+pub use auth::{BrowserDevice, Clients, PendingWebPairing};
 pub use session::WebSource;
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use session::{StreamParams, WebSession};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -71,8 +72,27 @@ struct Server {
     pairing: Mutex<auth::Pairing>,
     clients: auth::Clients,
     session: Mutex<Option<WebSession>>,
+    /// Who the browser stream in `session` is for. Locked after `session` where both are.
+    session_info: Mutex<Option<ActiveWebSessionInfo>>,
     next_id: AtomicU64,
     opts: WebOptions,
+}
+
+/// The browser stream that runs, for the local control socket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ActiveWebSessionInfo {
+    pub session_id: u64,
+    /// The paired browser's id (the first 16 characters of `client_hash`).
+    pub client_id: String,
+    pub client_hash: String,
+    pub client_name: String,
+    pub peer: String,
+    pub started_at_unix: u64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub codec: String,
+    pub kbps: u32,
 }
 
 /// How long stopping the server waits for work already handed to blocking threads (a stream starting).
@@ -91,6 +111,89 @@ impl WebServer {
     pub fn is_streaming(&self) -> bool {
         self.server.session.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| !s.has_ended())
     }
+
+    /// The browser stream that runs, and whose it is.
+    pub fn active_session_info(&self) -> Option<ActiveWebSessionInfo> {
+        let session = self.server.session.lock().unwrap_or_else(|e| e.into_inner());
+        let id = session.as_ref().filter(|s| !s.has_ended())?.id;
+        let info = self.server.session_info.lock().unwrap_or_else(|e| e.into_inner());
+        info.as_ref().filter(|i| i.session_id == id).cloned()
+    }
+
+    /// Ends the browser stream, if one runs; true when there was one.
+    pub fn disconnect_session(&self) -> bool {
+        let taken = take_session_if(&self.server.session, |s| s.id, &self.server.session_info, |_| true);
+        end_in_background(taken)
+    }
+
+    /// Ends the browser stream if it is for the browser `id_or_hash` (its whole hash or 16-character id): one that
+    /// has just been unpaired. True when it was.
+    pub fn disconnect_if_client(&self, id_or_hash: &str) -> bool {
+        let taken = take_session_if(&self.server.session, |s| s.id, &self.server.session_info, |info| {
+            auth::names_client(&info.client_hash, id_or_hash)
+        });
+        end_in_background(taken)
+    }
+
+    pub fn list_clients(&self) -> Vec<BrowserDevice> {
+        self.server.clients.list_clients()
+    }
+
+    pub fn rename_client(&self, id_or_hash: &str, new_name: &str) -> Result<bool> {
+        self.server.clients.rename_client(id_or_hash, new_name)
+    }
+
+    pub fn remove_client(&self, id_or_hash: &str) -> Result<bool> {
+        self.server.clients.remove_client(id_or_hash)
+    }
+
+    /// The pairing codes waiting now. For the local control socket only: there is no HTTP route to them, as whoever
+    /// reads a code could pair.
+    pub fn pending_pairings(&self) -> Vec<PendingWebPairing> {
+        self.server.pairing.lock().unwrap_or_else(|e| e.into_inner()).pending(Instant::now())
+    }
+
+    pub fn cancel_pairing(&self, ip: IpAddr) -> bool {
+        self.server.pairing.lock().unwrap_or_else(|e| e.into_inner()).cancel(ip)
+    }
+
+    pub fn port(&self) -> u16 {
+        self.server.opts.port
+    }
+}
+
+/// The session in `slot`, taken out, when `wanted` says so of the info `info` holds for it.
+fn take_session_if<T>(
+    slot: &Mutex<Option<T>>,
+    id_of: impl Fn(&T) -> u64,
+    info: &Mutex<Option<ActiveWebSessionInfo>>,
+    wanted: impl Fn(&ActiveWebSessionInfo) -> bool,
+) -> Option<T> {
+    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let id = id_of(slot.as_ref()?);
+    let mut info = info.lock().unwrap_or_else(|e| e.into_inner());
+    let matches = info.as_ref().is_some_and(|i| i.session_id == id && wanted(i));
+    if !matches {
+        return None;
+    }
+    *info = None;
+    slot.take()
+}
+
+/// Stopping a stream waits for its thread and pipeline: that happens on a thread of its own, so the caller (the main
+/// loop) does not wait. True when there was one to end.
+fn end_in_background<T: Send + 'static>(session: Option<T>) -> bool {
+    let Some(session) = session else { return false };
+    if let Err(e) = std::thread::Builder::new().name("ds-web-end".into()).spawn(move || drop(session)) {
+        // A failed spawn drops the closure, and the session in it, right here.
+        log::warn!("Ended the browser stream on the calling thread ({e})");
+    }
+    true
+}
+
+/// `~/.config/deckstream/web-clients`: the paired browsers, also while the browser server is off.
+pub fn clients() -> Clients {
+    Clients::new(config_dir().join("web-clients"))
 }
 
 impl Drop for WebServer {
@@ -141,6 +244,7 @@ fn start_in(opts: WebOptions, dir: &std::path::Path) -> Result<WebServer> {
         pairing: Mutex::default(),
         clients: auth::Clients::new(dir.join("web-clients")),
         session: Mutex::new(None),
+        session_info: Mutex::new(None),
         next_id: AtomicU64::new(1),
         opts,
     });
@@ -551,7 +655,8 @@ async fn route(server: &Arc<Server>, request: Request, peer: SocketAddr) -> Resp
         log::debug!("Browser server: refused {} {} from {peer}", request.method, request.path);
         return refused;
     }
-    let paired = request.bearer.as_deref().is_some_and(|t| server.clients.is_paired(t));
+    let client = request.bearer.as_deref().and_then(|t| server.clients.identify(t));
+    let paired = client.is_some();
     let path = request.path.split('?').next().unwrap_or("/");
     match (request.method.as_str(), path) {
         ("GET", "/" | "/index.html") => Response {
@@ -616,7 +721,8 @@ async fn route(server: &Arc<Server>, request: Request, peer: SocketAddr) -> Resp
             if !body.is_valid() {
                 return Response::error(400, "Bad request");
             }
-            start_session(server, body, peer).await
+            let Some((client_hash, client_name)) = client else { return Response::error(401, "Not paired") };
+            start_session(server, body, peer, client_hash, client_name).await
         }
         ("POST", "/api/session/answer") => {
             let Ok(body) = serde_json::from_slice::<AnswerBody>(&request.body) else {
@@ -720,7 +826,13 @@ async fn notify_now(summary: &str, body: &str) -> Result<()> {
     Ok(())
 }
 
-async fn start_session(server: &Arc<Server>, body: SessionBody, peer: SocketAddr) -> Response {
+async fn start_session(
+    server: &Arc<Server>,
+    body: SessionBody,
+    peer: SocketAddr,
+    client_hash: String,
+    client_name: String,
+) -> Response {
     let av1 = body.av1 && session::can_send_av1();
     let params = StreamParams::bounded(
         body.width,
@@ -749,7 +861,25 @@ async fn start_session(server: &Arc<Server>, body: SessionBody, peer: SocketAddr
         match WebSession::start(id, &server.opts.source, params, input) {
             Ok((session, sdp)) => {
                 let video = session.video.clone();
-                *server.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
+                let info = ActiveWebSessionInfo {
+                    session_id: id,
+                    client_id: client_hash.get(..16).unwrap_or(&client_hash).to_string(),
+                    client_hash,
+                    client_name,
+                    peer: peer.to_string(),
+                    started_at_unix: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs()),
+                    width: u32::from(params.width),
+                    height: u32::from(params.height),
+                    fps: u32::from(params.fps),
+                    codec: video.clone(),
+                    kbps: params.kbps,
+                };
+                let mut slot = server.session.lock().unwrap_or_else(|e| e.into_inner());
+                *slot = Some(session);
+                *server.session_info.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
+                drop(slot);
                 Response::json(200, serde_json::json!({ "id": id, "sdp": sdp, "video": video }))
             }
             Err(e) => {
@@ -951,6 +1081,102 @@ mod tests {
         assert!(std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok());
         drop(second);
         drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn info(session_id: u64, hash: &str) -> ActiveWebSessionInfo {
+        ActiveWebSessionInfo {
+            session_id,
+            client_id: hash[..16].to_string(),
+            client_hash: hash.to_string(),
+            client_name: "TV".into(),
+            peer: "192.168.5.30:50000".into(),
+            started_at_unix: 1,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            codec: "H.264".into(),
+            kbps: 20_000,
+        }
+    }
+
+    #[test]
+    fn only_the_named_browsers_stream_is_ended() {
+        let hash = "ab".repeat(32);
+        let other = "cd".repeat(32);
+        // A stand-in for a running stream: its id.
+        let slot = Mutex::new(Some(7u64));
+        let meta = Mutex::new(Some(info(7, &hash)));
+        let id = |s: &u64| *s;
+        assert_eq!(take_session_if(&slot, id, &meta, |i| auth::names_client(&i.client_hash, &other)), None);
+        assert_eq!(take_session_if(&slot, id, &meta, |i| auth::names_client(&i.client_hash, &other[..16])), None);
+        assert_eq!(take_session_if(&slot, id, &meta, |i| auth::names_client(&i.client_hash, "ab")), None, "too short");
+        assert_eq!(*slot.lock().unwrap(), Some(7), "still running");
+        assert_eq!(take_session_if(&slot, id, &meta, |i| auth::names_client(&i.client_hash, &hash[..16])), Some(7));
+        assert_eq!((*slot.lock().unwrap(), meta.lock().unwrap().clone()), (None, None), "ended, info gone");
+
+        // By the whole hash too.
+        let slot = Mutex::new(Some(8u64));
+        let meta = Mutex::new(Some(info(8, &hash)));
+        assert_eq!(take_session_if(&slot, id, &meta, |i| auth::names_client(&i.client_hash, &hash.to_uppercase())), Some(8));
+
+        // Info left from an earlier stream does not end a newer one.
+        let slot = Mutex::new(Some(9u64));
+        let meta = Mutex::new(Some(info(8, &hash)));
+        assert_eq!(take_session_if(&slot, id, &meta, |_| true), None);
+        assert!(end_in_background(Some(5u64)));
+        assert!(!end_in_background(None::<u64>));
+    }
+
+    #[test]
+    fn active_session_info_serializes_for_the_control_socket() {
+        let json = serde_json::to_value(info(3, &"ef".repeat(32))).unwrap();
+        assert_eq!(json["client_id"], "efefefefefefefef");
+        assert_eq!((json["width"].as_u64(), json["codec"].as_str()), (Some(1920), Some("H.264")));
+    }
+
+    #[tokio::test]
+    async fn pending_pairings_and_devices_are_not_served_over_http() {
+        let dir = std::env::temp_dir().join(format!("deckstream-web-routes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let server = Arc::new(Server {
+            tls: tls::acceptor(&dir).unwrap(),
+            connections: Arc::new(ConnectionLimits::new(MAX_CONNECTIONS, MAX_CONNECTIONS_PER_PEER)),
+            pairing: Mutex::default(),
+            clients: auth::Clients::new(dir.join("web-clients")),
+            session: Mutex::new(None),
+            session_info: Mutex::new(None),
+            next_id: AtomicU64::new(1),
+            opts: WebOptions {
+                port: 0,
+                local_only: true,
+                source: WebSource::Fixed(crate::video::VideoSource::TestPattern),
+                audio: false,
+                input: false,
+            },
+        });
+        let peer: SocketAddr = "192.168.5.30:50000".parse().unwrap();
+        // A code is waiting, so a route that showed it would have something to show.
+        let code = server.pairing.lock().unwrap().request(peer.ip(), Instant::now()).unwrap().code;
+        for (method, path) in [
+            ("GET", "/api/pair/pending"),
+            ("GET", "/api/pairings"),
+            ("GET", "/api/pending"),
+            ("GET", "/api/devices"),
+            ("GET", "/api/clients"),
+            ("POST", "/api/pair/cancel"),
+            ("POST", "/api/devices/remove"),
+        ] {
+            let mut r = request(method, Some("pc:47990"), None, Some("application/json"));
+            r.path = path.to_string();
+            let response = route(&server, r, peer).await;
+            assert_eq!(response.status, 404, "{method} {path}");
+            assert!(!String::from_utf8_lossy(&response.body).contains(&code), "{method} {path}");
+        }
+        let mut status = request("GET", Some("pc:47990"), None, None);
+        status.path = "/api/status".into();
+        let body = String::from_utf8(route(&server, status, peer).await.body).unwrap();
+        assert!(!body.contains(&code), "{body}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

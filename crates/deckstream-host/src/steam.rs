@@ -719,7 +719,8 @@ fn decode_cover_file(path: &Path) -> Option<image::DynamicImage> {
     }
 }
 
-fn read_hostname() -> String {
+/// The system's host name (Windows: `COMPUTERNAME`), else `PC`.
+pub(crate) fn read_hostname() -> String {
     #[cfg(target_os = "windows")]
     if let Ok(name) = std::env::var("COMPUTERNAME")
         && !name.trim().is_empty()

@@ -15,7 +15,8 @@
 //! addresses that own no code can never pair; they count against that address only, so that they cannot lock
 //! everyone else out.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::net::IpAddr;
@@ -62,6 +63,15 @@ impl std::fmt::Display for PairError {
             Self::Busy => write!(f, "Other browsers are pairing. Try again in a few minutes."),
         }
     }
+}
+
+/// A code waiting for a browser, for the local control socket only (never served over HTTP): whoever reads it could
+/// pair from that address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PendingWebPairing {
+    pub peer_ip: String,
+    pub code: String,
+    pub expires_in_secs: u64,
 }
 
 /// A code to show on the PC, and whether to show it now: asking again for a code still waiting shows it again only
@@ -153,6 +163,30 @@ impl Pairing {
         Err(PairError::WrongCode { tries_left })
     }
 
+    /// The codes waiting now, by address.
+    pub fn pending(&self, now: Instant) -> Vec<PendingWebPairing> {
+        let mut pending: Vec<_> = self
+            .peers
+            .iter()
+            .filter_map(|(ip, peer)| {
+                let active = peer.code.as_ref()?;
+                let left = CODE_LIFETIME.checked_sub(now.saturating_duration_since(active.created))?;
+                (!left.is_zero()).then(|| PendingWebPairing {
+                    peer_ip: ip.to_string(),
+                    code: active.code.clone(),
+                    expires_in_secs: left.as_secs().max(1),
+                })
+            })
+            .collect();
+        pending.sort_by(|a, b| a.peer_ip.cmp(&b.peer_ip));
+        pending
+    }
+
+    /// Ends the code waiting for `ip`, if one is; true when there was one. Failures stay counted.
+    pub fn cancel(&mut self, ip: IpAddr) -> bool {
+        self.peers.get_mut(&ip.to_canonical()).and_then(|peer| peer.code.take()).is_some()
+    }
+
     /// Forgets expired codes, failures older than the window and addresses with nothing left to remember, so that the
     /// map stays as small as the limits above keep it.
     fn tidy(&mut self, now: Instant) {
@@ -196,6 +230,41 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// A paired browser as the control socket shows it: never its token, which the PC does not keep.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BrowserDevice {
+    /// The first 16 characters of `hash`.
+    pub id: String,
+    pub hash: String,
+    pub name: String,
+    pub paired_at: u64,
+}
+
+/// One line of the file: `<hash> <paired at> <name>`; a line with only a hash is a browser paired with no name.
+fn parse_client_line(line: &str) -> Option<BrowserDevice> {
+    let mut parts = line.trim().splitn(3, ' ');
+    let hash = parts.next().filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    let paired_at = parts.next().and_then(|t| t.parse().ok()).unwrap_or(0);
+    let name = parts.next().map(str::trim).filter(|n| !n.is_empty()).unwrap_or("browser");
+    let hash = hash.to_ascii_lowercase();
+    Some(BrowserDevice { id: hash[..16].to_string(), hash, name: name.to_string(), paired_at })
+}
+
+/// `id_or_hash` names `device`: its whole hash, or the 16-character id. Nothing shorter, so that a prefix cannot name
+/// many browsers at once.
+pub fn names_client(hash: &str, id_or_hash: &str) -> bool {
+    let wanted = id_or_hash.trim().to_ascii_lowercase();
+    match wanted.len() {
+        64 => wanted == hash,
+        16 => hash.starts_with(&wanted),
+        _ => false,
+    }
+}
+
+/// Changes to the file (pairing on the browser server's thread, renaming and removing from the main loop) take turns,
+/// so that a rewrite cannot lose a pairing appended meanwhile.
+static CLIENTS_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Browsers paired with this PC, by the hash of their token.
 pub struct Clients {
     path: PathBuf,
@@ -206,17 +275,80 @@ impl Clients {
         Self { path }
     }
 
-    /// Read from the file every time, so that deleting a line unpairs at once.
+    /// Read from the file every time, so that deleting a line unpairs at once. The server asks `identify`, which says
+    /// who as well.
+    #[cfg(test)]
     pub fn is_paired(&self, token: &str) -> bool {
+        self.identify(token).is_some()
+    }
+
+    /// The hash and name of the browser holding `token`, if it is paired; read from the file every time, so that
+    /// deleting a line unpairs at once. Every stored hash is compared, in constant time each, so the time taken does
+    /// not tell which line matched.
+    pub fn identify(&self, token: &str) -> Option<(String, String)> {
         if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return false;
+            return None;
         }
         let hash = blake3::hash(token.as_bytes()).to_hex();
-        std::fs::read_to_string(&self.path).is_ok_and(|text| {
-            text.lines()
-                .filter_map(|line| line.split_whitespace().next())
-                .any(|stored| constant_time_eq(stored.as_bytes(), hash.as_bytes()))
-        })
+        let text = std::fs::read_to_string(&self.path).ok()?;
+        let mut found = None;
+        for device in text.lines().filter_map(parse_client_line) {
+            if constant_time_eq(device.hash.as_bytes(), hash.as_bytes()) && found.is_none() {
+                found = Some((device.hash, device.name));
+            }
+        }
+        found
+    }
+
+    pub fn list_clients(&self) -> Vec<BrowserDevice> {
+        std::fs::read_to_string(&self.path)
+            .map(|text| text.lines().filter_map(parse_client_line).collect())
+            .unwrap_or_default()
+    }
+
+    /// False when no paired browser is named so; an error for a bad name, two browsers with that id, or a failed write.
+    pub fn rename_client(&self, id_or_hash: &str, new_name: &str) -> Result<bool> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 48 || trimmed.chars().any(char::is_control) {
+            bail!("a name has to be 1 to 48 characters, without control characters");
+        }
+        let name = clean_name(trimmed);
+        self.rewrite(id_or_hash, |device| Some(format!("{} {} {name}", device.hash, device.paired_at)))
+    }
+
+    /// False when no paired browser is named so. Its token stops working at once.
+    pub fn remove_client(&self, id_or_hash: &str) -> Result<bool> {
+        self.rewrite(id_or_hash, |_| None)
+    }
+
+    /// Writes the file anew with the one browser named `id_or_hash` replaced by `change` (or left out for `None`), and
+    /// every other line as it was.
+    fn rewrite(&self, id_or_hash: &str, change: impl Fn(&BrowserDevice) -> Option<String>) -> Result<bool> {
+        let _turn = CLIENTS_FILE.lock().unwrap_or_else(|e| e.into_inner());
+        let text = match std::fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", self.path.display())),
+        };
+        let named = |line: &str| parse_client_line(line).filter(|d| names_client(&d.hash, id_or_hash));
+        match text.lines().filter(|line| named(line).is_some()).count() {
+            0 => return Ok(false),
+            1 => {}
+            _ => bail!("more than one paired browser has the id {id_or_hash}; use its whole hash"),
+        }
+        let mut out = String::with_capacity(text.len());
+        for line in text.lines() {
+            let replacement = match named(line) {
+                Some(device) => change(&device),
+                None => Some(line.to_string()),
+            };
+            if let Some(line) = replacement {
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+        crate::devices::write_private_atomic(&self.path, out.as_bytes())?;
+        Ok(true)
     }
 
     /// Pairs a new browser and returns its token.
@@ -225,6 +357,7 @@ impl Clients {
         let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         let hash = blake3::hash(token.as_bytes()).to_hex();
         let since = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let _turn = CLIENTS_FILE.lock().unwrap_or_else(|e| e.into_inner());
         append_private(&self.path, &format!("{hash} {since} {}\n", clean_name(name)))?;
         Ok(token)
     }
@@ -421,6 +554,93 @@ mod tests {
         assert!(text.ends_with(" Living room TV rm -rf\n"), "{text:?}");
         std::fs::write(&path, "").unwrap();
         assert!(!clients.is_paired(&token), "deleting the line unpairs");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pending_codes_are_listed_and_can_be_cancelled() {
+        let mut p = Pairing::default();
+        let now = Instant::now();
+        assert!(p.pending(now).is_empty());
+        let code = p.request(ip(1), now).unwrap().code;
+        let later = now + Duration::from_secs(60);
+        assert_eq!(
+            p.pending(later),
+            vec![PendingWebPairing { peer_ip: "192.168.5.1".into(), code: code.clone(), expires_in_secs: 240 }]
+        );
+        assert!(p.pending(now + CODE_LIFETIME).is_empty(), "expired");
+        let mapped: IpAddr = "::ffff:192.168.5.1".parse().unwrap();
+        assert!(!p.cancel(ip(2)), "no code for that address");
+        assert!(p.cancel(mapped), "the same address in IPv6 form");
+        assert!(!p.cancel(ip(1)), "already gone");
+        assert_eq!(p.attempt(ip(1), &code, now), Err(PairError::NoCode), "a cancelled code cannot pair");
+        assert!(p.pending(now).is_empty());
+    }
+
+    fn clients_in(name: &str) -> (PathBuf, Clients) {
+        let dir = std::env::temp_dir().join(format!("ds-web-clients-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("web-clients");
+        (dir, Clients::new(path))
+    }
+
+    #[test]
+    fn identifies_lists_renames_and_removes_browsers() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, clients) = clients_in("crud");
+        assert!(clients.list_clients().is_empty());
+        assert!(!clients.remove_client(&"0".repeat(16)).unwrap(), "no file yet");
+        let tv = clients.add("Living room TV").unwrap();
+        let laptop = clients.add("Laptop").unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir.join("web-clients")), 0o600);
+        let (tv_hash, tv_name) = clients.identify(&tv).unwrap();
+        assert_eq!(tv_name, "Living room TV");
+        assert_eq!(tv_hash, blake3::hash(tv.as_bytes()).to_hex().to_string());
+        assert!(clients.identify(&"f".repeat(64)).is_none());
+        assert!(clients.identify("short").is_none());
+
+        let list = clients.list_clients();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, tv_hash[..16]);
+        assert!(list[0].paired_at > 0);
+        let json = serde_json::to_string(&list).unwrap();
+        assert!(!json.contains(&tv) && !json.contains(&laptop), "tokens are never shown");
+
+        assert!(clients.rename_client(&list[0].id, "Bedroom TV").unwrap());
+        assert_eq!(clients.identify(&tv).unwrap().1, "Bedroom TV");
+        assert!(clients.rename_client(&list[0].id, "").is_err());
+        assert!(clients.rename_client(&list[0].id, "a\nb").is_err());
+        assert!(!clients.rename_client("abc", "Too short an id").unwrap(), "only a 16- or 64-character id names one");
+        assert!(!clients.rename_client("", "Everyone").unwrap());
+        assert_eq!(mode(&dir.join("web-clients")), 0o600, "still private after a rewrite");
+
+        assert!(clients.remove_client(&tv_hash.to_ascii_uppercase()).unwrap(), "the whole hash, any case");
+        assert!(!clients.is_paired(&tv), "removing unpairs at once");
+        assert!(clients.is_paired(&laptop), "the others stay");
+        assert!(!clients.remove_client(&tv_hash).unwrap());
+        assert_eq!(clients.list_clients().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_rewrite_keeps_lines_it_does_not_understand() {
+        let (dir, clients) = clients_in("keep");
+        let tv = clients.add("TV").unwrap();
+        let path = dir.join("web-clients");
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str("# a note someone wrote\n");
+        std::fs::write(&path, &text).unwrap();
+        let id = clients.list_clients()[0].id.clone();
+        assert!(clients.rename_client(&id, "Big TV").unwrap());
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.ends_with(" Big TV\n# a note someone wrote\n"), "{after:?}");
+        assert!(clients.is_paired(&tv));
+        // Two lines sharing an id are refused rather than both changed.
+        let line = after.lines().next().unwrap().to_string();
+        std::fs::write(&path, format!("{line}\n{line}\n")).unwrap();
+        assert!(clients.remove_client(&id).is_err());
+        assert_eq!(clients.list_clients().len(), 2, "nothing changed");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
