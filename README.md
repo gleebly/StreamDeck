@@ -164,3 +164,6 @@ GPU tests are ignored by default:
 ```bash
 SDL_VIDEODRIVER=offscreen cargo test --release -- --include-ignored --test-threads=1
 ```
+
+## License
+[MIT](LICENSE) — free to use, copy, modify, and distribute with attribution.
