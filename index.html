@@ -1,15 +1,15 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="color-scheme" content="light dark">
+  <meta name="color-scheme" content="dark light">
   <title>StreamDeck</title>
   <meta name="description" content="StreamDeck streams your PC’s games to your Steam Deck and smart TV browsers without bufferbloat. Free, open-source game streaming built for real Wi-Fi.">
-  <link rel="icon" type="image/svg+xml" href="./favicon.svg?v=20261220c">
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg?v=20261220g">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet">
   <script>
     (() => {
       try {
@@ -20,8 +20,8 @@
       } catch {}
     })();
   </script>
-  <link rel="stylesheet" href="./styles.css?v=20261220e">
-  <script src="./app.js?v=20261220c" defer></script>
+  <link rel="stylesheet" href="./styles.css?v=20261220h">
+  <script src="./app.js?v=20261220g" defer></script>
 </head>
 <body id="top">
   <a class="skip-link" href="#main">Skip to content</a>
@@ -30,182 +30,325 @@
     <symbol id="icon-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
     <symbol id="icon-external" viewBox="0 0 24 24"><path d="M7 17 17 7M9 7h8v8"/></symbol>
     <symbol id="icon-wifi" viewBox="0 0 24 24"><path d="M5 12.6a10 10 0 0 1 14 0M8.5 16.1a5 5 0 0 1 7 0M2 9a15 15 0 0 1 20 0"/><circle cx="12" cy="19.5" r="1.2" fill="currentColor" stroke="none"/></symbol>
-    <symbol id="icon-gamepad" viewBox="0 0 24 24"><path d="M6.5 7h11c2.4 0 4 2.4 4.5 7.5.4 3.5-2.1 4.5-4.3 2L15.8 14H8.2l-1.9 2.5C4.1 19 1.6 18 2 14.5 2.5 9.4 4.1 7 6.5 7Z"/><path d="M6.5 11h3M8 9.5v3"/><circle cx="15.5" cy="10.2" r=".8" fill="currentColor" stroke="none"/><circle cx="17.5" cy="11.8" r=".8" fill="currentColor" stroke="none"/></symbol>
     <symbol id="icon-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18"/></symbol>
     <symbol id="icon-tv" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="2.5"/><path d="M8 21h8m-4-4v4"/></symbol>
     <symbol id="icon-moon" viewBox="0 0 24 24"><path d="M21 13.2A8.8 8.8 0 1 1 10.8 3a7 7 0 0 0 10.2 10.2Z"/></symbol>
     <symbol id="icon-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/></symbol>
-    <symbol id="icon-monitor-off" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="2.5"/><path d="M8 21h8m-4-4v4M9 10.5l6 0"/></symbol>
-    <symbol id="icon-linux" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2.5"/><path d="m7.5 9.5 2.5 2-2.5 2m4.5 0h4M7 20h10"/></symbol>
+    <symbol id="icon-monitor-off" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="2.5"/><path d="M8 21h8m-4-4v4M9 10.5h6"/></symbol>
     <symbol id="icon-github" viewBox="0 0 24 24"><path d="M9 19c-4.5 1.5-4.5-2-6.5-2.5m13 5.5v-3.8c0-1 .1-1.9-.6-2.7 2.8-.3 5.6-1.4 5.6-6a4.7 4.7 0 0 0-1.3-3.3 4.3 4.3 0 0 0-.1-3.2s-1-.3-3.4 1.3a11.7 11.7 0 0 0-6.2 0C7.1 2.7 6.1 3 6.1 3a4.3 4.3 0 0 0-.1 3.2A4.7 4.7 0 0 0 4.7 9.5c0 4.6 2.8 5.7 5.6 6-.7.8-.6 1.7-.6 2.7V22"/></symbol>
     <symbol id="icon-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M6 15H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v1"/></symbol>
     <symbol id="icon-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
   </svg>
 
-  <header class="site-header wrap">
-    <a class="brand" href="#top" aria-label="StreamDeck home">
-      <svg class="brand-mark" viewBox="0 0 32 32" width="34" height="34" aria-hidden="true">
-        <rect width="32" height="32" rx="8" class="brand-mark__bg"/>
-        <rect x="6" y="17" width="4.5" height="9" rx="2" class="brand-mark__bar"/>
-        <rect x="13.75" y="11.5" width="4.5" height="14.5" rx="2" class="brand-mark__bar"/>
-        <rect x="21.5" y="6" width="4.5" height="20" rx="2" class="brand-mark__spark"/>
-      </svg>
-      <span>StreamDeck<span class="brand-dot">.</span></span>
-    </a>
+  <header class="topbar">
+    <div class="wrap topbar__inner">
+      <a class="brand" href="#top" aria-label="StreamDeck home">
+        <svg class="brand-mark" viewBox="0 0 32 32" width="30" height="30" aria-hidden="true">
+          <rect width="32" height="32" rx="8" fill="#131922"/>
+          <rect x="6" y="17" width="4.5" height="9" rx="2" fill="#2dd4bf"/>
+          <rect x="13.75" y="11.5" width="4.5" height="14.5" rx="2" fill="#2dd4bf"/>
+          <rect x="21.5" y="6" width="4.5" height="20" rx="2" fill="#fbbf24"/>
+        </svg>
+        <span>StreamDeck</span>
+      </a>
 
-    <nav id="site-nav" class="site-nav" aria-label="Main navigation">
-      <a href="#why">Why StreamDeck</a>
-      <a href="#compare">Compare</a>
-      <a href="#how-it-works">How it works</a>
-      <a href="#screens">Where to play</a>
-      <a href="#questions">Questions</a>
-    </nav>
+      <nav class="nav-pill" aria-label="Main navigation">
+        <a href="#features">Features</a>
+        <a href="#compare">Compare</a>
+        <a href="#setup">Setup</a>
+        <a href="#questions">FAQ</a>
+        <a href="https://github.com/gleebly/deckstream#readme">README</a>
+      </nav>
 
-    <div class="header-actions">
-      <button class="theme-toggle" type="button" id="theme-toggle" aria-label="Switch color theme" title="Switch color theme">
-        <svg class="icon icon--sun" width="19" height="19" aria-hidden="true"><use href="#icon-sun"/></svg>
-        <svg class="icon icon--moon" width="19" height="19" aria-hidden="true"><use href="#icon-moon"/></svg>
-      </button>
-      <a class="header-cta" href="#install">Get StreamDeck <svg class="icon icon--sm" width="18" height="18" aria-hidden="true"><use href="#icon-arrow"/></svg></a>
-      <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="mobile-menu">Menu</button>
+      <div class="topbar__actions">
+        <button class="icon-btn" type="button" id="theme-toggle" aria-label="Switch color theme" title="Switch color theme">
+          <svg class="icon icon--sun" width="18" height="18" aria-hidden="true"><use href="#icon-sun"/></svg>
+          <svg class="icon icon--moon" width="18" height="18" aria-hidden="true"><use href="#icon-moon"/></svg>
+        </button>
+        <a class="btn btn--accent btn--sm" href="#setup">Get StreamDeck</a>
+        <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="mobile-menu">Menu</button>
+      </div>
     </div>
-  </header>
 
-  <nav id="mobile-menu" class="mobile-menu wrap" aria-label="Mobile navigation" hidden>
-    <a href="#why">Why StreamDeck</a>
-    <a href="#compare">Compare</a>
-    <a href="#how-it-works">How it works</a>
-    <a href="#screens">Where to play</a>
-    <a href="#questions">Questions</a>
-    <a href="https://github.com/gleebly/deckstream#readme">GitHub README</a>
-    <a class="mobile-menu__cta" href="#install">Get StreamDeck</a>
-  </nav>
+    <nav id="mobile-menu" class="mobile-menu wrap" aria-label="Mobile navigation" hidden>
+      <a href="#features">Features</a>
+      <a href="#compare">Compare</a>
+      <a href="#setup">Setup</a>
+      <a href="#questions">FAQ</a>
+      <a href="https://github.com/gleebly/deckstream#readme">GitHub README</a>
+      <a class="mobile-menu__cta" href="#setup">Get StreamDeck</a>
+    </nav>
+  </header>
 
   <main id="main">
     <section class="hero wrap" aria-labelledby="hero-title">
-      <div class="hero-copy">
-        <p class="eyebrow"><span class="live-dot" aria-hidden="true"></span> OPEN-SOURCE GAME STREAMING</p>
-        <h1 id="hero-title">Your PC games.<br>Your Steam&nbsp;Deck.<br><span class="hero-accent">Smooth Streaming.</span></h1>
-        <p class="hero-description">StreamDeck streams your PC’s games to your Steam Deck without bufferbloat.</p>
-        <div class="hero-actions">
-          <a class="button button--primary" href="#install">Get StreamDeck <svg width="18" height="18" class="icon icon--sm" aria-hidden="true"><use href="#icon-arrow"/></svg></a>
-          <a class="text-link" href="https://github.com/gleebly/deckstream#readme">Read the GitHub README <svg width="18" height="18" class="icon icon--sm" aria-hidden="true"><use href="#icon-external"/></svg></a>
+      <div class="hero__intro">
+        <div class="pill-badge">
+          <span class="pulse-dot" aria-hidden="true"></span>
+          <span>Free &amp; open source &middot; MIT License &middot; No cloud fees</span>
         </div>
-        <p class="hero-footnote">
-          <span class="check-badge" aria-hidden="true"><svg width="15" height="15" class="icon icon--xs"><use href="#icon-check"/></svg></span>
-          Free &amp; open source (MIT)
-          <span class="sep" aria-hidden="true">&middot;</span>
-          No cloud subscription
-        </p>
+
+        <h1 id="hero-title">
+          Your PC games. Your Steam&nbsp;Deck.<br>
+          <span class="accent-text">Smooth Streaming.</span>
+        </h1>
+
+        <p class="hero__sub">StreamDeck streams your PC’s games to your Steam Deck without bufferbloat.</p>
+
+        <div class="hero__actions">
+          <a class="btn btn--accent" href="#setup">Get StreamDeck <svg width="18" height="18" class="icon icon--sm" aria-hidden="true"><use href="#icon-arrow"/></svg></a>
+          <a class="btn btn--ghost" href="https://github.com/gleebly/deckstream#readme">Read the GitHub README <svg width="16" height="16" class="icon icon--xs" aria-hidden="true"><use href="#icon-external"/></svg></a>
+        </div>
       </div>
 
-      <figure class="stream-scene" data-slot="hero" data-kind="product" data-alt="Illustration of a gaming PC monitor streaming a twilight mountain game scene wirelessly to a Steam Deck">
-        <div class="scene-stage" role="img" aria-label="A desktop PC streaming a twilight mountain game scene over smooth Wi-Fi to a Steam Deck handheld">
-          <div class="scene-orbit scene-orbit--one" aria-hidden="true"></div>
-          <div class="scene-orbit scene-orbit--two" aria-hidden="true"></div>
+      <figure class="hardware-stage" data-slot="hero" data-kind="product" data-alt="A gaming PC monitor wirelessly streaming a twilight mountain game world to a Steam Deck OLED">
+        <div class="stage-card" role="img" aria-label="Your gaming PC streaming a game wirelessly over smooth Wi-Fi to a Steam Deck">
+          <div class="stage-glow" aria-hidden="true"></div>
 
-          <span class="scene-label scene-label--top">FROM YOUR DESK</span>
-
-          <div class="monitor">
-            <div class="monitor__bezel">
-              <img src="./scene.svg" width="960" height="600" alt="">
-              <span class="screen-pill">
-                <span class="live-dot live-dot--sm" aria-hidden="true"></span>
-                StreamDeck PC
-              </span>
+          <!-- Left: Gaming PC Monitor -->
+          <div class="stage-device stage-device--pc">
+            <div class="pc-monitor">
+              <div class="pc-monitor__frame">
+                <img src="./scene.svg" width="960" height="600" alt="">
+                <span class="pc-monitor__tag"><span class="dot-teal" aria-hidden="true"></span> Linux PC Host</span>
+              </div>
+              <div class="pc-monitor__stand"></div>
+              <div class="pc-monitor__base"></div>
             </div>
-            <div class="monitor__neck"></div>
-            <div class="monitor__foot"></div>
+            <span class="device-caption">From your desk</span>
           </div>
 
-          <div class="connection-pill">
-            <span class="live-dot" aria-hidden="true"></span>
-            <span>Up to 90&nbsp;Hz &middot; Zero Wi-Fi freezes</span>
-          </div>
-
-          <div class="handheld">
-            <div class="handheld__side handheld__side--left" aria-hidden="true">
-              <span class="stick"></span>
-              <span class="dpad"></span>
-              <span class="trackpad"></span>
-            </div>
-            <div class="handheld__screen">
-              <img src="./scene.svg" width="960" height="600" alt="">
-              <span class="handheld__badge">90&nbsp;fps</span>
-            </div>
-            <div class="handheld__side handheld__side--right" aria-hidden="true">
-              <span class="abxy"><i></i><i></i><i></i><i></i></span>
-              <span class="stick"></span>
-              <span class="trackpad"></span>
+          <!-- Center: Live Wireless Signal Bridge -->
+          <div class="stage-bridge" aria-hidden="true">
+            <svg class="bridge-waves" viewBox="0 0 210 88" width="210" height="88" fill="none">
+              <path d="M4 44 C54 6, 156 6, 206 44" stroke="url(#bridgeGrad)" stroke-width="2" stroke-dasharray="5 5" opacity="0.85"/>
+              <path d="M4 44 C54 82, 156 82, 206 44" stroke="url(#bridgeGrad)" stroke-width="1.6" stroke-dasharray="4 6" opacity="0.5"/>
+              <defs>
+                <linearGradient id="bridgeGrad" x1="0" y1="0" x2="210" y2="0" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#2dd4bf"/>
+                  <stop offset="50%" stop-color="#fbbf24"/>
+                  <stop offset="100%" stop-color="#2dd4bf"/>
+                </linearGradient>
+              </defs>
+            </svg>
+            <div class="bridge-pill">
+              <span class="dot-amber" aria-hidden="true"></span>
+              <span>90&nbsp;Hz &middot; Zero freezes</span>
             </div>
           </div>
 
-          <span class="scene-label scene-label--bottom">TO YOUR COUCH, BED, OR TV <svg width="15" height="15" class="icon icon--xs" aria-hidden="true"><use href="#icon-arrow"/></svg></span>
+          <!-- Right: Authentic Steam Deck SVG -->
+          <div class="stage-device stage-device--deck">
+            <div class="deck-shell">
+              <svg class="steamdeck-svg" viewBox="0 0 600 246" width="600" height="246" xmlns="http://www.w3.org/2000/svg">
+                <defs>
+                  <linearGradient id="sdBody" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="#353b45"/>
+                    <stop offset="22%" stop-color="#232830"/>
+                    <stop offset="80%" stop-color="#171b21"/>
+                    <stop offset="100%" stop-color="#101318"/>
+                  </linearGradient>
+                  <linearGradient id="sdGripL" x1="0" y1="0" x2="1" y2="0">
+                    <stop offset="0%" stop-color="#434b58" stop-opacity="0.6"/>
+                    <stop offset="48%" stop-color="#262b34" stop-opacity="0.12"/>
+                    <stop offset="100%" stop-color="#0d0f13" stop-opacity="0"/>
+                  </linearGradient>
+                  <linearGradient id="sdGripR" x1="1" y1="0" x2="0" y2="0">
+                    <stop offset="0%" stop-color="#434b58" stop-opacity="0.6"/>
+                    <stop offset="48%" stop-color="#262b34" stop-opacity="0.12"/>
+                    <stop offset="100%" stop-color="#0d0f13" stop-opacity="0"/>
+                  </linearGradient>
+                  <radialGradient id="sdStickWell" cx="50%" cy="45%" r="52%">
+                    <stop offset="0%" stop-color="#0a0c10"/>
+                    <stop offset="72%" stop-color="#151920"/>
+                    <stop offset="100%" stop-color="#313742"/>
+                  </radialGradient>
+                  <radialGradient id="sdStickCap" cx="42%" cy="35%" r="60%">
+                    <stop offset="0%" stop-color="#48505d"/>
+                    <stop offset="60%" stop-color="#232830"/>
+                    <stop offset="100%" stop-color="#14171d"/>
+                  </radialGradient>
+                  <linearGradient id="sdPad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="#2b3039"/>
+                    <stop offset="100%" stop-color="#1e2229"/>
+                  </linearGradient>
+                  <clipPath id="sdScreenClip">
+                    <rect x="164" y="34" width="272" height="170" rx="4"/>
+                  </clipPath>
+                </defs>
+
+                <!-- L1 / R1 top bumpers -->
+                <path d="M52 12 C62 6, 108 6, 128 10 L128 18 L48 18 Z" fill="#171b22"/>
+                <path d="M548 12 C538 6, 492 6, 472 10 L472 18 L552 18 Z" fill="#171b22"/>
+
+                <!-- Sculpted Steam Deck chassis -->
+                <path d="M62 12 L538 12 C568 12, 582 28, 586 58 L590 156 C592 204, 572 232, 530 232 L456 226 L144 226 L70 232 C28 232, 8 204, 10 156 L14 58 C18 28, 32 12, 62 12 Z" fill="url(#sdBody)" stroke="rgba(255,255,255,0.14)" stroke-width="1.2"/>
+
+                <!-- Curved palm grip shading -->
+                <path d="M62 13 L130 13 L130 225 L70 231 C29 231, 9 203, 11 156 L15 58 C19 29, 33 13, 62 13 Z" fill="url(#sdGripL)"/>
+                <path d="M538 13 L470 13 L470 225 L530 231 C571 231, 591 203, 589 156 L585 58 C581 29, 567 13, 538 13 Z" fill="url(#sdGripR)"/>
+
+                <!-- Chassis panel seam lines -->
+                <line x1="150" y1="14" x2="144" y2="225" stroke="#0b0e12" stroke-width="1.5" opacity="0.85"/>
+                <line x1="450" y1="14" x2="456" y2="225" stroke="#0b0e12" stroke-width="1.5" opacity="0.85"/>
+
+                <!-- Center OLED screen bezel + live game scene -->
+                <rect x="155" y="18" width="290" height="202" rx="7" fill="#090c10" stroke="rgba(255,255,255,0.07)" stroke-width="1"/>
+                <image href="./scene.svg" x="164" y="34" width="272" height="170" preserveAspectRatio="xMidYMid slice" clip-path="url(#sdScreenClip)"/>
+                <rect x="164" y="34" width="272" height="170" rx="4" fill="none" stroke="rgba(255,255,255,0.09)" stroke-width="1"/>
+                <rect x="384" y="42" width="44" height="18" rx="5" fill="rgba(10,14,20,0.82)"/>
+                <text x="406" y="54" text-anchor="middle" fill="#2dd4bf" font-family="JetBrains Mono, monospace" font-size="9.5" font-weight="500">90 fps</text>
+
+                <!-- LEFT CONTROLS -->
+                <!-- View button -->
+                <rect x="65" y="21" width="18" height="7.5" rx="3.75" fill="#171b21" stroke="#424956" stroke-width="0.9"/>
+                <rect x="70.5" y="23.4" width="4.5" height="3" rx="0.6" fill="none" stroke="#96a0b0" stroke-width="0.7"/>
+                <rect x="73" y="22.5" width="4.5" height="3" rx="0.6" fill="none" stroke="#96a0b0" stroke-width="0.7"/>
+
+                <!-- D-pad -->
+                <path d="M39 39 H51 V49 H61 V61 H51 V71 H39 V61 H29 V49 H39 Z" fill="#1c2028" stroke="#3c4350" stroke-width="0.9" stroke-linejoin="round"/>
+                <circle cx="45" cy="55" r="4.2" fill="#14181e"/>
+
+                <!-- Left high stick with subtle light shaft collar -->
+                <circle cx="105" cy="57" r="23" fill="url(#sdStickWell)" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>
+                <circle cx="105" cy="58" r="15.5" fill="#d4dae2" opacity="0.82"/>
+                <circle cx="105" cy="56" r="14" fill="url(#sdStickCap)" stroke="#4f5868" stroke-width="0.9"/>
+                <circle cx="105" cy="56" r="10.2" fill="none" stroke="#13161c" stroke-width="1.2"/>
+
+                <!-- Left square trackpad -->
+                <rect x="76" y="92" width="54" height="54" rx="7" fill="url(#sdPad)" stroke="#0c0f14" stroke-width="2"/>
+                <rect x="77.5" y="93.5" width="51" height="51" rx="6" fill="none" stroke="rgba(255,255,255,0.08)" stroke-width="0.9"/>
+
+                <!-- STEAM pill button -->
+                <rect x="92" y="160" width="34" height="13" rx="6.5" fill="#171b21" stroke="#414855" stroke-width="0.9"/>
+                <text x="109" y="168.7" text-anchor="middle" fill="#b4bccb" font-family="Inter, sans-serif" font-size="6.4" font-weight="700" letter-spacing="0.06em">STEAM</text>
+
+                <!-- Left speaker slots -->
+                <g fill="#0a0d11">
+                  <rect x="90" y="185" width="8.5" height="2.6" rx="1.3"/><rect x="101" y="185" width="8.5" height="2.6" rx="1.3"/><rect x="112" y="185" width="8.5" height="2.6" rx="1.3"/>
+                  <rect x="92" y="190.5" width="8.5" height="2.6" rx="1.3"/><rect x="103" y="190.5" width="8.5" height="2.6" rx="1.3"/><rect x="114" y="190.5" width="8.5" height="2.6" rx="1.3"/>
+                  <rect x="95" y="196" width="8" height="2.6" rx="1.3"/><rect x="105.5" y="196" width="8" height="2.6" rx="1.3"/><rect x="116" y="196" width="6.5" height="2.6" rx="1.3"/>
+                </g>
+
+                <!-- RIGHT CONTROLS -->
+                <!-- Menu button -->
+                <rect x="517" y="21" width="18" height="7.5" rx="3.75" fill="#171b21" stroke="#424956" stroke-width="0.9"/>
+                <path d="M522.5 23.3 H529.5 M522.5 24.8 H529.5 M522.5 26.3 H529.5" stroke="#96a0b0" stroke-width="0.8" stroke-linecap="round"/>
+
+                <!-- Right high stick -->
+                <circle cx="495" cy="57" r="23" fill="url(#sdStickWell)" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>
+                <circle cx="495" cy="58" r="15.5" fill="#d4dae2" opacity="0.82"/>
+                <circle cx="495" cy="56" r="14" fill="url(#sdStickCap)" stroke="#4f5868" stroke-width="0.9"/>
+                <circle cx="495" cy="56" r="10.2" fill="none" stroke="#13161c" stroke-width="1.2"/>
+
+                <!-- ABXY buttons -->
+                <g font-family="Inter, sans-serif" font-size="8.2" font-weight="700" text-anchor="middle">
+                  <circle cx="553" cy="39" r="8.5" fill="#1b2028" stroke="#424a59" stroke-width="0.9"/><text x="553" y="42" fill="#d0d7e3">Y</text>
+                  <circle cx="536" cy="55" r="8.5" fill="#1b2028" stroke="#424a59" stroke-width="0.9"/><text x="536" y="58" fill="#d0d7e3">X</text>
+                  <circle cx="570" cy="55" r="8.5" fill="#1b2028" stroke="#424a59" stroke-width="0.9"/><text x="570" y="58" fill="#d0d7e3">B</text>
+                  <circle cx="553" cy="71" r="8.5" fill="#1b2028" stroke="#424a59" stroke-width="0.9"/><text x="553" y="74" fill="#d0d7e3">A</text>
+                </g>
+
+                <!-- Right square trackpad -->
+                <rect x="470" y="92" width="54" height="54" rx="7" fill="url(#sdPad)" stroke="#0c0f14" stroke-width="2"/>
+                <rect x="471.5" y="93.5" width="51" height="51" rx="6" fill="none" stroke="rgba(255,255,255,0.08)" stroke-width="0.9"/>
+
+                <!-- Quick Access (...) pill button -->
+                <rect x="474" y="160" width="34" height="13" rx="6.5" fill="#171b21" stroke="#414855" stroke-width="0.9"/>
+                <circle cx="485.5" cy="166.5" r="1.4" fill="#b4bccb"/>
+                <circle cx="491" cy="166.5" r="1.4" fill="#b4bccb"/>
+                <circle cx="496.5" cy="166.5" r="1.4" fill="#b4bccb"/>
+
+                <!-- Right speaker slots -->
+                <g fill="#0a0d11">
+                  <rect x="479.5" y="185" width="8.5" height="2.6" rx="1.3"/><rect x="490.5" y="185" width="8.5" height="2.6" rx="1.3"/><rect x="501.5" y="185" width="8.5" height="2.6" rx="1.3"/>
+                  <rect x="477.5" y="190.5" width="8.5" height="2.6" rx="1.3"/><rect x="488.5" y="190.5" width="8.5" height="2.6" rx="1.3"/><rect x="499.5" y="190.5" width="8.5" height="2.6" rx="1.3"/>
+                  <rect x="477.5" y="196" width="6.5" height="2.6" rx="1.3"/><rect x="486.5" y="196" width="8" height="2.6" rx="1.3"/><rect x="497" y="196" width="8" height="2.6" rx="1.3"/>
+                </g>
+              </svg>
+            </div>
+            <span class="device-caption">To your couch, bed, or TV</span>
+          </div>
         </div>
       </figure>
     </section>
 
-    <div class="platform-strip wrap" role="region" aria-label="Supported platforms">
-      <p class="platform-strip__lead">Built for smooth play everywhere.</p>
-      <div class="platform-strip__items">
-        <span><svg width="18" height="18" class="icon icon--sm" aria-hidden="true"><use href="#icon-linux"/></svg> Linux PC host</span>
-        <span><svg width="18" height="18" class="icon icon--sm" aria-hidden="true"><use href="#icon-gamepad"/></svg> Steam Deck OLED</span>
-        <span><svg width="18" height="18" class="icon icon--sm" aria-hidden="true"><use href="#icon-tv"/></svg> Smart TV browser</span>
-        <span><svg width="18" height="18" class="icon icon--sm" aria-hidden="true"><use href="#icon-monitor-off"/></svg> Monitors-off mode</span>
-      </div>
-      <a class="platform-strip__link" href="https://github.com/gleebly/deckstream">
-        <svg width="18" height="18" class="icon icon--sm" aria-hidden="true"><use href="#icon-github"/></svg>
-        Open source on GitHub
-        <svg width="15" height="15" class="icon icon--xs" aria-hidden="true"><use href="#icon-external"/></svg>
-      </a>
-    </div>
-
-    <section class="benefits wrap section-space" id="why" aria-labelledby="why-title">
-      <div class="section-intro">
-        <p class="eyebrow">BUILT FOR REAL WI-FI</p>
-        <h2 id="why-title">Play anywhere.<br>Without the<br><em>Wi-Fi stutters.</em></h2>
-        <p>Most streaming apps feel great right next to your router, then freeze the moment you walk into another room. StreamDeck is designed so your games stay responsive on real home Wi-Fi.</p>
-        <a class="text-link" href="https://github.com/gleebly/deckstream#readme">See how it works under the hood <svg width="18" height="18" class="icon icon--sm" aria-hidden="true"><use href="#icon-external"/></svg></a>
+    <!-- Bento Feature Grid -->
+    <section class="section wrap" id="features" aria-labelledby="features-title">
+      <div class="section-center">
+        <p class="kicker">Why StreamDeck</p>
+        <h2 id="features-title">Designed for real home Wi-Fi.</h2>
+        <p class="section-sub">Most game streaming works fine next to your router and stutters the moment you leave the room. StreamDeck keeps gameplay smooth everywhere you actually play.</p>
       </div>
 
-      <div class="benefit-list">
-        <article class="benefit-item">
-          <div class="benefit-icon"><svg width="24" height="24" class="icon" aria-hidden="true"><use href="#icon-wifi"/></svg></div>
-          <div>
-            <span class="benefit-num">01 / NO BUFFERBLOAT</span>
-            <h3>Smooth even when Wi-Fi gets busy.</h3>
-            <p>Instead of blasting video at one fixed speed until your router clogs up and freezes the picture, StreamDeck paces video gently, repairs minor signal drops automatically, and eases off only when traffic actually piles up.</p>
+      <div class="bento">
+        <article class="bento-card bento-card--wide">
+          <div class="bento-card__top">
+            <span class="bento-icon"><svg width="22" height="22" class="icon" aria-hidden="true"><use href="#icon-wifi"/></svg></span>
+            <span class="bento-tag">No bufferbloat</span>
+          </div>
+          <h3>Stays smooth when Wi-Fi gets busy</h3>
+          <p>Instead of pushing one fixed video speed until your router clogs up and freezes the screen, StreamDeck paces video gently, repairs brief drops on the fly, and slows down only when traffic actually piles up.</p>
+          <div class="mini-meter" aria-hidden="true">
+            <div class="mini-meter__row">
+              <span>Steady delivery</span>
+              <div class="mini-bars">
+                <i style="--h:58%"></i><i style="--h:64%"></i><i style="--h:60%"></i><i style="--h:52%"></i><i style="--h:56%"></i><i style="--h:62%"></i><i style="--h:66%"></i><i style="--h:61%"></i><i style="--h:64%"></i><i style="--h:62%"></i>
+              </div>
+              <strong class="accent-text">0 freezes</strong>
+            </div>
           </div>
         </article>
 
-        <article class="benefit-item">
-          <div class="benefit-icon"><svg width="24" height="24" class="icon" aria-hidden="true"><use href="#icon-gamepad"/></svg></div>
-          <div>
-            <span class="benefit-num">02 / MADE FOR STEAM DECK OLED</span>
-            <h3>Crisp 90&nbsp;Hz, true colors, real controls.</h3>
-            <p>Stream sharp 1080p gameplay at up to 90&nbsp;Hz with accurate PC colors and responsive audio. Your Deck’s controller, trackpads, and touchscreen work naturally right out of the box.</p>
+        <article class="bento-card bento-card--narrow">
+          <div class="bento-card__top">
+            <span class="bento-icon"><svg width="22" height="22" class="icon" aria-hidden="true"><use href="#icon-globe"/></svg></span>
+            <span class="bento-tag">Zero switching</span>
+          </div>
+          <h3>Home or away, automatically</h3>
+          <p>Wake your Steam Deck and StreamDeck checks home Wi-Fi, direct internet, and Tailscale at once, picking the fastest route for you.</p>
+          <div class="route-pills" aria-hidden="true">
+            <span class="route-pill route-pill--active">Home Wi-Fi</span>
+            <span class="route-pill">Direct</span>
+            <span class="route-pill">Tailscale</span>
           </div>
         </article>
 
-        <article class="benefit-item">
-          <div class="benefit-icon"><svg width="24" height="24" class="icon" aria-hidden="true"><use href="#icon-globe"/></svg></div>
-          <div>
-            <span class="benefit-num">03 / HOME OR AWAY</span>
-            <h3>Connects to the fastest path automatically.</h3>
-            <p>No switching between home and away profiles. Every time you open StreamDeck or wake your Steam Deck from sleep, it checks your home Wi-Fi, direct internet, and Tailscale at once and picks the fastest route for you.</p>
+        <article class="bento-card bento-card--narrow">
+          <div class="bento-card__top">
+            <span class="bento-icon"><svg width="22" height="22" class="icon" aria-hidden="true"><use href="#icon-tv"/></svg></span>
+            <span class="bento-tag">No TV app needed</span>
+          </div>
+          <h3>Play in any smart TV browser</h3>
+          <p>Open a link on your TV, enter the 6-digit code shown on your PC, and play with a TV controller, remote, or your Deck as a second screen.</p>
+          <div class="pin-preview" aria-hidden="true">
+            <span>4</span><span>8</span><span>2</span><span>9</span><span>1</span><span>6</span>
+          </div>
+        </article>
+
+        <article class="bento-card bento-card--wide">
+          <div class="bento-card__top">
+            <span class="bento-icon"><svg width="22" height="22" class="icon" aria-hidden="true"><use href="#icon-monitor-off"/></svg></span>
+            <span class="bento-tag">Late-night friendly</span>
+          </div>
+          <h3>Turn off your PC monitors without stopping the game</h3>
+          <p>Switch your bright desktop monitors off at the power button while playing. StreamDeck creates a hidden virtual screen automatically so your Steam Deck keeps running at up to 90&nbsp;Hz with true colors and full controls, then hands back seamlessly when you turn a monitor on.</p>
+          <div class="toggle-preview" aria-hidden="true">
+            <span class="toggle-chip">Desktop monitors: <b>OFF</b></span>
+            <span class="toggle-arrow">&rarr;</span>
+            <span class="toggle-chip toggle-chip--on">Steam Deck OLED: <b>90 Hz Active</b></span>
           </div>
         </article>
       </div>
     </section>
 
-    <section class="compare-band" id="compare" aria-labelledby="compare-title">
+    <!-- StreamDeck vs Other Platforms -->
+    <section class="section section--tinted" id="compare" aria-labelledby="compare-title">
       <div class="wrap">
-        <div class="section-heading">
-          <div>
-            <p class="eyebrow">HOW IT COMPARES</p>
-            <h2 id="compare-title">Built for real Wi-Fi,<br>not lab conditions.</h2>
-          </div>
-          <p>See what happens during everyday home streaming compared to typical game-streaming platforms. Full technical benchmarks live in the <a class="inline-link" href="https://github.com/gleebly/deckstream#readme">GitHub README</a>.</p>
+        <div class="section-center">
+          <p class="kicker">How it compares</p>
+          <h2 id="compare-title">StreamDeck vs. other platforms.</h2>
+          <p class="section-sub">What everyday streaming feels like across real home networks. Full technical benchmarks live in the <a class="inline-link" href="https://github.com/gleebly/deckstream#readme">GitHub README</a>.</p>
         </div>
 
         <div class="compare-table" role="table" aria-label="StreamDeck compared to other game streaming platforms">
@@ -213,7 +356,7 @@
             <div class="compare-cell compare-cell--topic" role="columnheader">Everyday moment</div>
             <div class="compare-cell compare-cell--other" role="columnheader">Other platforms</div>
             <div class="compare-cell compare-cell--us" role="columnheader">
-              <span class="live-dot live-dot--sm" aria-hidden="true"></span>
+              <span class="dot-teal" aria-hidden="true"></span>
               StreamDeck
             </div>
           </div>
@@ -257,238 +400,124 @@
       </div>
     </section>
 
-    <section class="setup-wrap wrap section-space--top" id="how-it-works" aria-labelledby="setup-title">
-      <div class="setup-card">
-        <div class="setup-copy">
-          <p class="eyebrow eyebrow--light">SIMPLE SETUP. FAST STREAMING.</p>
-          <h2 id="setup-title">Two sides.<br>One smooth link.</h2>
-          <ol class="setup-steps">
-            <li>
-              <span class="step-num">1</span>
-              <div>
-                <h3>Run StreamDeck on your PC.</h3>
-                <p>Build the host on your Linux PC and let it run quietly in the background whenever you log in.</p>
-              </div>
-            </li>
-            <li>
-              <span class="step-num">2</span>
-              <div>
-                <h3>Send the app to your Steam Deck.</h3>
-                <p>Run the included deploy script once to copy StreamDeck to your Deck and launch it right from Gaming Mode.</p>
-              </div>
-            </li>
-            <li>
-              <span class="step-num">3</span>
-              <div>
-                <h3>Pick a screen and press play.</h3>
-                <p>Jump straight into your games on your Deck, or open your PC’s address in a smart TV browser with a 6-digit code.</p>
-              </div>
-            </li>
-          </ol>
-          <a class="button button--light" href="https://github.com/gleebly/deckstream#quick-start">Follow the README setup guide <svg width="18" height="18" class="icon icon--sm" aria-hidden="true"><use href="#icon-arrow"/></svg></a>
-        </div>
-
-        <figure class="setup-visual" data-slot="launcher" data-kind="product" data-alt="Preview of the StreamDeck Gaming Mode launcher on Steam Deck showing connected PC status and quick toggles">
-          <div class="deck-window" aria-label="StreamDeck launcher preview">
-            <div class="deck-window__bar">
-              <div class="deck-window__brand">
-                <span class="live-dot live-dot--sm" aria-hidden="true"></span>
-                <strong>StreamDeck</strong>
-                <span class="deck-window__status">Connected &middot; Home Wi-Fi</span>
-              </div>
-              <div class="deck-window__pills">
-                <span class="mini-pill mini-pill--on">TV Browser: ON</span>
-                <span class="mini-pill mini-pill--on">Monitors Off: ON</span>
-              </div>
-            </div>
-
-            <div class="deck-window__games">
-              <div class="game-tile game-tile--active">
-                <div class="game-tile__art">
-                  <img src="./scene.svg" width="960" height="600" alt="">
-                </div>
-                <div class="game-tile__meta">
-                  <strong>Streaming PC</strong>
-                  <span>1080p &middot; 90&nbsp;Hz &middot; Adaptive Smooth</span>
-                </div>
-              </div>
-
-              <div class="game-tile">
-                <div class="game-tile__art game-tile__art--tv">
-                  <svg width="24" height="24" class="icon" aria-hidden="true"><use href="#icon-tv"/></svg>
-                </div>
-                <div class="game-tile__meta">
-                  <strong>TV Browser</strong>
-                  <span>6-digit code &middot; Couch ready</span>
-                </div>
-              </div>
-
-              <div class="game-tile">
-                <div class="game-tile__art game-tile__art--sleep">
-                  <svg width="24" height="24" class="icon" aria-hidden="true"><use href="#icon-monitor-off"/></svg>
-                </div>
-                <div class="game-tile__meta">
-                  <strong>Monitors Off</strong>
-                  <span>Hidden screen while playing</span>
-                </div>
-              </div>
-            </div>
-
-            <div class="deck-window__footer" aria-hidden="true">
-              <span><b>A</b> Play</span>
-              <span><b>Y</b> Quality</span>
-              <span><b>View</b> TV Browser</span>
-              <span><b>Menu</b> Monitors Off</span>
-            </div>
-          </div>
-          <figcaption class="setup-caption">Toggle TV browser access or monitors-off streaming straight from your Deck.</figcaption>
-        </figure>
-      </div>
-    </section>
-
-    <section class="screens wrap section-space" id="screens" aria-labelledby="screens-title">
-      <div class="section-heading">
-        <div>
-          <p class="eyebrow">ONE PC. EVERY WAY TO PLAY.</p>
-          <h2 id="screens-title">Find your next screen.</h2>
-        </div>
-        <p>Take your games to the couch, put them on the living room TV, or turn off your bright desk monitors at night.</p>
+    <!-- Combined 3-step Setup & Build -->
+    <section class="section wrap" id="setup" aria-labelledby="setup-title">
+      <div class="section-center">
+        <p class="kicker">Get started</p>
+        <h2 id="setup-title">Up and streaming in three steps.</h2>
+        <p class="section-sub">StreamDeck is in active development and currently built from source on Linux. The code currently lives in the <strong>deckstream</strong> repo on GitHub.</p>
       </div>
 
-      <div class="screen-grid">
-        <article class="screen-card">
-          <svg width="24" height="24" class="icon screen-card__icon" aria-hidden="true"><use href="#icon-gamepad"/></svg>
-          <span class="card-eyebrow">HANDHELD FIRST</span>
-          <h3>Steam Deck OLED</h3>
-          <p>Smooth up to 90&nbsp;Hz with crisp colors and full gamepad, trackpad, and touch controls. Pop open the in-game overlay anytime to tweak smoothness or speed limits.</p>
-          <a class="card-link" href="#install">Set up on Steam Deck <svg width="15" height="15" class="icon icon--xs" aria-hidden="true"><use href="#icon-arrow"/></svg></a>
-        </article>
+      <ol class="steps-row">
+        <li class="step-card">
+          <span class="step-card__num">01</span>
+          <h3>Build on your Linux PC</h3>
+          <p>Clone the repository and compile the host and client together. Built and tested with Linux AMD graphics.</p>
+        </li>
+        <li class="step-card">
+          <span class="step-card__num">02</span>
+          <h3>Send to your Steam Deck</h3>
+          <p>Run the included deploy script to copy StreamDeck straight to your Deck and install the background host on your PC.</p>
+        </li>
+        <li class="step-card">
+          <span class="step-card__num">03</span>
+          <h3>Launch from Gaming Mode</h3>
+          <p>Add StreamDeck as a Non-Steam Game, press play, or toggle TV browser and monitors-off mode right from the launcher.</p>
+        </li>
+      </ol>
 
-        <article class="screen-card">
-          <svg width="24" height="24" class="icon screen-card__icon" aria-hidden="true"><use href="#icon-tv"/></svg>
-          <span class="card-eyebrow">NO APP REQUIRED</span>
-          <h3>Smart TV &amp; browsers</h3>
-          <p>Open a link in your TV’s browser and enter a 6-digit code shown on your PC. Play with a TV controller, couch remote, or even use your Steam Deck as a second-screen controller.</p>
-          <a class="card-link" href="https://github.com/gleebly/deckstream#4-play-on-a-tv-or-in-any-browser">TV browser guide <svg width="15" height="15" class="icon icon--xs" aria-hidden="true"><use href="#icon-external"/></svg></a>
-        </article>
-
-        <article class="screen-card">
-          <svg width="24" height="24" class="icon screen-card__icon" aria-hidden="true"><use href="#icon-monitor-off"/></svg>
-          <span class="card-eyebrow">LATE-NIGHT PLAY</span>
-          <h3>Monitors-off mode</h3>
-          <p>Switch your physical PC monitors off at the power button while playing. StreamDeck automatically creates a hidden screen so the game keeps going, and switches back when you wake your monitor.</p>
-          <a class="card-link" href="https://github.com/gleebly/deckstream#5-monitors-off-streaming-virtual-display">How monitors-off works <svg width="15" height="15" class="icon icon--xs" aria-hidden="true"><use href="#icon-external"/></svg></a>
-        </article>
-      </div>
-    </section>
-
-    <section class="install-band" id="install" aria-labelledby="install-title">
-      <div class="wrap">
-        <div class="section-heading">
-          <div>
-            <p class="eyebrow">READY WHEN YOU ARE</p>
-            <h2 id="install-title">Give your PC<br>some room to play.</h2>
+      <div class="install-panel">
+        <div class="terminal-box">
+          <div class="terminal-box__bar">
+            <span>Build &amp; deploy from source</span>
+            <button class="copy-btn" type="button" id="copy-commands">
+              <svg width="15" height="15" class="icon icon--xs" aria-hidden="true"><use href="#icon-copy"/></svg>
+              <span>Copy</span>
+            </button>
           </div>
-          <p>StreamDeck is in active development and currently built from source on Linux. The code currently lives in the <strong>deckstream</strong> repo on GitHub.</p>
-        </div>
-
-        <div class="install-grid">
-          <div class="install-info">
-            <h3>Build &amp; send to your Deck</h3>
-            <p>One script compiles both sides, installs the background host on your Linux PC, and sends the app straight to your Steam Deck so you can add it as a Non-Steam Game.</p>
-            <ul class="req-list">
-              <li>Linux PC (built and tested with AMD graphics)</li>
-              <li>Steam Deck OLED (or any smart TV / laptop browser)</li>
-              <li>Rust, GStreamer, and SDL2 installed on your PC</li>
-            </ul>
-            <div class="install-actions">
-              <a class="button button--primary" href="https://github.com/gleebly/deckstream#readme">Open GitHub README <svg width="18" height="18" class="icon icon--sm" aria-hidden="true"><use href="#icon-external"/></svg></a>
-              <button class="button button--outline" type="button" id="copy-commands">
-                <svg width="18" height="18" class="icon icon--sm" aria-hidden="true"><use href="#icon-copy"/></svg>
-                <span>Copy commands</span>
-              </button>
-            </div>
-            <p class="copy-status" id="copy-status" role="status"></p>
-          </div>
-
-          <div class="terminal-card">
-            <div class="terminal-card__bar">
-              <span class="terminal-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-              <span>Build from source</span>
-            </div>
-            <pre class="terminal-card__code"><code id="build-commands">git clone https://github.com/gleebly/deckstream.git && cd deckstream
+          <pre class="terminal-box__code"><code id="build-commands">git clone https://github.com/gleebly/deckstream.git && cd deckstream
 cargo build --release
 ./scripts/deploy-to-steamdeck.sh deck@&lt;your-deck-ip&gt;</code></pre>
-            <p class="terminal-card__note">Replace <code>&lt;your-deck-ip&gt;</code> with your Steam Deck’s IP address (or <code>steamdeck.local</code>) with SSH enabled. Need Wi-Fi tuning tips, firewall ports, or full technical docs? Everything is in the <a href="https://github.com/gleebly/deckstream#readme">GitHub README</a>.</p>
+          <p class="terminal-box__note">Replace <code>&lt;your-deck-ip&gt;</code> with your Steam Deck’s IP address (or <code>steamdeck.local</code>) with SSH enabled. Needs Rust, GStreamer, and SDL2.</p>
+          <p class="copy-status" id="copy-status" role="status"></p>
+        </div>
+
+        <div class="install-aside">
+          <h3>Want the deep technical details?</h3>
+          <p>The GitHub README covers everything under the hood: Wi-Fi stress-test benchmarks, SteamOS Wi-Fi power-saving tips, TV browser pairing, firewall ports, and codecs.</p>
+          <div class="install-aside__actions">
+            <a class="btn btn--accent" href="https://github.com/gleebly/deckstream#readme">Open GitHub README <svg width="16" height="16" class="icon icon--xs" aria-hidden="true"><use href="#icon-external"/></svg></a>
+            <a class="btn btn--ghost" href="https://github.com/gleebly/deckstream">
+              <svg width="18" height="18" class="icon icon--sm" aria-hidden="true"><use href="#icon-github"/></svg>
+              View repository
+            </a>
           </div>
         </div>
       </div>
     </section>
 
-    <section class="questions wrap section-space" id="questions" aria-labelledby="questions-title">
-      <div class="questions-intro">
-        <p class="eyebrow">A FEW GOOD QUESTIONS</p>
-        <h2 id="questions-title">Before you<br>press play.</h2>
-        <p>Want the deep technical specs, Wi-Fi stress-test benchmarks, and codecs?<br>
-          <a class="text-link" href="https://github.com/gleebly/deckstream#readme">Read the technical README <svg width="18" height="18" class="icon icon--sm" aria-hidden="true"><use href="#icon-external"/></svg></a>
-        </p>
-      </div>
+    <!-- Centered FAQ -->
+    <section class="section section--tinted" id="questions" aria-labelledby="questions-title">
+      <div class="wrap faq-wrap">
+        <div class="section-center">
+          <p class="kicker">FAQ</p>
+          <h2 id="questions-title">Common questions.</h2>
+        </div>
 
-      <div class="faq-list">
-        <details open>
-          <summary>How is StreamDeck different from other streaming platforms? <span class="faq-plus" aria-hidden="true">+</span></summary>
-          <p>Other platforms work well right next to a router, but many send video at a fixed speed in heavy bursts. When your signal dips or someone starts a download, traffic piles up inside your router (bufferbloat) and your screen can freeze for a second or more. StreamDeck spreads video out gently, repairs small Wi-Fi drops automatically, and eases back only when your router actually gets busy, keeping gameplay smooth.</p>
-        </details>
+        <div class="faq-list">
+          <details open>
+            <summary>How is StreamDeck different from other streaming platforms? <span class="faq-plus" aria-hidden="true">+</span></summary>
+            <p>Other platforms work well right next to a router, but many send video at a fixed speed in heavy bursts. When your signal dips or someone starts a download, traffic piles up inside your router (bufferbloat) and your screen can freeze for a second or more. StreamDeck spreads video out gently, repairs small Wi-Fi drops automatically, and eases back only when your router actually gets busy, keeping gameplay smooth.</p>
+          </details>
 
-        <details>
-          <summary>Is this a cloud gaming subscription? <span class="faq-plus" aria-hidden="true">+</span></summary>
-          <p>No. StreamDeck is completely free and open source under the MIT license. It runs directly on your own PC and your own home network — no accounts, no cloud servers, and no monthly fees.</p>
-        </details>
+          <details>
+            <summary>Is this a cloud gaming subscription? <span class="faq-plus" aria-hidden="true">+</span></summary>
+            <p>No. StreamDeck is completely free and open source under the MIT license. It runs directly on your own PC and your own home network — no accounts, no cloud servers, and no monthly fees.</p>
+          </details>
 
-        <details>
-          <summary>Can I play away from home? <span class="faq-plus" aria-hidden="true">+</span></summary>
-          <p>Yes, without switching between home and away settings manually. Every time you connect or wake your Steam Deck from sleep, StreamDeck tests your home Wi-Fi, direct internet connection, and Tailscale at the same time and picks whichever path is fastest.</p>
-        </details>
+          <details>
+            <summary>Can I play away from home? <span class="faq-plus" aria-hidden="true">+</span></summary>
+            <p>Yes, without switching between home and away settings manually. Every time you connect or wake your Steam Deck from sleep, StreamDeck tests your home Wi-Fi, direct internet connection, and Tailscale at the same time and picks whichever path is fastest.</p>
+          </details>
 
-        <details>
-          <summary>What if Wi-Fi drops? Can buttons get stuck? <span class="faq-plus" aria-hidden="true">+</span></summary>
-          <p>No. If your connection goes quiet for less than a second, your PC automatically releases every held button and key so your character never keeps running off a cliff. If the signal stays gone for a few seconds, StreamDeck reconnects on its own.</p>
-        </details>
+          <details>
+            <summary>What if Wi-Fi drops? Can buttons get stuck? <span class="faq-plus" aria-hidden="true">+</span></summary>
+            <p>No. If your connection goes quiet for less than a second, your PC automatically releases every held button and key so your character never keeps running off a cliff. If the signal stays gone for a few seconds, StreamDeck reconnects on its own.</p>
+          </details>
 
-        <details>
-          <summary>Why does the GitHub link still say “deckstream”? <span class="faq-plus" aria-hidden="true">+</span></summary>
-          <p>The project is transitioning to the name StreamDeck, and the main repository is still at <code>gleebly/deckstream</code> while active work continues. All links and build commands on this page point to the live repository so everything works right now.</p>
-        </details>
+          <details>
+            <summary>Why does the GitHub link still say “deckstream”? <span class="faq-plus" aria-hidden="true">+</span></summary>
+            <p>The project is transitioning to the name StreamDeck, and the main repository is still at <code>gleebly/deckstream</code> while active work continues. All links and build commands on this page point to the live repository so everything works right now.</p>
+          </details>
+        </div>
       </div>
     </section>
   </main>
 
-  <footer class="site-footer wrap">
-    <div class="footer-top">
-      <a class="brand" href="#top" aria-label="StreamDeck home">
-        <svg class="brand-mark" viewBox="0 0 32 32" width="32" height="32" aria-hidden="true">
-          <rect width="32" height="32" rx="8" class="brand-mark__bg"/>
-          <rect x="6" y="17" width="4.5" height="9" rx="2" class="brand-mark__bar"/>
-          <rect x="13.75" y="11.5" width="4.5" height="14.5" rx="2" class="brand-mark__bar"/>
-          <rect x="21.5" y="6" width="4.5" height="20" rx="2" class="brand-mark__spark"/>
-        </svg>
-        <span>StreamDeck<span class="brand-dot">.</span></span>
-      </a>
-      <p class="footer-tagline">Stream your PC’s games to your Steam Deck without bufferbloat.</p>
-      <a class="text-link" href="https://github.com/gleebly/deckstream">View on GitHub <svg width="18" height="18" class="icon icon--sm" aria-hidden="true"><use href="#icon-external"/></svg></a>
-    </div>
+  <footer class="site-footer">
+    <div class="wrap site-footer__inner">
+      <div class="site-footer__brand">
+        <a class="brand brand--sm" href="#top">
+          <svg class="brand-mark" viewBox="0 0 32 32" width="24" height="24" aria-hidden="true">
+            <rect width="32" height="32" rx="8" fill="#131922"/>
+            <rect x="6" y="17" width="4.5" height="9" rx="2" fill="#2dd4bf"/>
+            <rect x="13.75" y="11.5" width="4.5" height="14.5" rx="2" fill="#2dd4bf"/>
+            <rect x="21.5" y="6" width="4.5" height="20" rx="2" fill="#fbbf24"/>
+          </svg>
+          <span>StreamDeck</span>
+        </a>
+        <span class="site-footer__copy">&copy; 2026 gleebly &middot; MIT License</span>
+      </div>
 
-    <div class="footer-bottom">
-      <nav aria-label="Footer navigation">
-        <a href="#why">Why StreamDeck</a>
+      <nav class="site-footer__nav" aria-label="Footer navigation">
+        <a href="#features">Features</a>
         <a href="#compare">Compare</a>
-        <a href="#how-it-works">How it works</a>
-        <a href="#screens">Where to play</a>
-        <a href="#questions">Questions</a>
-        <a href="https://github.com/gleebly/deckstream#readme">Technical README</a>
-        <a href="./LICENSE">MIT License</a>
+        <a href="#setup">Setup</a>
+        <a href="#questions">FAQ</a>
+        <a href="https://github.com/gleebly/deckstream">GitHub</a>
+        <a href="https://github.com/gleebly/deckstream#readme">README</a>
+        <a href="./LICENSE">License</a>
       </nav>
-      <p class="copyright">&copy; 2026 gleebly &middot; MIT License</p>
     </div>
   </footer>
 

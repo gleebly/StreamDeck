@@ -1,17 +1,11 @@
 (() => {
   'use strict';
 
-  // Light / Dark theme toggle
+  // Dark (default) / Light theme toggle
   const themeToggle = document.getElementById('theme-toggle');
   const root = document.documentElement;
-  const mediaDark = window.matchMedia('(prefers-color-scheme: dark)');
 
-  const getActiveTheme = () => {
-    if (root.dataset.theme === 'dark' || root.dataset.theme === 'light') {
-      return root.dataset.theme;
-    }
-    return mediaDark.matches ? 'dark' : 'light';
-  };
+  const getActiveTheme = () => (root.dataset.theme === 'light' ? 'light' : 'dark');
 
   const syncThemeLabel = () => {
     if (!themeToggle) return;
@@ -31,7 +25,6 @@
       } catch {}
       syncThemeLabel();
     });
-    mediaDark.addEventListener('change', syncThemeLabel);
   }
 
   // Mobile navigation menu
