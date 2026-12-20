@@ -1369,6 +1369,12 @@ h3 {
   text-underline-offset: 4px;
 }
 
+.terminal-card__note code {
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+  color: #e9eef5;
+}
+
 /* FAQ */
 .questions {
   display: grid;
