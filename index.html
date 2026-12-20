@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark light">
   <title>StreamDeck</title>
   <meta name="description" content="StreamDeck streams your PC’s games to your Steam Deck and smart TV browsers without bufferbloat. Free, open-source game streaming built for real Wi-Fi.">
-  <link rel="icon" type="image/svg+xml" href="./favicon.svg?v=20261220g">
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg?v=20261220i">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet">
@@ -20,8 +20,8 @@
       } catch {}
     })();
   </script>
-  <link rel="stylesheet" href="./styles.css?v=20261220h">
-  <script src="./app.js?v=20261220g" defer></script>
+  <link rel="stylesheet" href="./styles.css?v=20261220i">
+  <script src="./app.js?v=20261220i" defer></script>
 </head>
 <body id="top">
   <a class="skip-link" href="#main">Skip to content</a>
@@ -43,11 +43,23 @@
   <header class="topbar">
     <div class="wrap topbar__inner">
       <a class="brand" href="#top" aria-label="StreamDeck home">
-        <svg class="brand-mark" viewBox="0 0 32 32" width="30" height="30" aria-hidden="true">
-          <rect width="32" height="32" rx="8" fill="#131922"/>
-          <rect x="6" y="17" width="4.5" height="9" rx="2" fill="#2dd4bf"/>
-          <rect x="13.75" y="11.5" width="4.5" height="14.5" rx="2" fill="#2dd4bf"/>
-          <rect x="21.5" y="6" width="4.5" height="20" rx="2" fill="#fbbf24"/>
+        <svg class="brand-mark" viewBox="0 0 128 128" width="30" height="30" aria-hidden="true">
+          <defs>
+            <linearGradient id="sd-bg-top" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#131c2e"/>
+              <stop offset="100%" stop-color="#0b0f1a"/>
+            </linearGradient>
+            <linearGradient id="sd-accent-top" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#38bdf8"/>
+              <stop offset="100%" stop-color="#34d399"/>
+            </linearGradient>
+          </defs>
+          <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#sd-bg-top)" stroke="#1e293b" stroke-width="3"/>
+          <rect x="20" y="34" width="88" height="60" rx="20" fill="#0f172a" stroke="url(#sd-accent-top)" stroke-width="5"/>
+          <circle cx="34" cy="64" r="5" fill="#94a3b8"/>
+          <circle cx="94" cy="64" r="5" fill="#94a3b8"/>
+          <rect x="44" y="45" width="40" height="38" rx="8" fill="#131a29" stroke="#2f3b54" stroke-width="2"/>
+          <path d="M58 55.5v17l15-8.5z" fill="url(#sd-accent-top)"/>
         </svg>
         <span>StreamDeck</span>
       </a>
@@ -101,7 +113,7 @@
         </div>
       </div>
 
-      <figure class="hardware-stage" data-slot="hero" data-kind="product" data-alt="A gaming PC monitor wirelessly streaming a twilight mountain game world to a Steam Deck OLED">
+      <figure class="hardware-stage">
         <div class="stage-card" role="img" aria-label="Your gaming PC streaming a game wirelessly over smooth Wi-Fi to a Steam Deck">
           <div class="stage-glow" aria-hidden="true"></div>
 
@@ -412,7 +424,7 @@
         <li class="step-card">
           <span class="step-card__num">01</span>
           <h3>Install on your Linux PC</h3>
-          <p>Clone the repository and install the StreamDeck Desktop App to manage the host, change settings, and approve pairing PINs. Built and tested with Linux AMD graphics.</p>
+          <p>Clone the repository and install the StreamDeck Desktop App to manage the host, change settings, and view 6-digit pairing PINs. Built and tested with Linux AMD graphics.</p>
         </li>
         <li class="step-card">
           <span class="step-card__num">02</span>
@@ -422,7 +434,7 @@
         <li class="step-card">
           <span class="step-card__num">03</span>
           <h3>Launch &amp; pair in Gaming Mode</h3>
-          <p>Add StreamDeck as a Non-Steam Game, enter the 6-digit PIN shown in the desktop app, and start playing from your Deck or any TV browser.</p>
+          <p>Add <code>launch-streamdeck.sh</code> as a Non-Steam Game, enter the 6-digit PIN shown in the desktop app, and start playing from your Deck or any TV browser.</p>
         </li>
       </ol>
 
@@ -437,8 +449,9 @@
           </div>
           <pre class="terminal-box__code"><code id="build-commands">git clone https://github.com/gleebly/StreamDeck.git &amp;&amp; cd StreamDeck
 ./scripts/install-desktop-app.sh
-./scripts/deploy-to-steamdeck.sh deck@&lt;your-deck-ip&gt; --pair-on-deck</code></pre>
-          <p class="terminal-box__note">Replace <code>&lt;your-deck-ip&gt;</code> with your Steam Deck’s IP address (or <code>steamdeck.local</code>) with SSH enabled. Needs Rust, GStreamer, and SDL2.</p>
+./scripts/deploy-to-steamdeck.sh deck@&lt;your-deck-ip&gt; --pair-on-deck
+./scripts/host-autostart.sh</code></pre>
+          <p class="terminal-box__note">Replace <code>&lt;your-deck-ip&gt;</code> with your Steam Deck’s IP address (or <code>steamdeck.local</code>) with SSH enabled. Needs Rust, GStreamer (with VA-API plugins), SDL2, GTK 3, and WebKitGTK.</p>
           <p class="copy-status" id="copy-status" role="status"></p>
         </div>
 
@@ -487,7 +500,7 @@
 
           <details>
             <summary>What do I need to run StreamDeck? <span class="faq-plus" aria-hidden="true">+</span></summary>
-            <p>StreamDeck is currently built for Linux PCs with AMD graphics and a Steam Deck (plus any smart TV, phone, or computer with a modern web browser). Check the <a class="inline-link" href="https://github.com/gleebly/StreamDeck#readme">GitHub README</a> for required packages and setup tips.</p>
+            <p>StreamDeck is currently built and tested for Linux PCs (KDE Plasma 6 / VA-API, AMD graphics) and a Steam Deck (plus any smart TV, phone, or computer with a modern web browser). Check the <a class="inline-link" href="https://github.com/gleebly/StreamDeck#readme">GitHub README</a> for required libraries and setup tips.</p>
           </details>
         </div>
       </div>
@@ -498,11 +511,23 @@
     <div class="wrap site-footer__inner">
       <div class="site-footer__brand">
         <a class="brand brand--sm" href="#top">
-          <svg class="brand-mark" viewBox="0 0 32 32" width="24" height="24" aria-hidden="true">
-            <rect width="32" height="32" rx="8" fill="#131922"/>
-            <rect x="6" y="17" width="4.5" height="9" rx="2" fill="#2dd4bf"/>
-            <rect x="13.75" y="11.5" width="4.5" height="14.5" rx="2" fill="#2dd4bf"/>
-            <rect x="21.5" y="6" width="4.5" height="20" rx="2" fill="#fbbf24"/>
+          <svg class="brand-mark" viewBox="0 0 128 128" width="24" height="24" aria-hidden="true">
+            <defs>
+              <linearGradient id="sd-bg-foot" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#131c2e"/>
+                <stop offset="100%" stop-color="#0b0f1a"/>
+              </linearGradient>
+              <linearGradient id="sd-accent-foot" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#38bdf8"/>
+                <stop offset="100%" stop-color="#34d399"/>
+              </linearGradient>
+            </defs>
+            <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#sd-bg-foot)" stroke="#1e293b" stroke-width="3"/>
+            <rect x="20" y="34" width="88" height="60" rx="20" fill="#0f172a" stroke="url(#sd-accent-foot)" stroke-width="5"/>
+            <circle cx="34" cy="64" r="5" fill="#94a3b8"/>
+            <circle cx="94" cy="64" r="5" fill="#94a3b8"/>
+            <rect x="44" y="45" width="40" height="38" rx="8" fill="#131a29" stroke="#2f3b54" stroke-width="2"/>
+            <path d="M58 55.5v17l15-8.5z" fill="url(#sd-accent-foot)"/>
           </svg>
           <span>StreamDeck</span>
         </a>
@@ -515,13 +540,12 @@
         <a href="#setup">Setup</a>
         <a href="#questions">FAQ</a>
         <a href="https://github.com/gleebly/StreamDeck">GitHub</a>
+        <a href="https://github.com/gleebly/StreamDeck/releases/latest">Releases</a>
         <a href="https://github.com/gleebly/StreamDeck#readme">README</a>
         <a href="./LICENSE">License</a>
       </nav>
     </div>
   </footer>
 
-  <script>window.hallmarkSlots = (m) => { for (const [k, v] of Object.entries(m)) { const s = document.querySelector(`[data-slot="${k}"]`); if (!s) continue; const im = new Image(); im.src = typeof v === 'string' ? v : v.src; im.alt = (typeof v === 'object' && v.alt) || s.dataset.alt || ''; s.querySelectorAll(':scope > img').forEach((o) => o.remove()); s.prepend(im); } };
-document.querySelectorAll('[data-slot] img').forEach((i) => { if (i.complete && !i.naturalWidth) i.remove(); else i.addEventListener('error', () => i.remove(), { once: true }); });</script>
 </body>
 </html>
