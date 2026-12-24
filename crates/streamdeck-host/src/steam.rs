@@ -1017,12 +1017,18 @@ impl SteamLibrary {
             .spawn()
             .with_context(|| format!("Failed to launch {uri} on Windows"))?;
 
+        // The host's own setting for its encoder is not for games; one the user made is.
+        #[cfg(not(target_os = "windows"))]
+        let own_debug = match crate::va_live::MESA_DEBUG {
+            (name, value) if std::env::var_os(name).is_some_and(|v| v == value) => name,
+            _ => "",
+        };
         #[cfg(not(target_os = "windows"))]
         let spawned = Command::new("steam")
             .arg(&uri)
             .env_remove("LD_LIBRARY_PATH")
             .env_remove("LD_PRELOAD")
-            .env_remove(crate::va_live::MESA_DEBUG.0)
+            .env_remove(own_debug)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1032,7 +1038,7 @@ impl SteamLibrary {
                     .arg(&uri)
                     .env_remove("LD_LIBRARY_PATH")
                     .env_remove("LD_PRELOAD")
-                    .env_remove(crate::va_live::MESA_DEBUG.0)
+                    .env_remove(own_debug)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
