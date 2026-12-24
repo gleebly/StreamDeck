@@ -204,9 +204,10 @@ impl Target {
     }
 }
 
-/// The paired PC's own profile on top of the command line's, with a codec this device decodes.
-fn profile_for(host: &SavedHost, base: StreamProfile) -> StreamProfile {
-    let mut profile = host.apply_profile(base);
+/// The paired PC's own profile on top of the command line's, with a codec this device decodes. The bitrate cap belongs
+/// to this device, not to the PC: it is the one last set here.
+fn profile_for(host: &SavedHost, base: StreamProfile, max_bitrate_kbps: u32) -> StreamProfile {
+    let mut profile = host.apply_profile(StreamProfile { max_bitrate_kbps, ..base });
     profile.codec = decoder::pick_supported_codec(profile.codec);
     profile
 }
@@ -624,7 +625,7 @@ fn main() -> Result<()> {
             },
         },
     };
-    let mut profile = target.host.as_ref().map_or(base_profile, |h| profile_for(h, base_profile));
+    let mut profile = target.host.as_ref().map_or(base_profile, |h| profile_for(h, base_profile, base_profile.max_bitrate_kbps));
 
     let mut mode = if args.direct {
         AppMode::Stream
@@ -640,9 +641,7 @@ fn main() -> Result<()> {
             match pair_ui::run_host_picker(&mut sdl_app, &mut store, true)? {
                 HostPickOutcome::Connect(host) => {
                     log::info!("Switching to {} ({})", host.host_name, host.host_id);
-                    // The bitrate cap belongs to this device, not to the PC: it stays as last set.
-                    let base_profile = StreamProfile { max_bitrate_kbps: profile.max_bitrate_kbps, ..base_profile };
-                    profile = profile_for(&host, base_profile);
+                    profile = profile_for(&host, base_profile, profile.max_bitrate_kbps);
                     target = Target::saved(host);
                     last_selected_app_id = None;
                 }

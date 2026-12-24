@@ -45,6 +45,9 @@ pub struct SavedHost {
     /// on every launch, a stray press of Y included, and are ignored.
     #[serde(default)]
     pub quality_chosen: bool,
+    /// The same for the preferred codec.
+    #[serde(default)]
+    pub codec_chosen: bool,
 }
 
 impl std::fmt::Debug for SavedHost {
@@ -61,6 +64,7 @@ impl std::fmt::Debug for SavedHost {
             .field("preferred_fps", &self.preferred_fps)
             .field("preferred_codec", &self.preferred_codec)
             .field("quality_chosen", &self.quality_chosen)
+            .field("codec_chosen", &self.codec_chosen)
             .finish()
     }
 }
@@ -88,6 +92,7 @@ impl SavedHost {
         let codec = self
             .preferred_codec
             .as_deref()
+            .filter(|_| self.codec_chosen)
             .and_then(|name| [VideoCodec::Hevc10, VideoCodec::Hevc, VideoCodec::Av1, VideoCodec::H264].into_iter().find(|c| c.name() == name))
             .unwrap_or(base.codec);
         let chosen = self.quality_chosen;
@@ -288,6 +293,7 @@ impl HostStore {
             preferred_fps: None,
             preferred_codec: None,
             quality_chosen: false,
+            codec_chosen: false,
         };
         host.add_endpoints(std::iter::once(responder).chain(bundle.endpoints.iter().copied()));
         host
@@ -328,6 +334,7 @@ impl HostStore {
             }
             if let Some(codec) = choice.codec {
                 h.preferred_codec = Some(codec.name().to_string());
+                h.codec_chosen = true;
             }
             *h != before
         })
@@ -366,7 +373,7 @@ impl HostStore {
     }
 }
 
-fn create_private_dir(dir: &Path) -> Result<()> {
+pub fn create_private_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -553,8 +560,7 @@ mod tests {
         .unwrap();
         let base = StreamProfile { width: 1920, height: 1080, fps: 90, codec: VideoCodec::Hevc10, max_bitrate_kbps: 65_000 };
         let host = HostStore::load_from(&path).unwrap().most_recent().expect("the pairing is kept");
-        let got = host.apply_profile(base);
-        assert_eq!((got.width, got.height, got.fps), (1920, 1080, 90));
+        assert_eq!(host.apply_profile(base), base);
     }
 
     #[test]

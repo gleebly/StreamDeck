@@ -1636,6 +1636,7 @@ mod tests {
             preferred_fps: None,
             preferred_codec: None,
             quality_chosen: false,
+            codec_chosen: false,
         }
     }
 

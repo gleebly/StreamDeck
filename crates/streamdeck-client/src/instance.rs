@@ -13,16 +13,16 @@ pub struct InstanceLock(#[allow(dead_code)] Option<File>);
 /// Where no lock can be made at all the client runs without one rather than not at all.
 pub fn acquire(path: Option<&Path>, patience: Duration) -> Option<InstanceLock> {
     let Some(path) = path else { return Some(InstanceLock(None)) };
-    let open = || {
+    let open = || -> anyhow::Result<File> {
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            crate::hosts::create_private_dir(dir)?;
         }
-        File::options().create(true).truncate(false).write(true).open(path)
+        Ok(File::options().create(true).truncate(false).write(true).open(path)?)
     };
     let file = match open() {
         Ok(file) => file,
         Err(e) => {
-            log::warn!("Cannot check for another running client ({}: {e})", path.display());
+            log::warn!("Cannot check for another running client ({}: {e:#})", path.display());
             return Some(InstanceLock(None));
         }
     };

@@ -187,7 +187,7 @@ streamdeck-desktop --check-backend
 | :--- | :--- | :--- |
 | Browse library | D-Pad / Left Stick | Arrow keys / `WASD` (`PageUp`/`PageDown`, `Home`/`End`) |
 | Launch game / Desktop | `A` | `Enter` / `Space` / Click |
-| Cycle quality preset until you quit (`1080p·90`, `800p·90`, `800p·60`, `1080p·60`) | `Y` | `Y` |
+| Cycle quality preset, not saved (`1080p·90`, `800p·90`, `800p·60`, `1080p·60`) | `Y` | `Y` |
 | Filter library (`All` / `Recent` / `Running`) | `LB` / `RB` | `Tab` / `Shift+Tab` / `1`–`3` |
 | Refresh Steam library | `X` | `R` / `F5` |
 | Open / close **Settings & PC Controls** drawer | `Menu` | `M` / `F2` |
@@ -196,7 +196,7 @@ streamdeck-desktop --check-backend
 
 Inside the **Settings & PC Controls** drawer you can adjust **Quality Preset**, **Video Codec** (keyboard shortcut `C`), **Max Bitrate** (`10`–`120 Mbps`), **Frame Pacing**, **Performance HUD**, toggle **PC Browser / TV Client** (`B`), toggle **PC Monitors-Off Streaming** (`V`), **Switch or Pair Desktop PC**, or **Refresh Library**.
 
-A quality or codec picked in the drawer is remembered for that PC. The `Y` and `C` shortcuts last only until you quit, so a stray press cannot lower the picture for good. The line under the selected game's name shows the quality it will stream at.
+A quality or codec picked in the drawer is remembered for that PC. The `Y` and `C` shortcuts are not saved: they last until you quit or switch PC, so a stray press cannot lower the picture for good. The line under the selected game's name shows the quality it will stream at.
 
 #### While Streaming
 
