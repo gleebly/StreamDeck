@@ -30,8 +30,8 @@ BASE_REF="${BASE_UUID:-$BASE}"
 SSID="$(nmcli -g 802-11-wireless.ssid connection show "$BASE_REF" | head -n1)"
 
 radios() { # signal freq bssid, strongest first
-  SSID="$SSID" nmcli -t -e no -f SIGNAL,FREQ,BSSID,SSID dev wifi list ifname "$IFACE" --rescan no |
-    awk '{
+  nmcli -t -e no -f SIGNAL,FREQ,BSSID,SSID dev wifi list ifname "$IFACE" --rescan no |
+    SSID="$SSID" awk '{
       split($0, f, ":");
       if (length(f[3]) != 2 || length(f[8]) != 2) next;
       bssid = f[3]":"f[4]":"f[5]":"f[6]":"f[7]":"f[8];

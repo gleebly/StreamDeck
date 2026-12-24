@@ -94,8 +94,9 @@ impl DecodedFrame {
 pub struct FrameMailbox {
     slot: Mutex<Option<DecodedFrame>>,
     cv: Condvar,
-    /// The decoder fell behind and lost encoded frames: the pictures after them lack their references.
-    input_dropped: AtomicBool,
+    /// The decoder fell behind and lost encoded frames: the pictures after them lack their references until the next
+    /// keyframe.
+    needs_keyframe: AtomicBool,
 }
 
 impl FrameMailbox {
@@ -103,13 +104,14 @@ impl FrameMailbox {
         Arc::new(Self {
             slot: Mutex::new(None),
             cv: Condvar::new(),
-            input_dropped: AtomicBool::new(false),
+            needs_keyframe: AtomicBool::new(false),
         })
     }
 
-    /// True once after the decoder dropped encoded frames, so that the UI asks the host for a keyframe.
-    pub fn take_input_dropped(&self) -> bool {
-        self.input_dropped.swap(false, Ordering::Relaxed)
+    /// True from when the decoder dropped encoded frames until a keyframe reaches it. The UI asks the host for one,
+    /// again if need be: a request can get lost.
+    pub fn needs_keyframe(&self) -> bool {
+        self.needs_keyframe.load(Ordering::Relaxed)
     }
 
     pub fn publish(&self, frame: DecodedFrame) {
@@ -202,14 +204,12 @@ impl InputBacklog {
 /// The decoder's appsrc with a bounded queue that drops its oldest frames.
 struct BoundedInput {
     backlog: InputBacklog,
-    /// The appsrc's count of dropped frames as last seen.
-    dropped: u64,
 }
 
 impl BoundedInput {
     /// `None` on older GStreamer builds, whose appsrc cannot drop frames.
     fn new(appsrc: &gst_app::AppSrc) -> Option<Self> {
-        let needed = ["max-buffers", "leaky-type", "current-level-buffers", "dropped"];
+        let needed = ["max-buffers", "leaky-type", "current-level-buffers"];
         if !needed.iter().all(|p| appsrc.find_property(p).is_some()) {
             return None;
         }
@@ -217,16 +217,17 @@ impl BoundedInput {
         appsrc.set_property("max-bytes", 0u64);
         appsrc.set_property("max-buffers", MAX_QUEUED_INPUT);
         appsrc.set_property_from_str("leaky-type", "downstream");
-        Some(Self { backlog: InputBacklog::default(), dropped: 0 })
+        Some(Self { backlog: InputBacklog::default() })
     }
 
     /// Queues a frame and returns how many frames were dropped that later ones still need.
     fn push(&mut self, appsrc: &gst_app::AppSrc, buf: gst::Buffer, keyframe: bool, now: Instant) -> u64 {
-        let limit = self.backlog.limit(appsrc.property("current-level-buffers"), keyframe, now);
+        let queued: u64 = appsrc.property("current-level-buffers");
+        let limit = self.backlog.limit(queued, keyframe, now);
         appsrc.set_property("max-buffers", limit);
         let _ = appsrc.push_buffer(buf);
-        let before = std::mem::replace(&mut self.dropped, appsrc.property("dropped"));
-        if keyframe { 0 } else { self.dropped.saturating_sub(before) }
+        // Counted here because appsrc's own `dropped` is newer than the rest (GStreamer 1.28).
+        if keyframe { 0 } else { (queued + 1).saturating_sub(limit) }
     }
 }
 /// Decoder surfaces held downstream at once in zero-copy mode: two being drawn (`in_use`), two waiting for their
@@ -733,7 +734,9 @@ impl VideoDecoder {
         let lost = input.lock().unwrap().push(&self.appsrc, buf, meta.is_keyframe, Instant::now());
         if lost > 0 {
             log::warn!("The decoder fell behind: dropped {lost} queued frames; asking for a keyframe");
-            self.mailbox.input_dropped.store(true, Ordering::Relaxed);
+            self.mailbox.needs_keyframe.store(true, Ordering::Relaxed);
+        } else if meta.is_keyframe {
+            self.mailbox.needs_keyframe.store(false, Ordering::Relaxed);
         }
     }
 }
@@ -903,7 +906,29 @@ mod tests {
                 last = frame.meta.map(|m| m.frame_id);
             }
             println!("{output:?}: 30 frames in {:?}", start.elapsed());
-            assert!(!mailbox.take_input_dropped(), "{output:?}: frames of the burst were lost");
+            assert!(!mailbox.needs_keyframe(), "{output:?}: frames of the burst were lost");
         }
+    }
+
+    /// A keyframe request can get lost, so the need for one lasts until it is there.
+    #[test]
+    #[ignore]
+    fn gpu_a_keyframe_is_wanted_until_it_arrives() {
+        gst::init().unwrap();
+        let stream = encode_test_card(1280, 720, 3);
+        let mailbox = FrameMailbox::new();
+        let decoder =
+            VideoDecoder::start(VideoCodec::Hevc10, FrameOutput::DmaBuf, Arc::clone(&mailbox), Arc::default()).unwrap();
+        let push = |i: usize| {
+            let meta = FrameMeta { frame_id: i as u32, is_keyframe: i == 0, after_gap: false, send_time_us: 0 };
+            decoder.push_encoded(stream[i].clone(), meta);
+        };
+        push(0);
+        mailbox.needs_keyframe.store(true, Ordering::Relaxed);
+        push(1);
+        push(2);
+        assert!(mailbox.needs_keyframe());
+        push(0);
+        assert!(!mailbox.needs_keyframe());
     }
 }

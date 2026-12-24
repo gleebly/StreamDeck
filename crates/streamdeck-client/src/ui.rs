@@ -1130,7 +1130,6 @@ pub fn run_ui_session(
     let mut toast: Option<(String, Instant, Duration)> = None;
     let mut last_timing_log = Instant::now();
     let mut events: Vec<Event> = Vec::with_capacity(16);
-    let mut resync_wanted = false;
     let mut last_resync: Option<Instant> = None;
 
     let result: Result<UiExitReason> = (|| loop {
@@ -1178,11 +1177,9 @@ pub fn run_ui_session(
         }
 
         // Frames after one the decoder dropped lack their references until the next keyframe.
-        resync_wanted |= mailbox.take_input_dropped();
-        if resync_wanted && last_resync.is_none_or(|t| t.elapsed() >= DECODER_RESYNC_GAP) {
+        if mailbox.needs_keyframe() && last_resync.is_none_or(|t| t.elapsed() >= DECODER_RESYNC_GAP) {
             input_sender.send_keyframe_req();
             last_resync = Some(Instant::now());
-            resync_wanted = false;
         }
 
         events.extend(app.event_pump.poll_iter());

@@ -17,11 +17,14 @@ const HISTORY: usize = 180;
 const BASELINE_CREEP_US: f64 = 10.0;
 /// How strongly the even timeline is pulled towards the actual send times.
 const GRID_GAIN: f64 = 0.02;
-/// Per frame: how fast the share of crowded frames (closer together than a refresh) follows the game.
+/// Per frame: how fast the share of crowded frames (closer together than a refresh) and the spacing follow the game.
 const CROWDED_GAIN: f64 = 0.02;
-/// Shares of crowded frames at which the even timeline starts and stops being used.
+/// The even timeline starts when more than this share is crowded, or when frames come less than `FULL_RATE_ON` periods
+/// apart on average, as from a game at the full rate. It stops below both of the other values.
 const CROWDED_ON: f64 = 0.1;
 const CROWDED_OFF: f64 = 0.05;
+const FULL_RATE_ON: f64 = 1.08;
+const FULL_RATE_OFF: f64 = 1.2;
 
 /// A delay that covers a given share of recent lateness.
 struct Hold {
@@ -65,6 +68,8 @@ pub struct Playout {
     baseline: f64,
     /// Smoothed share of frames sent less than a period after the one before.
     crowded: f64,
+    /// Smoothed time between frames, in periods.
+    spacing: f64,
     /// Frames are shown on the even timeline rather than as they were sent.
     even_pace: bool,
     rhythm: Hold,
@@ -79,6 +84,7 @@ impl Playout {
             last: None,
             baseline: f64::MAX,
             crowded: 0.0,
+            spacing: FULL_RATE_OFF,
             even_pace: false,
             rhythm: Hold::new(0.96, 7_000.0),
             jitter: Hold::new(0.8, 8_000.0),
@@ -94,7 +100,12 @@ impl Playout {
                 let sent = sent + gap;
                 let crowded = if gap < self.period_us * 0.9 { 1.0 } else { 0.0 };
                 self.crowded += (crowded - self.crowded) * CROWDED_GAIN;
-                self.even_pace = self.crowded > if self.even_pace { CROWDED_OFF } else { CROWDED_ON };
+                self.spacing += ((gap / self.period_us).clamp(0.0, 3.0) - self.spacing) * CROWDED_GAIN;
+                self.even_pace = if self.even_pace {
+                    self.crowded > CROWDED_OFF || self.spacing < FULL_RATE_OFF
+                } else {
+                    self.crowded > CROWDED_ON || self.spacing < FULL_RATE_ON
+                };
                 if !self.even_pace || (sent - even).abs() > 60_000.0 {
                     (sent, sent) // slow enough as it is, or a pause: start over
                 } else {
@@ -219,6 +230,18 @@ mod tests {
         let steady = game_on_120_hz(60.0);
         let shown = play_from(|i| steady(i) + if i % 90 == 0 { 25_000 / 3 } else { 0 }, |_| 0.0, 0);
         assert!(shown[300..].iter().all(|f| f.0 < 0.05));
+    }
+
+    /// A game at the stream's full rate keeps the even pace although only few of its frames are late.
+    #[test]
+    fn a_full_rate_game_with_a_few_late_frames_stays_even() {
+        for late_every in [20u64, 14, 11] {
+            let sent = move |i: u64| i * 11_111 + if i.is_multiple_of(late_every) { 5_000 } else { 0 };
+            let shown = play_from(sent, |_| 0.0, 0);
+            // Two frames closer together than a refresh can share it, and then one is never seen.
+            let close = shown[300..].iter().filter(|f| f.1 < 8.0).count();
+            assert_eq!(close, 0, "1 in {late_every} late: {close} frames bunched up");
+        }
     }
 
     #[test]
