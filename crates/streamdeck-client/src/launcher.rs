@@ -2177,6 +2177,16 @@ mod tests {
     }
 
     #[test]
+    fn the_footer_always_has_room_for_the_quality() {
+        for &(width, height, fps, _) in QUALITY_PRESETS {
+            for codec in [VideoCodec::Hevc10, VideoCodec::Hevc, VideoCodec::Av1, VideoCodec::H264] {
+                let label = StreamProfile { width, height, fps, codec, max_bitrate_kbps: 65_000 }.short_label();
+                assert!(measure_text(&label, 13, false).0 <= FOOTER_TITLE_MIN_W, "{label}");
+            }
+        }
+    }
+
+    #[test]
     fn only_the_drawer_keeps_a_quality_or_codec() {
         let mut p = prefs();
         // The Y and C shortcuts: this run only.

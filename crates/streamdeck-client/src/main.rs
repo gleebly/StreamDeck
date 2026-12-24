@@ -5,6 +5,7 @@ mod font;
 mod gl_video;
 mod hosts;
 mod hud;
+mod instance;
 mod launcher;
 mod net;
 mod pair_ui;
@@ -583,6 +584,22 @@ fn main() -> Result<()> {
 
     // Create the SDL2 window/canvas/controllers ONCE so Launcher <-> Game transitions never flicker!
     let mut sdl_app = ui::SdlApp::init(args.width as u32, args.height as u32, args.fullscreen)?;
+    // Held to the end of `main`.
+    let lock_file = settings::config_dir().map(|d| d.join("client.lock"));
+    let Some(_only_client) = instance::acquire(lock_file.as_deref(), Duration::from_secs(2)) else {
+        log::warn!("Another StreamDeck client runs on this device; leaving the stream to it");
+        for _ in 0..4 {
+            sdl_app.show_status_splash(
+                "StreamDeck is already open",
+                "Close the other StreamDeck window on this device first",
+                Color::RGB(251, 191, 36),
+            );
+            if wait_on_splash(&mut sdl_app, false) == SplashChoice::Quit {
+                break;
+            }
+        }
+        return Ok(());
+    };
     // The command line's profile; a paired PC's remembered quality goes on top of it.
     let base_profile = StreamProfile {
         width: args.width,

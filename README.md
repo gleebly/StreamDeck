@@ -187,7 +187,7 @@ streamdeck-desktop --check-backend
 | :--- | :--- | :--- |
 | Browse library | D-Pad / Left Stick | Arrow keys / `WASD` (`PageUp`/`PageDown`, `Home`/`End`) |
 | Launch game / Desktop | `A` | `Enter` / `Space` / Click |
-| Cycle quality preset (`1080p·90`, `800p·90`, `800p·60`, `1080p·60`) | `Y` | `Y` |
+| Cycle quality preset until you quit (`1080p·90`, `800p·90`, `800p·60`, `1080p·60`) | `Y` | `Y` |
 | Filter library (`All` / `Recent` / `Running`) | `LB` / `RB` | `Tab` / `Shift+Tab` / `1`–`3` |
 | Refresh Steam library | `X` | `R` / `F5` |
 | Open / close **Settings & PC Controls** drawer | `Menu` | `M` / `F2` |
@@ -195,6 +195,8 @@ streamdeck-desktop --check-backend
 | Quit launcher (or close drawer) | `B` | `Esc` |
 
 Inside the **Settings & PC Controls** drawer you can adjust **Quality Preset**, **Video Codec** (keyboard shortcut `C`), **Max Bitrate** (`10`–`120 Mbps`), **Frame Pacing**, **Performance HUD**, toggle **PC Browser / TV Client** (`B`), toggle **PC Monitors-Off Streaming** (`V`), **Switch or Pair Desktop PC**, or **Refresh Library**.
+
+A quality or codec picked in the drawer is remembered for that PC. The `Y` and `C` shortcuts last only until you quit, so a stray press cannot lower the picture for good. The line under the selected game's name shows the quality it will stream at.
 
 #### While Streaming
 
@@ -212,6 +214,7 @@ Inside the **Settings & PC Controls** drawer you can adjust **Quality Preset**, 
 
 - **Touchscreen & trackpads:** On Linux hosts, absolute pointer coordinates map accurately onto the streamed monitor (tapping clicks, dragging drags).
 - **Persistence:** HUD mode, frame pacing, and max bitrate cap are saved in `~/.config/streamdeck/client.conf`.
+- **One client per device:** A second copy of the client on the same device says so and closes, instead of taking the stream from the first every few seconds.
 - **Input safety:** Held state is refreshed 10 times per second, and the host automatically releases all buttons and keys after 0.7 s of silence so inputs cannot stick on Wi-Fi drops. Power, sleep, suspend, wake, radio toggles, and `Alt+SysRq` combinations are blocked on the virtual keyboard.
 
 ### Smart TV, Phone & Browser Streaming
@@ -260,7 +263,7 @@ Toggle live from the Desktop Companion App, the Steam Deck launcher drawer, or t
 | `~/.config/streamdeck/psk` | Legacy shared pairing key (mode `0600`, used when deploying without `--pair-on-deck`) |
 | `~/.config/streamdeck/web-clients` | Paired browser/TV clients (mode `0600`) |
 | `~/.config/streamdeck/web-cert.pem` | Self-signed HTTPS certificate for the browser/TV server |
-| `~/.config/streamdeck/hosts.json` | Client-side paired PCs and per-PC quality profiles (mode `0600`) |
+| `~/.config/streamdeck/hosts.json` | Client-side paired PCs and the quality picked for each in the drawer (mode `0600`) |
 | `~/.config/streamdeck/client.conf` | Client-side remembered HUD, pacing, and bitrate cap |
 | `~/.local/state/streamdeck/host.log` | Host runtime and 5-second `quality:` telemetry log (UTC) |
 | `~/Applications/streamdeck/client.log` | Steam Deck client runtime and `quality:` log (UTC) |
