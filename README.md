@@ -319,7 +319,7 @@ Both host (`~/.local/state/streamdeck/host.log`) and Deck (`~/Applications/strea
 | Host `capture` or `GPU` is high | GPU or compositor overload |
 | Deck `queue` is high, or host frames `held back` | Wi-Fi stalled |
 | Deck `rx` rate low / weak signal | Too far from the router or weak band |
-| Periodic pairs of stalls with `dropped` = 0 | Router scanning other channels |
+| Short stalls at a fixed interval (such as every 20 minutes) | Router scanning other channels: set a fixed channel in its settings, or connect the PC by cable |
 | Deck `sound` made up > a few hundred ms | Wi-Fi stalls longer than the audio jitter buffer |
 | Host `receiving` tens of Mbps or more | Background download on the host PC |
 
