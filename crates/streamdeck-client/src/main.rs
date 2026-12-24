@@ -400,8 +400,17 @@ fn run_headless_benchmark(
     // (local - host clock) per displayed frame; unwrap u32 host send_time_us so 71.5min wraps never corrupt stats.
     let mut delays_ms: Vec<f64> = Vec::new();
     let mut unwrapped_send: Option<(u32, i64)> = None;
+    let mut resync_wanted = false;
+    let mut last_resync: Option<Instant> = None;
     while start.elapsed() < Duration::from_secs(secs) {
         while audio_rx.try_recv().is_ok() {}
+        // As the app does: frames after one the decoder dropped are broken until the next keyframe.
+        resync_wanted |= mailbox.take_input_dropped();
+        if resync_wanted && last_resync.is_none_or(|t| t.elapsed() >= ui::DECODER_RESYNC_GAP) {
+            input_sender.send_keyframe_req();
+            last_resync = Some(Instant::now());
+            resync_wanted = false;
+        }
         if let Some(f) = mailbox.take_timeout(Duration::from_millis(25)) {
             if first_frame_ms.is_none() {
                 first_frame_ms = Some(start.elapsed().as_secs_f64() * 1000.0);

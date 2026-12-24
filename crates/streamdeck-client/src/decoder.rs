@@ -10,7 +10,7 @@ use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 use gstreamer_video::VideoFrameExt;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -164,8 +164,71 @@ fn wait_until_decoded(_sample: &gst::Sample) {
 
 type PendingMeta = Arc<Mutex<(u64, VecDeque<(u64, FrameMeta)>)>>;
 
-/// Encoded frames that may wait in front of a stalled decoder; older ones are dropped, so latency cannot pile up.
-const MAX_QUEUED_INPUT: u64 = 2;
+/// Encoded frames in front of a decoder that keeps up.
+const QUEUED_INPUT: u64 = 2;
+/// Frames that may wait at all: what the longest Wi-Fi gaps hold back and then deliver at once.
+const MAX_QUEUED_INPUT: u64 = 48;
+/// Time to work through such a burst. A decoder still behind after it is stuck or too slow, and only dropping
+/// frames keeps the delay from staying.
+const CATCH_UP_TIME: Duration = Duration::from_millis(400);
+
+/// Decides how many encoded frames may wait in front of the decoder.
+#[derive(Default)]
+struct InputBacklog {
+    behind_since: Option<Instant>,
+}
+
+impl InputBacklog {
+    /// The most frames that may be queued, the new one included, when `queued` are waiting already.
+    fn limit(&mut self, queued: u64, keyframe: bool, now: Instant) -> u64 {
+        if queued < QUEUED_INPUT {
+            self.behind_since = None;
+            return MAX_QUEUED_INPUT;
+        }
+        if keyframe {
+            // Nothing after a keyframe needs the frames before it: skip straight to it.
+            self.behind_since = None;
+            return 1;
+        }
+        let since = *self.behind_since.get_or_insert(now);
+        if now.duration_since(since) < CATCH_UP_TIME {
+            return MAX_QUEUED_INPUT;
+        }
+        self.behind_since = None;
+        QUEUED_INPUT
+    }
+}
+
+/// The decoder's appsrc with a bounded queue that drops its oldest frames.
+struct BoundedInput {
+    backlog: InputBacklog,
+    /// The appsrc's count of dropped frames as last seen.
+    dropped: u64,
+}
+
+impl BoundedInput {
+    /// `None` on older GStreamer builds, whose appsrc cannot drop frames.
+    fn new(appsrc: &gst_app::AppSrc) -> Option<Self> {
+        let needed = ["max-buffers", "leaky-type", "current-level-buffers", "dropped"];
+        if !needed.iter().all(|p| appsrc.find_property(p).is_some()) {
+            return None;
+        }
+        // One keyframe can exceed the 200 kB default, which would drop it as well: count frames only.
+        appsrc.set_property("max-bytes", 0u64);
+        appsrc.set_property("max-buffers", MAX_QUEUED_INPUT);
+        appsrc.set_property_from_str("leaky-type", "downstream");
+        Some(Self { backlog: InputBacklog::default(), dropped: 0 })
+    }
+
+    /// Queues a frame and returns how many frames were dropped that later ones still need.
+    fn push(&mut self, appsrc: &gst_app::AppSrc, buf: gst::Buffer, keyframe: bool, now: Instant) -> u64 {
+        let limit = self.backlog.limit(appsrc.property("current-level-buffers"), keyframe, now);
+        appsrc.set_property("max-buffers", limit);
+        let _ = appsrc.push_buffer(buf);
+        let before = std::mem::replace(&mut self.dropped, appsrc.property("dropped"));
+        if keyframe { 0 } else { self.dropped.saturating_sub(before) }
+    }
+}
 /// Decoder surfaces held downstream at once in zero-copy mode: two being drawn (`in_use`), two waiting for their
 /// time (`held_frames`), one in the mailbox and one in the appsink.
 const DOWNSTREAM_SURFACES: u32 = 6;
@@ -187,8 +250,8 @@ pub struct VideoDecoder {
     /// (last_pts_ns, PTS -> metadata for frames currently inside the decoder).
     pending: PendingMeta,
     mailbox: Arc<FrameMailbox>,
-    /// The appsrc's count of dropped frames as last seen; `None` when it keeps no such count.
-    input_dropped: Option<AtomicU64>,
+    /// `None` when this GStreamer's appsrc cannot drop frames.
+    input: Option<Mutex<BoundedInput>>,
     stop_bus: Arc<std::sync::atomic::AtomicBool>,
     bus_thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -436,18 +499,11 @@ impl VideoDecoder {
             .downcast::<gst_app::AppSrc>()
             .map_err(|_| anyhow::anyhow!("src is not AppSrc"))?;
 
-        // A decoder that stalls must not leave the frames after it queued for good: keep only the newest. Older
-        // GStreamer builds lack these properties and keep the unbounded queue.
-        let bounded_input = ["max-buffers", "leaky-type"].iter().all(|p| appsrc.find_property(p).is_some());
-        if bounded_input {
-            // One keyframe can exceed the 200 kB default, which would drop it as well: count frames only.
-            appsrc.set_property("max-bytes", 0u64);
-            appsrc.set_property("max-buffers", MAX_QUEUED_INPUT);
-            appsrc.set_property_from_str("leaky-type", "downstream");
-        } else {
+        // A decoder that stalls must not leave the frames after it queued for good.
+        let input = BoundedInput::new(&appsrc).map(Mutex::new);
+        if input.is_none() {
             log::warn!("This GStreamer's appsrc cannot drop old frames; a stalled decoder may queue up delay");
         }
-        let input_dropped = (bounded_input && appsrc.find_property("dropped").is_some()).then(|| AtomicU64::new(0));
 
         let sink = pipeline
             .by_name("sink")
@@ -630,7 +686,7 @@ impl VideoDecoder {
             decode_epoch,
             pending,
             mailbox,
-            input_dropped,
+            input,
             stop_bus,
             bus_thread,
         })
@@ -670,13 +726,14 @@ impl VideoDecoder {
                 buf_ref.set_flags(gst::BufferFlags::DELTA_UNIT);
             }
         }
-        let _ = self.appsrc.push_buffer(buf);
-        if let Some(seen) = &self.input_dropped {
-            let dropped = self.appsrc.property::<u64>("dropped");
-            if dropped > seen.swap(dropped, Ordering::Relaxed) {
-                log::warn!("The decoder fell behind: dropped queued frames ({dropped} so far); asking for a keyframe");
-                self.mailbox.input_dropped.store(true, Ordering::Relaxed);
-            }
+        let Some(input) = &self.input else {
+            let _ = self.appsrc.push_buffer(buf);
+            return;
+        };
+        let lost = input.lock().unwrap().push(&self.appsrc, buf, meta.is_keyframe, Instant::now());
+        if lost > 0 {
+            log::warn!("The decoder fell behind: dropped {lost} queued frames; asking for a keyframe");
+            self.mailbox.input_dropped.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -779,6 +836,74 @@ mod tests {
             assert!(copied.iter().any(|&b| b > 150), "{w}x{h}: picture is black");
             let wrong = copied.iter().zip(&direct).filter(|(a, b)| a != b).count();
             assert_eq!(wrong, 0, "{w}x{h}: {wrong} differing samples");
+        }
+    }
+
+    #[test]
+    fn a_backlog_may_drain_but_not_stay() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let mut b = InputBacklog::default();
+        assert_eq!(b.limit(0, false, at(0)), MAX_QUEUED_INPUT);
+        // A burst that drains in time loses nothing, and the next one gets the full time again.
+        assert_eq!(b.limit(20, false, at(10)), MAX_QUEUED_INPUT);
+        assert_eq!(b.limit(5, false, at(300)), MAX_QUEUED_INPUT);
+        assert_eq!(b.limit(1, false, at(350)), MAX_QUEUED_INPUT);
+        assert_eq!(b.limit(20, false, at(500)), MAX_QUEUED_INPUT);
+        assert_eq!(b.limit(20, false, at(899)), MAX_QUEUED_INPUT);
+        // Still behind after the catch-up time: cut.
+        assert_eq!(b.limit(20, false, at(900)), QUEUED_INPUT);
+        // A keyframe replaces whatever still waits, and only then.
+        assert_eq!(b.limit(20, true, at(910)), 1);
+        assert_eq!(b.limit(1, true, at(920)), MAX_QUEUED_INPUT);
+    }
+
+    /// The same against a real appsrc whose consumer is stuck.
+    #[test]
+    fn a_stuck_decoder_keeps_only_the_newest_frames() {
+        gst::init().unwrap();
+        let pipeline = gst::parse::launch("appsrc name=src ! identity sleep-time=300000 ! fakesink sync=false")
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        let src = pipeline.by_name("src").unwrap().downcast::<gst_app::AppSrc>().unwrap();
+        let mut input = BoundedInput::new(&src).expect("appsrc without a bounded queue");
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let t0 = Instant::now();
+        let queued = || src.property::<u64>("current-level-buffers");
+        let mut push = |keyframe, ms| input.push(&src, gst::Buffer::new(), keyframe, t0 + Duration::from_millis(ms));
+        assert_eq!((0..20).map(|_| push(false, 0)).sum::<u64>(), 0, "a burst is kept whole");
+        let waiting = queued();
+        assert!(waiting >= 18, "{waiting}");
+        assert_eq!(push(false, 400), waiting + 1 - QUEUED_INPUT);
+        assert_eq!(queued(), QUEUED_INPUT);
+        assert_eq!((0..5).map(|_| push(false, 410)).sum::<u64>(), 0);
+        assert_eq!(push(true, 420), 0, "frames before a keyframe are not missed");
+        assert_eq!(queued(), 1);
+        pipeline.set_state(gst::State::Null).unwrap();
+    }
+
+    /// Frames held up on the Wi-Fi arrive all at once; each is the reference of the next, so none may be lost.
+    #[test]
+    #[ignore]
+    fn gpu_a_burst_after_a_stall_is_decoded_whole() {
+        gst::init().unwrap();
+        let stream = encode_test_card(1920, 1080, 30);
+        for output in [FrameOutput::TenBit, FrameOutput::DmaBuf] {
+            let mailbox = FrameMailbox::new();
+            let decoder = VideoDecoder::start(VideoCodec::Hevc10, output, Arc::clone(&mailbox), Arc::default()).unwrap();
+            let start = Instant::now();
+            for (i, au) in stream.iter().enumerate() {
+                let meta = FrameMeta { frame_id: i as u32, is_keyframe: i == 0, after_gap: false, send_time_us: 0 };
+                decoder.push_encoded(au.clone(), meta);
+            }
+            let mut last = None;
+            while last != Some(29) {
+                let frame = mailbox.take_timeout(Duration::from_secs(2)).unwrap_or_else(|| panic!("stopped at {last:?}"));
+                last = frame.meta.map(|m| m.frame_id);
+            }
+            println!("{output:?}: 30 frames in {:?}", start.elapsed());
+            assert!(!mailbox.take_input_dropped(), "{output:?}: frames of the burst were lost");
         }
     }
 }

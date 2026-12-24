@@ -36,7 +36,7 @@ const LEAVE_HOLD: Duration = Duration::from_millis(800);
 /// How long the signal must stay weak before mentioning it, once per session.
 const WEAK_WIFI_FOR: Duration = Duration::from_secs(10);
 /// Least time between keyframe requests after the decoder dropped frames that had queued up.
-const DECODER_RESYNC_GAP: Duration = Duration::from_millis(250);
+pub const DECODER_RESYNC_GAP: Duration = Duration::from_millis(250);
 
 const BITRATE_PRESETS_KBPS: &[u32] = &[
     5_000, 10_000, 15_000, 25_000, 40_000, 65_000, 85_000, 100_000, 120_000,

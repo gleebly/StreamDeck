@@ -17,11 +17,14 @@ set -euo pipefail
 export LC_ALL=C
 
 SUFFIX=" (StreamDeck)"
+OLD_SUFFIX=" (DeckStream)" # from before the app was renamed
 IFACE="$(nmcli -t -f DEVICE,TYPE,STATE dev | awk -F: '$2=="wifi" && $3 ~ /^connected/ {print $1; exit}')"
 [[ -n "$IFACE" ]] || { echo "This machine is not on Wi-Fi; nothing to do."; exit 0; }
 ACTIVE="$(nmcli -g GENERAL.CONNECTION dev show "$IFACE")"
 BASE="${ACTIVE%"$SUFFIX"}"
+BASE="${BASE%"$OLD_SUFFIX"}"
 PINNED="$BASE$SUFFIX"
+OLD_PINNED="$BASE$OLD_SUFFIX"
 BASE_UUID="$(nmcli -t -f NAME,UUID connection show | awk -F: -v name="$BASE" '$1==name {print $2; exit}')"
 BASE_REF="${BASE_UUID:-$BASE}"
 SSID="$(nmcli -g 802-11-wireless.ssid connection show "$BASE_REF" | head -n1)"
@@ -51,6 +54,7 @@ gateway_answers() {
 undo() {
   nmcli -w 30 connection up "$BASE_REF" ifname "$IFACE" >/dev/null || true
   nmcli connection delete "$PINNED" >/dev/null 2>&1 || true
+  nmcli connection delete "$OLD_PINNED" >/dev/null 2>&1 || true
 }
 
 BSSID=""
@@ -70,7 +74,9 @@ fi
 BEFORE="$(address)"
 PRIORITY="$(nmcli -g connection.autoconnect-priority connection show "$BASE_REF" | head -n1)"
 [[ "$PRIORITY" =~ ^-?[0-9]+$ ]] || PRIORITY=0
-nmcli connection show "$PINNED" >/dev/null 2>&1 || nmcli connection clone "$BASE_REF" "$PINNED" >/dev/null
+nmcli connection show "$PINNED" >/dev/null 2>&1 ||
+  nmcli connection modify "$OLD_PINNED" connection.id "$PINNED" 2>/dev/null ||
+  nmcli connection clone "$BASE_REF" "$PINNED" >/dev/null
 # The same hardware address keeps the same IP address.
 if ! nmcli connection modify "$PINNED" 802-11-wireless.bssid "$BSSID" 802-11-wireless.band "" \
   802-11-wireless.cloned-mac-address "$(cat "/sys/class/net/$IFACE/address")" \
