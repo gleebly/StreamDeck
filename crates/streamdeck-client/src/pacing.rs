@@ -4,6 +4,8 @@
 //!
 //! - The host's rhythm. A 120 Hz monitor streamed at 90 fps yields frames 8, 8 and 17 ms apart, every time.
 //!   That is predictable, so it is fully absorbed by scheduling against an evenly ticking copy of the send times.
+//!   A game slower than the stream needs none of this: its frames are too far apart to share a refresh, and holding
+//!   them for the ticks of a faster clock makes them late and less even.
 //! - Network jitter. Covering all of it would mean waiting for every stall, so only most of the recent lateness
 //!   is. A clean link pays next to nothing.
 
@@ -15,6 +17,11 @@ const HISTORY: usize = 180;
 const BASELINE_CREEP_US: f64 = 10.0;
 /// How strongly the even timeline is pulled towards the actual send times.
 const GRID_GAIN: f64 = 0.02;
+/// Per frame: how fast the share of crowded frames (closer together than a refresh) follows the game.
+const CROWDED_GAIN: f64 = 0.02;
+/// Shares of crowded frames at which the even timeline starts and stops being used.
+const CROWDED_ON: f64 = 0.1;
+const CROWDED_OFF: f64 = 0.05;
 
 /// A delay that covers a given share of recent lateness.
 struct Hold {
@@ -56,6 +63,10 @@ pub struct Playout {
     last: Option<(u32, f64, f64)>,
     /// Local minus host clock for the fastest recent frame.
     baseline: f64,
+    /// Smoothed share of frames sent less than a period after the one before.
+    crowded: f64,
+    /// Frames are shown on the even timeline rather than as they were sent.
+    even_pace: bool,
     rhythm: Hold,
     jitter: Hold,
 }
@@ -67,6 +78,8 @@ impl Playout {
             period_us: 1e6 / f64::from(fps.max(24)),
             last: None,
             baseline: f64::MAX,
+            crowded: 0.0,
+            even_pace: false,
             rhythm: Hold::new(0.96, 7_000.0),
             jitter: Hold::new(0.8, 8_000.0),
         }
@@ -77,9 +90,13 @@ impl Playout {
         let (sent, even) = match self.last {
             None => (0.0, 0.0),
             Some((raw, sent, even)) => {
-                let sent = sent + f64::from(send_time_us.wrapping_sub(raw) as i32);
-                if (sent - even).abs() > 60_000.0 {
-                    (sent, sent) // a pause; start over
+                let gap = f64::from(send_time_us.wrapping_sub(raw) as i32);
+                let sent = sent + gap;
+                let crowded = if gap < self.period_us * 0.9 { 1.0 } else { 0.0 };
+                self.crowded += (crowded - self.crowded) * CROWDED_GAIN;
+                self.even_pace = self.crowded > if self.even_pace { CROWDED_OFF } else { CROWDED_ON };
+                if !self.even_pace || (sent - even).abs() > 60_000.0 {
+                    (sent, sent) // slow enough as it is, or a pause: start over
                 } else {
                     let tick = even + self.period_us * ((sent - even) / self.period_us).round().max(1.0);
                     (sent, tick + GRID_GAIN * (sent - tick))
@@ -179,5 +196,35 @@ mod tests {
     fn hold_is_bounded_and_follows_a_slower_path() {
         let shown = play(|i| if i < 300 { 0.0 } else { 30.0 }, 0);
         assert!(shown.iter().all(|f| f.0 <= 8.1));
+    }
+
+    /// Send times of a game at `fps` on a 120 Hz monitor: each picture goes out on the next refresh.
+    fn game_on_120_hz(fps: f64) -> impl Fn(u64) -> u64 {
+        move |i| ((i as f64 * 120.0 / fps - 1e-6).ceil() * 25_000.0 / 3.0) as u64
+    }
+
+    /// Frames further apart than a refresh never share one, so holding them would only add delay.
+    #[test]
+    fn a_game_slower_than_the_stream_is_not_held() {
+        for fps in [60.0, 55.0, 50.0, 47.0, 40.0, 30.0] {
+            let shown = play_from(game_on_120_hz(fps), |_| 0.0, 0);
+            let most = shown[300..].iter().map(|f| f.0).fold(0.0, f64::max);
+            assert!(most < 0.05, "{fps} fps: held {most:.1} ms");
+        }
+    }
+
+    /// A single hitch brings two frames close together; that is no reason to hold the ones after it.
+    #[test]
+    fn one_hitch_does_not_start_the_even_pace() {
+        let steady = game_on_120_hz(60.0);
+        let shown = play_from(|i| steady(i) + if i % 90 == 0 { 25_000 / 3 } else { 0 }, |_| 0.0, 0);
+        assert!(shown[300..].iter().all(|f| f.0 < 0.05));
+    }
+
+    #[test]
+    fn the_even_pace_returns_when_the_game_speeds_up() {
+        let (slow, fast) = (game_on_120_hz(60.0), |i: u64| (i / 3 * 4 + i % 3) * 25_000 / 3);
+        let shown = play_from(|i| if i < 400 { slow(i) } else { slow(400) + fast(i - 400) }, |_| 0.0, 0);
+        assert!(shown[600..].iter().all(|f| (f.1 - 11.111).abs() < 0.4), "{:?}", &shown[600..606]);
     }
 }
