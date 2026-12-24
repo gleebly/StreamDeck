@@ -23,7 +23,7 @@ StreamDeck is an open-source, self-hosted game streaming suite written in Rust (
 | Common streaming bottleneck | How StreamDeck handles it |
 | :--- | :--- |
 | **Fixed bitrate** causes bufferbloat and multi-second freezes when Wi-Fi slows down | **Queue-based ABR (`AbrController`)** slows down only for a *standing* queue rather than random packet loss, and retargets the VA-API encoder live without emitting a keyframe (`va_live`). |
-| **Bursty UDP frames** overflow Wi-Fi airtime buffers | **`FramePacer`** spreads each frame's UDP shards across a fraction of the frame window instead of dumping whole frames back-to-back. |
+| **Bursty UDP frames** overflow Wi-Fi airtime buffers | **`FramePacer`** sends each frame in small batches at about 200 Mbps on Wi-Fi instead of all at once, so small frames arrive within 1–2 ms. |
 | **Dropped packets freeze the image** until a full keyframe arrives | **Per-frame Reed-Solomon FEC** paired with immediate loss-driven NACK resends (`recovery.rs`). Encoded frames are never dropped on the host; a silent link pauses the encoder instead to keep the reference chain intact. |
 | **Wi-Fi gaps** deliver many frames at once, and dropping them breaks the picture | The client decodes the whole burst at full speed and shows the newest picture. Only a decoder that is still behind after 400 ms, or 48 frames behind, drops some and asks for a keyframe. |
 | **Input lag spikes** whenever video queues up | **Dedicated `ChaCha20-Poly1305` AEAD-encrypted input channel** with button-change duplication, injected directly into kernel `/dev/uinput` (Xbox 360 gamepad with rumble, mouse, and filtered keyboard). |

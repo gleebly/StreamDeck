@@ -1,14 +1,21 @@
 use crate::abr::LinkClass;
+use crate::{MAX_SHARD_PAYLOAD, VIDEO_SHARD_OVERHEAD};
 use std::time::{Duration, Instant};
+
+/// How fast a frame goes out on home Wi-Fi. A frame is only complete with its last packet, so spreading a small one over
+/// milliseconds is pure delay. Measured from PC to Deck over two weak hops (-77 dBm, 288 Mbps link rate): next to a
+/// fixed 4.8 ms per frame, 200 Mbps delivered 10 packets 4 ms, 30 packets 3 ms and 55 packets 1 ms sooner on average,
+/// resends included. 400 Mbps and more gained little and lost up to three times the packets.
+const WIFI_PACE_MBPS: u64 = 200;
 
 /// Wi-Fi 6 A-MPDU-aware, zero-spin micro-batch packet pacer.
 ///
 /// Key physics insight for double-hop Wi-Fi (`PC Wi-Fi -> Router -> Steam Deck Wi-Fi`):
 /// - Blasting 60 packets in 1ms overflows the router's TX ring, causing 20-40ms bufferbloat & retries.
 /// - Sending 1 packet at a time with busy-spin burns 20% CPU and breaks Wi-Fi 6 A-MPDU aggregation.
-/// - Sending A-MPDU-sized micro-batches (6-8 packets via `sendmmsg`) spaced ~600-900µs apart across
-///   ~3.5-5.0ms keeps router queues at ZERO packets, matches Wi-Fi 6 hardware aggregation, AND uses
-///   <0.5% CPU (pure OS hrtimer sleep, zero busy-spinning!).
+/// - Micro-batches (4-6 packets via `sendmmsg`) at `WIFI_PACE_MBPS` keep router queues short, suit Wi-Fi 6 hardware
+///   aggregation, AND use <0.5% CPU (pure OS hrtimer sleep, zero busy-spinning!). Large frames go faster than that, so
+///   that they still take at most 4.8 ms (6.5 ms for keyframes).
 pub struct FramePacer {
     frame_interval: Duration,
 }
@@ -85,10 +92,9 @@ impl FramePacer {
                 let max_cap = if is_keyframe { 6_500 } else { 4_800 };
                 let budget_us = ((interval_us as f64) * frac) as u64;
                 let budget_us = budget_us.min(max_cap);
-                BatchPlan {
-                    batch_size,
-                    batch_spacing: Duration::from_micros(budget_us / ((batches - 1) as u64)),
-                }
+                let batch_bits = (batch_size * (MAX_SHARD_PAYLOAD + VIDEO_SHARD_OVERHEAD) * 8) as u64;
+                let spacing_us = (budget_us / ((batches - 1) as u64)).min(batch_bits / WIFI_PACE_MBPS);
+                BatchPlan { batch_size, batch_spacing: Duration::from_micros(spacing_us) }
             }
             LinkClass::RemoteWan => {
                 if shard_count <= 4 {
@@ -128,5 +134,41 @@ impl FramePacer {
                 std::thread::sleep(rem);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// First to last batch.
+    fn spread(shards: usize, fps: u16, link: LinkClass, keyframe: bool) -> Duration {
+        let plan = FramePacer::new(fps).plan_frame(shards, link, keyframe);
+        plan.batch_spacing * (shards.div_ceil(plan.batch_size) - 1) as u32
+    }
+
+    #[test]
+    fn a_small_frame_is_not_spread_out_on_wifi() {
+        let ms = |shards| spread(shards, 90, LinkClass::WifiLan, false).as_secs_f64() * 1000.0;
+        assert!(ms(10) < 0.3, "{}", ms(10));
+        assert!(ms(30) < 1.3, "{}", ms(30));
+        assert!(ms(55) < 2.8, "{}", ms(55));
+    }
+
+    #[test]
+    fn a_large_frame_still_goes_out_within_its_share_of_the_interval() {
+        for shards in 1..400 {
+            for fps in [60, 90, 120] {
+                assert!(spread(shards, fps, LinkClass::WifiLan, false) <= Duration::from_micros(4_800));
+                assert!(spread(shards, fps, LinkClass::WifiLan, true) <= Duration::from_micros(6_500));
+            }
+        }
+        assert!(spread(200, 90, LinkClass::WifiLan, false) > Duration::from_micros(4_500));
+    }
+
+    /// Unmeasured, so unchanged: an internet uplink is far slower than home Wi-Fi.
+    #[test]
+    fn remote_links_keep_their_spread() {
+        assert!(spread(10, 90, LinkClass::RemoteWan, false) > Duration::from_micros(5_500));
     }
 }
