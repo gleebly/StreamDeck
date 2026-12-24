@@ -36,11 +36,26 @@ impl StreamProfile {
     }
 }
 
+/// What was picked in the settings drawer, to be kept for this PC. The shortcuts (Y, C) change only the profile of
+/// this run, so that a stray press cannot lower the picture for good.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeptChoice {
+    /// Width, height and refresh rate.
+    pub quality: Option<(u16, u16, u16)>,
+    pub codec: Option<VideoCodec>,
+}
+
+/// How the launcher was left, with the choices made in it whatever the outcome.
+pub struct LauncherExit {
+    pub outcome: LauncherOutcome,
+    pub profile: StreamProfile,
+    pub keep: KeptChoice,
+}
+
 pub enum LauncherOutcome {
     Launch {
         app_id: u32,
         app_name: String,
-        profile: StreamProfile,
     },
     Refresh,
     /// Pick another PC, or pair with a new one.
@@ -761,6 +776,7 @@ struct LauncherPrefs {
     codecs: Vec<VideoCodec>,
     pacing: PacingMode,
     hud: HudMode,
+    keep: KeptChoice,
 }
 
 /// What activating a drawer row asks of the launcher.
@@ -789,6 +805,15 @@ fn bitrate_step_idx(kbps: u32) -> usize {
 }
 
 impl LauncherPrefs {
+    /// Notes that `row` was just changed in the drawer, so that its value is kept for this PC.
+    fn keep_choice(&mut self, row: DrawerRow) {
+        match row {
+            DrawerRow::Quality => self.keep.quality = Some((self.profile.width, self.profile.height, self.profile.fps)),
+            DrawerRow::Codec => self.keep.codec = Some(self.profile.codec),
+            _ => {}
+        }
+    }
+
     /// `dir` is -1 (left), +1 (right) or 0 (press: forward, wrapping). Left and right step a bitrate without
     /// wrapping; actions (switch PC, refresh) happen only on a press.
     fn activate(&mut self, row: DrawerRow, dir: i32) -> DrawerEffect {
@@ -1032,7 +1057,7 @@ pub fn run_launcher(
     profile: StreamProfile,
     initial_selected_app_id: Option<u32>,
     library_notice: Option<&str>,
-) -> Result<LauncherOutcome> {
+) -> Result<LauncherExit> {
     let path_label = net::classify_path(peer);
     let rtt_ms = probe_rtt.as_secs_f32() * 1000.0;
     let pc_label = format!("{} · {} {:.1} ms", catalog.host_name, path_label, rtt_ms);
@@ -1098,6 +1123,7 @@ pub fn run_launcher(
         codecs: supported_codecs,
         pacing: app.settings.pacing.as_deref().and_then(PacingMode::from_tag).unwrap_or(PacingMode::AdaptiveSmooth),
         hud: app.settings.hud.as_deref().and_then(HudMode::from_label).unwrap_or(HudMode::Compact),
+        keep: KeptChoice::default(),
     };
     let mut drawer = Drawer::closed();
 
@@ -1587,6 +1613,7 @@ pub fn run_launcher(
             }
             needs_redraw = true;
         }
+        let from_drawer = drawer_press.is_some();
         let pressed_row = match drawer_press {
             Some((i, dir)) => {
                 drawer.focus = i.min(DRAWER_ROWS.len() - 1);
@@ -1608,8 +1635,11 @@ pub fn run_launcher(
                     toast = Some(settings_toast(text, warning));
                 }
                 DrawerEffect::Changed(row) => {
-                    // Bitrate, pacing and HUD are remembered in client.conf; quality and codec go with the PC's
-                    // profile on launch.
+                    // Bitrate, pacing and HUD are remembered in client.conf; quality and codec with the PC, when
+                    // picked here rather than with a shortcut.
+                    if from_drawer {
+                        prefs.keep_choice(row);
+                    }
                     match row {
                         DrawerRow::Bitrate => app.settings.max_bitrate_kbps = Some(prefs.profile.max_bitrate_kbps),
                         DrawerRow::Pacing => app.settings.pacing = Some(prefs.pacing.hud_tag().to_string()),
@@ -1620,8 +1650,9 @@ pub fn run_launcher(
                         app.settings.save();
                     }
                     if !drawer.open {
+                        let until = if matches!(row, DrawerRow::Quality | DrawerRow::Codec) { " · until you quit" } else { "" };
                         toast = Some((
-                            format!("{}: {}", row.title(), prefs.value(row, &host)),
+                            format!("{}: {}{until}", row.title(), prefs.value(row, &host)),
                             Instant::now(),
                             Duration::from_secs(2),
                             theme::ACCENT_SKY,
@@ -1674,7 +1705,6 @@ pub fn run_launcher(
             break LauncherOutcome::Launch {
                 app_id: chosen.app_id,
                 app_name: chosen.name.clone(),
-                profile: prefs.profile,
             };
         }
 
@@ -1902,6 +1932,8 @@ pub fn run_launcher(
             } else {
                 "Installed · press A to launch".to_string()
             };
+            // The quality it will stream at comes first: the end is what a narrow window cuts off.
+            let status_txt = format!("{} · {status_txt}", prefs.profile.short_label());
             let color = if sel_app.is_running { theme::ACCENT_EMERALD } else { theme::TEXT_MUTED };
             fonts.draw_text_truncated(canvas, FOOTER_TITLE_X, layout.viewport_bottom + 36, &status_txt, 13, false, chrome.footer_title_max_w, color);
         }
@@ -1927,7 +1959,7 @@ pub fn run_launcher(
     };
 
     cover_stop.store(true, Ordering::Relaxed);
-    Ok(outcome)
+    Ok(LauncherExit { outcome, profile: prefs.profile, keep: prefs.keep })
 }
 
 fn card_rect(idx: usize, layout: &GridLayout, scroll_y: f32) -> Rect {
@@ -2140,7 +2172,28 @@ mod tests {
             codecs: vec![VideoCodec::Hevc10, VideoCodec::Hevc, VideoCodec::H264],
             pacing: PacingMode::AdaptiveSmooth,
             hud: HudMode::Compact,
+            keep: KeptChoice::default(),
         }
+    }
+
+    #[test]
+    fn only_the_drawer_keeps_a_quality_or_codec() {
+        let mut p = prefs();
+        // The Y and C shortcuts: this run only.
+        p.activate(DrawerRow::Quality, 0);
+        p.activate(DrawerRow::Codec, 0);
+        assert_eq!((p.profile.height, p.profile.codec), (800, VideoCodec::Hevc));
+        assert_eq!(p.keep, KeptChoice::default());
+        // A codec picked in the drawer does not drag the shortcut's quality along with it.
+        p.activate(DrawerRow::Codec, 1);
+        p.keep_choice(DrawerRow::Codec);
+        assert_eq!(p.keep, KeptChoice { quality: None, codec: Some(VideoCodec::H264) });
+        p.activate(DrawerRow::Quality, 1);
+        p.keep_choice(DrawerRow::Quality);
+        assert_eq!(p.keep.quality, Some((1280, 800, 60)));
+        // A later shortcut does not replace what was picked there.
+        p.activate(DrawerRow::Quality, 0);
+        assert_eq!((p.profile.width, p.keep.quality), (1920, Some((1280, 800, 60))));
     }
 
     #[test]

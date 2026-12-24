@@ -19,7 +19,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
 use streamdeck_proto::packet::{LauncherApp, LauncherAppList, VideoCodec, buttons};
 use hosts::{HostStore, SavedHost};
-use launcher::{LauncherOutcome, StreamProfile};
+use launcher::{LauncherExit, LauncherOutcome, StreamProfile};
 use pair_ui::HostPickOutcome;
 use sdl2::event::Event;
 use sdl2::keyboard::Scancode;
@@ -623,6 +623,8 @@ fn main() -> Result<()> {
             match pair_ui::run_host_picker(&mut sdl_app, &mut store, true)? {
                 HostPickOutcome::Connect(host) => {
                     log::info!("Switching to {} ({})", host.host_name, host.host_id);
+                    // The bitrate cap belongs to this device, not to the PC: it stays as last set.
+                    let base_profile = StreamProfile { max_bitrate_kbps: profile.max_bitrate_kbps, ..base_profile };
                     profile = profile_for(&host, base_profile);
                     target = Target::saved(host);
                     last_selected_app_id = None;
@@ -724,7 +726,7 @@ fn main() -> Result<()> {
                 }
             };
 
-            match launcher::run_launcher(
+            let LauncherExit { outcome, profile: chosen_profile, keep } = launcher::run_launcher(
                 &mut sdl_app,
                 &socket,
                 peer,
@@ -734,7 +736,19 @@ fn main() -> Result<()> {
                 profile,
                 last_selected_app_id,
                 library_notice,
-            )? {
+            )?;
+            // Whatever comes next, a refresh or another PC included, the choices made here stand.
+            if chosen_profile.max_bitrate_kbps != profile.max_bitrate_kbps {
+                sdl_app.settings.max_bitrate_kbps = Some(chosen_profile.max_bitrate_kbps);
+                sdl_app.settings.save();
+            }
+            profile = chosen_profile;
+            if let Some(host_id) = target.host.as_ref().map(|h| h.host_id.clone())
+                && let Err(e) = store.keep_choice(&host_id, &keep)
+            {
+                log::warn!("Could not save the quality for this PC: {e:#}");
+            }
+            match outcome {
                 LauncherOutcome::Quit => {
                     log::info!("StreamDeck launcher exited cleanly.");
                     return Ok(());
@@ -750,18 +764,7 @@ fn main() -> Result<()> {
                 LauncherOutcome::Launch {
                     app_id,
                     app_name,
-                    profile: chosen_profile,
                 } => {
-                    if chosen_profile.max_bitrate_kbps != profile.max_bitrate_kbps {
-                        sdl_app.settings.max_bitrate_kbps = Some(chosen_profile.max_bitrate_kbps);
-                        sdl_app.settings.save();
-                    }
-                    profile = chosen_profile;
-                    if let Some(host_id) = target.host.as_ref().map(|h| h.host_id.clone())
-                        && let Err(e) = store.update_profile(&host_id, &profile)
-                    {
-                        log::warn!("Could not save the quality for this PC: {e:#}");
-                    }
                     last_selected_app_id = Some(app_id);
                     let headline = if app_id == 0 {
                         "Connecting to Desktop".to_string()

@@ -4,7 +4,7 @@
 //! it is written only by owner, its key is never logged, and a file that does not parse is left alone (and kept as
 //! `hosts.json.corrupt` on the next save) rather than silently emptied.
 
-use crate::launcher::StreamProfile;
+use crate::launcher::{KeptChoice, StreamProfile};
 use anyhow::{Context, Result, bail};
 use streamdeck_proto::packet::VideoCodec;
 use streamdeck_proto::pairing::PairBundle;
@@ -41,6 +41,10 @@ pub struct SavedHost {
     pub preferred_fps: Option<u16>,
     #[serde(default)]
     pub preferred_codec: Option<String>,
+    /// The preferred size and rate were picked in the settings drawer. Without this they are what older builds saved
+    /// on every launch, a stray press of Y included, and are ignored.
+    #[serde(default)]
+    pub quality_chosen: bool,
 }
 
 impl std::fmt::Debug for SavedHost {
@@ -56,6 +60,7 @@ impl std::fmt::Debug for SavedHost {
             .field("preferred_height", &self.preferred_height)
             .field("preferred_fps", &self.preferred_fps)
             .field("preferred_codec", &self.preferred_codec)
+            .field("quality_chosen", &self.quality_chosen)
             .finish()
     }
 }
@@ -85,10 +90,11 @@ impl SavedHost {
             .as_deref()
             .and_then(|name| [VideoCodec::Hevc10, VideoCodec::Hevc, VideoCodec::Av1, VideoCodec::H264].into_iter().find(|c| c.name() == name))
             .unwrap_or(base.codec);
+        let chosen = self.quality_chosen;
         StreamProfile {
-            width: self.preferred_width.filter(|w| (320..=7680).contains(w)).unwrap_or(base.width),
-            height: self.preferred_height.filter(|h| (240..=4320).contains(h)).unwrap_or(base.height),
-            fps: self.preferred_fps.filter(|f| (24..=240).contains(f)).unwrap_or(base.fps),
+            width: self.preferred_width.filter(|w| chosen && (320..=7680).contains(w)).unwrap_or(base.width),
+            height: self.preferred_height.filter(|h| chosen && (240..=4320).contains(h)).unwrap_or(base.height),
+            fps: self.preferred_fps.filter(|f| chosen && (24..=240).contains(f)).unwrap_or(base.fps),
             codec,
             max_bitrate_kbps: base.max_bitrate_kbps,
         }
@@ -281,6 +287,7 @@ impl HostStore {
             preferred_height: None,
             preferred_fps: None,
             preferred_codec: None,
+            quality_chosen: false,
         };
         host.add_endpoints(std::iter::once(responder).chain(bundle.endpoints.iter().copied()));
         host
@@ -309,17 +316,20 @@ impl HostStore {
         })
     }
 
-    /// Remembers `profile` as the stream settings for `host_id`. Whether anything changed.
-    pub fn update_profile(&mut self, host_id: &str, profile: &StreamProfile) -> Result<bool> {
+    /// Remembers what was picked in the settings drawer for `host_id`; the rest stays as it was. Whether anything
+    /// changed.
+    pub fn keep_choice(&mut self, host_id: &str, choice: &KeptChoice) -> Result<bool> {
         self.mutate(|hosts| {
             let Some(h) = hosts.iter_mut().find(|h| h.host_id == host_id) else { return false };
-            let new = (Some(profile.width), Some(profile.height), Some(profile.fps), Some(profile.codec.name().to_string()));
-            let old = (h.preferred_width, h.preferred_height, h.preferred_fps, h.preferred_codec.clone());
-            if new == old {
-                return false;
+            let before = h.clone();
+            if let Some((width, height, fps)) = choice.quality {
+                (h.preferred_width, h.preferred_height, h.preferred_fps) = (Some(width), Some(height), Some(fps));
+                h.quality_chosen = true;
             }
-            (h.preferred_width, h.preferred_height, h.preferred_fps, h.preferred_codec) = new;
-            true
+            if let Some(codec) = choice.codec {
+                h.preferred_codec = Some(codec.name().to_string());
+            }
+            *h != before
         })
     }
 
@@ -510,9 +520,11 @@ mod tests {
         let mut store = HostStore::load_from(&dir.file()).unwrap();
         store.upsert_from_bundle(&bundle("a1", "old"), addr("10.0.0.2:47998"), 10).unwrap();
         let profile = StreamProfile { width: 1280, height: 800, fps: 60, codec: VideoCodec::Hevc, max_bitrate_kbps: 40_000 };
-        assert!(store.update_profile("a1", &profile).unwrap());
-        assert!(!store.update_profile("a1", &profile).unwrap(), "unchanged");
-        assert!(!store.update_profile("nope", &profile).unwrap());
+        let choice = KeptChoice { quality: Some((1280, 800, 60)), codec: Some(VideoCodec::Hevc) };
+        assert!(store.keep_choice("a1", &choice).unwrap());
+        assert!(!store.keep_choice("a1", &choice).unwrap(), "unchanged");
+        assert!(!store.keep_choice("a1", &KeptChoice::default()).unwrap(), "nothing picked, nothing saved");
+        assert!(!store.keep_choice("nope", &choice).unwrap());
         let again = store.upsert_from_bundle(&bundle("a1", "new"), addr("10.0.0.9:47998"), 20).unwrap();
         assert_eq!(again.device_key, "new");
         assert_eq!((again.preferred_width, again.preferred_fps, again.preferred_codec.as_deref()), (Some(1280), Some(60), Some("HEVC")));
@@ -521,6 +533,28 @@ mod tests {
         assert_eq!(store.list().len(), 1);
         let base = StreamProfile { width: 1920, height: 1080, fps: 90, codec: VideoCodec::Hevc10, max_bitrate_kbps: 65_000 };
         assert_eq!(again.apply_profile(base), StreamProfile { max_bitrate_kbps: 65_000, ..profile });
+        // It survives a restart too.
+        let reloaded = HostStore::load_from(&dir.file()).unwrap();
+        assert_eq!(reloaded.get("a1").unwrap().apply_profile(base), StreamProfile { max_bitrate_kbps: 65_000, ..profile });
+    }
+
+    #[test]
+    fn a_quality_saved_without_being_chosen_does_not_override_the_default() {
+        // What builds up to 4e3f602 wrote on every launch: two presses of Y pinned the PC to 800p60 for good.
+        let dir = TempDir::new("pinned");
+        let path = dir.file();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"version":1,"hosts":[{"host_id":"a1","host_name":"PC","device_id":"d","device_key":"k",
+                "endpoints":["10.0.0.2:47998"],"last_connected_at":5,"preferred_width":1280,"preferred_height":800,
+                "preferred_fps":60,"preferred_codec":"HEVC"}]}"#,
+        )
+        .unwrap();
+        let base = StreamProfile { width: 1920, height: 1080, fps: 90, codec: VideoCodec::Hevc10, max_bitrate_kbps: 65_000 };
+        let host = HostStore::load_from(&path).unwrap().most_recent().expect("the pairing is kept");
+        let got = host.apply_profile(base);
+        assert_eq!((got.width, got.height, got.fps), (1920, 1080, 90));
     }
 
     #[test]

@@ -1635,6 +1635,7 @@ mod tests {
             preferred_height: None,
             preferred_fps: None,
             preferred_codec: None,
+            quality_chosen: false,
         }
     }
 
