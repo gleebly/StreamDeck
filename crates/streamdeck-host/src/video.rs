@@ -15,9 +15,9 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-/// The finest quantizer for HEVC and H.264. Finer steps only use up air time, which adds delay and stalls: measured on a
-/// moving textured scene at 1080p90, 16 instead of 10 sends 24% less for 0.4 dB PSNR (48.4 at the Deck's size). From 18
-/// on, still and dark pictures measurably lose detail.
+/// The finest quantizer for HEVC and H.264. Finer steps cost air time, which adds delay and stalls, for little: on a
+/// synthetic moving 1080p90 HEVC scene, 16 instead of 10 sent 24% less for 0.4 dB PSNR compared at 1280x720. At native
+/// 1080p, textures lose 0.6-0.8 dB; at 18 fine ones drop to about 40 dB. Not measured on real games or with H.264.
 #[cfg(not(target_os = "windows"))]
 const MIN_QP: u32 = 16;
 
