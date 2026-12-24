@@ -1796,8 +1796,17 @@ fn update_config(
     Ok((restart_required, cli_overridden))
 }
 
+fn main() -> Result<()> {
+    // Mesa reads this when the encoder starts. Before the runtime, while there is no other thread to race with.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os(va_live::MESA_DEBUG.0).is_none() {
+        unsafe { std::env::set_var(va_live::MESA_DEBUG.0, va_live::MESA_DEBUG.1) };
+    }
+    run_host()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run_host() -> Result<()> {
     let matches = Args::command().get_matches();
     let args = Args::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let pins = CliPins::from_matches(&matches);
