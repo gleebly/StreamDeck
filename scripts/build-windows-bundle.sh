@@ -174,28 +174,50 @@ else:
 PY
 
 echo "=== 4. Generating ready-to-click Windows .bat launchers ==="
-PSK_FILE="$HOME/.config/streamdeck/psk"
-PSK=""
-[[ -f "$PSK_FILE" ]] && PSK="$(tr -d ' \r\n' < "$PSK_FILE")"
-
-LAN_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -n1 || true)"
-IPV6_IP="$(ip -6 addr show scope global -deprecated -tentative 2>/dev/null | awk '/inet6/ && $2 !~ /^f[cd][0-9a-f][0-9a-f]:/ {sub(/\/.*/, "", $2); print $2; exit}' || true)"
-TS_V4="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
-TS_V6="$(tailscale ip -6 2>/dev/null | head -n1 || true)"
-ZT_V4="$(ip -4 -o addr show scope global 2>/dev/null | awk '$2 ~ /^zt/ {sub(/\/.*/, "", $4); print $4}' || true)"
-ZT_V6="$(ip -6 -o addr show scope global 2>/dev/null | awk '$2 ~ /^zt/ && $4 !~ /^fe80:/ {sub(/\/.*/, "", $4); print $4}' || true)"
-
-HOST_ARGS=""
-[[ -n "$LAN_IP" ]] && HOST_ARGS+=" --host $LAN_IP"
-[[ -n "$IPV6_IP" ]] && HOST_ARGS+=" --host [$IPV6_IP]:47998"
-[[ -n "$TS_V4" ]] && HOST_ARGS+=" --host $TS_V4"
-[[ -n "$TS_V6" ]] && HOST_ARGS+=" --host [$TS_V6]:47998"
-for zt_ip in $ZT_V4; do
-  HOST_ARGS+=" --host $zt_ip"
+EMBED_HOST=0
+for arg in "$@"; do
+    case "$arg" in
+        --embed-host) EMBED_HOST=1 ;;
+        *) echo "ERROR: unknown argument: $arg (supported: --embed-host)" >&2; exit 1 ;;
+    esac
 done
-for zt_v6 in $ZT_V6; do
-  HOST_ARGS+=" --host [$zt_v6]:47998"
-done
+
+CLIENT_CONN_ARGS=""
+if [[ "$EMBED_HOST" -eq 1 ]]; then
+    PSK_FILE="$HOME/.config/streamdeck/psk"
+    if [[ ! -f "$PSK_FILE" ]]; then
+        echo "ERROR: --embed-host requires $PSK_FILE to exist." >&2
+        exit 1
+    fi
+    PSK="$(tr -d ' \r\n' < "$PSK_FILE")"
+    if [[ -z "$PSK" ]]; then
+        echo "ERROR: $PSK_FILE is empty." >&2
+        exit 1
+    fi
+
+    LAN_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -n1 || true)"
+    IPV6_IP="$(ip -6 addr show scope global -deprecated -tentative 2>/dev/null | awk '/inet6/ && $2 !~ /^f[cd][0-9a-f][0-9a-f]:/ {sub(/\/.*/, "", $2); print $2; exit}' || true)"
+    TS_V4="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
+    TS_V6="$(tailscale ip -6 2>/dev/null | head -n1 || true)"
+    ZT_V4="$(ip -4 -o addr show scope global 2>/dev/null | awk '$2 ~ /^zt/ {sub(/\/.*/, "", $4); print $4}' || true)"
+    ZT_V6="$(ip -6 -o addr show scope global -deprecated -tentative 2>/dev/null | awk '$2 ~ /^zt/ && $4 !~ /^fe80:/ {sub(/\/.*/, "", $4); print $4}' || true)"
+
+    HOST_ARGS=""
+    [[ -n "$LAN_IP" ]] && HOST_ARGS+=" --host $LAN_IP"
+    [[ -n "$IPV6_IP" ]] && HOST_ARGS+=" --host [$IPV6_IP]:47998"
+    [[ -n "$TS_V4" ]] && HOST_ARGS+=" --host $TS_V4"
+    [[ -n "$TS_V6" ]] && HOST_ARGS+=" --host [$TS_V6]:47998"
+    for zt_ip in $ZT_V4; do
+        HOST_ARGS+=" --host $zt_ip"
+    done
+    for zt_v6 in $ZT_V6; do
+        HOST_ARGS+=" --host [$zt_v6]:47998"
+    done
+    CLIENT_CONN_ARGS="$HOST_ARGS --psk \"$PSK\""
+    echo "  WARNING: --embed-host enabled; generated launchers contain local host IPs and PSK."
+else
+    echo "  Generating secret-free pair-on-client launchers (pass --embed-host for personal pre-paired builds)."
+fi
 
 cat > "$OUT_DIR/Start-StreamDeck-Client.bat" <<EOF
 @echo off
@@ -207,7 +229,7 @@ set "GST_PLUGIN_PATH=%APP_DIR%gst-plugins"
 set "GST_REGISTRY_1_0=%APP_DIR%gst-registry.bin"
 set "RUST_LOG=info"
 
-"%APP_DIR%streamdeck-client.exe"$HOST_ARGS --psk "$PSK" --codec hevc10 --width 1920 --height 1080 --fps 90 --max-bitrate 85000 --fullscreen
+"%APP_DIR%streamdeck-client.exe"$CLIENT_CONN_ARGS --codec hevc10 --fullscreen
 if errorlevel 1 pause
 EOF
 
@@ -221,7 +243,7 @@ set "GST_PLUGIN_PATH=%APP_DIR%gst-plugins"
 set "GST_REGISTRY_1_0=%APP_DIR%gst-registry.bin"
 set "RUST_LOG=info"
 
-"%APP_DIR%streamdeck-client.exe"$HOST_ARGS --psk "$PSK" --codec hevc10 --width 1920 --height 1080 --fps 90 --max-bitrate 85000
+"%APP_DIR%streamdeck-client.exe"$CLIENT_CONN_ARGS --codec hevc10
 if errorlevel 1 pause
 EOF
 
@@ -253,10 +275,12 @@ and autostart via PowerShell:
      diagnostics, and Quick Connect addresses.
    - Requires Microsoft Edge WebView2 Runtime (built into Windows 11).
 
-1) STREAM FROM YOUR LINUX PC TO WINDOWS (Client Mode):
+1) STREAM FROM A HOST PC TO WINDOWS (Client Mode):
    - Double-click: Start-StreamDeck-Client.bat (Fullscreen)
                 or Start-StreamDeck-Client-Windowed.bat (Windowed)
-   - Pre-configured with your PC's LAN, IPv6, Tailscale & ZeroTier endpoints + PSK!
+   - No keys or addresses are baked into this bundle. Pick your PC from discovery
+     or choose Enter Address (LAN / Tailscale / ZeroTier) and enter the 6-digit PIN
+     shown on the host PC.
    - Opens the Moonlight-style Steam Game Launcher (Desktop + Steam + Non-Steam games).
 
 2) STREAM FROM THIS WINDOWS PC TO STEAM DECK / WINDOWS (Host Mode):

@@ -4,7 +4,6 @@
 use anyhow::{Context, Result};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -59,10 +58,7 @@ fn create(dir: &Path, cert_path: &Path, key_path: &Path) -> Result<()> {
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).write(true).truncate(true);
-    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    opts.open(path).and_then(|mut f| f.write_all(bytes)).with_context(|| format!("writing {path:?}"))
+    crate::devices::write_private_atomic(path, bytes)
 }
 
 #[cfg(test)]

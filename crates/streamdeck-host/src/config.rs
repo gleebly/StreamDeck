@@ -13,7 +13,6 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -299,39 +298,11 @@ impl HostConfig {
         Ok(next)
     }
 
-    /// Writes the file whole or not at all: a temporary file renamed over it.
+    /// Writes the file whole or not at all: a private (0600) temporary file renamed over it.
     pub fn save(&self) -> Result<()> {
         let Some(file) = &self.file else { return Ok(()) };
-        let tmp = file.with_extension("conf.tmp");
-        let result = (|| -> std::io::Result<()> {
-            if let Some(parent) = file.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            let mut output = options.open(&tmp)?;
-            #[cfg(unix)]
-            output.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-            output.write_all(self.to_text().as_bytes())?;
-            output.sync_all()?;
-            drop(output);
-
-            match std::fs::rename(&tmp, file) {
-                #[cfg(target_os = "windows")]
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    std::fs::remove_file(file)?;
-                    std::fs::rename(&tmp, file)
-                }
-                result => result,
-            }
-        })();
-        if let Err(e) = result {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e).with_context(|| format!("saving host settings to {}", file.display()));
-        }
-        Ok(())
+        crate::devices::write_private_atomic(file, self.to_text().as_bytes())
+            .with_context(|| format!("saving host settings to {}", file.display()))
     }
 }
 
@@ -466,6 +437,12 @@ mod tests {
         assert_eq!(c, HostConfig { web_enabled: false, virtual_size: (1920, 1080), file: Some(file.clone()), ..HostConfig::default() });
         c.save().unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), old, "no new keys while they are at their defaults");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

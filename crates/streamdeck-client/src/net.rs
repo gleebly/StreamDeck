@@ -988,7 +988,7 @@ pub fn handshake_cancellable(
         nonce,
         auth_tag,
     };
-    let pkt = encode_hello_with_rtt(&hello, probe_rtt_us);
+    let pkt = encode_hello_ex(&hello, probe_rtt_us, HELLO_CAP_AUTH_CTRL);
     let target = to_v6_mapped(peer);
 
     let mut buf = [0u8; 512];
@@ -1100,6 +1100,9 @@ pub struct InputSender {
     socket: Arc<UdpSocket>,
     peer: Arc<Mutex<SocketAddr>>,
     session_id: u32,
+    auth_key: String,
+    client_nonce: [u8; 16],
+    server_nonce: [u8; 16],
     cipher: InputCipher,
     seq: u32,
     stats: Arc<Mutex<TelemetryStats>>,
@@ -1119,6 +1122,9 @@ impl InputSender {
             socket,
             peer,
             session_id,
+            auth_key: psk.to_string(),
+            client_nonce: *client_nonce,
+            server_nonce: *server_nonce,
             cipher: InputCipher::new_with_nonces(
                 psk,
                 session_id,
@@ -1163,18 +1169,36 @@ impl InputSender {
     }
 
     pub fn send_bitrate_cap_with_id(&self, max_kbps: u32, req_id: u32) {
-        let pkt = encode_set_bitrate_cap_with_id(self.session_id, max_kbps, req_id);
+        let pkt = encode_set_bitrate_cap_auth(
+            self.session_id,
+            max_kbps,
+            req_id,
+            &self.auth_key,
+            &self.client_nonce,
+            &self.server_nonce,
+        );
         let _ = self.socket.send_to(&pkt, self.current_peer());
     }
 
     pub fn send_keyframe_req(&self) {
-        let pkt = encode_keyframe_req(self.session_id, 0);
+        let pkt = encode_keyframe_req_auth(
+            self.session_id,
+            0,
+            &self.auth_key,
+            &self.client_nonce,
+            &self.server_nonce,
+        );
         let _ = self.socket.send_to(&pkt, self.current_peer());
     }
 
     /// On Wi-Fi the goodbye goes out twice: if it is lost, the host holds the game's inputs until its timeout.
     pub fn send_disconnect(&self) {
-        let pkt = encode_disconnect(self.session_id);
+        let pkt = encode_disconnect_auth(
+            self.session_id,
+            &self.auth_key,
+            &self.client_nonce,
+            &self.server_nonce,
+        );
         let dst = self.current_peer();
         let _ = self.socket.send_to(&pkt, dst);
         if self.should_repeat_on_wifi() {
@@ -1231,6 +1255,7 @@ fn valid_video_shard(body: &[u8]) -> Option<(VideoShardHeader, &[u8])> {
 /// - Hardware Force Feedback / Rumble delivery
 /// - Video-only stall watchdog + strict reference-chain continuity guard
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub fn run_recv_loop(
     socket: Arc<UdpSocket>,
     peer_shared: Arc<Mutex<SocketAddr>>,
@@ -1246,8 +1271,42 @@ pub fn run_recv_loop(
 ) -> std::thread::JoinHandle<()> {
     let path_label = classify_path(*peer_shared.lock().unwrap());
     run_recv_loop_with_path(
-        socket, peer_shared, candidates, session_id, auth_key, codec, on_video_frame, on_audio_frame,
+        socket, peer_shared, candidates, session_id, auth_key, None, codec, on_video_frame, on_audio_frame,
         on_rumble, stats, stop_flag, path_label,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_recv_loop_auth(
+    socket: Arc<UdpSocket>,
+    peer_shared: Arc<Mutex<SocketAddr>>,
+    candidates: Vec<SocketAddr>,
+    session_id: u32,
+    auth_key: String,
+    client_nonce: [u8; 16],
+    server_nonce: [u8; 16],
+    codec: VideoCodec,
+    on_video_frame: impl Fn(Vec<u8>, FrameMeta) + Send + 'static,
+    on_audio_frame: impl Fn(u32, u32, &[u8], Option<&[u8]>) + Send + 'static,
+    on_rumble: impl Fn(u16, u16, u16) + Send + 'static,
+    stats: Arc<Mutex<TelemetryStats>>,
+    stop_flag: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    let path_label = classify_path(*peer_shared.lock().unwrap());
+    run_recv_loop_with_path(
+        socket,
+        peer_shared,
+        candidates,
+        session_id,
+        auth_key,
+        Some((client_nonce, server_nonce)),
+        codec,
+        on_video_frame,
+        on_audio_frame,
+        on_rumble,
+        stats,
+        stop_flag,
+        path_label,
     )
 }
 
@@ -1258,6 +1317,7 @@ fn run_recv_loop_with_path(
     candidates: Vec<SocketAddr>,
     session_id: u32,
     auth_key: String,
+    session_nonces: Option<([u8; 16], [u8; 16])>,
     codec: VideoCodec,
     on_video_frame: impl Fn(Vec<u8>, FrameMeta) + Send + 'static,
     on_audio_frame: impl Fn(u32, u32, &[u8], Option<&[u8]>) + Send + 'static,
@@ -1266,6 +1326,14 @@ fn run_recv_loop_with_path(
     stop_flag: Arc<AtomicBool>,
     mut path_label: &'static str,
 ) -> std::thread::JoinHandle<()> {
+    let kf_key = auth_key.clone();
+    let make_keyframe_req = move |last_delivered_frame: u32| -> Vec<u8> {
+        if let Some((cn, sn)) = session_nonces.as_ref() {
+            encode_keyframe_req_auth(session_id, last_delivered_frame, &kf_key, cn, sn)
+        } else {
+            encode_keyframe_req(session_id, last_delivered_frame)
+        }
+    };
     let mut target = *peer_shared.lock().unwrap();
     let mut probe_pool: Vec<SocketAddr> = candidates.into_iter().map(to_v6_mapped).collect();
     let allow_loopback =
@@ -1401,7 +1469,7 @@ fn run_recv_loop_with_path(
                     if all_silent > Duration::from_millis(750)
                         && now.saturating_duration_since(last_pli_at) >= pli_cooldown.max(Duration::from_millis(320))
                     {
-                        let pli = encode_keyframe_req(session_id, last_delivered_frame);
+                        let pli = make_keyframe_req(last_delivered_frame);
                         let _ = socket.send_to(&pli, target);
                         if rtt_ms > 2.0 || ewma_hud_loss_pct > 0.3 {
                             let _ = socket.send_to(&pli, target);
@@ -1440,10 +1508,7 @@ fn run_recv_loop_with_path(
                         && !link_silent
                         && now.saturating_duration_since(last_pli_at) >= pli_cooldown
                     {
-                        let _ = socket.send_to(
-                            &encode_keyframe_req(session_id, last_delivered_frame),
-                            target,
-                        );
+                        let _ = socket.send_to(&make_keyframe_req(last_delivered_frame), target);
                         last_pli_at = now;
                     }
 
@@ -1610,7 +1675,7 @@ fn run_recv_loop_with_path(
                         let key = inflight.iter().rev().find(|(_, f)| f.is_keyframe).map(|(&id, _)| id);
                         inflight.retain(|&id, _| key.is_some_and(|key| id >= key));
                         if key.is_none() && now.saturating_duration_since(last_pli_at) >= pli_cooldown {
-                            let pli = encode_keyframe_req(session_id, last_delivered_frame);
+                            let pli = make_keyframe_req(last_delivered_frame);
                             let _ = socket.send_to(&pli, target);
                             if rtt_ms > 2.0 || ewma_hud_loss_pct > 0.3 {
                                 let _ = socket.send_to(&pli, target);
@@ -1737,10 +1802,7 @@ fn run_recv_loop_with_path(
                         owd_tracker = OwdQueueTracker::new(rx_now);
                         min_rtt_us = u32::MAX;
                         *peer_shared.lock().unwrap() = target;
-                        let _ = socket.send_to(
-                            &encode_keyframe_req(session_id, last_delivered_frame),
-                            target,
-                        );
+                        let _ = socket.send_to(&make_keyframe_req(last_delivered_frame), target);
                     }
                     // The session id travels in the clear: anything not from the host's address (or one of its
                     // own that the stream failed over to, or the previous address draining during a live swap)
@@ -3498,7 +3560,7 @@ mod tests {
             let stop = Arc::new(AtomicBool::new(false));
             let worker = run_recv_loop_with_path(
                 Arc::new(client), Arc::clone(&active_peer), vec![candidate.local_addr().unwrap()],
-                Self::SID, Self::KEY.into(), VideoCodec::Hevc, |_, _| {},
+                Self::SID, Self::KEY.into(), None, VideoCodec::Hevc, |_, _| {},
                 move |seq, _, _, _| { let _ = audio_tx.send(seq); },
                 |_, _, _| {}, Arc::default(), Arc::clone(&stop), "ZEROTIER",
             );
@@ -3635,7 +3697,16 @@ mod tests {
                 let (ptype, session, body) = parse_header(pkt).unwrap();
                 assert_eq!(ptype, PacketType::Disconnect);
                 assert_eq!(session, SESSION);
-                assert!(body.is_empty());
+                let tag = decode_disconnect_tag(body).unwrap().expect("authenticated tag");
+                assert!(streamdeck_proto::crypto::verify_session_control_tag(
+                    "test-psk",
+                    "DISCONNECT",
+                    SESSION,
+                    &[1; 16],
+                    &[2; 16],
+                    b"",
+                    &tag,
+                ));
             }
         }
     }

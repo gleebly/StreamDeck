@@ -68,7 +68,15 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         f.write_all(bytes)?;
         f.sync_all()?;
-        std::fs::rename(&tmp, path)
+        drop(f);
+        match std::fs::rename(&tmp, path) {
+            #[cfg(target_os = "windows")]
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                std::fs::remove_file(path)?;
+                std::fs::rename(&tmp, path)
+            }
+            result => result,
+        }
     })();
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
