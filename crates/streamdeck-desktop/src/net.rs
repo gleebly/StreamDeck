@@ -11,8 +11,12 @@ pub struct LocalAddrs {
     pub lan_v4: Option<Ipv4Addr>,
     /// Tailscale (100.64.0.0/10 on a `tailscale*` interface).
     pub tailscale_v4: Vec<Ipv4Addr>,
+    /// ZeroTier IPv4 (`zt*` or `*zerotier*` interface).
+    pub zerotier_v4: Vec<Ipv4Addr>,
     /// Global IPv6 (2000::/3).
     pub global_v6: Vec<Ipv6Addr>,
+    /// ZeroTier IPv6 (`zt*` or `*zerotier*` interface).
+    pub zerotier_v6: Vec<Ipv6Addr>,
     /// The interface holding `lan_v4`.
     pub lan_interface: Option<String>,
 }
@@ -26,12 +30,41 @@ fn is_global_v6(ip: Ipv6Addr) -> bool {
     (ip.segments()[0] & 0xe000) == 0x2000
 }
 
+fn is_tailscale_iface(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("tailscale")
+}
+
+fn is_zerotier_iface(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.starts_with("zt") || low.contains("zerotier")
+}
+
+fn is_virtual_non_lan_iface(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    is_tailscale_iface(&low)
+        || is_zerotier_iface(&low)
+        || low.starts_with("docker")
+        || low.starts_with("br-")
+        || low.starts_with("veth")
+}
+
 fn usable_lan_v4(ip: Ipv4Addr) -> bool {
     !ip.is_loopback()
         && !ip.is_unspecified()
         && !ip.is_link_local()
         && !ip.is_multicast()
         && !is_cgnat(ip)
+}
+
+fn usable_overlay_v4(ip: Ipv4Addr) -> bool {
+    !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() && !ip.is_multicast()
+}
+
+fn usable_overlay_v6(ip: Ipv6Addr) -> bool {
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_unicast_link_local()
+        && !ip.is_multicast()
 }
 
 /// Sorts interface addresses into what the app shows. `routed_v4` is the source address of the default route, which
@@ -47,25 +80,55 @@ pub fn classify(addrs: &[(String, IpAddr)], routed_v4: Option<Ipv4Addr>) -> Loca
             }
         })
     };
+    let non_virtual_v4 = || {
+        v4().filter(|(name, _)| {
+            !is_tailscale_iface(name)
+                && !is_zerotier_iface(name)
+                && !is_virtual_non_lan_iface(name)
+        })
+    };
+    let routed_is_lan = |ip: Ipv4Addr| {
+        usable_lan_v4(ip)
+            && !v4().filter(|(_, a)| *a == ip).any(|(name, _)| {
+                is_tailscale_iface(name)
+                    || is_zerotier_iface(name)
+                    || is_virtual_non_lan_iface(name)
+            })
+    };
     let lan = routed_v4
-        .filter(|&ip| usable_lan_v4(ip))
-        .or_else(|| v4().map(|(_, ip)| ip).find(|ip| ip.is_private()))
-        .or_else(|| v4().map(|(_, ip)| ip).find(|&ip| usable_lan_v4(ip)));
+        .filter(|&ip| routed_is_lan(ip))
+        .or_else(|| non_virtual_v4().map(|(_, ip)| ip).find(|ip| ip.is_private()))
+        .or_else(|| non_virtual_v4().map(|(_, ip)| ip).find(|&ip| usable_lan_v4(ip)));
     out.lan_v4 = lan;
     out.lan_interface =
-        lan.and_then(|ip| v4().find(|(_, a)| *a == ip).map(|(name, _)| name.clone()));
+        lan.and_then(|ip| non_virtual_v4().find(|(_, a)| *a == ip).map(|(name, _)| name.clone()));
     for (name, ip) in addrs {
         match ip {
             IpAddr::V4(v4)
                 if is_cgnat(*v4)
-                    && name.starts_with("tailscale")
+                    && is_tailscale_iface(name)
                     && !out.tailscale_v4.contains(v4) =>
             {
                 out.tailscale_v4.push(*v4);
             }
+            IpAddr::V4(v4)
+                if is_zerotier_iface(name)
+                    && usable_overlay_v4(*v4)
+                    && !out.zerotier_v4.contains(v4) =>
+            {
+                out.zerotier_v4.push(*v4);
+            }
+            IpAddr::V6(v6)
+                if is_zerotier_iface(name)
+                    && usable_overlay_v6(*v6)
+                    && !out.zerotier_v6.contains(v6) =>
+            {
+                out.zerotier_v6.push(*v6);
+            }
             IpAddr::V6(v6)
                 if is_global_v6(*v6)
-                    && !name.starts_with("tailscale")
+                    && !is_tailscale_iface(name)
+                    && !is_zerotier_iface(name)
                     && !out.global_v6.contains(v6) =>
             {
                 out.global_v6.push(*v6);
@@ -85,6 +148,12 @@ pub fn web_urls(addrs: &LocalAddrs, port: u16) -> Vec<String> {
     urls.extend(
         addrs
             .tailscale_v4
+            .iter()
+            .map(|ip| format!("https://{ip}:{port}")),
+    );
+    urls.extend(
+        addrs
+            .zerotier_v4
             .iter()
             .map(|ip| format!("https://{ip}:{port}")),
     );
@@ -114,6 +183,12 @@ pub fn endpoints(addrs: &LocalAddrs, udp_port: u16) -> Vec<String> {
     out.extend(
         addrs
             .tailscale_v4
+            .iter()
+            .map(|ip| SocketAddr::from((*ip, udp_port)).to_string()),
+    );
+    out.extend(
+        addrs
+            .zerotier_v4
             .iter()
             .map(|ip| SocketAddr::from((*ip, udp_port)).to_string()),
     );
@@ -209,10 +284,13 @@ mod tests {
     }
 
     #[test]
-    fn sorts_lan_tailscale_and_global_v6() {
+    fn sorts_lan_tailscale_zerotier_and_global_v6() {
         let addrs = [
             a("lo", "127.0.0.1"),
             a("lo", "::1"),
+            a("zt0", "10.147.20.5"),
+            a("zt0", "fc12:3456::1"),
+            a("zt0", "fe80::2"),
             a("wlan0", "192.168.5.13"),
             a("wlan0", "fe80::1"),
             a("wlan0", "2403:581b:8899::45dd"),
@@ -220,31 +298,72 @@ mod tests {
             a("tailscale0", "100.101.102.103"),
             a("tailscale0", "fd7a:115c:a1e0::1"),
         ];
-        let l = classify(&addrs, Some("192.168.5.13".parse().unwrap()));
-        assert_eq!(l.lan_v4, Some("192.168.5.13".parse().unwrap()));
-        assert_eq!(l.lan_interface.as_deref(), Some("wlan0"));
+        // Even if routed_v4 points at ZeroTier or is missing, zt0 is not treated as LAN.
+        for routed in [
+            Some("192.168.5.13".parse().unwrap()),
+            Some("10.147.20.5".parse().unwrap()),
+            None,
+        ] {
+            let l = classify(&addrs, routed);
+            assert_eq!(l.lan_v4, Some("192.168.5.13".parse().unwrap()));
+            assert_eq!(l.lan_interface.as_deref(), Some("wlan0"));
+            assert_eq!(
+                l.tailscale_v4,
+                ["100.101.102.103".parse::<Ipv4Addr>().unwrap()]
+            );
+            assert_eq!(
+                l.zerotier_v4,
+                ["10.147.20.5".parse::<Ipv4Addr>().unwrap()]
+            );
+            assert_eq!(
+                l.zerotier_v6,
+                ["fc12:3456::1".parse::<Ipv6Addr>().unwrap()]
+            );
+            assert_eq!(
+                l.global_v6,
+                ["2403:581b:8899::45dd".parse::<Ipv6Addr>().unwrap()]
+            );
+            assert_eq!(
+                web_urls(&l, 47990),
+                [
+                    "https://192.168.5.13:47990",
+                    "https://100.101.102.103:47990",
+                    "https://10.147.20.5:47990",
+                    "https://[2403:581b:8899::45dd]:47990"
+                ]
+            );
+            assert_eq!(
+                endpoints(&l, 47998),
+                [
+                    "192.168.5.13:47998",
+                    "[2403:581b:8899::45dd]:47998",
+                    "100.101.102.103:47998",
+                    "10.147.20.5:47998"
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn excludes_virtual_and_overlay_ifaces_from_lan_fallback() {
+        let zt_only = [
+            a("zt0", "10.147.20.5"),
+            a("zt0", "fc12:3456::1"),
+            a("zt0", "2001:db8::1"),
+            a("docker0", "172.17.0.1"),
+            a("br-abc", "172.18.0.1"),
+            a("veth123", "169.254.1.2"),
+        ];
+        let l = classify(&zt_only, Some("10.147.20.5".parse().unwrap()));
+        assert_eq!(l.lan_v4, None);
+        assert_eq!(l.lan_interface, None);
+        assert_eq!(l.global_v6, Vec::<Ipv6Addr>::new());
+        assert_eq!(l.zerotier_v4, ["10.147.20.5".parse::<Ipv4Addr>().unwrap()]);
         assert_eq!(
-            l.tailscale_v4,
-            ["100.101.102.103".parse::<Ipv4Addr>().unwrap()]
-        );
-        assert_eq!(
-            l.global_v6,
-            ["2403:581b:8899::45dd".parse::<Ipv6Addr>().unwrap()]
-        );
-        assert_eq!(
-            web_urls(&l, 47990),
+            l.zerotier_v6,
             [
-                "https://192.168.5.13:47990",
-                "https://100.101.102.103:47990",
-                "https://[2403:581b:8899::45dd]:47990"
-            ]
-        );
-        assert_eq!(
-            endpoints(&l, 47998),
-            [
-                "192.168.5.13:47998",
-                "[2403:581b:8899::45dd]:47998",
-                "100.101.102.103:47998"
+                "fc12:3456::1".parse::<Ipv6Addr>().unwrap(),
+                "2001:db8::1".parse::<Ipv6Addr>().unwrap()
             ]
         );
     }
