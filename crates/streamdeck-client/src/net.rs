@@ -2933,7 +2933,55 @@ fn local_ipv4_broadcasts() -> Vec<std::net::Ipv4Addr> {
     out
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+fn local_ipv4_broadcasts() -> Vec<std::net::Ipv4Addr> {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MibIpAddrRow {
+        dw_addr: u32,
+        dw_index: u32,
+        dw_mask: u32,
+        dw_bcast_addr: u32,
+        dw_reasm_size: u32,
+        unused1: u16,
+        w_type: u16,
+    }
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn GetIpAddrTable(p_ip_addr_table: *mut u8, pdw_size: *mut u32, b_order: i32) -> u32;
+    }
+
+    let mut out = Vec::new();
+    let mut size: u32 = 0;
+    // First call gets the required buffer size (ERROR_INSUFFICIENT_BUFFER = 122).
+    let _ = unsafe { GetIpAddrTable(std::ptr::null_mut(), &mut size, 0) };
+    if size < 4 || size > 1024 * 1024 {
+        return out;
+    }
+    let mut buf = vec![0u8; size as usize];
+    if unsafe { GetIpAddrTable(buf.as_mut_ptr(), &mut size, 0) } != 0 {
+        return out;
+    }
+    let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    let row_size = std::mem::size_of::<MibIpAddrRow>();
+    for i in 0..count {
+        let off = 4 + i * row_size;
+        if off + row_size > buf.len() || out.len() >= MAX_BROADCASTS {
+            break;
+        }
+        // SAFETY: `off + row_size <= buf.len()` and we read unaligned in case of alignment differences.
+        let row = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(off).cast::<MibIpAddrRow>()) };
+        let ip = u32::from_be(row.dw_addr);
+        let mask = u32::from_be(row.dw_mask);
+        let bcast = std::net::Ipv4Addr::from(ip | !mask);
+        if mask != 0 && mask != u32::MAX && !bcast.is_loopback() && !out.contains(&bcast) {
+            out.push(bcast);
+        }
+    }
+    out
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn local_ipv4_broadcasts() -> Vec<std::net::Ipv4Addr> {
     Vec::new()
 }
@@ -3080,6 +3128,7 @@ pub fn discover_lan_hosts(port: u16, timeout: Duration) -> Vec<DiscoveredHost> {
     };
     let mut targets = vec![SocketAddr::from(([255, 255, 255, 255], port))];
     targets.extend(local_ipv4_broadcasts().into_iter().map(|b| SocketAddr::from((b, port))));
+    targets.extend(local_zerotier_broadcasts().into_iter().map(|b| SocketAddr::from((b, port))));
     targets.push(SocketAddr::from(([127, 0, 0, 1], port)));
     for ts_ep in tailscale_peer_addrs(port) {
         if ts_ep.is_ipv4() && !targets.contains(&ts_ep) {
@@ -3189,6 +3238,58 @@ pub fn discover_remote_host_cancellable(
             return Some(found);
         }
     }
+}
+
+/// Probes a saved host's known endpoints (LAN, Tailscale, ZeroTier, IPv6) with `DiscoverReq` so
+/// saved PC cards can show live online/RTT badges even when broadcast discovery misses them.
+pub fn probe_saved_hosts(endpoints: &[SocketAddr], timeout: Duration) -> Vec<DiscoveredHost> {
+    if endpoints.is_empty() {
+        return Vec::new();
+    }
+    let Ok(nonce) = streamdeck_proto::pairing::random_bytes::<16>() else {
+        return Vec::new();
+    };
+    let Ok(sock) = create_dual_stack_client_socket() else {
+        return Vec::new();
+    };
+    let targets: Vec<SocketAddr> = endpoints.iter().take(24).map(|&a| to_v6_mapped(a)).collect();
+    let req = encode_discover_req(&nonce);
+    let send_all = || {
+        for &t in &targets {
+            let _ = sock.send_to(&req, t);
+        }
+    };
+    let start = Instant::now();
+    send_all();
+    collect_discover_replies(&sock, &nonce, start, start + timeout, send_all, |from| {
+        targets.contains(&to_v6_mapped(from))
+    })
+}
+
+/// Fallback `Ping(0)` check for manual address entry so the UI can distinguish a host that is alive
+/// (with discovery disabled) from an unreachable address or blocked firewall.
+pub fn ping_probe_alive(addr: SocketAddr, timeout: Duration) -> bool {
+    let Ok(sock) = create_dual_stack_client_socket() else {
+        return false;
+    };
+    let target = to_v6_mapped(addr);
+    let start = Instant::now();
+    let ping = encode_ping(0, 0);
+    let _ = sock.send_to(&ping, target);
+    let mut buf = [0u8; 512];
+    while start.elapsed() < timeout {
+        let wait = timeout.saturating_sub(start.elapsed()).max(Duration::from_millis(1));
+        if sock.set_read_timeout(Some(wait)).is_err() {
+            return false;
+        }
+        if let Ok((n, from)) = sock.recv_from(&mut buf)
+            && to_v6_mapped(from) == target
+            && matches!(parse_header(&buf[..n]), Ok((PacketType::Pong, 0, _)))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Asks the one address `addr` (a typed-in IP, a Tailscale address, IPv4 or IPv6) whether a StreamDeck PC is there,

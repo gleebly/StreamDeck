@@ -619,6 +619,45 @@ pub fn read_recent_logs(max_lines: usize) -> Vec<String> {
     }
 }
 
+/// Builds a sanitized, shareable plain-text diagnostics report (no PSKs, device keys, or tokens).
+pub fn build_report(
+    host_name: &str,
+    host_online: bool,
+    version: Option<&str>,
+    checks: &[Check],
+    logs: &[String],
+) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "StreamDeck Diagnostics Report\nHost: {} ({}, version {})\n\nChecks:\n",
+        sanitize_log_line(host_name),
+        if host_online { "online" } else { "offline" },
+        sanitize_log_line(version.unwrap_or("unknown"))
+    ));
+    for c in checks {
+        let status = match c.status {
+            CheckStatus::Pass => "PASS",
+            CheckStatus::Warn => "WARN",
+            CheckStatus::Fail => "FAIL",
+            CheckStatus::Info => "INFO",
+        };
+        out.push_str(&format!("- [{status}] {}: {}\n", c.title, sanitize_log_line(&c.detail)));
+        if let Some(hint) = &c.hint {
+            out.push_str(&format!("  Hint: {}\n", sanitize_log_line(hint)));
+        }
+    }
+    out.push_str("\nRecent host log (redacted):\n");
+    if logs.is_empty() {
+        out.push_str("(no log lines)\n");
+    } else {
+        for line in logs {
+            out.push_str(&sanitize_log_line(line));
+            out.push('\n');
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -792,6 +831,16 @@ mod tests {
         let vpn = vpn_check(&zt, Some("wg0-mullvad")).expect("VPN check expected");
         assert_eq!((vpn.id, vpn.status), ("vpn", CheckStatus::Warn));
         assert!(vpn.detail.contains("wg0-mullvad"));
+        let key = "ab".repeat(32);
+        let report = build_report(
+            "Gaming PC",
+            true,
+            Some("0.1.0"),
+            &[vpn],
+            &[format!("paired with {key}")],
+        );
+        assert!(report.contains("Gaming PC") && report.contains("[WARN] VPN tunnel active"));
+        assert!(!report.contains(&key) && report.contains("[redacted]"));
 
         let units = ["ufw.service", "firewalld.service"];
         assert_eq!(

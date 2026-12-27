@@ -426,6 +426,16 @@ input[type="range"] { width: 100%; max-width: 520px; accent-color: var(--accent)
   .dialog { width: calc(100vw - 24px); max-height: calc(100dvh - 24px); padding: 18px; }
 }
 
+.btn-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
+.url-switcher { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.url-pill {
+  min-height: 32px; padding: 4px 10px; border-radius: 999px; font-size: 13px; font-weight: 600;
+  background: var(--bg-2); border: 1px solid var(--control-border); color: var(--text-2); cursor: pointer;
+}
+.url-pill[aria-pressed="true"] {
+  background: rgba(56, 189, 248, 0.16); border-color: var(--accent); color: var(--accent-strong);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important; animation-iteration-count: 1 !important;

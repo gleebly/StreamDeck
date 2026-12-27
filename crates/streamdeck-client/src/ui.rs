@@ -21,7 +21,10 @@ use sdl2::render::{Canvas, Texture, TextureCreator};
 use sdl2::video::{Window, WindowContext};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CStr;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -389,8 +392,6 @@ const KEYBOARD_SHORTCUTS: &[(&str, &str, bool)] = &[
 ];
 const HELP_TITLE: &str = "StreamDeck Shortcuts";
 const HELP_CLOSE_HINT: &str = "F1 or LB+RB+Menu to close";
-/// How long the Shortcuts Overlay stays up unless closed sooner.
-const HELP_OVERLAY_FOR: Duration = Duration::from_secs(6);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HelpInk {
@@ -1152,7 +1153,8 @@ pub fn run_ui_session(
         let _ = SDL_RenderSetVSync(app.canvas.raw(), i32::from(pacing_mode == PacingMode::Vsync));
     }
 
-    let mut audio = enable_audio.then(|| match open_audio(app, audio_rx, &stats) {
+    let audio_muted = Arc::new(AtomicBool::new(false));
+    let mut audio = enable_audio.then(|| match open_audio(app, audio_rx, &stats, &audio_muted) {
         Ok(output) => AudioState::Open(output),
         Err(e) => {
             log::warn!("No sound ({:#}); continuing with video only, retrying", e.error);
@@ -1160,6 +1162,8 @@ pub fn run_ui_session(
         }
     });
     let mut audio_recovery = AudioRecovery::new(Instant::now());
+    let mut is_fullscreen = app.canvas.window().fullscreen_state() != sdl2::video::FullscreenType::Off;
+    let mut last_path_label = String::new();
 
     let texture_creator = app.canvas.texture_creator();
     let mut video_out = VideoOutput { creator: &texture_creator, fallback: None, in_use: [None, None] };
@@ -1215,7 +1219,7 @@ pub fn run_ui_session(
     let mut warned_about_wifi = false;
     let mut vsync_chord_armed = true;
     let mut help_chord_armed = true;
-    let mut help_overlay_until: Option<Instant> = None;
+    let mut help_open = false;
     let mut preset_idx: usize = nearest_bitrate_preset_idx(initial_max_bitrate_kbps);
     let mut bitrate_req_id: u32 = 0;
     let mut pending_bitrate: Option<PendingBitrateCap> = None;
@@ -1225,10 +1229,28 @@ pub fn run_ui_session(
     let mut last_resync: Option<Instant> = None;
 
     let result: Result<UiExitReason> = (|| loop {
-        let (connected, wifi, decoder_failed, bitrate_cap_ack, cur_rtt_ms) = {
+        let (connected, wifi, decoder_failed, bitrate_cap_ack, cur_rtt_ms, cur_path_label) = {
             let mut st = stats.lock().unwrap();
-            (st.connected, st.wifi, st.decoder_error.is_some(), st.bitrate_cap_ack.take(), st.rtt_ms)
+            (
+                st.connected,
+                st.wifi,
+                st.decoder_error.is_some(),
+                st.bitrate_cap_ack.take(),
+                st.rtt_ms,
+                st.path_label.clone(),
+            )
         };
+        if !cur_path_label.is_empty() {
+            if !last_path_label.is_empty() && cur_path_label != last_path_label {
+                toast = Some((
+                    format!("PATH SWITCHED -> {cur_path_label}"),
+                    Instant::now(),
+                    Duration::from_secs(3),
+                ));
+                force_redraw = true;
+            }
+            last_path_label = cur_path_label;
+        }
         if !connected || (decoder_failed && check_decoder_recovery(&stats, &mut app.frame_output, &input_sender)) {
             return Ok(UiExitReason::ReconnectNeeded);
         }
@@ -1300,10 +1322,7 @@ pub fn run_ui_session(
                     ..
                 } => {
                     if sc == Scancode::F1 {
-                        help_overlay_until = match help_overlay_until {
-                            Some(_) => None,
-                            None => Some(Instant::now() + HELP_OVERLAY_FOR),
-                        };
+                        help_open = !help_open;
                         force_redraw = true;
                         continue;
                     }
@@ -1320,6 +1339,95 @@ pub fn run_ui_session(
                         && keymod.intersects(
                             sdl2::keyboard::Mod::LSHIFTMOD | sdl2::keyboard::Mod::RSHIFTMOD,
                         );
+                    if sc == Scancode::F11 || (sc == Scancode::F && ctrl_shift) {
+                        is_fullscreen = !is_fullscreen;
+                        let target_fs = if is_fullscreen {
+                            sdl2::video::FullscreenType::Desktop
+                        } else {
+                            sdl2::video::FullscreenType::Off
+                        };
+                        if app.canvas.window_mut().set_fullscreen(target_fs).is_ok() {
+                            app.settings.fullscreen = Some(is_fullscreen);
+                            app.settings.save();
+                            toast = Some((
+                                if is_fullscreen { "FULLSCREEN ON" } else { "FULLSCREEN OFF" }.to_string(),
+                                Instant::now(),
+                                Duration::from_secs(2),
+                            ));
+                        }
+                        force_redraw = true;
+                        continue;
+                    }
+                    if sc == Scancode::A && ctrl_shift {
+                        let next_muted = !audio_muted.load(Ordering::Relaxed);
+                        audio_muted.store(next_muted, Ordering::Relaxed);
+                        if let Some(AudioState::Open(output)) = &audio {
+                            output.set_muted(next_muted);
+                        }
+                        toast = Some((
+                            if next_muted { "AUDIO MUTED" } else { "AUDIO UNMUTED" }.to_string(),
+                            Instant::now(),
+                            Duration::from_secs(2),
+                        ));
+                        force_redraw = true;
+                        continue;
+                    }
+                    if (sc == Scancode::Up || sc == Scancode::Down) && ctrl_shift {
+                        let current_idx = pending_bitrate
+                            .as_ref()
+                            .map_or(preset_idx, |p| nearest_bitrate_preset_idx(p.requested_kbps));
+                        let requested_idx = if sc == Scancode::Up {
+                            (current_idx + 1).min(BITRATE_PRESETS_KBPS.len() - 1)
+                        } else {
+                            current_idx.saturating_sub(1)
+                        };
+                        let cap = BITRATE_PRESETS_KBPS[requested_idx];
+                        bitrate_req_id = bitrate_req_id.wrapping_add(1).max(1);
+                        input_sender.send_bitrate_cap_with_id(cap, bitrate_req_id);
+                        let now = Instant::now();
+                        pending_bitrate = Some(PendingBitrateCap {
+                            req_id: bitrate_req_id,
+                            requested_kbps: cap,
+                            attempts: 1,
+                            last_sent: now,
+                        });
+                        toast = Some((
+                            format!("MAX BITRATE: {} MBPS (APPLYING…)", cap / 1000),
+                            now,
+                            Duration::from_secs(2),
+                        ));
+                        force_redraw = true;
+                        continue;
+                    }
+                    if sc == Scancode::P && ctrl_shift {
+                        pacing_mode = pacing_mode.next();
+                        let now = Instant::now();
+                        playout = Playout::new(now, target_fps);
+                        for (due, _) in &mut held_frames {
+                            *due = (*due).min(now);
+                        }
+                        app.settings.pacing = Some(pacing_mode.hud_tag().to_string());
+                        app.settings.save();
+                        unsafe {
+                            let _ = SDL_RenderSetVSync(
+                                app.canvas.raw(),
+                                i32::from(pacing_mode == PacingMode::Vsync),
+                            );
+                        }
+                        toast = Some((pacing_mode.toast_label().to_string(), now, Duration::from_secs(2)));
+                        force_redraw = true;
+                        continue;
+                    }
+                    if sc == Scancode::K && ctrl_shift {
+                        input_sender.send_keyframe_req();
+                        toast = Some(("KEYFRAME REFRESHED".to_string(), Instant::now(), Duration::from_secs(2)));
+                        force_redraw = true;
+                        continue;
+                    }
+                    if sc == Scancode::R && ctrl_shift {
+                        input_sender.send_disconnect();
+                        return Ok(UiExitReason::ReconnectNeeded);
+                    }
                     if sc == Scancode::Q && ctrl_shift {
                         input_sender.send_disconnect();
                         return Ok(UiExitReason::UserQuit);
@@ -1349,7 +1457,7 @@ pub fn run_ui_session(
                 Event::KeyUp {
                     scancode: Some(sc), ..
                 } => {
-                    if sc == Scancode::F1 || sc == Scancode::F3 {
+                    if sc == Scancode::F1 || sc == Scancode::F3 || sc == Scancode::F11 {
                         continue;
                     }
                     if sc == Scancode::M && std::mem::take(&mut swallow_m_release) {
@@ -1376,7 +1484,7 @@ pub fn run_ui_session(
                     held_sent = Instant::now();
                     pointer.reset();
                     leaving = None;
-                    help_overlay_until = None;
+                    help_open = false;
                     hud_chord = HudChord::Idle;
                     app.stop_all_rumble();
                     app.sdl.mouse().set_relative_mouse_mode(false);
@@ -1457,7 +1565,7 @@ pub fn run_ui_session(
                     }
                     AudioState::Closed(packets) => packets,
                 };
-                audio = Some(match open_audio(app, packets, &stats) {
+                audio = Some(match open_audio(app, packets, &stats, &audio_muted) {
                     Ok(output) => {
                         log::info!("Sound output reopened");
                         audio_recovery.opened(Instant::now(), output.callback_count());
@@ -1662,10 +1770,7 @@ pub fn run_ui_session(
             if holding_lb_rb && (gp.buttons & buttons::START) != 0 && (gp.buttons & buttons::BACK) == 0 {
                 suppress_mask |= buttons::START;
                 if help_chord_armed {
-                    help_overlay_until = match help_overlay_until {
-                        Some(_) => None,
-                        None => Some(Instant::now() + HELP_OVERLAY_FOR),
-                    };
+                    help_open = !help_open;
                     force_redraw = true;
                     help_chord_armed = false;
                 }
@@ -1756,7 +1861,7 @@ pub fn run_ui_session(
         // Always redraw when a fresh frame arrived, when a shortcut/HUD changed, or at 30Hz while idle/waiting
         let periodic_redraw = last_present.is_none_or(|t| t.elapsed() >= Duration::from_millis(33));
         let stalled = last_new_frame_at.elapsed() >= STALL_NOTICE_AFTER;
-        let animating = toast.is_some() || leaving.is_some() || help_overlay_until.is_some();
+        let animating = toast.is_some() || leaving.is_some() || help_open;
         if force_redraw || (periodic_redraw && (!has_video || animating || stalled)) {
             force_redraw = false;
             let present_started = Instant::now();
@@ -1789,8 +1894,9 @@ pub fn run_ui_session(
                     };
                     let game = st.game_fps.map_or(String::new(), |fps| format!("GAME {fps}FPS | "));
                     let rel = if mouse_mode == MouseMode::Relative { " | REL" } else { "" };
+                    let muted = if audio_muted.load(Ordering::Relaxed) { " | MUTED" } else { "" };
                     let compact_line = format!(
-                        "{game}{} {:.0}FPS | {:.1}MBPS | {:.1}MS | LOSS {:.1}% | {}{rel}",
+                        "{game}{} {:.0}FPS | {:.1}MBPS | {:.1}MS | LOSS {:.1}% | {}{rel}{muted}",
                         st.codec, st.fps, st.bitrate_mbps, st.rtt_ms, st.loss_pct, st.path_label
                     );
                     let (_, ph) = draw_hud_pill_fitted(&mut app.canvas, 12, hud_bottom_y, 1, pill_max_w, &compact_line, accent);
@@ -1830,6 +1936,13 @@ pub fn run_ui_session(
                     None if stalled => stall_notice(last_new_frame_at.elapsed(), &stats.lock().unwrap()),
                     None => None,
                 };
+                if hud_mode == HudMode::Off && mouse_mode == MouseMode::Relative {
+                    let pill = "REL MOUSE · Ctrl+Shift+M";
+                    let (scale, fitted) = fit_pill_text(pill, 1, pill_max_w);
+                    let (pw, _) = hud_pill_size(&fitted, scale);
+                    let x = out_w.saturating_sub(pw + 12).max(12);
+                    draw_hud_pill_fitted(&mut app.canvas, x, 12, scale, pill_max_w, &fitted, Color::RGB(255, 195, 75));
+                }
                 if let Some(notice) = notice {
                     let (scale, fitted) = fit_pill_text(&notice, 2, pill_max_w);
                     let y = bottom_y.saturating_sub(hud_pill_size(&fitted, scale).1);
@@ -1871,10 +1984,7 @@ pub fn run_ui_session(
                 }
             }
 
-            if help_overlay_until.is_some_and(|until| Instant::now() >= until) {
-                help_overlay_until = None;
-            }
-            if help_overlay_until.is_some() {
+            if help_open {
                 draw_help_overlay(&mut app.canvas, &mut fonts, has_launcher);
             }
 
@@ -1971,10 +2081,15 @@ enum AudioState {
 }
 
 /// Opens the sound output, starting with what is newest: packets that queued while it was closed are stale.
-fn open_audio(app: &SdlApp, packets: AudioPackets, stats: &Arc<Mutex<TelemetryStats>>) -> Result<AudioOutput, OpenFailed> {
+fn open_audio(
+    app: &SdlApp,
+    packets: AudioPackets,
+    stats: &Arc<Mutex<TelemetryStats>>,
+    muted: &Arc<AtomicBool>,
+) -> Result<AudioOutput, OpenFailed> {
     while packets.try_recv().is_ok() {}
     match app.sdl.audio() {
-        Ok(subsystem) => AudioOutput::open(&subsystem, packets, Arc::clone(stats)),
+        Ok(subsystem) => AudioOutput::open_with_mute(&subsystem, packets, Arc::clone(stats), Arc::clone(muted)),
         Err(e) => Err(OpenFailed { error: anyhow!("SDL2 audio subsystem failed: {e}"), packets }),
     }
 }
