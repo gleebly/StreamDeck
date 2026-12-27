@@ -704,40 +704,43 @@ mod windows {
 
     fn firewall_check(udp_port: u16) -> Check {
         const T: &str = "Firewall ports";
-        let rule = cmd::run(
-            "netsh.exe",
-            &[
-                "advfirewall",
-                "firewall",
-                "show",
-                "rule",
-                "name=StreamDeck Host",
-            ],
-            PROBE_TIMEOUT,
-        );
-        if rule.as_ref().is_ok_and(|out| {
-            out.success
-                && out.stdout.lines().any(|line| {
-                    line.split_once(':').is_some_and(|(_, name)| {
-                        name.trim().eq_ignore_ascii_case("StreamDeck Host")
-                    })
-                })
-        }) {
-            return Check::new(
-                "firewall",
-                T,
-                CheckStatus::Pass,
-                "Found the StreamDeck Host firewall rule.",
+        const RULES: [&str; 2] = ["StreamDeck Native (UDP 47998)", "StreamDeck Host"];
+        let mut last_err = None;
+        for rule_name in RULES {
+            let arg = format!("name={rule_name}");
+            let rule = cmd::run(
+                "netsh.exe",
+                &["advfirewall", "firewall", "show", "rule", &arg],
+                PROBE_TIMEOUT,
             );
+            match rule {
+                Ok(out)
+                    if out.success
+                        && out.stdout.lines().any(|line| {
+                            line.split_once(':').is_some_and(|(_, name)| {
+                                name.trim().eq_ignore_ascii_case(rule_name)
+                            })
+                        }) =>
+                {
+                    return Check::new(
+                        "firewall",
+                        T,
+                        CheckStatus::Pass,
+                        format!("Found the {rule_name} firewall rule."),
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => last_err = Some(e),
+            }
         }
         let udp_port = if udp_port == 0 {
             crate::model::DEFAULT_UDP_PORT
         } else {
             udp_port
         };
-        let detail = match rule {
-            Ok(_) => "The StreamDeck Host firewall rule was not found.".into(),
-            Err(e) => format!("Could not query Windows Firewall: {e}"),
+        let detail = match last_err {
+            Some(e) => format!("Could not query Windows Firewall: {e}"),
+            None => "No StreamDeck Host firewall rule was found.".into(),
         };
         Check::new("firewall", T, CheckStatus::Warn, detail)
             .hint("Allow inbound Deck streaming in an administrator PowerShell window.")
@@ -798,20 +801,28 @@ mod windows {
     }
 
     pub fn quick_checks(input: &DiagInput) -> Vec<Check> {
-        vec![
+        let mut checks = vec![
             host_check(input),
             network_check(&input.addrs),
             tailscale_check(&input.addrs),
             zerotier_check(&input.addrs),
-            steam_check(),
-            vigem_check(),
-        ]
+        ];
+        if let Some(vpn) = vpn_check(&input.addrs, None) {
+            checks.push(vpn);
+        }
+        checks.push(steam_check());
+        checks.push(vigem_check());
+        checks
     }
 
     pub fn full_checks(input: &DiagInput) -> Vec<Check> {
         let mut checks = quick_checks(input);
         checks.insert(1, gpu_check());
-        checks.insert(5, firewall_check(input.udp_port));
+        let fw_pos = checks
+            .iter()
+            .position(|c| c.id == "steam")
+            .unwrap_or(checks.len());
+        checks.insert(fw_pos, firewall_check(input.udp_port));
         checks
     }
 }

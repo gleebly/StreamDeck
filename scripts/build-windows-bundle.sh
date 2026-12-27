@@ -6,7 +6,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 SDK="${STREAMDECK_WIN_SDK:-$HOME/.cache/streamdeck-win-sdk}"
-GST="$SDK/sysroot/PFiles64/gstreamer/1.0/msvc_x86_64"
+if [[ -d "$SDK/sysroot/gstreamer/1.0/msvc_x86_64/lib/pkgconfig" ]]; then
+  GST="$SDK/sysroot/gstreamer/1.0/msvc_x86_64"
+else
+  GST="$SDK/sysroot/PFiles64/gstreamer/1.0/msvc_x86_64"
+fi
 SDL="$SDK/sdl2/SDL2-2.32.4/lib/x64"
 PC_DIR="$SDK/pkgconfig-cross"
 OUT_DIR="$ROOT_DIR/dist/streamdeck-windows-x64"
@@ -29,7 +33,7 @@ export PKG_CONFIG_LIBDIR="$PC_DIR"
 export RUSTFLAGS="-L native=$SDL -L native=$GST/lib"
 
 echo "=== 1. Cross-compiling streamdeck-client.exe, streamdeck-host.exe & streamdeck-desktop.exe (x86_64-pc-windows-msvc) ==="
-(cd "$ROOT_DIR" && cargo xwin build --release --target x86_64-pc-windows-msvc --workspace)
+(cd "$ROOT_DIR" && cargo xwin build --locked --release --target x86_64-pc-windows-msvc --workspace)
 
 echo "=== 2. Staging portable Windows x64 bundle in $OUT_DIR ==="
 rm -rf "$OUT_DIR" "$ZIP_PATH"

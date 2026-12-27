@@ -1742,7 +1742,10 @@ fn show_pairing_notice(notice: pairing::Notice) {
 #[cfg(not(target_os = "linux"))]
 fn show_pairing_notice(notice: pairing::Notice) {
     match notice {
-        pairing::Notice::Code { device_name, ip, .. } => {
+        pairing::Notice::Code { code, device_name, ip } => {
+            if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+                eprintln!("Device pairing code: {code}  (asked by {device_name} at {ip})");
+            }
             log::info!("Native pairing request from {device_name} at {ip}. The companion app displays the code.");
         }
         pairing::Notice::Paired { device_name, ip } => {
