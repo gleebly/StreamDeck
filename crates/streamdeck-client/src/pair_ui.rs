@@ -1149,7 +1149,7 @@ fn draw_manual(canvas: &mut Canvas<Window>, fonts: &mut FontCache<'_>, state: &P
     let l = manual_layout(w, h);
     let m = &state.manual;
     fonts.draw_text(canvas, l.input.x(), l.title_y, "Enter your PC's address", 22, true, theme::TEXT_PRIMARY);
-    let hint = "IP or name, e.g. 192.168.1.20 or [fd7a::1]:47998";
+    let hint = "IP or name, e.g. 192.168.1.20 or [fd7a::1]:47998 · Ctrl+V to paste";
     let hint_x = l.input.x() + measure_text("Enter your PC's address", 22, true).0 + 16;
     fonts.draw_text_truncated(canvas, hint_x, l.title_y + 6, hint, 14, false, l.input.right() - hint_x, theme::TEXT_MUTED);
     theme::fill_rounded_rect(canvas, l.input, 14, theme::BG_SURFACE);
@@ -1430,6 +1430,11 @@ pub fn run_host_picker(app: &mut SdlApp, store: &mut HostStore, can_return: bool
                         Scancode::X | Scancode::R | Scancode::F5 if browse => inputs.push(UiInput::Secondary),
                         Scancode::Y | Scancode::M if browse => inputs.push(UiInput::Tertiary),
                         Scancode::F2 if state.view == View::Pin => inputs.push(UiInput::Tertiary),
+                        Scancode::V if ctrl && !browse => {
+                            if let Ok(text) = app.canvas.window().subsystem().clipboard().clipboard_text() {
+                                inputs.extend(paste_inputs(state.view, &text));
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -1643,6 +1648,26 @@ fn should_ignore_key_repeat(sc: Scancode, repeat: bool) -> bool {
                 | Scancode::Right
                 | Scancode::Backspace
         )
+}
+
+/// Filters pasted clipboard text for the active text entry view so accidental newlines or junk never sneak in.
+fn paste_inputs(view: View, text: &str) -> Vec<UiInput> {
+    match view {
+        View::Browse => Vec::new(),
+        View::Manual => text
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || ".:-[]".contains(*c))
+            .take(MAX_MANUAL_LEN)
+            .map(UiInput::Char)
+            .collect(),
+        View::Pin => text
+            .chars()
+            .filter(char::is_ascii_digit)
+            .take(PIN_LEN)
+            .map(UiInput::Char)
+            .collect(),
+    }
 }
 
 #[cfg(test)]
@@ -1988,5 +2013,23 @@ mod tests {
         assert_eq!(st.view, View::Browse);
         // A tap on another screen's target does nothing.
         assert!(st.tap(Target::PinKey(3)).is_empty());
+    }
+
+    #[test]
+    fn paste_inputs_filters_manual_addresses_and_pins() {
+        let chars = |v: Vec<UiInput>| -> String {
+            v.into_iter()
+                .filter_map(|i| match i {
+                    UiInput::Char(c) => Some(c),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(chars(paste_inputs(View::Manual, "  10.51.2.48:47998\r\n")), "10.51.2.48:47998");
+        assert_eq!(chars(paste_inputs(View::Manual, " [fd7a::1]:47998!@# ")), "[fd7a::1]:47998");
+        assert_eq!(chars(paste_inputs(View::Manual, &"a".repeat(100))).len(), MAX_MANUAL_LEN);
+        assert_eq!(chars(paste_inputs(View::Pin, " 123 456\n")), "123456");
+        assert_eq!(chars(paste_inputs(View::Pin, "ab98-76-54321")), "987654");
+        assert!(paste_inputs(View::Browse, "123456").is_empty());
     }
 }

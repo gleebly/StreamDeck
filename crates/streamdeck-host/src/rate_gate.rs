@@ -38,6 +38,28 @@ impl RateGate {
         }
     }
 
+    /// Whether a keepalive repeat frame is wanted right now. While a game is actively producing new pictures
+    /// (even slower than the stream's refresh rate, e.g. 45-55 fps at 90 Hz), suppress short keepalive repeats so
+    /// they do not collide with the next real frame and trip encoder backpressure.
+    pub fn wants_repeat(&mut self, now: Instant) -> bool {
+        self.prune(now);
+        if self.owed {
+            return true;
+        }
+        let active_motion = self.new_pictures.len() >= 3
+            && self
+                .new_pictures
+                .back()
+                .is_some_and(|&t| now.saturating_duration_since(t) <= Duration::from_millis(80));
+        let min_gap = if active_motion {
+            Duration::from_millis(60).max(self.period.mul_f64(1.8))
+        } else {
+            self.period.mul_f64(1.8)
+        };
+        self.last_admitted
+            .is_none_or(|t| now.saturating_duration_since(t) >= min_gap)
+    }
+
     pub fn admit(&mut self, now: Instant, is_repeat: bool) -> bool {
         if !is_repeat {
             self.new_pictures.push_back(now);
@@ -49,9 +71,7 @@ impl RateGate {
         }
         let since_admitted = self.last_admitted.map(|t| now.saturating_duration_since(t));
         let admitted = if is_repeat && !self.owed {
-            // Only to keep the stream alive, and to let a still picture sharpen up. Just under two periods, because
-            // repeats come every 11 ms and would otherwise miss the mark by a hair.
-            since_admitted.is_none_or(|t| t >= self.period.mul_f64(1.8))
+            self.wants_repeat(now)
         } else {
             self.credit > 0.4
         };
@@ -177,6 +197,45 @@ mod tests {
         gate.note_held_back(at(5), true);
         assert!(!gate.admit(at(16), true));
         assert_eq!(gate.game_fps(at(16)), 1);
+    }
+
+    #[test]
+    fn slow_game_at_48_fps_never_admits_spurious_repeats() {
+        let t0 = Instant::now();
+        let mut gate = RateGate::new(90);
+        let frame_ms = 1000.0 / 48.0;
+        let mut events: Vec<(f64, bool)> = Vec::new();
+        for i in 0..48 {
+            let start = i as f64 * frame_ms;
+            events.push((start, false));
+            let repeat = start + 11.0;
+            if repeat < (i + 1) as f64 * frame_ms - 0.5 {
+                events.push((repeat, true));
+            }
+        }
+        // Plus one repeat right past 20 ms while the game is still active around 48 fps.
+        let mut real_admitted = 0usize;
+        let mut real_total = 0usize;
+        let mut repeat_admitted = 0usize;
+        for (idx, (ms, is_repeat)) in events.into_iter().enumerate() {
+            let now = t0 + Duration::from_secs_f64(ms / 1000.0);
+            let ok = gate.admit(now, is_repeat);
+            if is_repeat {
+                if idx > 8 && ok {
+                    repeat_admitted += 1;
+                }
+            } else {
+                real_total += 1;
+                if ok {
+                    real_admitted += 1;
+                }
+            }
+        }
+        // Check a repeat arriving at +21 ms during active 48 fps motion is suppressed.
+        let extra_repeat = t0 + Duration::from_secs_f64((47.0 * frame_ms + 21.0) / 1000.0);
+        assert!(!gate.wants_repeat(extra_repeat));
+        assert_eq!(real_admitted, real_total);
+        assert_eq!(repeat_admitted, 0);
     }
 
     /// A stall on the link is not the game slowing down: the gap it leaves before the next admitted frame must not

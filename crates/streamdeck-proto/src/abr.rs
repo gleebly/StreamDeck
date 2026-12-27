@@ -123,6 +123,7 @@ pub struct AbrController {
 
     min_rtt_win: MinWindow,
     min_rtt_us: u32,
+    remote_peer: bool,
     /// Smoothed current RTT (EWMA of real Pong samples), used for flight-window and drain grace periods so
     /// high-RTT or jittery remote links don't trigger false 45 ms stall collapses.
     smoothed_rtt_us: u32,
@@ -161,6 +162,7 @@ impl AbrController {
             waiting_since: None,
             min_rtt_win: MinWindow::new(now),
             min_rtt_us: u32::MAX,
+            remote_peer: false,
             smoothed_rtt_us: u32::MAX,
             loss_fast: 0.0,
             loss_slow: 0.0,
@@ -170,7 +172,16 @@ impl AbrController {
         }
     }
 
+    /// Marks whether the current peer is on a remote/overlay path (e.g. ZeroTier, Tailscale, or WAN)
+    /// so low-RTT local-city WAN links still use `LinkClass::RemoteWan` pacing and congestion rules.
+    pub fn set_remote_peer(&mut self, remote: bool) {
+        self.remote_peer = remote;
+    }
+
     pub fn link_class(&self) -> LinkClass {
+        if self.remote_peer {
+            return LinkClass::RemoteWan;
+        }
         match self.min_rtt_us {
             0..1_500 => LinkClass::Wired,
             1_500..=18_000 | u32::MAX => LinkClass::WifiLan,
@@ -919,5 +930,22 @@ mod tests {
             "idle game after ack must not be crushed to 20%: got {}",
             d.target_bitrate_kbps
         );
+    }
+
+    #[test]
+    fn remote_peer_uses_remote_wan_even_at_low_rtt() {
+        let mut abr = AbrController::new(12_000, 2_500, 65_000, 90);
+        let now = Instant::now();
+        abr.seed_initial_rtt_us(6_000, now);
+        assert_eq!(abr.link_class(), LinkClass::WifiLan);
+        assert!((abr.decision(now).protect_loss - 0.002).abs() < 1e-6);
+
+        abr.set_remote_peer(true);
+        assert_eq!(abr.link_class(), LinkClass::RemoteWan);
+        assert!((abr.decision(now).protect_loss - 0.005).abs() < 1e-6);
+
+        abr.set_remote_peer(false);
+        assert_eq!(abr.link_class(), LinkClass::WifiLan);
+        assert!((abr.decision(now).protect_loss - 0.002).abs() < 1e-6);
     }
 }

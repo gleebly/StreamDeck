@@ -2491,8 +2491,13 @@ async fn run_host() -> Result<()> {
                     };
                     if let Some(old_addr) = old_addr {
                         s.prev_client_addr = Some((old_addr, now));
-                        s.abr.lock().unwrap().on_route_change(now, None);
-                        log::info!("Client moved: {old_addr} -> {peer}");
+                        let peer_is_remote = host_endpoints.is_overlay_ip(peer.ip())
+                            || !host_endpoints.is_local_peer(peer.ip());
+                        let mut abr = s.abr.lock().unwrap();
+                        abr.on_route_change(now, None);
+                        abr.set_remote_peer(peer_is_remote);
+                        drop(abr);
+                        log::info!("Client moved: {old_addr} -> {peer} (remote={peer_is_remote})");
                     }
                     drop(cur);
                     if flags & PONG_FLAG_ROUTE_ACTIVE != 0 {
@@ -2574,9 +2579,8 @@ async fn run_host() -> Result<()> {
                 // Start cleanly at <=24 Mbps on LAN (<=12 Mbps on Tailscale/remote) so frame 1's keyframe
                 // never floods a remote uplink or DERP relay into 200+ ms of startup bufferbloat.
                 let peer_is_lan = host_endpoints.is_local_peer(peer.ip());
-                let remote_start = probe_rtt_us.is_some_and(|rtt| rtt > 18_000)
-                    || host_endpoints.is_overlay_ip(peer.ip())
-                    || !peer_is_lan;
+                let peer_is_remote = host_endpoints.is_overlay_ip(peer.ip()) || !peer_is_lan;
+                let remote_start = probe_rtt_us.is_some_and(|rtt| rtt > 18_000) || peer_is_remote;
                 let start_cap = if remote_start { 12_000u64 } else { 24_000u64 };
                 let init_cap = start_cap.clamp(run.min_bitrate as u64, max_br as u64);
                 let init_br = ((max_br as u64 * 50) / 100)
@@ -2591,6 +2595,7 @@ async fn run_host() -> Result<()> {
                 let (mut frame_tx, mut frame_rx) = video::frame_channel();
                 let frame_id_counter = Arc::new(std::sync::atomic::AtomicU32::new(1));
                 let mut abr = AbrController::new(init_br, run.min_bitrate, max_br, fps);
+                abr.set_remote_peer(peer_is_remote);
                 if let Some(rtt_us) = probe_rtt_us {
                     abr.seed_initial_rtt_us(rtt_us, Instant::now());
                 }
