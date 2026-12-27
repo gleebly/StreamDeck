@@ -111,7 +111,7 @@ impl AudioEncoder {
             if device.is_none() {
                 anyhow::bail!("Refusing to capture audio without a monitor device");
             }
-            "pulsesrc name=asrc do-timestamp=true buffer-time=20000 latency-time=10000".to_string()
+            "pulsesrc name=asrc do-timestamp=true buffer-time=10000 latency-time=5000".to_string()
         };
         // A capture of one sink's monitor goes quiet when the desktop switches output (speakers to headset)
         // without any error, so the bus thread watches the default sink and asks for a restart when it moves.
@@ -123,8 +123,8 @@ impl AudioEncoder {
         let pipeline_str = format!(
             "{src_desc} ! audioconvert ! audioresample ! \
              audio/x-raw,rate=48000,channels=2 ! \
-             opusenc bitrate=160000 frame-size=10 audio-type=restricted-lowdelay inband-fec=true packet-loss-percentage=15 ! \
-             appsink name=asink sync=false emit-signals=false max-buffers=2 drop=true"
+             opusenc bitrate=160000 frame-size=10 audio-type=restricted-lowdelay complexity=5 ! \
+             appsink name=asink sync=false async=false enable-last-sample=false emit-signals=false max-buffers=2 drop=true"
         );
 
         let element = gst::parse::launch(&pipeline_str)
@@ -168,7 +168,7 @@ impl AudioEncoder {
         let mut bus_thread = None;
         if let Some(bus) = pipeline.bus() {
             if let Some(msg) = bus.timed_pop_filtered(
-                gst::ClockTime::from_mseconds(40),
+                gst::ClockTime::from_mseconds(5),
                 &[gst::MessageType::Error, gst::MessageType::Eos],
             ) {
                 match msg.view() {

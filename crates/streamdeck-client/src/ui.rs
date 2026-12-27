@@ -105,7 +105,6 @@ impl SdlApp {
         sdl2::hint::set("SDL_RENDER_VSYNC", "0");
         sdl2::hint::set("SDL_RENDER_SCALE_QUALITY", "best");
         sdl2::hint::set("SDL_RENDER_BATCHING", "1");
-        sdl2::hint::set("SDL_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR", "0");
         sdl2::hint::set("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1");
         sdl2::hint::set("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD", "1");
 
@@ -1162,7 +1161,7 @@ pub fn run_ui_session(
                 input_sender.send_disconnect();
                 return Ok(UiExitReason::ReconnectNeeded);
             }
-            st.rtt_ms >= 2.0
+            st.wifi.is_some()
         };
 
         // Forward real-time hardware Force Feedback (FF_RUMBLE) to Steam Deck HD haptics!
@@ -1373,19 +1372,18 @@ pub fn run_ui_session(
             }
         }
 
-        // Flush coalesced mouse motion (250Hz on Wi-Fi, 500Hz on Wired — avoids 1000Hz Wi-Fi uplink floods!)
+        // Flush coalesced mouse motion (500Hz on Wi-Fi, 1000Hz on Wired) and analog updates (250Hz on Wi-Fi,
+        // 500Hz on Wired): halves stick/mouse input lag on Wi-Fi & Tailscale while staying lightweight on airtime.
+        // Button presses/releases are ALWAYS sent instantaneously (0ms delay)!
         let mouse_min_gap = if is_wifi_rtt {
+            Duration::from_millis(2)
+        } else {
+            Duration::from_millis(1)
+        };
+        let analog_min_gap = if is_wifi_rtt {
             Duration::from_millis(4)
         } else {
             Duration::from_millis(2)
-        };
-        // Ignore tiny 1-LSB stick ADC jitter and coalesce analog-only updates to 125Hz on Wi-Fi
-        // (250Hz on Wired) so half-duplex Wi-Fi uplink packets don't preempt video downlink TXOPs!
-        // Button presses/releases are ALWAYS sent instantaneously (0ms delay)!
-        let analog_min_gap = if is_wifi_rtt {
-            Duration::from_millis(8)
-        } else {
-            Duration::from_millis(4)
         };
         if pointer.has_news() && last_mouse_sent.elapsed() >= mouse_min_gap {
             input_sender.send_input(pointer.message(0, held.mouse_buttons), false);
@@ -1612,13 +1610,21 @@ pub fn run_ui_session(
         let wait = next_due.unwrap_or(Duration::MAX).min(Duration::from_millis(1));
         if let Some(frame) = mailbox.take_timeout(wait) {
             let now = Instant::now();
-            let due = frame.meta.map_or(now, |m| playout.due(m.send_time_us, now));
-            held_frames.push_back((if pacing_mode == PacingMode::AdaptiveSmooth { due } else { now }, frame));
+            let due = if pacing_mode == PacingMode::AdaptiveSmooth {
+                frame.meta.map_or(now, |m| playout.due(m.send_time_us, now))
+            } else {
+                now
+            };
+            held_frames.push_back((due, frame));
         }
         let mut upload_time = None;
         let mut newest_due = None;
-        // The decoder has few surfaces to spare, so never sit on more than two.
-        while held_frames.len() > 2 || held_frames.front().is_some_and(|(due, _)| *due <= Instant::now()) {
+        // The decoder has few surfaces to spare, so never sit on more than two: discard excess stale frames
+        // rather than displaying an older frame ahead of newer ones.
+        while held_frames.len() > 2 {
+            held_frames.pop_front();
+        }
+        while held_frames.front().is_some_and(|(due, _)| *due <= Instant::now()) {
             newest_due = held_frames.pop_front();
         }
         if let Some((_, frame)) = newest_due {
@@ -1812,10 +1818,10 @@ pub fn run_ui_session(
 
 /// Whether a stick or trigger moved by more than ADC jitter.
 fn analog_moved(gp: &GamepadState, last: &GamepadState) -> bool {
-    gp.lx.abs_diff(last.lx) > 96
-        || gp.ly.abs_diff(last.ly) > 96
-        || gp.rx.abs_diff(last.rx) > 96
-        || gp.ry.abs_diff(last.ry) > 96
+    gp.lx.abs_diff(last.lx) > 32
+        || gp.ly.abs_diff(last.ly) > 32
+        || gp.rx.abs_diff(last.rx) > 32
+        || gp.ry.abs_diff(last.ry) > 32
         || gp.lt.abs_diff(last.lt) > 1
         || gp.rt.abs_diff(last.rt) > 1
 }

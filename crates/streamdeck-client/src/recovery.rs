@@ -90,6 +90,7 @@ impl LinkClock {
 ///
 /// `base_seq` is the `packet_seq` of shard 0; `present` marks the shards that arrived; `asked` remembers requests per
 /// shard between calls.
+#[cfg(test)]
 pub fn shards_to_request(
     seen: &Evidence,
     data_shards: usize,
@@ -97,6 +98,21 @@ pub fn shards_to_request(
     base_seq: u32,
     present: &[bool],
     asked: &mut [Option<Ask>],
+) -> Vec<u16> {
+    shards_to_request_with_tail(seen, data_shards, parity_shards, base_seq, present, asked, false)
+}
+
+/// Like `shards_to_request`, also marking un-asked shards lost when `tail_stale` is true (the frame has
+/// received no new shard for longer than the pacer spread while the link is live — breaks the tail-shard
+/// deadlock when the host's flight window pauses encoding).
+pub fn shards_to_request_with_tail(
+    seen: &Evidence,
+    data_shards: usize,
+    parity_shards: usize,
+    base_seq: u32,
+    present: &[bool],
+    asked: &mut [Option<Ask>],
+    tail_stale: bool,
 ) -> Vec<u16> {
     let mut wanted = Vec::new();
     for st in compute_stripes(data_shards, parity_shards) {
@@ -106,7 +122,7 @@ pub fn shards_to_request(
         for i in (st.data_offset..st.data_offset + st.data_count).chain(parity) {
             let coming = match &asked[i] {
                 Some(ask) => !seen.is_overdue(ask),
-                None => !seen.passed_by(base_seq.wrapping_add(i as u32)),
+                None => !tail_stale && !seen.passed_by(base_seq.wrapping_add(i as u32)),
             };
             if present[i] || coming {
                 usable += 1;
@@ -153,6 +169,9 @@ mod tests {
         let (shards, mut asked) = frame(&[0, 1, 2]);
         // The rest of the frame simply has not got here yet, however long that takes.
         assert!(shards_to_request(&evidence(2, 0), 10, 2, BASE, &shards, &mut asked).is_empty());
+        // Once the frame's tail has gone quiet past the pacer spread, missing tail shards are NACKed immediately.
+        let wanted = shards_to_request_with_tail(&evidence(2, 0), 10, 2, BASE, &shards, &mut asked, true);
+        assert!(!wanted.is_empty());
     }
 
     #[test]

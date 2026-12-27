@@ -1,5 +1,5 @@
 use crate::abr::LinkClass;
-use crate::{MAX_SHARD_PAYLOAD, VIDEO_SHARD_OVERHEAD};
+use crate::{MAX_SHARD_PAYLOAD, REMOTE_SHARD_PAYLOAD, VIDEO_SHARD_OVERHEAD};
 use std::time::{Duration, Instant};
 
 /// How fast a frame goes out on home Wi-Fi. A frame is only complete with its last packet, so spreading a small one over
@@ -38,10 +38,21 @@ impl FramePacer {
         self.plan_frame(shard_count, link, false)
     }
 
-    /// Computes an A-MPDU-friendly micro-batch pacing plan.
-    /// Keyframes on Wi-Fi/WAN use smaller batches spread over a slightly wider slice of the frame
-    /// window so 60–140 packet IDRs never overflow the router/mesh AP TX ring!
+    /// Computes an A-MPDU-friendly micro-batch pacing plan using a default remote pacing rate.
     pub fn plan_frame(&self, shard_count: usize, link: LinkClass, is_keyframe: bool) -> BatchPlan {
+        self.plan_frame_at_rate(shard_count, link, is_keyframe, 20_000)
+    }
+
+    /// Computes an A-MPDU-friendly micro-batch pacing plan scaled to `wire_kbps` on remote links.
+    /// Small remote frames go out cleanly at ~2x `wire_kbps` (no 6 ms artificial sleep cliff on 6-shard frames),
+    /// while large keyframes stay spread across the frame window so they never burst at 75-150 Mbps into slow uplinks.
+    pub fn plan_frame_at_rate(
+        &self,
+        shard_count: usize,
+        link: LinkClass,
+        is_keyframe: bool,
+        wire_kbps: u32,
+    ) -> BatchPlan {
         let interval_us = self.frame_interval.as_micros() as u64;
         match link {
             LinkClass::Wired => {
@@ -111,13 +122,16 @@ impl FramePacer {
                         batch_spacing: Duration::ZERO,
                     };
                 }
-                let frac = if is_keyframe { 0.65 } else { 0.55 };
-                let max_cap = if is_keyframe { 7_500 } else { 6_000 };
-                let budget_us = ((interval_us as f64) * frac) as u64;
-                let budget_us = budget_us.min(max_cap);
+                let frac = if is_keyframe { 0.80 } else { 0.55 };
+                let max_cap = if is_keyframe { 10_000 } else { 6_000 };
+                let budget_us = (((interval_us as f64) * frac) as u64).min(max_cap);
+                let pace_kbps = (u64::from(wire_kbps).saturating_mul(2)).clamp(25_000, 150_000);
+                let batch_bits = (batch_size * (REMOTE_SHARD_PAYLOAD + VIDEO_SHARD_OVERHEAD) * 8) as u64;
+                let rate_spacing_us = (batch_bits * 1_000) / pace_kbps;
+                let spacing_us = (budget_us / ((batches - 1) as u64)).min(rate_spacing_us);
                 BatchPlan {
                     batch_size,
-                    batch_spacing: Duration::from_micros(budget_us / ((batches - 1) as u64)),
+                    batch_spacing: Duration::from_micros(spacing_us),
                 }
             }
         }
@@ -166,9 +180,13 @@ mod tests {
         assert!(spread(200, 90, LinkClass::WifiLan, false) > Duration::from_micros(4_500));
     }
 
-    /// Unmeasured, so unchanged: an internet uplink is far slower than home Wi-Fi.
+    /// Small remote frames go out promptly without a 6 ms cliff, while large remote frames still pace smoothly.
     #[test]
-    fn remote_links_keep_their_spread() {
-        assert!(spread(10, 90, LinkClass::RemoteWan, false) > Duration::from_micros(5_500));
+    fn remote_links_pace_by_rate_without_small_frame_cliff() {
+        let small = spread(10, 90, LinkClass::RemoteWan, false);
+        assert!(small < Duration::from_micros(1_500), "small remote frame slept too long: {small:?}");
+        let large = spread(60, 90, LinkClass::RemoteWan, true);
+        assert!(large >= Duration::from_micros(5_000), "large remote keyframe was not paced: {large:?}");
+        assert!(large <= Duration::from_micros(10_000), "large remote keyframe exceeded budget: {large:?}");
     }
 }

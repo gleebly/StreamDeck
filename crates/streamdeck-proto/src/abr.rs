@@ -123,6 +123,9 @@ pub struct AbrController {
 
     min_rtt_win: MinWindow,
     min_rtt_us: u32,
+    /// Smoothed current RTT (EWMA of real Pong samples), used for flight-window and drain grace periods so
+    /// high-RTT or jittery remote links don't trigger false 45 ms stall collapses.
+    smoothed_rtt_us: u32,
     loss_fast: f32,
     loss_slow: f32,
 
@@ -158,6 +161,7 @@ impl AbrController {
             waiting_since: None,
             min_rtt_win: MinWindow::new(now),
             min_rtt_us: u32::MAX,
+            smoothed_rtt_us: u32::MAX,
             loss_fast: 0.0,
             loss_slow: 0.0,
             last_feedback_at: now,
@@ -171,6 +175,19 @@ impl AbrController {
             0..1_500 => LinkClass::Wired,
             1_500..=18_000 | u32::MAX => LinkClass::WifiLan,
             _ => LinkClass::RemoteWan,
+        }
+    }
+
+    pub fn wire_kbps(&self) -> u32 {
+        self.wire_kbps as u32
+    }
+
+    /// Current RTT estimate in ms (smoothed current RTT when known, otherwise 20 ms default).
+    fn current_rtt_ms(&self) -> f32 {
+        if self.smoothed_rtt_us == u32::MAX {
+            20.0
+        } else {
+            self.smoothed_rtt_us as f32 / 1000.0
         }
     }
 
@@ -195,15 +212,17 @@ impl AbrController {
 
     /// Whether the next captured frame should be encoded, or skipped because the link has gone quiet.
     pub fn may_encode(&mut self, now: Instant) -> bool {
-        while self.unacked.front().is_some_and(|&(_, _, at)| now.saturating_duration_since(at) > PRESUMED_LOST) {
+        let rtt_ms = self.current_rtt_ms();
+        let presumed_lost = Duration::from_millis((rtt_ms * 2.5 + 150.0).clamp(PRESUMED_LOST.as_millis() as f32, 650.0) as u64);
+        while self.unacked.front().is_some_and(|&(_, _, at)| now.saturating_duration_since(at) > presumed_lost) {
             self.unacked.pop_front();
         }
         if self.unacked.is_empty() {
             self.waiting_since = None;
         }
         let in_flight: usize = self.unacked.iter().map(|&(_, bytes, _)| bytes).sum();
-        let rtt_ms = if self.min_rtt_us == u32::MAX { 20.0 } else { self.min_rtt_us as f32 / 1000.0 };
-        let window = self.wire_kbps / 8.0 * (rtt_ms + MAX_UNACKED_MS);
+        let slack_ms = (rtt_ms * 0.35 + 30.0).max(MAX_UNACKED_MS);
+        let window = self.wire_kbps / 8.0 * (rtt_ms + slack_ms);
         // A handful of frames must always fit, whatever the budget (keyframes exceed the average).
         self.unacked.len() < 4 || (in_flight as f32) < window
     }
@@ -213,6 +232,11 @@ impl AbrController {
         self.last_feedback_at = now;
         if fb.rtt_us > 0 {
             self.min_rtt_us = self.min_rtt_win.observe(fb.rtt_us, now);
+            self.smoothed_rtt_us = if self.smoothed_rtt_us == u32::MAX {
+                fb.rtt_us
+            } else {
+                ((self.smoothed_rtt_us as u64 * 3 + fb.rtt_us as u64) / 4) as u32
+            };
         }
         let sent = std::mem::take(&mut self.sent_bytes) as f32 / 125.0 / dt;
         let offered = self.wire_kbps * self.drain_factor(now);
@@ -275,23 +299,32 @@ impl AbrController {
             && (standing > self.queue_limit_ms || queued_for > Duration::from_millis(350));
         self.queue_limit_ms += (QUEUE_BASE_MS - self.queue_limit_ms) * dt / 15.0;
 
-        // Best stretch of the recent past: a stall inside the history must not read as low capacity.
+        // Best stretch of the recent past on LAN; on RemoteWan (which may be a TCP DERP relay whose bursty
+        // deliveries spike individual windows above true capacity), use the median window average instead of max.
         let best = |h: &[f32]| {
             h.windows(RATE_AVERAGE).map(|w| w.iter().sum::<f32>() / RATE_AVERAGE as f32).fold(0.0, f32::max)
         };
-        let delivered = best(&self.recv_kbps);
+        let remote = self.link_class() == LinkClass::RemoteWan;
+        let delivered = if remote {
+            let mut avgs: [f32; RATE_WINDOWS - RATE_AVERAGE + 1] = [0.0; RATE_WINDOWS - RATE_AVERAGE + 1];
+            for (slot, w) in avgs.iter_mut().zip(self.recv_kbps.windows(RATE_AVERAGE)) {
+                *slot = w.iter().sum::<f32>() / RATE_AVERAGE as f32;
+            }
+            avgs.sort_by(f32::total_cmp);
+            avgs[avgs.len() / 2]
+        } else {
+            best(&self.recv_kbps)
+        };
         // The game simply is not producing enough to say anything about the link.
         let app_limited = best(&self.sent_kbps) < best(&self.offered_kbps) * 0.55;
 
         // Let the previous cut reach the client before judging it.
+        let settle_rtt_us = if self.smoothed_rtt_us == u32::MAX { 0 } else { self.smoothed_rtt_us as u64 };
         let settle = Duration::from_secs_f32(0.1 + standing.min(1000.0) / 1000.0)
-            + Duration::from_micros(if self.min_rtt_us == u32::MAX {
-                0
-            } else {
-                self.min_rtt_us as u64
-            });
+            + Duration::from_micros(settle_rtt_us);
         let may_cut = now.saturating_duration_since(self.last_cut_at) >= settle;
 
+        let loss_cut_threshold = if remote { 0.04 } else { 0.12 };
         if congested {
             self.state = CongestionState::Overusing;
             if may_cut {
@@ -304,20 +337,26 @@ impl AbrController {
                 }
                 self.futile_cuts += 1;
                 self.last_cut_queue_ms = standing;
+                let max_queue_limit = if remote { 35.0 } else { 60.0 };
+                let max_retain = if remote { 0.85 } else { 0.97 };
                 let next = if self.futile_cuts > 5 {
-                    self.queue_limit_ms = (standing * 2.2).min(120.0);
+                    self.queue_limit_ms = (standing * 2.2).min(max_queue_limit);
                     self.futile_cuts = 0;
                     self.ceiling_kbps = None;
-                    self.kbps_before_cuts * 0.9
+                    if remote {
+                        (delivered * SETTLE).min(self.wire_kbps * 0.85)
+                    } else {
+                        self.kbps_before_cuts * 0.9
+                    }
                 } else if app_limited {
                     self.wire_kbps * 0.95
                 } else {
                     self.ceiling_kbps = Some(delivered);
-                    (delivered * SETTLE).min(self.wire_kbps * 0.97).max(self.wire_kbps * 0.3)
+                    (delivered * SETTLE).min(self.wire_kbps * max_retain).max(self.wire_kbps * 0.3)
                 };
                 self.cut_to(next, now, standing, delivered);
             }
-        } else if self.loss_fast.min(self.loss_slow) > 0.12
+        } else if self.loss_fast.min(self.loss_slow) > loss_cut_threshold
             && !app_limited
             // Not the echo of an overflow the queue signal already answered.
             && now.saturating_duration_since(self.last_cut_at) > Duration::from_millis(700)
@@ -372,7 +411,10 @@ impl AbrController {
     /// How far below the budget to run right now so that whatever is queued drains quickly.
     fn drain_factor(&self, now: Instant) -> f32 {
         let silent_ms = self.waiting_since.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32() * 1000.0);
-        let stalled_ms = if silent_ms > 45.0 { silent_ms } else { 0.0 };
+        // Feedback cannot return faster than one RTT + the 20 ms feedback interval; ramp smoothly past that
+        // grace period instead of slamming to 20% at a fixed 45 ms cliff on remote/Tailscale links.
+        let grace_ms = (self.current_rtt_ms() + 30.0).max(35.0);
+        let stalled_ms = (silent_ms - grace_ms).max(0.0);
         let backlog = self.queue_ms[QUEUE_WINDOWS - 1] + stalled_ms;
         // A queue we have decided to live with must not throttle us either.
         let tolerated = self.queue_limit_ms - QUEUE_BASE_MS + 4.0;
@@ -385,7 +427,9 @@ impl AbrController {
         let floor = match link_class {
             LinkClass::Wired => 0.0,
             LinkClass::WifiLan => 0.002,
-            LinkClass::RemoteWan => 0.005,
+            LinkClass::RemoteWan => {
+                if self.min_rtt_us > 35_000 { 0.01 } else { 0.005 }
+            }
         };
         let observed = self.loss_slow.max(self.loss_fast);
         let protect_loss = if observed < 0.0005 { floor } else { observed.max(floor) }.min(0.25);

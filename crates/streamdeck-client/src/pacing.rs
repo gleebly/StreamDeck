@@ -12,9 +12,9 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-const HISTORY: usize = 180;
-/// Per frame: lets the clock baseline follow drift and a move to a slower path.
-const BASELINE_CREEP_US: f64 = 10.0;
+const HISTORY: usize = 90;
+/// Per frame: lets the clock baseline follow drift and a move to a slower path quickly.
+const BASELINE_CREEP_US: f64 = 25.0;
 /// How strongly the even timeline is pulled towards the actual send times.
 const GRID_GAIN: f64 = 0.02;
 /// Per frame: how fast the share of crowded frames (closer together than a refresh) and the spacing follow the game.
@@ -53,8 +53,8 @@ impl Hold {
         let idx = ((n - 1) as f64 * self.covered) as usize;
         let (_, &mut nth, _) = buf[..n].select_nth_unstable_by(idx, f64::total_cmp);
         let want = nth.clamp(0.0, self.max_us);
-        // Widen promptly, narrow slowly: changing the delay is itself a small jolt.
-        self.us += (want - self.us) * if want > self.us { 0.2 } else { 0.01 };
+        // Widen promptly, narrow briskly enough that transient spikes clear in ~1 s instead of lingering 5+ s.
+        self.us += (want - self.us) * if want > self.us { 0.2 } else { 0.05 };
         self.us
     }
 }
@@ -87,7 +87,7 @@ impl Playout {
             spacing: FULL_RATE_OFF,
             even_pace: false,
             rhythm: Hold::new(0.96, 7_000.0),
-            jitter: Hold::new(0.8, 8_000.0),
+            jitter: Hold::new(0.8, 5_000.0),
         }
     }
 
@@ -119,7 +119,7 @@ impl Playout {
         let ready_us = ready.saturating_duration_since(self.epoch).as_secs_f64() * 1e6;
         self.baseline = (self.baseline + BASELINE_CREEP_US).min(ready_us - sent);
         let hold = self.rhythm.update(sent - even) + self.jitter.update(ready_us - sent - self.baseline);
-        let wait_us = (even + self.baseline + hold - ready_us).clamp(0.0, 25_000.0);
+        let wait_us = (even + self.baseline + hold - ready_us).clamp(0.0, 14_000.0);
         ready + Duration::from_micros(wait_us as u64)
     }
 }
@@ -198,7 +198,7 @@ mod tests {
             let mut sorted: Vec<f64> = reference.recent.iter().copied().collect();
             sorted.sort_unstable_by(f64::total_cmp);
             let want = sorted[((sorted.len() - 1) as f64 * reference.covered) as usize].clamp(0.0, reference.max_us);
-            reference.us += (want - reference.us) * if want > reference.us { 0.2 } else { 0.01 };
+            reference.us += (want - reference.us) * if want > reference.us { 0.2 } else { 0.05 };
             assert_eq!(hold.update(late).to_bits(), reference.us.to_bits(), "frame {i}");
         }
     }

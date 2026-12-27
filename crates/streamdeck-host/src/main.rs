@@ -30,8 +30,8 @@ mod web;
 use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum, parser::ValueSource};
 use streamdeck_proto::{
-    DEFAULT_PORT, MAX_SHARD_PAYLOAD, VIDEO_SHARD_OVERHEAD,
-    abr::AbrController,
+    DEFAULT_PORT, MAX_SHARD_PAYLOAD, REMOTE_SHARD_PAYLOAD, VIDEO_SHARD_OVERHEAD,
+    abr::{AbrController, LinkClass},
     crypto::{InputCipher, handshake_tag, verify_handshake_tag},
     fec::{FecCodecCache, parity_for},
     pacer::FramePacer,
@@ -300,8 +300,9 @@ fn bind_dual_stack_udp(port: u16, local_only: bool) -> Result<UdpSocket> {
                 Ipv6Addr::UNSPECIFIED
             };
             let addr = SocketAddrV6::new(ip, port, 0, 0);
-            // Keep SO_SNDBUF moderate (2 MB) so Wi-Fi stalls don't queue seconds of stale video in kernel buffers.
-            let _ = s.set_send_buffer_size(2 * 1024 * 1024);
+            // Keep SO_SNDBUF tight (256 KB, kernel-doubled to 512 KB on Linux) so remote/Tailscale/Wi-Fi
+            // stalls never buffer seconds of stale video inside kernel/TUN queues while still fitting full IDRs.
+            let _ = s.set_send_buffer_size(256 * 1024);
             let _ = s.set_recv_buffer_size(4 * 1024 * 1024);
             mark_for_wifi_priority(&s);
             // LAN discovery requests may arrive as IPv4 broadcasts. (No IPv4 multicast group: joining one on this
@@ -322,7 +323,7 @@ fn bind_dual_stack_udp(port: u16, local_only: bool) -> Result<UdpSocket> {
         }
         Err(_) => {
             let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-            let _ = s.set_send_buffer_size(2 * 1024 * 1024);
+            let _ = s.set_send_buffer_size(256 * 1024);
             let _ = s.set_recv_buffer_size(4 * 1024 * 1024);
             mark_for_wifi_priority(&s);
             let _ = s.set_broadcast(true);
@@ -2401,9 +2402,17 @@ async fn run_host() -> Result<()> {
                 let fps = hello.fps.clamp(30, 120);
                 let mut codec = hello.preferred_codec;
                 let max_br = hello.max_bitrate_kbps.min(run.max_bitrate).max(run.min_bitrate);
-                // Start cleanly at <=24 Mbps so next-room Wi-Fi never floods on frame 1;
-                // fast LAN/Wired ramps up to full max_br smoothly in ~2s!
-                let init_cap = 24_000u64.clamp(run.min_bitrate as u64, max_br as u64);
+                // Start cleanly at <=24 Mbps on LAN (<=12 Mbps on Tailscale/remote) so frame 1's keyframe
+                // never floods a remote uplink or DERP relay into 200+ ms of startup bufferbloat.
+                let peer_is_lan = match peer.ip().to_canonical() {
+                    std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+                    std::net::IpAddr::V6(v6) => {
+                        let s0 = v6.segments()[0];
+                        v6.is_loopback() || ((s0 & 0xfe00) == 0xfc00 && s0 != 0xfd7a) || (s0 & 0xffc0) == 0xfe80
+                    }
+                };
+                let start_cap = if peer_is_lan { 24_000u64 } else { 12_000u64 };
+                let init_cap = start_cap.clamp(run.min_bitrate as u64, max_br as u64);
                 let init_br = ((max_br as u64 * 50) / 100)
                     .clamp(run.min_bitrate as u64, init_cap) as u32;
                 let session_id: u32 = rand::random::<u32>().max(1);
@@ -2499,18 +2508,37 @@ async fn run_host() -> Result<()> {
                                 };
                                 let frame_id = frame.frame_id;
 
-                                let decision = abr_c.lock().unwrap().decision(Instant::now());
+                                let (decision, wire_kbps) = {
+                                    let guard = abr_c.lock().unwrap();
+                                    (guard.decision(Instant::now()), guard.wire_kbps())
+                                };
+                                let dst = *peer_c.lock().unwrap();
+                                let dst_is_lan = match dst.ip().to_canonical() {
+                                    std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+                                    std::net::IpAddr::V6(v6) => {
+                                        let s0 = v6.segments()[0];
+                                        v6.is_loopback()
+                                            || ((s0 & 0xfe00) == 0xfc00 && s0 != 0xfd7a)
+                                            || (s0 & 0xffc0) == 0xfe80
+                                    }
+                                };
+                                let max_payload = if decision.link_class == LinkClass::RemoteWan || !dst_is_lan {
+                                    REMOTE_SHARD_PAYLOAD
+                                } else {
+                                    MAX_SHARD_PAYLOAD
+                                };
                                 let parity = parity_for(
-                                    frame.data.len().div_ceil(MAX_SHARD_PAYLOAD),
+                                    frame.data.len().div_ceil(max_payload),
                                     decision.protect_loss,
                                     frame.is_keyframe,
                                 );
 
                                 let (data_shards, parity_shards, shards) = match fec
-                                    .encode_frame_with_headroom(
+                                    .encode_frame_with_headroom_and_mtu(
                                         &frame.data,
                                         parity,
                                         VIDEO_SHARD_OVERHEAD,
+                                        max_payload,
                                     ) {
                                     Ok(x) => x,
                                     Err(e) => {
@@ -2520,8 +2548,12 @@ async fn run_host() -> Result<()> {
                                 };
 
                                 let total = shards.len();
-                                let plan = pacer.plan_frame(total, decision.link_class, frame.is_keyframe);
-                                let dst = *peer_c.lock().unwrap();
+                                let plan = pacer.plan_frame_at_rate(
+                                    total,
+                                    decision.link_class,
+                                    frame.is_keyframe,
+                                    wire_kbps,
+                                );
                                 let flags = if frame.is_keyframe {
                                     VIDEO_FLAG_KEYFRAME
                                 } else {
@@ -2592,7 +2624,8 @@ async fn run_host() -> Result<()> {
                 let mut audio_tx_opt = None;
                 let mut audio_thread = None;
                 let audio_enc = if run.audio {
-                    let (audio_tx, audio_rx) = mpsc::sync_channel::<Vec<u8>>(16);
+                    // Tight 2-frame (20 ms) cap so audio never queues 160 ms of stale packets if TX stalls.
+                    let (audio_tx, audio_rx) = mpsc::sync_channel::<Vec<u8>>(2);
                     // The sender runs even when capture cannot start yet: the audio watchdog keeps retrying, and
                     // the pipeline it starts sends into this same channel.
                     let aenc = match audio::AudioEncoder::start(

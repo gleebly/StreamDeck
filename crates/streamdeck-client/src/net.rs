@@ -1,4 +1,4 @@
-use crate::recovery::{Ask, Evidence, LinkClock, shards_to_request};
+use crate::recovery::{Ask, Evidence, LinkClock, shards_to_request_with_tail};
 use anyhow::{Context, Result, bail};
 use streamdeck_proto::{
     DEFAULT_PORT, PROTOCOL_VERSION,
@@ -1054,8 +1054,12 @@ pub fn run_recv_loop(
             // unless nothing arrives, avoiding double-keyframe startup bursts on Wi-Fi!
             let mut last_pli_at = Instant::now();
 
+            // Never report a fake 5 ms RTT in Feedback before the first real Pong arrives: doing so poisons
+            // AbrController::min_rtt_win for 20 seconds on every remote/Tailscale session.
             let mut rtt_us: u32 = 5_000;
-            let mut latest_rtt_sample_us: u32 = 5_000;
+            let mut latest_rtt_sample_us: u32 = 0;
+            let mut elevated_rtt_since: Option<Instant> = None;
+            let mut prev_target: Option<(SocketAddr, Instant)> = None;
             let mut ewma_jitter_us: f32 = 1_500.0;
             let mut prev_frame_send_us: Option<u32> = None;
             let mut prev_frame_recv_us: Option<u64> = None;
@@ -1136,15 +1140,19 @@ pub fn run_recv_loop(
                     if all_silent > Duration::from_millis(750)
                         && now.saturating_duration_since(last_pli_at) >= pli_cooldown.max(Duration::from_millis(320))
                     {
-                        let _ = socket.send_to(
-                            &encode_keyframe_req(session_id, last_delivered_frame),
-                            target,
-                        );
+                        let pli = encode_keyframe_req(session_id, last_delivered_frame);
+                        let _ = socket.send_to(&pli, target);
+                        if rtt_ms > 2.0 || ewma_hud_loss_pct > 0.3 {
+                            let _ = socket.send_to(&pli, target);
+                        }
                         last_pli_at = now;
                     }
 
-                    // 60ms Ping cadence gives AbrController's 3-sample median filter fresh RTT samples!
-                    if last_ping_at.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(60)) {
+                    // 60ms Ping cadence gives AbrController fresh RTT samples (paused on a dead target during
+                    // asymmetric failover so the host's ClientPath::QUIET window can elapse promptly).
+                    if target_silent <= Duration::from_millis(800)
+                        && last_ping_at.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(60))
+                    {
                         let ping = encode_ping(session_id, start.elapsed().as_micros() as u64);
                         let _ = socket.send_to(&ping, target);
                         last_ping_at = Some(now);
@@ -1211,7 +1219,9 @@ pub fn run_recv_loop(
                             client_fps_x10: (current_fps * 10.0) as u16,
                             queue_min_us: window_owd_q_min.take(),
                         };
-                        let _ = socket.send_to(&encode_feedback(session_id, &fb), target);
+                        if target_silent <= Duration::from_millis(800) {
+                            let _ = socket.send_to(&encode_feedback(session_id, &fb), target);
+                        }
 
                         let inst_loss_pct = (loss_permille as f32) / 10.0;
                         ewma_hud_loss_pct = if inst_loss_pct > ewma_hud_loss_pct {
@@ -1273,7 +1283,7 @@ pub fn run_recv_loop(
                             .find(|(_, f)| seen.highest_seq.wrapping_sub(f.base_seq) as i32 >= 0)
                             .map_or(next_frame, |(&id, _)| id);
                         if last_delivered_frame != 0 || waiting_for_keyframe {
-                            for id in (next_frame..newest).filter(|id| !inflight.contains_key(id)).take(16) {
+                            for id in (next_frame..newest).filter(|id| !inflight.contains_key(id)).take(3) {
                                 if asked_frames.get(&id).is_none_or(|ask| seen.is_overdue(ask)) {
                                     asked_frames.insert(id, seen.ask());
                                     requests.push((id, (0..MAX_NACK_SHARDS as u16).collect()));
@@ -1285,13 +1295,17 @@ pub fn run_recv_loop(
                             if asked_frames.get(&id).is_some_and(|ask| !seen.is_overdue(ask)) {
                                 continue;
                             }
-                            let wanted = shards_to_request(
+                            let tail_stale = id == next_frame
+                                && !link_silent
+                                && link_now.saturating_sub(f.last_shard_at) >= Duration::from_millis(22);
+                            let wanted = shards_to_request_with_tail(
                                 &seen,
                                 f.data_shards,
                                 f.parity_shards,
                                 f.base_seq,
                                 &f.present,
                                 &mut f.asked,
+                                tail_stale,
                             );
                             if !wanted.is_empty() {
                                 requests.push((id, wanted));
@@ -1310,9 +1324,9 @@ pub fn run_recv_loop(
                     // those queue behind everything already in flight, a backed-up link needs more patience.
                     let blocked_by_key = waiting_for_keyframe;
                     let limit_ms = if blocked_by_key {
-                        (rtt_ms * 3.0 + queue_ms * 1.5 + 100.0).clamp(130.0, 350.0)
+                        (rtt_ms * 3.0 + queue_ms * 1.5 + 100.0).clamp(130.0, 650.0)
                     } else {
-                        (rtt_ms * 2.5 + queue_ms + 35.0).clamp(50.0, 200.0)
+                        (rtt_ms * 2.5 + queue_ms + 40.0).clamp(55.0, 420.0)
                     };
                     let blocked_for = inflight
                         .values()
@@ -1335,10 +1349,11 @@ pub fn run_recv_loop(
                         let key = inflight.iter().rev().find(|(_, f)| f.is_keyframe).map(|(&id, _)| id);
                         inflight.retain(|&id, _| key.is_some_and(|key| id >= key));
                         if key.is_none() && now.saturating_duration_since(last_pli_at) >= pli_cooldown {
-                            let _ = socket.send_to(
-                                &encode_keyframe_req(session_id, last_delivered_frame),
-                                target,
-                            );
+                            let pli = encode_keyframe_req(session_id, last_delivered_frame);
+                            let _ = socket.send_to(&pli, target);
+                            if rtt_ms > 2.0 || ewma_hud_loss_pct > 0.3 {
+                                let _ = socket.send_to(&pli, target);
+                            }
                             last_pli_at = now;
                         }
                     }
@@ -1385,13 +1400,13 @@ pub fn run_recv_loop(
                                 }
                             }
                             let new_label = classify_path(from_mapped);
+                            let elapsed_us = start.elapsed().as_micros() as u64;
                             if new_label != "TAILSCALE"
                                 && from_mapped != target
                                 && probe_pool.contains(&from_mapped)
+                                && sent_us <= elapsed_us
                             {
-                                let probe_rtt_us = (start.elapsed().as_micros() as u64)
-                                    .saturating_sub(sent_us)
-                                    .min(u32::MAX as u64) as u32;
+                                let probe_rtt_us = (elapsed_us - sent_us).min(u32::MAX as u64) as u32;
                                 if probe_rtt_us < rtt_us.saturating_add(3_000)
                                     || matches!(new_label, "LAN" | "LAN-V6")
                                 {
@@ -1404,6 +1419,9 @@ pub fn run_recv_loop(
                                         probe_rtt_us as f64 / 1000.0
                                     );
                                     let swap_now = Instant::now();
+                                    // Keep receiving in-flight media from the old path while the host's
+                                    // ClientPath::QUIET window finishes moving over to the new address.
+                                    prev_target = Some((target, swap_now));
                                     target = from_mapped;
                                     path_label = new_label.to_string();
                                     last_target_packet_at = swap_now;
@@ -1428,6 +1446,9 @@ pub fn run_recv_loop(
 
                     if from_mapped == target {
                         last_target_packet_at = rx_now;
+                        if prev_target.is_some() {
+                            prev_target = None;
+                        }
                     } else if rx_now.saturating_duration_since(last_target_packet_at)
                         > Duration::from_millis(650)
                         && probe_pool.contains(&from_mapped)
@@ -1443,6 +1464,7 @@ pub fn run_recv_loop(
                             from_mapped,
                             new_label
                         );
+                        prev_target = None;
                         target = from_mapped;
                         path_label = new_label.to_string();
                         last_target_packet_at = rx_now;
@@ -1454,10 +1476,13 @@ pub fn run_recv_loop(
                             target,
                         );
                     }
+                    let from_draining_prev = prev_target.is_some_and(|(old, since)| {
+                        from_mapped == old && rx_now.saturating_duration_since(since) < Duration::from_millis(700)
+                    });
                     // The session id travels in the clear: anything not from the host's address (or one of its
-                    // own that the stream failed over to) is somebody else's, and must neither keep the
-                    // watchdogs quiet nor reach the decoders.
-                    if from_mapped != target {
+                    // own that the stream failed over to, or the previous address draining during a live swap)
+                    // is somebody else's, and must neither keep the watchdogs quiet nor reach the decoders.
+                    if from_mapped != target && !from_draining_prev {
                         continue;
                     }
                     last_packet_at = rx_now;
@@ -1471,9 +1496,28 @@ pub fn run_recv_loop(
                                     .saturating_sub(sent_us)
                                     .min(u32::MAX as u64) as u32;
                                 latest_rtt_sample_us = sample;
-                                // Creeps up ~1 ms/s so that it follows a move to a slower path.
-                                min_rtt_us = min_rtt_us.saturating_add(60).min(sample);
-                                rtt_us = ((rtt_us as u64 * 3 + sample as u64) / 4) as u32;
+                                if min_rtt_us == u32::MAX {
+                                    min_rtt_us = sample;
+                                    rtt_us = sample;
+                                    elevated_rtt_since = None;
+                                } else {
+                                    // Follow sustained route shifts (e.g. Tailscale P2P -> DERP lasting >= 2 s)
+                                    // instead of trapping OwdQueueTracker in 20 s of fake standing queue, while
+                                    // ignoring brief Wi-Fi/bufferbloat RTT spikes so NACKs stay enabled.
+                                    if sample > min_rtt_us.saturating_add(25_000) {
+                                        let since = *elevated_rtt_since.get_or_insert(rx_now);
+                                        if rx_now.saturating_duration_since(since) >= Duration::from_secs(2) {
+                                            min_rtt_us = sample;
+                                            owd_tracker = OwdQueueTracker::new(rx_now);
+                                            elevated_rtt_since = None;
+                                        }
+                                    } else {
+                                        elevated_rtt_since = None;
+                                        // Creeps up ~1 ms/s so that it follows gradual drift.
+                                        min_rtt_us = min_rtt_us.saturating_add(60).min(sample);
+                                    }
+                                    rtt_us = ((rtt_us as u64 * 3 + sample as u64) / 4) as u32;
+                                }
                             }
                         }
 
@@ -2545,6 +2589,7 @@ fn tailscale_cli_candidates() -> Vec<std::path::PathBuf> {
         }
         if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
             let home = std::path::PathBuf::from(home);
+            bins.push(home.join(".local/tailscale/tailscale"));
             bins.push(home.join(".local/bin/tailscale"));
             bins.push(home.join("tailscale/tailscale"));
             bins.push(home.join("homebrew/plugins/tailscale-control/bin/tailscale"));

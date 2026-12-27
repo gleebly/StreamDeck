@@ -82,7 +82,8 @@ impl FrameSender {
     }
 
     fn is_backed_up(&self) -> bool {
-        self.queued.load(Ordering::Relaxed) >= 2
+        // Keep at most 1 encoded frame waiting for ds-video-tx (cuts +11-22 ms intra-host queue during bursts).
+        self.queued.load(Ordering::Relaxed) >= 1
     }
 }
 
@@ -177,13 +178,13 @@ impl VideoEncoder {
                 let raw = fd.as_raw_fd();
                 owned_pw_fd = Some(fd);
                 format!(
-                    "pipewiresrc fd={raw} path={} do-timestamp=true keepalive-time=11",
+                    "pipewiresrc fd={raw} path={} do-timestamp=true keepalive-time=11 max-buffers=3",
                     portal.node_id
                 )
             }
             #[cfg(target_os = "linux")]
             VideoSource::PipeWireNode(node_id) => {
-                format!("pipewiresrc path={node_id} do-timestamp=true keepalive-time=11")
+                format!("pipewiresrc path={node_id} do-timestamp=true keepalive-time=11 max-buffers=3")
             }
             #[cfg(target_os = "windows")]
             VideoSource::WindowsDesktop => {
@@ -307,7 +308,7 @@ impl VideoEncoder {
                              vapostproc name=post qos=false ! \
                              video/x-raw(memory:VAMemory),width={width},height={height},format={pixel_fmt},colorimetry={SRGB_AS_YUV} ! \
                              {va_fps_fix}{enc_desc} ! \
-                             appsink name=sink sync=false emit-signals=false max-buffers=1 drop=false"
+                             appsink name=sink sync=false async=false enable-last-sample=false emit-signals=false max-buffers=1 drop=false"
                         )
                     } else {
                         format!(
@@ -508,7 +509,7 @@ impl VideoEncoder {
         let mut bus_thread = None;
         if let Some(bus) = pipeline.bus() {
             if let Some(msg) = bus.timed_pop_filtered(
-                gst::ClockTime::from_mseconds(40),
+                gst::ClockTime::from_mseconds(5),
                 &[gst::MessageType::Error, gst::MessageType::Eos],
             ) {
                 match msg.view() {

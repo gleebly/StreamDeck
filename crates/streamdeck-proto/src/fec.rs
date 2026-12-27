@@ -186,10 +186,23 @@ impl FecCodecCache {
         parity_shards: usize,
         headroom: usize,
     ) -> Result<(u16, u16, Vec<Vec<u8>>)> {
+        self.encode_frame_with_headroom_and_mtu(frame, parity_shards, headroom, MAX_SHARD_PAYLOAD)
+    }
+
+    /// Like `encode_frame_with_headroom`, capping each shard's payload at `max_shard_payload` (e.g.
+    /// `REMOTE_SHARD_PAYLOAD` on Tailscale/WAN so outer WireGuard+IPv6 stays under the 1280-byte IPv6 min MTU).
+    pub fn encode_frame_with_headroom_and_mtu(
+        &mut self,
+        frame: &[u8],
+        parity_shards: usize,
+        headroom: usize,
+        max_shard_payload: usize,
+    ) -> Result<(u16, u16, Vec<Vec<u8>>)> {
         if frame.is_empty() {
             bail!("cannot FEC-encode empty frame");
         }
-        let data_shards = frame.len().div_ceil(MAX_SHARD_PAYLOAD);
+        let max_payload = max_shard_payload.clamp(256, MAX_SHARD_PAYLOAD);
+        let data_shards = frame.len().div_ceil(max_payload);
         if data_shards > 4096 {
             bail!("frame too large ({} bytes)", frame.len());
         }

@@ -130,49 +130,15 @@ impl FrameMailbox {
     }
 }
 
-/// The GPU may still be writing the surface when the decoder hands it over. A DMABuf becomes readable when done.
-fn wait_until_decoded(_sample: &gst::Sample) {
-    #[cfg(target_os = "linux")]
-    if let Some(buf) = _sample.buffer() {
-        for i in 0..buf.n_memory() {
-            if let Some(dma) = buf
-                .peek_memory(i)
-                .downcast_memory_ref::<gstreamer_allocators::DmaBufMemory>()
-            {
-                let mut fd = libc::pollfd {
-                    fd: dma.fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let deadline = Instant::now() + Duration::from_millis(50);
-                loop {
-                    let rem_ms = deadline
-                        .saturating_duration_since(Instant::now())
-                        .as_millis() as i32;
-                    if rem_ms <= 0 {
-                        break;
-                    }
-                    let rc = unsafe { libc::poll(&mut fd, 1, rem_ms) };
-                    if rc >= 0
-                        || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
-                    {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-}
-
 type PendingMeta = Arc<Mutex<(u64, VecDeque<(u64, FrameMeta)>)>>;
 
 /// Encoded frames in front of a decoder that keeps up.
 const QUEUED_INPUT: u64 = 2;
 /// Frames that may wait at all: what the longest Wi-Fi gaps hold back and then deliver at once.
 const MAX_QUEUED_INPUT: u64 = 48;
-/// Time to work through such a burst. A decoder still behind after it is stuck or too slow, and only dropping
-/// frames keeps the delay from staying.
-const CATCH_UP_TIME: Duration = Duration::from_millis(400);
+/// Time to work through such a burst. A hardware decoder drains a burst in ~20 ms, so 120 ms catches a truly
+/// lagging decoder promptly without letting 400 ms of stale frames pile up.
+const CATCH_UP_TIME: Duration = Duration::from_millis(120);
 
 /// Decides how many encoded frames may wait in front of the decoder.
 #[derive(Default)]
@@ -322,7 +288,7 @@ fn find_decoder_chain(codec: VideoCodec) -> Option<(&'static str, &'static str, 
                     ("vaav1dec", "av1parse ! vaav1dec discard-corrupted-frames=true", true),
                     ("vaapiav1dec", "av1parse ! vaapiav1dec", true),
                     ("vulkanav1dec", "av1parse ! vulkanav1dec", true),
-                    ("dav1ddec", "av1parse ! dav1ddec", false),
+                    ("dav1ddec", "av1parse ! dav1ddec max-frame-delay=1", false),
                     ("avdec_av1", "av1parse ! avdec_av1", false),
                 ] {
                     if has_element(dec) {
@@ -333,7 +299,7 @@ fn find_decoder_chain(codec: VideoCodec) -> Option<(&'static str, &'static str, 
             for (dec, chain, native_nv12) in [
                 ("d3d11av1dec", "d3d11av1dec", true),
                 ("vaav1dec", "vaav1dec discard-corrupted-frames=true", true),
-                ("dav1ddec", "dav1ddec", false),
+                ("dav1ddec", "dav1ddec max-frame-delay=1", false),
                 ("avdec_av1", "avdec_av1", false),
             ] {
                 if has_element(dec) {
@@ -351,7 +317,7 @@ fn find_decoder_chain(codec: VideoCodec) -> Option<(&'static str, &'static str, 
                     ("vah265dec", "h265parse ! vah265dec discard-corrupted-frames=true", true),
                     ("vaapih265dec", "h265parse ! vaapih265dec", true),
                     ("vulkanh265dec", "h265parse ! vulkanh265dec", true),
-                    ("avdec_h265", "h265parse ! avdec_h265", false),
+                    ("avdec_h265", "h265parse ! avdec_h265 thread-type=slice", false),
                 ] {
                     if has_element(dec) {
                         return Some((caps, chain, native_nv12));
@@ -363,7 +329,7 @@ fn find_decoder_chain(codec: VideoCodec) -> Option<(&'static str, &'static str, 
                 ("mfh265dec", "mfh265dec", true),
                 ("vah265dec", "vah265dec discard-corrupted-frames=true", true),
                 ("vaapih265dec", "vaapih265dec", true),
-                ("avdec_h265", "avdec_h265", false),
+                ("avdec_h265", "avdec_h265 thread-type=slice", false),
             ] {
                 if has_element(dec) {
                     return Some((caps, chain, native_nv12));
@@ -377,10 +343,10 @@ fn find_decoder_chain(codec: VideoCodec) -> Option<(&'static str, &'static str, 
                 for (dec, chain, native_nv12) in [
                     ("d3d11h264dec", "h264parse ! d3d11h264dec", true),
                     ("mfh264dec", "h264parse ! mfh264dec", true),
-                    ("vah264dec", "h264parse ! vah264dec discard-corrupted-frames=true", true),
+                    ("vah264dec", "h264parse ! vah264dec discard-corrupted-frames=true compliance=flexible", true),
                     ("vaapih264dec", "h264parse ! vaapih264dec", true),
                     ("vulkanh264dec", "h264parse ! vulkanh264dec", true),
-                    ("avdec_h264", "h264parse ! avdec_h264", false),
+                    ("avdec_h264", "h264parse ! avdec_h264 thread-type=slice", false),
                 ] {
                     if has_element(dec) {
                         return Some((caps, chain, native_nv12));
@@ -390,9 +356,9 @@ fn find_decoder_chain(codec: VideoCodec) -> Option<(&'static str, &'static str, 
             for (dec, chain, native_nv12) in [
                 ("d3d11h264dec", "d3d11h264dec", true),
                 ("mfh264dec", "mfh264dec", true),
-                ("vah264dec", "vah264dec discard-corrupted-frames=true", true),
+                ("vah264dec", "vah264dec discard-corrupted-frames=true compliance=flexible", true),
                 ("vaapih264dec", "vaapih264dec", true),
-                ("avdec_h264", "avdec_h264", false),
+                ("avdec_h264", "avdec_h264 thread-type=slice", false),
             ] {
                 if has_element(dec) {
                     return Some((caps, chain, native_nv12));
@@ -477,10 +443,11 @@ impl VideoDecoder {
         };
 
         // `do-timestamp=false` preserves our exact per-frame monotonic nanosecond PTS for exact decode_ms!
+        // `enable-last-sample=false async=false` keeps GstBaseSink from holding an extra DMABuf surface reference.
         let pipeline_str = format!(
-            "appsrc name=src is-live=true format=time do-timestamp=false caps=\"{caps_str}\" ! \
+            "appsrc name=src is-live=true emit-signals=false format=time do-timestamp=false caps=\"{caps_str}\" ! \
              {decode_chain} ! {post} ! \
-             appsink name=sink sync=false emit-signals=false max-buffers=1 drop=true"
+             appsink name=sink sync=false async=false enable-last-sample=false emit-signals=false max-buffers=1 drop=true"
         );
 
         log::info!(
@@ -549,8 +516,10 @@ impl VideoDecoder {
                 .new_sample(move |appsink| {
                     let sample = appsink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                     let caps = sample.caps().ok_or(gst::FlowError::Error)?;
+                    // On Linux VA-API DMABuf (amdgpu/i915/xe), Mesa synchronizes GL texture sampling on the
+                    // DMABuf's kernel dma_resv fence inside the GPU scheduler, so publishing immediately overlaps
+                    // EGL import and GL draw submission with VCN finishing the last macroblocks (~1-2 ms saved).
                     let info = if dmabuf {
-                        wait_until_decoded(&sample);
                         None
                     } else {
                         Some(gst_video::VideoInfo::from_caps(caps).map_err(|_| gst::FlowError::Error)?)
@@ -846,19 +815,20 @@ mod tests {
     fn a_backlog_may_drain_but_not_stay() {
         let t0 = Instant::now();
         let at = |ms| t0 + Duration::from_millis(ms);
+        let catch_up = CATCH_UP_TIME.as_millis() as u64;
         let mut b = InputBacklog::default();
         assert_eq!(b.limit(0, false, at(0)), MAX_QUEUED_INPUT);
         // A burst that drains in time loses nothing, and the next one gets the full time again.
         assert_eq!(b.limit(20, false, at(10)), MAX_QUEUED_INPUT);
-        assert_eq!(b.limit(5, false, at(300)), MAX_QUEUED_INPUT);
-        assert_eq!(b.limit(1, false, at(350)), MAX_QUEUED_INPUT);
+        assert_eq!(b.limit(5, false, at(10 + catch_up / 2)), MAX_QUEUED_INPUT);
+        assert_eq!(b.limit(1, false, at(10 + catch_up - 10)), MAX_QUEUED_INPUT);
         assert_eq!(b.limit(20, false, at(500)), MAX_QUEUED_INPUT);
-        assert_eq!(b.limit(20, false, at(899)), MAX_QUEUED_INPUT);
+        assert_eq!(b.limit(20, false, at(500 + catch_up - 1)), MAX_QUEUED_INPUT);
         // Still behind after the catch-up time: cut.
-        assert_eq!(b.limit(20, false, at(900)), QUEUED_INPUT);
+        assert_eq!(b.limit(20, false, at(500 + catch_up)), QUEUED_INPUT);
         // A keyframe replaces whatever still waits, and only then.
-        assert_eq!(b.limit(20, true, at(910)), 1);
-        assert_eq!(b.limit(1, true, at(920)), MAX_QUEUED_INPUT);
+        assert_eq!(b.limit(20, true, at(500 + catch_up + 10)), 1);
+        assert_eq!(b.limit(1, true, at(500 + catch_up + 20)), MAX_QUEUED_INPUT);
     }
 
     /// The same against a real appsrc whose consumer is stuck.
