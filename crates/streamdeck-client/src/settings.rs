@@ -25,7 +25,19 @@ impl Settings {
         let Some(file) = config_dir().map(|d| d.join("client.conf")) else {
             return Self::default();
         };
-        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        Self::load_from(file)
+    }
+
+    /// The settings in `file`, or while there is none those of the same file from before the app was renamed.
+    fn load_from(file: PathBuf) -> Self {
+        let text = std::fs::read_to_string(&file)
+            .or_else(|e| match file.parent().and_then(Path::parent) {
+                Some(config) if e.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::read_to_string(config.join("deckstream").join("client.conf"))
+                }
+                _ => Err(e),
+            })
+            .unwrap_or_default();
         Self { file: Some(file), ..Self::parse(&text) }
     }
 
@@ -84,5 +96,22 @@ mod tests {
         let s = Settings { hud: Some("OFF".into()), max_bitrate_kbps: Some(85_000), ..Default::default() };
         assert_eq!(Settings::parse(&s.to_text()), s);
         assert_eq!(Settings::parse("garbage\nmax_bitrate_kbps=lots\n"), Settings::default());
+    }
+
+    #[test]
+    fn settings_from_before_the_rename_carry_over_until_new_ones_are_saved() {
+        let config = std::env::temp_dir().join(format!("streamdeck-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&config);
+        std::fs::create_dir_all(config.join("deckstream")).unwrap();
+        std::fs::write(config.join("deckstream").join("client.conf"), "pacing=LOW-LAG\nmax_bitrate_kbps=85000\n").unwrap();
+        let file = config.join("streamdeck").join("client.conf");
+        let mut s = Settings::load_from(file.clone());
+        assert_eq!((s.pacing.as_deref(), s.max_bitrate_kbps), (Some("LOW-LAG"), Some(85_000)));
+        s.max_bitrate_kbps = Some(40_000);
+        s.save();
+        std::fs::write(config.join("deckstream").join("client.conf"), "pacing=VSYNC\n").unwrap();
+        let s = Settings::load_from(file);
+        assert_eq!((s.pacing.as_deref(), s.max_bitrate_kbps), (Some("LOW-LAG"), Some(40_000)));
+        std::fs::remove_dir_all(&config).unwrap();
     }
 }

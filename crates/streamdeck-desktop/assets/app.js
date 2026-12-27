@@ -20,7 +20,8 @@
     nextId: 0,
     pending: new Map(),
     keys: Object.create(null),
-    touched: new Set(),
+    dirtyRev: new Map(),
+    revCounter: 0,
     deadlines: new Map(),
     announced: new Set(),
     tab: 'overview',
@@ -830,23 +831,22 @@
     const s = ui.snap;
     const c = s.state.config;
     const rt = s.state.runtime || {};
-    $('set-host-name').value = c.host_name || '';
+    if (!ui.dirtyRev.has('host_name')) $('set-host-name').value = c.host_name || '';
     $('set-host-name').placeholder = s.state.effective_host_name || '';
     for (const field of ['discoverable', 'virtual_display', 'web_enabled', 'audio_enabled', 'input_enabled']) {
-      fieldEl(field).checked = Boolean(c[field]);
+      if (!ui.dirtyRev.has(field)) fieldEl(field).checked = Boolean(c[field]);
     }
     const monitors = (rt.monitors || []).filter((m) => typeof m === 'string');
     if (c.monitor && !monitors.includes(c.monitor)) monitors.push(c.monitor);
-    setOptions($('set-monitor'), [['', 'Auto (main monitor)']].concat(monitors.map((m) => [m, m])), c.monitor || '');
+    if (!ui.dirtyRev.has('monitor')) setOptions($('set-monitor'), [['', 'Auto (main monitor)']].concat(monitors.map((m) => [m, m])), c.monitor || '');
     const size = c.virtual_size[0] + 'x' + c.virtual_size[1];
     const presets = [['1280x800', '1280 × 800 (Steam Deck)'], ['1920x1080', '1920 × 1080'], ['1920x1200', '1920 × 1200'], ['2560x1440', '2560 × 1440']];
     if (!presets.some(([v]) => v === size)) presets.push([size, c.virtual_size[0] + ' × ' + c.virtual_size[1] + ' (custom)']);
-    setOptions($('set-virtual-size'), presets, size);
-    $('set-codec').value = c.codec;
-    $('set-max-bitrate').value = String(clampMbps(c.max_bitrate_kbps, $('set-max-bitrate')));
-    $('set-min-bitrate').value = String(clampMbps(c.min_bitrate_kbps, $('set-min-bitrate')));
-    $('set-web-port').value = String(c.web_port);
-    ui.touched.clear();
+    if (!ui.dirtyRev.has('virtual_size')) setOptions($('set-virtual-size'), presets, size);
+    if (!ui.dirtyRev.has('codec')) $('set-codec').value = c.codec;
+    if (!ui.dirtyRev.has('max_bitrate_kbps')) $('set-max-bitrate').value = String(clampMbps(c.max_bitrate_kbps, $('set-max-bitrate')));
+    if (!ui.dirtyRev.has('min_bitrate_kbps')) $('set-min-bitrate').value = String(clampMbps(c.min_bitrate_kbps, $('set-min-bitrate')));
+    if (!ui.dirtyRev.has('web_port')) $('set-web-port').value = String(c.web_port);
     updateOutputs();
     validateSettings();
     updateSaveBar();
@@ -856,7 +856,7 @@
     const c = ui.snap ? ui.snap.state.config : null;
     for (const [field, out] of [['max_bitrate_kbps', 'out-max-bitrate'], ['min_bitrate_kbps', 'out-min-bitrate']]) {
       // Untouched, a value outside the slider's range is shown as it is, not as where the slider stops.
-      const kbps = !ui.touched.has(field) && c ? c[field] : readField(field);
+      const kbps = !ui.dirtyRev.has(field) && c ? c[field] : readField(field);
       setText(out, fmtMbps(kbps));
     }
   }
@@ -864,7 +864,7 @@
   function settingsPatch() {
     const c = ui.snap.state.config;
     const patch = {};
-    for (const field of ui.touched) {
+    for (const field of ui.dirtyRev.keys()) {
       const value = readField(field);
       if (!sameValue(value, configValue(c, field))) patch[field] = value;
     }
@@ -888,8 +888,8 @@
     if (problem) firstBad = firstBad || port;
 
     const c = ui.snap ? ui.snap.state.config : {};
-    const max = ui.touched.has('max_bitrate_kbps') ? readField('max_bitrate_kbps') : c.max_bitrate_kbps;
-    const min = ui.touched.has('min_bitrate_kbps') ? readField('min_bitrate_kbps') : c.min_bitrate_kbps;
+    const max = ui.dirtyRev.has('max_bitrate_kbps') ? readField('max_bitrate_kbps') : c.max_bitrate_kbps;
+    const min = ui.dirtyRev.has('min_bitrate_kbps') ? readField('min_bitrate_kbps') : c.min_bitrate_kbps;
     problem = min > max ? 'The minimum bitrate cannot be higher than the maximum.' : '';
     setFieldError($('set-min-bitrate'), 'set-bitrate-err', problem);
     if (problem) firstBad = firstBad || $('set-min-bitrate');
@@ -901,7 +901,7 @@
     const changed = Object.keys(settingsPatch()).length;
     show('save-bar', changed > 0 || ui.saving);
     $('btn-save').disabled = ui.saving || Boolean(validateSettings()) || !changed;
-    if (!ui.saving) setText('save-status', changed ? plural(changed, 'unsaved change', 'unsaved changes') + '.' : '');
+    setText('save-status', (ui.saving ? 'Saving… ' : '') + (changed ? plural(changed, 'unsaved change', 'unsaved changes') + '.' : ''));
   }
 
   function renderSettings() {
@@ -911,9 +911,7 @@
     else if (s.host_online) sub = 'Changes are saved to the running host.';
     setText('settings-sub', sub);
     const key = JSON.stringify([s.state.config, (s.state.runtime || {}).monitors, s.state.effective_host_name]);
-    // A field changed back to what the host has counts as unchanged.
-    const clean = !Object.keys(settingsPatch()).length;
-    if (clean && !ui.saving && ui.keys.settings !== key) {
+    if (ui.keys.settings !== key) {
       ui.keys.settings = key;
       populateSettings();
     } else {
@@ -924,7 +922,8 @@
   function onSettingsInput(event) {
     const field = event.target && event.target.dataset ? event.target.dataset.field || (event.target.id === 'set-host-name' ? 'host_name' : null) : null;
     if (!field || !ui.snap) return;
-    ui.touched.add(field);
+    ui.revCounter += 1;
+    ui.dirtyRev.set(field, ui.revCounter);
     updateOutputs();
     updateSaveBar();
   }
@@ -939,12 +938,15 @@
     }
     const patch = settingsPatch();
     if (!Object.keys(patch).length) return;
+    const submitted = new Map();
+    for (const k of Object.keys(patch)) submitted.set(k, ui.dirtyRev.get(k));
     ui.saving = true;
     updateSaveBar();
-    setText('save-status', 'Saving…');
     try {
       const outcome = await send('update_config', { patch });
-      ui.touched.clear();
+      for (const [k, rev] of submitted) {
+        if (ui.dirtyRev.get(k) === rev) ui.dirtyRev.delete(k);
+      }
       ui.keys.settings = null;
       const restart = (outcome.restart_required_fields || []).map((f) => FIELD_LABEL[f] || f);
       const cli = (outcome.cli_overridden_fields || []).map((f) => FIELD_LABEL[f] || f);
@@ -969,7 +971,7 @@
   }
 
   function discardSettings() {
-    ui.touched.clear();
+    ui.dirtyRev.clear();
     ui.keys.settings = null;
     if (ui.snap) renderSettings();
     announce('Changes discarded');

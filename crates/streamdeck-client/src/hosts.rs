@@ -4,7 +4,7 @@
 //! it is written only by owner, its key is never logged, and a file that does not parse is left alone (and kept as
 //! `hosts.json.corrupt` on the next save) rather than silently emptied.
 
-use crate::launcher::StreamProfile;
+use crate::launcher::{KeptChoice, StreamProfile};
 use anyhow::{Context, Result, bail};
 use streamdeck_proto::packet::VideoCodec;
 use streamdeck_proto::pairing::PairBundle;
@@ -41,6 +41,13 @@ pub struct SavedHost {
     pub preferred_fps: Option<u16>,
     #[serde(default)]
     pub preferred_codec: Option<String>,
+    /// The preferred size and rate were picked in the settings drawer. Without this they are what older builds saved
+    /// on every launch, a stray press of Y included, and are ignored.
+    #[serde(default)]
+    pub quality_chosen: bool,
+    /// The same for the preferred codec.
+    #[serde(default)]
+    pub codec_chosen: bool,
 }
 
 impl std::fmt::Debug for SavedHost {
@@ -56,6 +63,8 @@ impl std::fmt::Debug for SavedHost {
             .field("preferred_height", &self.preferred_height)
             .field("preferred_fps", &self.preferred_fps)
             .field("preferred_codec", &self.preferred_codec)
+            .field("quality_chosen", &self.quality_chosen)
+            .field("codec_chosen", &self.codec_chosen)
             .finish()
     }
 }
@@ -83,12 +92,14 @@ impl SavedHost {
         let codec = self
             .preferred_codec
             .as_deref()
+            .filter(|_| self.codec_chosen)
             .and_then(|name| [VideoCodec::Hevc10, VideoCodec::Hevc, VideoCodec::Av1, VideoCodec::H264].into_iter().find(|c| c.name() == name))
             .unwrap_or(base.codec);
+        let chosen = self.quality_chosen;
         StreamProfile {
-            width: self.preferred_width.filter(|w| (320..=7680).contains(w)).unwrap_or(base.width),
-            height: self.preferred_height.filter(|h| (240..=4320).contains(h)).unwrap_or(base.height),
-            fps: self.preferred_fps.filter(|f| (24..=240).contains(f)).unwrap_or(base.fps),
+            width: self.preferred_width.filter(|w| chosen && (320..=7680).contains(w)).unwrap_or(base.width),
+            height: self.preferred_height.filter(|h| chosen && (240..=4320).contains(h)).unwrap_or(base.height),
+            fps: self.preferred_fps.filter(|f| chosen && (24..=240).contains(f)).unwrap_or(base.fps),
             codec,
             max_bitrate_kbps: base.max_bitrate_kbps,
         }
@@ -105,6 +116,79 @@ impl SavedHost {
             }
         }
         changed
+    }
+
+    /// Merges freshly discovered/advertised endpoints. Unlike `add_endpoints`, when the list is already at
+    /// `MAX_ENDPOINTS` it evicts an older stale entry (preferring the most-crowded path class, such as rotated
+    /// IPv6 addresses) to make room for a newly discovered endpoint.
+    fn merge_live_endpoints(&mut self, eps: impl IntoIterator<Item = SocketAddr>) -> bool {
+        let mut incoming: Vec<String> = Vec::new();
+        for ep in eps.into_iter().map(canonical).filter(|e| usable_endpoint(*e)) {
+            let text = ep.to_string();
+            if !incoming.contains(&text) {
+                incoming.push(text);
+            }
+        }
+        let mut changed = false;
+        for text in &incoming {
+            if self.endpoints.contains(text) {
+                continue;
+            }
+            if self.endpoints.len() >= MAX_ENDPOINTS {
+                let Some(victim) = self.eviction_index(&incoming, text, crate::net::classify_path) else {
+                    continue;
+                };
+                self.endpoints.remove(victim);
+            }
+            self.endpoints.push(text.clone());
+            changed = true;
+        }
+        changed
+    }
+
+    /// Picks which existing endpoint to drop when the list is full, protecting sole entries of other path
+    /// classes and keeping ZeroTier endpoints when direct addresses rotate.
+    fn eviction_index(
+        &self,
+        keep: &[String],
+        incoming: &str,
+        classify_path: impl Fn(SocketAddr) -> &'static str,
+    ) -> Option<usize> {
+        const ZEROTIER: usize = 2;
+        const OTHER: usize = 3;
+        let bucket = |s: &str| -> usize {
+            match s.parse::<SocketAddr>().ok().map(&classify_path) {
+                Some("LAN" | "LAN-V6") => 0,
+                Some("TAILSCALE") => 1,
+                Some("ZEROTIER") => ZEROTIER,
+                _ => OTHER,
+            }
+        };
+        let buckets: Vec<_> = self.endpoints.iter().map(|ep| bucket(ep)).collect();
+        let mut counts = [0usize; 4];
+        for &b in &buckets {
+            counts[b] += 1;
+        }
+        let incoming_bucket = bucket(incoming);
+        let candidates = || self.endpoints.iter().zip(&buckets).enumerate()
+            .filter(|&(_, (_, &b))| incoming_bucket != OTHER || b != ZEROTIER);
+        // 1. Prefer a non-incoming entry from any crowded class (count > 1) or from the incoming class itself.
+        if let Some((idx, _)) = candidates()
+            .filter(|&(_, (ep, &b))| !keep.contains(ep) && (counts[b] > 1 || b == incoming_bucket))
+            .max_by_key(|&(idx, (_, &b))| {
+                (counts[b], b == incoming_bucket, std::cmp::Reverse(idx))
+            })
+        {
+            return Some(idx);
+        }
+        // 2. Otherwise evict the oldest entry from the most-crowded class (count > 1) without touching a
+        //    sole entry of another class, or fall back to any non-incoming entry.
+        candidates()
+            .filter(|&(_, (ep, &b))| counts[b] > 1 || !keep.contains(ep))
+            .max_by_key(|&(idx, (_, &b))| {
+                (counts[b] > 1, counts[b], b == incoming_bucket, std::cmp::Reverse(idx))
+            })
+            .map(|(idx, _)| idx)
     }
 
     /// Why this entry cannot be used, if it cannot.
@@ -281,6 +365,8 @@ impl HostStore {
             preferred_height: None,
             preferred_fps: None,
             preferred_codec: None,
+            quality_chosen: false,
+            codec_chosen: false,
         };
         host.add_endpoints(std::iter::once(responder).chain(bundle.endpoints.iter().copied()));
         host
@@ -288,7 +374,12 @@ impl HostStore {
 
     /// Adds endpoints found for `host_id` (by discovery, or a `Pong`). Whether anything changed.
     pub fn merge_endpoints(&mut self, host_id: &str, discovered: &[SocketAddr]) -> Result<bool> {
-        self.mutate(|hosts| hosts.iter_mut().find(|h| h.host_id == host_id).is_some_and(|h| h.add_endpoints(discovered.iter().copied())))
+        self.mutate(|hosts| {
+            hosts
+                .iter_mut()
+                .find(|h| h.host_id == host_id)
+                .is_some_and(|h| h.merge_live_endpoints(discovered.iter().copied()))
+        })
     }
 
     /// Notes that `host_id` was just connected to.
@@ -309,17 +400,21 @@ impl HostStore {
         })
     }
 
-    /// Remembers `profile` as the stream settings for `host_id`. Whether anything changed.
-    pub fn update_profile(&mut self, host_id: &str, profile: &StreamProfile) -> Result<bool> {
+    /// Remembers what was picked in the settings drawer for `host_id`; the rest stays as it was. Whether anything
+    /// changed.
+    pub fn keep_choice(&mut self, host_id: &str, choice: &KeptChoice) -> Result<bool> {
         self.mutate(|hosts| {
             let Some(h) = hosts.iter_mut().find(|h| h.host_id == host_id) else { return false };
-            let new = (Some(profile.width), Some(profile.height), Some(profile.fps), Some(profile.codec.name().to_string()));
-            let old = (h.preferred_width, h.preferred_height, h.preferred_fps, h.preferred_codec.clone());
-            if new == old {
-                return false;
+            let before = h.clone();
+            if let Some((width, height, fps)) = choice.quality {
+                (h.preferred_width, h.preferred_height, h.preferred_fps) = (Some(width), Some(height), Some(fps));
+                h.quality_chosen = true;
             }
-            (h.preferred_width, h.preferred_height, h.preferred_fps, h.preferred_codec) = new;
-            true
+            if let Some(codec) = choice.codec {
+                h.preferred_codec = Some(codec.name().to_string());
+                h.codec_chosen = true;
+            }
+            *h != before
         })
     }
 
@@ -356,7 +451,7 @@ impl HostStore {
     }
 }
 
-fn create_private_dir(dir: &Path) -> Result<()> {
+pub fn create_private_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -510,9 +605,11 @@ mod tests {
         let mut store = HostStore::load_from(&dir.file()).unwrap();
         store.upsert_from_bundle(&bundle("a1", "old"), addr("10.0.0.2:47998"), 10).unwrap();
         let profile = StreamProfile { width: 1280, height: 800, fps: 60, codec: VideoCodec::Hevc, max_bitrate_kbps: 40_000 };
-        assert!(store.update_profile("a1", &profile).unwrap());
-        assert!(!store.update_profile("a1", &profile).unwrap(), "unchanged");
-        assert!(!store.update_profile("nope", &profile).unwrap());
+        let choice = KeptChoice { quality: Some((1280, 800, 60)), codec: Some(VideoCodec::Hevc) };
+        assert!(store.keep_choice("a1", &choice).unwrap());
+        assert!(!store.keep_choice("a1", &choice).unwrap(), "unchanged");
+        assert!(!store.keep_choice("a1", &KeptChoice::default()).unwrap(), "nothing picked, nothing saved");
+        assert!(!store.keep_choice("nope", &choice).unwrap());
         let again = store.upsert_from_bundle(&bundle("a1", "new"), addr("10.0.0.9:47998"), 20).unwrap();
         assert_eq!(again.device_key, "new");
         assert_eq!((again.preferred_width, again.preferred_fps, again.preferred_codec.as_deref()), (Some(1280), Some(60), Some("HEVC")));
@@ -521,6 +618,27 @@ mod tests {
         assert_eq!(store.list().len(), 1);
         let base = StreamProfile { width: 1920, height: 1080, fps: 90, codec: VideoCodec::Hevc10, max_bitrate_kbps: 65_000 };
         assert_eq!(again.apply_profile(base), StreamProfile { max_bitrate_kbps: 65_000, ..profile });
+        // It survives a restart too.
+        let reloaded = HostStore::load_from(&dir.file()).unwrap();
+        assert_eq!(reloaded.get("a1").unwrap().apply_profile(base), StreamProfile { max_bitrate_kbps: 65_000, ..profile });
+    }
+
+    #[test]
+    fn a_quality_saved_without_being_chosen_does_not_override_the_default() {
+        // What builds up to 4e3f602 wrote on every launch: two presses of Y pinned the PC to 800p60 for good.
+        let dir = TempDir::new("pinned");
+        let path = dir.file();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"version":1,"hosts":[{"host_id":"a1","host_name":"PC","device_id":"d","device_key":"k",
+                "endpoints":["10.0.0.2:47998"],"last_connected_at":5,"preferred_width":1280,"preferred_height":800,
+                "preferred_fps":60,"preferred_codec":"HEVC"}]}"#,
+        )
+        .unwrap();
+        let base = StreamProfile { width: 1920, height: 1080, fps: 90, codec: VideoCodec::Hevc10, max_bitrate_kbps: 65_000 };
+        let host = HostStore::load_from(&path).unwrap().most_recent().expect("the pairing is kept");
+        assert_eq!(host.apply_profile(base), base);
     }
 
     #[test]
@@ -539,6 +657,42 @@ mod tests {
         assert_eq!(store.get("a1").unwrap().endpoints.len(), MAX_ENDPOINTS);
         // Saved: a reload sees the same.
         assert_eq!(HostStore::load_from(&dir.file()).unwrap().get("a1").unwrap().endpoints.len(), MAX_ENDPOINTS);
+    }
+
+    #[test]
+    fn full_endpoint_list_evicts_crowded_stale_entries_for_tailscale() {
+        let dir = TempDir::new("evict-ts");
+        let mut store = HostStore::load_from(&dir.file()).unwrap();
+        store.upsert_from_bundle(&bundle("a1", "k"), addr("192.168.5.13:47998"), 10).unwrap();
+        // Fill remaining slots with rotated global IPv6 addresses.
+        let rotated: Vec<SocketAddr> = (2..=15)
+            .map(|i| format!("[2403:581b:8899::{i}]:47998").parse().unwrap())
+            .collect();
+        store.merge_endpoints("a1", &rotated).unwrap();
+        assert_eq!(store.get("a1").unwrap().endpoints.len(), MAX_ENDPOINTS);
+        // Now the host advertises its Tailscale IPv4 & IPv6 — both must be saved while keeping LAN intact.
+        let ts_v4 = addr("100.84.178.10:47998");
+        let ts_v6 = addr("[fd7a:115c:a1e0::4d30:b20b]:47998");
+        assert!(store.merge_endpoints("a1", &[ts_v4, ts_v6]).unwrap());
+        let eps = &store.get("a1").unwrap().endpoints;
+        assert_eq!(eps.len(), MAX_ENDPOINTS);
+        assert!(eps.contains(&"192.168.5.13:47998".to_string()), "LAN kept: {eps:?}");
+        assert!(eps.contains(&"100.84.178.10:47998".to_string()), "Tailscale v4 saved: {eps:?}");
+        assert!(eps.contains(&"[fd7a:115c:a1e0::4d30:b20b]:47998".to_string()), "Tailscale v6 saved: {eps:?}");
+    }
+
+    #[test]
+    fn rotated_ipv6_cannot_evict_saved_zerotier_endpoints() {
+        let mut host = HostStore::host_from_bundle(&bundle("a1", "k"), addr("10.147.20.5:47998"), 10);
+        let rotated = "[2403:581b::2]:47998".to_string();
+        let stale = "[2403:581b::1]:47998".to_string();
+        host.endpoints = (1..MAX_ENDPOINTS).map(|i| format!("10.147.20.{i}:47998")).collect();
+        host.endpoints.push(stale.clone());
+        let classify = |addr| crate::net::classify_path_with_zerotier(addr, &[(0x0a93_1400, 0xffff_ff00)], &[]);
+        let victim = host.eviction_index(std::slice::from_ref(&rotated), &rotated, classify).unwrap();
+        assert_eq!(host.endpoints[victim], stale);
+        host.endpoints[victim] = "10.147.20.250:47998".into();
+        assert_eq!(host.eviction_index(std::slice::from_ref(&rotated), &rotated, classify), None);
     }
 
     #[test]

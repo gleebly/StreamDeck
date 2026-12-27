@@ -291,6 +291,30 @@ pub fn tailscale_check(addrs: &LocalAddrs) -> Check {
     }
 }
 
+pub fn zerotier_check(addrs: &LocalAddrs) -> Check {
+    const T: &str = "ZeroTier (away from home)";
+    let ip = addrs
+        .zerotier_v4
+        .first()
+        .map(|ip| ip.to_string())
+        .or_else(|| addrs.zerotier_v6.first().map(|ip| ip.to_string()));
+    match ip {
+        Some(ip) => Check::new(
+            "zerotier",
+            T,
+            CheckStatus::Pass,
+            format!("Connected as {ip}."),
+        ),
+        None => Check::new(
+            "zerotier",
+            T,
+            CheckStatus::Info,
+            "Not detected. Optional: it lets your Deck stream from anywhere.",
+        )
+        .hint("Install ZeroTier on this PC and the Deck, joined to the same network."),
+    }
+}
+
 /// The firewall units of `units` that `systemctl is-active <units...>` (one state per line, in order) says are active.
 pub fn parse_is_active<'a>(units: &[&'a str], stdout: &str) -> Vec<&'a str> {
     units
@@ -434,6 +458,7 @@ pub fn quick_checks(input: &DiagInput) -> Vec<Check> {
         host_check(input),
         network_check(iface.as_deref(), wireless, input.addrs.lan_v4),
         tailscale_check(&input.addrs),
+        zerotier_check(&input.addrs),
         steam_check(&home_dir()),
     ]
 }
@@ -711,6 +736,28 @@ mod tests {
             tailscale_check(&addrs).detail,
             "Connected as 100.101.102.103."
         );
+
+        let mut zt = LocalAddrs::default();
+        let absent = zerotier_check(&zt);
+        assert_eq!(absent.id, "zerotier");
+        assert_eq!(absent.title, "ZeroTier (away from home)");
+        assert_eq!(absent.status, CheckStatus::Info);
+        assert_eq!(
+            absent.detail,
+            "Not detected. Optional: it lets your Deck stream from anywhere."
+        );
+        assert_eq!(
+            absent.hint.as_deref(),
+            Some("Install ZeroTier on this PC and the Deck, joined to the same network.")
+        );
+        zt.zerotier_v6.push("fc12:3456::1".parse().unwrap());
+        let v6_only = zerotier_check(&zt);
+        assert_eq!(v6_only.status, CheckStatus::Pass);
+        assert_eq!(v6_only.detail, "Connected as fc12:3456::1.");
+        zt.zerotier_v4.push("10.147.20.5".parse().unwrap());
+        let with_v4 = zerotier_check(&zt);
+        assert_eq!(with_v4.status, CheckStatus::Pass);
+        assert_eq!(with_v4.detail, "Connected as 10.147.20.5.");
 
         let units = ["ufw.service", "firewalld.service"];
         assert_eq!(

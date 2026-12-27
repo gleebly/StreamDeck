@@ -20,6 +20,7 @@ use gstreamer::glib;
 use gstreamer::prelude::*;
 use gstreamer_sdp as gst_sdp;
 use gstreamer_webrtc as gst_webrtc;
+use streamdeck_proto::packet::{GamepadState, InputEvent};
 use std::os::fd::IntoRawFd;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -96,6 +97,43 @@ const TICK: Duration = Duration::from_millis(4);
 const QUALITY_EVERY: Duration = Duration::from_secs(5);
 /// How often the browser's rate follows the Deck's link and the browser's loss.
 const RATE_EVERY: Duration = Duration::from_secs(1);
+
+struct InputFreshness {
+    gamepad_at: Option<Instant>,
+    gamepad_active: bool,
+    kb_mouse_at: Instant,
+    kb_mouse_released: bool,
+}
+
+impl InputFreshness {
+    fn new(now: Instant) -> Self {
+        Self { gamepad_at: None, gamepad_active: false, kb_mouse_at: now, kb_mouse_released: true }
+    }
+
+    fn record(&mut self, event: InputEvent, now: Instant) {
+        match event {
+            InputEvent::Gamepad(gamepad) => {
+                self.gamepad_at = Some(now);
+                self.gamepad_active = gamepad != GamepadState::default();
+            }
+            InputEvent::Key { .. } | InputEvent::Mouse { .. } | InputEvent::Held(_) => {
+                self.kb_mouse_at = now;
+                self.kb_mouse_released = false;
+            }
+        }
+    }
+
+    /// Returns the devices to release, once for each period of silence.
+    fn poll(&mut self, now: Instant) -> (bool, bool) {
+        let reset_gamepad = self.gamepad_active
+            && self.gamepad_at.is_some_and(|at| now.saturating_duration_since(at) >= RELEASE_AFTER);
+        let reset_kb_mouse = !self.kb_mouse_released
+            && now.saturating_duration_since(self.kb_mouse_at) >= RELEASE_AFTER;
+        self.gamepad_active &= !reset_gamepad;
+        self.kb_mouse_released |= reset_kb_mouse;
+        (reset_gamepad, reset_kb_mouse)
+    }
+}
 
 /// webrtcbin's newest statistics and when they came.
 type StatsSlot = Arc<Mutex<Option<(Instant, HostStats)>>>;
@@ -765,8 +803,7 @@ impl Worker {
         let mut input_failed = false;
         let mut filter = protocol::SnapshotFilter::default();
         let mut heard_at: Option<Instant> = None;
-        let mut input_at = Instant::now();
-        let mut released = true;
+        let mut freshness = InputFreshness::new(started);
         let mut quality = QualityLog::default();
         let mut browser_stats = None;
         let host_stats = StatsSlot::default();
@@ -781,6 +818,18 @@ impl Worker {
         loop {
             if self.stop.load(Ordering::Relaxed) {
                 return "replaced or host stopping".into();
+            }
+            if let Some(inp) = input.as_mut() {
+                let (reset_gamepad, reset_kb_mouse) = freshness.poll(Instant::now());
+                if reset_gamepad {
+                    inp.reset_gamepad();
+                }
+                if reset_kb_mouse {
+                    inp.reset_kb_mouse();
+                }
+                for (low, high, dur) in inp.poll_rumble() {
+                    self.send(&protocol::encode_rumble(low, high, dur));
+                }
             }
             match self.msg_rx.recv_timeout(TICK) {
                 Ok(bytes) => {
@@ -819,22 +868,11 @@ impl Worker {
                     }
                     if let Some(inp) = input.as_mut() {
                         let _ = inp.apply(event);
-                        input_at = Instant::now();
-                        released = false;
+                        freshness.record(event, Instant::now());
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return "data channels gone".into(),
-            }
-
-            if let Some(inp) = input.as_mut() {
-                if !released && input_at.elapsed() >= RELEASE_AFTER {
-                    inp.reset_all();
-                    released = true;
-                }
-                for (low, high, dur) in inp.poll_rumble() {
-                    self.send(&protocol::encode_rumble(low, high, dur));
-                }
             }
 
             if let Some(msg) =
@@ -912,6 +950,22 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_snapshots_keep_keys_held_without_refreshing_gamepad() {
+        let start = Instant::now();
+        let mut freshness = InputFreshness::new(start);
+        freshness.record(InputEvent::Gamepad(GamepadState { lx: 100, ..Default::default() }), start);
+        let mut held = streamdeck_proto::packet::HeldInput::default();
+        held.set_key(30, true);
+        for ms in (0..=700).step_by(100) {
+            let now = start + Duration::from_millis(ms);
+            freshness.record(InputEvent::Held(held), now);
+            assert_eq!(freshness.poll(now), (ms == 700, false));
+        }
+        assert_eq!(freshness.poll(start + Duration::from_millis(1399)), (false, false));
+        assert_eq!(freshness.poll(start + Duration::from_millis(1400)), (false, true));
+    }
 
     /// The offer's sections as (mid, distinct SSRCs, has a resend group).
     fn sections(sdp: &str) -> Vec<(String, Vec<String>, bool)> {

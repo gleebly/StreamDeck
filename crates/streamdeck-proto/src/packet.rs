@@ -4,6 +4,8 @@ use anyhow::{Context, Result, bail};
 
 pub const MAGIC: [u8; 2] = *b"SD";
 pub const HEADER_LEN: usize = 8; // magic(2) + ver(1) + type(1) + session_id(4)
+pub const PING_FLAG_MIGRATE: u8 = 1 << 0;
+pub const PONG_FLAG_ROUTE_ACTIVE: u8 = 1 << 0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -83,6 +85,8 @@ pub enum PacketType {
     PairConfirm = 27,
     /// Host -> Client: the outcome, with the device's new key encrypted under the pairing keys.
     PairResult = 28,
+    /// Host -> Client: confirmation of the current bitrate cap and its allowed bounds.
+    BitrateCapAck = 29,
 }
 
 impl PacketType {
@@ -116,6 +120,7 @@ impl PacketType {
             26 => Ok(Self::PairChallenge),
             27 => Ok(Self::PairConfirm),
             28 => Ok(Self::PairResult),
+            29 => Ok(Self::BitrateCapAck),
             _ => bail!("unknown packet type: {v}"),
         }
     }
@@ -371,6 +376,45 @@ pub fn encode_ping(session_id: u32, client_time_us: u64) -> Vec<u8> {
     buf
 }
 
+fn ping_migrate_nonce(session_id: u32, ts: u64) -> [u8; 16] {
+    let mut nonce = [0; 16];
+    nonce[..4].copy_from_slice(&session_id.to_le_bytes());
+    nonce[4..12].copy_from_slice(&ts.to_le_bytes());
+    nonce
+}
+
+pub fn encode_ping_migrate(session_id: u32, client_time_us: u64, auth_key: &str) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_LEN + 25);
+    write_header(&mut buf, PacketType::Ping, session_id);
+    buf.extend_from_slice(&client_time_us.to_le_bytes());
+    buf.push(PING_FLAG_MIGRATE);
+    let nonce = ping_migrate_nonce(session_id, client_time_us);
+    let tag = handshake_tag(auth_key, "ROAM", &nonce, &[PING_FLAG_MIGRATE]);
+    buf.extend_from_slice(&tag);
+    buf
+}
+
+pub fn decode_ping_ex(body: &[u8]) -> Result<(u64, u8, Option<[u8; 16]>)> {
+    let ts = decode_ping_pong(body)?;
+    match body.len() {
+        8 => Ok((ts, 0, None)),
+        9 => Ok((ts, body[8], None)),
+        10..=24 => bail!("truncated Ping tag"),
+        _ => Ok((ts, body[8], Some(body[9..25].try_into()?))),
+    }
+}
+
+pub fn verify_ping_migrate(
+    auth_key: &str,
+    session_id: u32,
+    ts: u64,
+    flags: u8,
+    tag: &[u8; 16],
+) -> bool {
+    let nonce = ping_migrate_nonce(session_id, ts);
+    verify_handshake_tag(auth_key, "ROAM", &nonce, &[flags], tag)
+}
+
 /// Encodes a Pong reply optionally carrying the host's live direct endpoints (LAN, IPv6, Public IPv4)
 /// so remote clients bootstrapping over Tailscale can discover & race fresh direct paths automatically.
 pub fn encode_pong_with_endpoints(
@@ -411,6 +455,27 @@ pub fn encode_pong(session_id: u32, echo_time_us: u64, game_fps: u8) -> Vec<u8> 
     let mut buf = encode_pong_with_endpoints(session_id, echo_time_us, &[]);
     buf.push(game_fps);
     buf
+}
+
+/// Extended session Pong with tenths of a frame per second and route status flags.
+/// Legacy peers read the timestamp but use the layout from `encode_pong` for the game frame rate.
+pub fn encode_pong_with_flags(
+    session_id: u32,
+    client_time_us: u64,
+    game_fps_x10: u16,
+    flags: u8,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_LEN + 11);
+    write_header(&mut buf, PacketType::Pong, session_id);
+    buf.extend_from_slice(&client_time_us.to_le_bytes());
+    buf.extend_from_slice(&game_fps_x10.to_le_bytes());
+    buf.push(flags);
+    buf
+}
+
+/// Reads flags from a session Pong body.
+pub fn decode_pong_flags(body: &[u8]) -> u8 {
+    body.get(10).copied().unwrap_or(0)
 }
 
 pub fn decode_pong_game_fps(body: &[u8]) -> Option<u8> {
@@ -514,8 +579,60 @@ pub fn decode_set_bitrate_cap(body: &[u8]) -> Result<u32> {
     Ok(u32::from_le_bytes(body[0..4].try_into()?))
 }
 
+pub fn encode_set_bitrate_cap_with_id(
+    session_id: u32,
+    max_bitrate_kbps: u32,
+    req_id: u32,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_LEN + 8);
+    write_header(&mut buf, PacketType::SetBitrateCap, session_id);
+    buf.extend_from_slice(&max_bitrate_kbps.to_le_bytes());
+    buf.extend_from_slice(&req_id.to_le_bytes());
+    buf
+}
+
+pub fn decode_set_bitrate_cap_with_id(body: &[u8]) -> Result<(u32, u32)> {
+    let kbps = decode_set_bitrate_cap(body)?;
+    let req_id = if body.len() == 4 {
+        0
+    } else {
+        ensure_len(body, 8)?;
+        u32::from_le_bytes(body[4..8].try_into()?)
+    };
+    Ok((kbps, req_id))
+}
+
+pub fn encode_bitrate_cap_ack(
+    session_id: u32,
+    req_id: u32,
+    applied_kbps: u32,
+    host_min_kbps: u32,
+    host_max_kbps: u32,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_LEN + 16);
+    write_header(&mut buf, PacketType::BitrateCapAck, session_id);
+    for value in [req_id, applied_kbps, host_min_kbps, host_max_kbps] {
+        buf.extend_from_slice(&value.to_le_bytes());
+    }
+    buf
+}
+
+pub fn decode_bitrate_cap_ack(body: &[u8]) -> Result<(u32, u32, u32, u32)> {
+    ensure_len(body, 16)?;
+    Ok((
+        u32::from_le_bytes(body[0..4].try_into()?),
+        u32::from_le_bytes(body[4..8].try_into()?),
+        u32::from_le_bytes(body[8..12].try_into()?),
+        u32::from_le_bytes(body[12..16].try_into()?),
+    ))
+}
+
 pub fn encode_hello(p: &HelloPayload) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(HEADER_LEN + 43);
+    encode_hello_with_rtt(p, None)
+}
+
+pub fn encode_hello_with_rtt(p: &HelloPayload, probe_rtt_us: Option<u32>) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(HEADER_LEN + if probe_rtt_us.is_some() { 47 } else { 43 });
     write_header(&mut buf, PacketType::Hello, 0);
     buf.extend_from_slice(&p.width.to_le_bytes());
     buf.extend_from_slice(&p.height.to_le_bytes());
@@ -524,6 +641,9 @@ pub fn encode_hello(p: &HelloPayload) -> Vec<u8> {
     buf.extend_from_slice(&p.max_bitrate_kbps.to_le_bytes());
     buf.extend_from_slice(&p.nonce);
     buf.extend_from_slice(&p.auth_tag);
+    if let Some(rtt_us) = probe_rtt_us {
+        buf.extend_from_slice(&rtt_us.to_le_bytes());
+    }
     buf
 }
 
@@ -542,6 +662,16 @@ pub fn decode_hello(body: &[u8]) -> Result<HelloPayload> {
         nonce,
         auth_tag,
     })
+}
+
+pub fn decode_hello_with_rtt(body: &[u8]) -> Result<(HelloPayload, Option<u32>)> {
+    let hello = decode_hello(body)?;
+    let probe_rtt_us = body
+        .get(43..)
+        .and_then(|tail| tail.first_chunk())
+        .copied()
+        .map(u32::from_le_bytes);
+    Ok((hello, probe_rtt_us))
 }
 
 pub fn encode_welcome(p: &WelcomePayload) -> Vec<u8> {
@@ -1659,6 +1789,41 @@ mod tests {
     }
 
     #[test]
+    fn migrate_ping_authenticates_session_timestamp_and_flags() {
+        let sid = 0x1234_5678;
+        let ts = 0x0123_4567_89ab_cdef;
+        let auth_key = "route key";
+        let legacy = encode_ping(sid, ts);
+        let (_, _, legacy_body) = parse_header(&legacy).unwrap();
+        assert_eq!(legacy_body.len(), 8);
+        assert_eq!(decode_ping_ex(legacy_body).unwrap(), (ts, 0, None));
+
+        let pkt = encode_ping_migrate(sid, ts, auth_key);
+        let (pt, actual_sid, body) = parse_header(&pkt).unwrap();
+        assert_eq!((pt, actual_sid, body.len()), (PacketType::Ping, sid, 25));
+        assert_eq!(decode_ping_pong(body).unwrap(), ts);
+        assert_eq!(decode_ping_ex(&body[..9]).unwrap(), (ts, PING_FLAG_MIGRATE, None));
+        let (actual_ts, flags, tag) = decode_ping_ex(body).unwrap();
+        let tag = tag.unwrap();
+        assert_eq!((actual_ts, flags), (ts, PING_FLAG_MIGRATE));
+        let nonce = [0x78, 0x56, 0x34, 0x12, 0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01, 0, 0, 0, 0];
+        assert_eq!(tag, handshake_tag(auth_key, "ROAM", &nonce, &[PING_FLAG_MIGRATE]));
+        assert!(verify_ping_migrate(auth_key, sid, ts, flags, &tag));
+        assert!(!verify_ping_migrate(auth_key, sid + 1, ts, flags, &tag));
+        assert!(!verify_ping_migrate(auth_key, sid, ts + 1, flags, &tag));
+        assert!(!verify_ping_migrate(auth_key, sid, ts, flags ^ 2, &tag));
+        let mut forged = tag;
+        forged[0] ^= 1;
+        assert!(!verify_ping_migrate(auth_key, sid, ts, flags, &forged));
+        for len in (0..8).chain(10..25) {
+            assert!(decode_ping_ex(&body[..len]).is_err(), "accepted {len} bytes");
+        }
+        let mut extended = body.to_vec();
+        extended.push(0xff);
+        assert_eq!(decode_ping_ex(&extended).unwrap(), (ts, flags, Some(tag)));
+    }
+
+    #[test]
     fn pong_endpoints_roundtrip() {
         let eps = vec![
             SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 5, 13), 47998)),
@@ -1686,6 +1851,80 @@ mod tests {
             assert_eq!(decode_pong_endpoints(body).unwrap().1, vec![]);
             assert_eq!(decode_pong_game_fps(&body[..9]), None);
         }
+    }
+
+    #[test]
+    fn pong_flags_roundtrip_and_legacy_defaults() {
+        let legacy = encode_pong(5, 77, 90);
+        let (_, _, body) = parse_header(&legacy).unwrap();
+        assert_eq!(body.len(), 10);
+        assert_eq!(decode_pong_flags(body), 0);
+        assert_eq!(decode_pong_flags(&body[..8]), 0);
+
+        let pkt = encode_pong_with_flags(5, 77, 901, PONG_FLAG_ROUTE_ACTIVE);
+        let (pt, sid, body) = parse_header(&pkt).unwrap();
+        assert_eq!((pt, sid, body.len()), (PacketType::Pong, 5, 11));
+        assert_eq!(decode_ping_pong(body).unwrap(), 77);
+        assert_eq!(&body[8..10], &901u16.to_le_bytes());
+        assert_eq!(decode_pong_flags(body), PONG_FLAG_ROUTE_ACTIVE);
+    }
+
+    #[test]
+    fn hello_probe_rtt_is_an_optional_trailing_field() {
+        let hello = HelloPayload {
+            width: 1920,
+            height: 1080,
+            fps: 90,
+            preferred_codec: VideoCodec::Hevc,
+            max_bitrate_kbps: 24_000,
+            nonce: [7; 16],
+            auth_tag: [9; 16],
+        };
+        let legacy = encode_hello(&hello);
+        assert_eq!(legacy.len(), HEADER_LEN + 43);
+        assert_eq!(legacy, encode_hello_with_rtt(&hello, None));
+
+        let pkt = encode_hello_with_rtt(&hello, Some(140_000));
+        let (pt, sid, body) = parse_header(&pkt).unwrap();
+        assert_eq!((pt, sid, body.len()), (PacketType::Hello, 0, 47));
+        assert_eq!(&pkt[..legacy.len()], &legacy);
+        assert_eq!(&body[43..47], &140_000u32.to_le_bytes());
+        assert_eq!(encode_hello(&decode_hello(body).unwrap()), legacy);
+        let (decoded, rtt) = decode_hello_with_rtt(body).unwrap();
+        assert_eq!(encode_hello_with_rtt(&decoded, rtt), pkt);
+        for len in 43..47 {
+            let (decoded, rtt) = decode_hello_with_rtt(&body[..len]).unwrap();
+            assert_eq!(rtt, None);
+            assert_eq!(encode_hello(&decoded), legacy);
+        }
+    }
+
+    #[test]
+    fn bitrate_cap_request_and_ack_roundtrip() {
+        let legacy = encode_set_bitrate_cap(7, 12_000);
+        let (pt, sid, legacy_body) = parse_header(&legacy).unwrap();
+        assert_eq!((pt, sid, legacy_body.len()), (PacketType::SetBitrateCap, 7, 4));
+        assert_eq!(decode_set_bitrate_cap_with_id(legacy_body).unwrap(), (12_000, 0));
+
+        let pkt = encode_set_bitrate_cap_with_id(7, 12_000, 42);
+        let (_, _, body) = parse_header(&pkt).unwrap();
+        assert_eq!(body.len(), 8);
+        assert_eq!(&pkt[..legacy.len()], &legacy);
+        assert_eq!(decode_set_bitrate_cap(body).unwrap(), 12_000);
+        assert_eq!(decode_set_bitrate_cap_with_id(body).unwrap(), (12_000, 42));
+        for len in (0..4).chain(5..8) {
+            assert!(decode_set_bitrate_cap_with_id(&body[..len]).is_err());
+        }
+        let mut extended = body.to_vec();
+        extended.push(0xff);
+        assert_eq!(decode_set_bitrate_cap_with_id(&extended).unwrap(), (12_000, 42));
+
+        let ack = encode_bitrate_cap_ack(7, 42, 10_000, 2_500, 10_000);
+        let (pt, sid, body) = parse_header(&ack).unwrap();
+        assert_eq!((pt, sid, body.len()), (PacketType::BitrateCapAck, 7, 16));
+        assert_eq!(ack[3], 29);
+        assert_eq!(decode_bitrate_cap_ack(body).unwrap(), (42, 10_000, 2_500, 10_000));
+        assert!(decode_bitrate_cap_ack(&body[..15]).is_err());
     }
 
     #[test]
@@ -2006,7 +2245,7 @@ mod tests {
         assert_eq!(PacketType::from_u8(21).unwrap(), PacketType::SettingsReq);
         assert_eq!(PacketType::from_u8(22).unwrap(), PacketType::SettingsReply);
         assert_eq!(PacketType::from_u8(23).unwrap(), PacketType::DiscoverReq);
-        assert!(PacketType::from_u8(29).is_err());
+        assert!(PacketType::from_u8(30).is_err());
     }
 
     /// The body of `pkt`, checking its header.

@@ -15,6 +15,12 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+/// The finest quantizer for HEVC and H.264. Finer steps cost air time, which adds delay and stalls, for little: on a
+/// synthetic moving 1080p90 HEVC scene, 16 instead of 10 sent 24% less for 0.4 dB PSNR compared at 1280x720. At native
+/// 1080p, textures lose 0.6-0.8 dB; at 18 fine ones drop to about 40 dB. Not measured on real games or with H.264.
+#[cfg(not(target_os = "windows"))]
+const MIN_QP: u32 = 16;
+
 #[derive(Debug, Clone)]
 pub enum VideoSource {
     /// A portal screencast: every pipeline opens its own PipeWire connection through the session.
@@ -76,7 +82,8 @@ impl FrameSender {
     }
 
     fn is_backed_up(&self) -> bool {
-        self.queued.load(Ordering::Relaxed) >= 2
+        // Keep at most 1 encoded frame waiting for ds-video-tx (cuts +11-22 ms intra-host queue during bursts).
+        self.queued.load(Ordering::Relaxed) >= 1
     }
 }
 
@@ -171,13 +178,13 @@ impl VideoEncoder {
                 let raw = fd.as_raw_fd();
                 owned_pw_fd = Some(fd);
                 format!(
-                    "pipewiresrc fd={raw} path={} do-timestamp=true keepalive-time=11",
+                    "pipewiresrc fd={raw} path={} do-timestamp=true keepalive-time=11 max-buffers=3",
                     portal.node_id
                 )
             }
             #[cfg(target_os = "linux")]
             VideoSource::PipeWireNode(node_id) => {
-                format!("pipewiresrc path={node_id} do-timestamp=true keepalive-time=11")
+                format!("pipewiresrc path={node_id} do-timestamp=true keepalive-time=11 max-buffers=3")
             }
             #[cfg(target_os = "windows")]
             VideoSource::WindowsDesktop => {
@@ -245,10 +252,10 @@ impl VideoEncoder {
                     "vaav1enc name=enc rate-control=cbr bitrate={initial_bitrate_kbps} cpb-size={initial_cpb_kb} key-int-max={key_int} ref-frames=1 hierarchical-level=1 gf-group-size=1 num-tile-cols=2 mbbrc=enabled target-usage=2 ! av1parse ! video/x-av1,alignment=tu"
                 ),
                 VideoCodec::Hevc | VideoCodec::Hevc10 => format!(
-                    "vah265enc name=enc rate-control=cbr bitrate={initial_bitrate_kbps} cpb-size={initial_cpb_kb} b-frames=0 key-int-max={key_int} ref-frames=2 num-slices=1 mbbrc=enabled trellis=true target-usage=1 min-qp=10 max-qp=51 ! h265parse config-interval=-1 ! video/x-h265,stream-format=byte-stream,alignment=au"
+                    "vah265enc name=enc rate-control=cbr bitrate={initial_bitrate_kbps} cpb-size={initial_cpb_kb} b-frames=0 key-int-max={key_int} ref-frames=2 num-slices=1 mbbrc=enabled trellis=true target-usage=1 min-qp={MIN_QP} max-qp=51 ! h265parse config-interval=-1 ! video/x-h265,stream-format=byte-stream,alignment=au"
                 ),
                 VideoCodec::H264 => format!(
-                    "vah264enc name=enc rate-control=cbr bitrate={initial_bitrate_kbps} cpb-size={initial_cpb_kb} b-frames=0 key-int-max={key_int} ref-frames=2 num-slices=1 mbbrc=enabled trellis=true target-usage=1 min-qp=10 max-qp=51 ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au"
+                    "vah264enc name=enc rate-control=cbr bitrate={initial_bitrate_kbps} cpb-size={initial_cpb_kb} b-frames=0 key-int-max={key_int} ref-frames=2 num-slices=1 mbbrc=enabled trellis=true target-usage=1 min-qp={MIN_QP} max-qp=51 ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au"
                 ),
             };
 
@@ -301,7 +308,7 @@ impl VideoEncoder {
                              vapostproc name=post qos=false ! \
                              video/x-raw(memory:VAMemory),width={width},height={height},format={pixel_fmt},colorimetry={SRGB_AS_YUV} ! \
                              {va_fps_fix}{enc_desc} ! \
-                             appsink name=sink sync=false emit-signals=false max-buffers=1 drop=false"
+                             appsink name=sink sync=false async=false enable-last-sample=false emit-signals=false max-buffers=1 drop=false"
                         )
                     } else {
                         format!(
@@ -502,7 +509,7 @@ impl VideoEncoder {
         let mut bus_thread = None;
         if let Some(bus) = pipeline.bus() {
             if let Some(msg) = bus.timed_pop_filtered(
-                gst::ClockTime::from_mseconds(40),
+                gst::ClockTime::from_mseconds(5),
                 &[gst::MessageType::Error, gst::MessageType::Eos],
             ) {
                 match msg.view() {

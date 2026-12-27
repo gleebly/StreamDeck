@@ -7,8 +7,12 @@ pub mod pairing;
 pub mod wifi;
 
 pub const DEFAULT_PORT: u16 = 47998;
-/// Keeps total UDP datagram well under 1232 bytes (IPv6 + WireGuard/Tailscale safe, zero fragmentation).
+/// Keeps total UDP datagram well under 1232 bytes on LAN/IPv6 (zero fragmentation).
 pub const MAX_SHARD_PAYLOAD: usize = 1140;
+/// Smaller shard payload for Tailscale/remote paths so even inner IPv6 + WireGuard + outer IPv6 stays
+/// strictly under the 1280-byte IPv6 minimum MTU (1080 + 31 + 48 + 32 + 48 = 1239 B), avoiding outer
+/// fragmentation and forced DERP relay fallbacks.
+pub const REMOTE_SHARD_PAYLOAD: usize = 1080;
 /// Bumped whenever host and client of different builds can no longer talk (v2: domain-separated
 /// handshake tags, input key bound to both nonces), so a mismatch is reported as such, not as a bad PSK.
 pub const PROTOCOL_VERSION: u8 = 2;

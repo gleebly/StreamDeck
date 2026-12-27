@@ -10,15 +10,15 @@ use std::collections::{BTreeMap, VecDeque};
 
 pub const CHANNELS: usize = 2;
 const SAMPLES_PER_MS: f64 = 48.0;
-/// Packets, i.e. 10 s.
-const HISTORY: usize = 1000;
-const COVERED: f64 = 0.998;
-/// The least covers the small stalls that even a good link has now and then, the most is where it would be heard.
-const JITTER_MS: std::ops::RangeInclusive<f64> = 10.0..=60.0;
+/// Packets, i.e. 4 s (recovers 2.5x faster after transient jitter bursts than a 10 s window).
+const HISTORY: usize = 400;
+const COVERED: f64 = 0.992;
+/// Tighter bounds: 6 ms floor keeps LAN crisp; 42 ms ceiling prevents remote/Tailscale audio from lagging 65+ ms behind video.
+const JITTER_MS: std::ops::RangeInclusive<f64> = 6.0..=42.0;
 /// No delay worth having covers a stall longer than this, so it should not raise the delay either.
 const HOPELESS_MS: f64 = 90.0;
 /// Until something is known about the link.
-const INITIAL_JITTER_MS: f64 = 15.0;
+const INITIAL_JITTER_MS: f64 = 10.0;
 /// Scheduling of the sound card's thread.
 const MARGIN_MS: f64 = 2.0;
 /// A delay this close to the wanted one is left alone.
@@ -46,14 +46,14 @@ pub struct AudioPacket {
     pub prev: Option<Vec<u8>>,
 }
 
-/// Minimum over the last 8 to 12 s: follows clock drift and a change of route.
+/// Minimum over the last 4 to 6 s: follows clock drift and a change of route twice as fast.
 struct RecentMin([(i64, f64); 3]);
 
 impl RecentMin {
     const NEW: Self = Self([(i64::MIN, f64::MAX); 3]);
 
     fn observe(&mut self, value: f64, now_ms: f64) -> f64 {
-        let cur = (now_ms / 4000.0) as i64;
+        let cur = (now_ms / 2000.0) as i64;
         let slot = &mut self.0[cur.rem_euclid(3) as usize];
         *slot = if slot.0 == cur { (cur, slot.1.min(value)) } else { (cur, value) };
         self.0.iter().filter(|(at, _)| *at > cur - 3).fold(f64::MAX, |min, &(_, v)| min.min(v))
@@ -83,6 +83,10 @@ pub struct AudioBuffer<D> {
     lateness: VecDeque<f64>,
     /// Room to pick the percentile of `lateness` in, so the sound card's thread never allocates for it.
     scratch: Vec<f64>,
+    /// Reusable splice buffers so the real-time audio callback thread never heap-allocates during splicing.
+    fade_scratch: Vec<i16>,
+    splice_scratch: Vec<i16>,
+    lag_scratch: Vec<(usize, f32)>,
     /// Receiving what a hopeless stall held back.
     catching_up: bool,
     jitter_ms: f64,
@@ -110,6 +114,9 @@ impl<D: FrameDecoder> AudioBuffer<D> {
             fastest: RecentMin::NEW,
             lateness: VecDeque::with_capacity(HISTORY),
             scratch: Vec::with_capacity(HISTORY),
+            fade_scratch: Vec::with_capacity(FADE * CHANNELS),
+            splice_scratch: Vec::with_capacity((SPLICE.end + FADE) * CHANNELS * 2),
+            lag_scratch: Vec::with_capacity((SPLICE.end - SPLICE.start) / 2 + 1),
             catching_up: false,
             jitter_ms: INITIAL_JITTER_MS,
             sent: None,
@@ -329,34 +336,35 @@ impl<D: FrameDecoder> AudioBuffer<D> {
         let (early, late) = (0, lag * CHANNELS);
         // The crossfade leads from one copy to the other; what lies between is dropped or heard again.
         let (from, to) = if excess > 0.0 { (early, late) } else { (late, early) };
-        let faded: Vec<i16> = (0..FADE * CHANNELS)
-            .map(|i| {
-                let t = (i / CHANNELS) as f32 / FADE as f32;
-                (f32::from(self.pcm[from + i]) * (1.0 - t) + f32::from(self.pcm[to + i]) * t) as i16
-            })
-            .collect();
-        let fade_len = faded.len();
+        let fade_len = FADE * CHANNELS;
+        self.fade_scratch.clear();
+        for i in 0..fade_len {
+            let t = (i / CHANNELS) as f32 / FADE as f32;
+            let sample = (f32::from(self.pcm[from + i]) * (1.0 - t) + f32::from(self.pcm[to + i]) * t) as i16;
+            self.fade_scratch.push(sample);
+        }
         if excess > 0.0 {
-            self.pcm.splice(..late + fade_len, faded);
+            self.pcm.splice(..late + fade_len, self.fade_scratch.iter().copied());
             self.delay_ms -= lag as f64 / SAMPLES_PER_MS;
         } else {
-            let rest = self.pcm.split_off(fade_len);
-            let mut longer: Vec<i16> = Vec::with_capacity(late + fade_len + rest.len());
-            longer.extend_from_slice(&self.pcm);
-            longer.extend_from_slice(&rest[..late.saturating_sub(fade_len)]);
-            longer.truncate(late);
-            longer.extend(faded);
-            longer.extend(rest);
-            self.pcm = longer;
+            self.splice_scratch.clear();
+            let prefix = late.min(self.pcm.len());
+            self.splice_scratch.extend_from_slice(&self.pcm[..prefix]);
+            self.splice_scratch.extend_from_slice(&self.fade_scratch);
+            self.splice_scratch.extend_from_slice(&self.pcm[fade_len..]);
+            std::mem::swap(&mut self.pcm, &mut self.splice_scratch);
             self.delay_ms += lag as f64 / SAMPLES_PER_MS;
         }
         true
     }
 
     /// The longest piece that can be left out almost as well as the best one: fewer splices that way.
-    fn most_similar(&self, longest: usize) -> usize {
-        let mono = |i: usize| f32::from(self.pcm[i * CHANNELS]) + f32::from(self.pcm[i * CHANNELS + 1]);
-        let similarity = |lag: usize| {
+    fn most_similar(&mut self, longest: usize) -> usize {
+        self.lag_scratch.clear();
+        let pcm = &self.pcm;
+        let mono = |i: usize| f32::from(pcm[i * CHANNELS]) + f32::from(pcm[i * CHANNELS + 1]);
+        let mut best = f32::MIN;
+        for lag in (SPLICE.start..longest).step_by(2) {
             let (mut cross, mut early, mut late) = (0.0f32, 1.0f32, 1.0f32);
             for i in (0..FADE).step_by(2) {
                 let (a, b) = (mono(i), mono(i + lag));
@@ -364,11 +372,11 @@ impl<D: FrameDecoder> AudioBuffer<D> {
                 early += a * a;
                 late += b * b;
             }
-            cross / (early * late).sqrt()
-        };
-        let lags: Vec<(usize, f32)> = (SPLICE.start..longest).step_by(2).map(|lag| (lag, similarity(lag))).collect();
-        let best = lags.iter().fold(f32::MIN, |best, l| best.max(l.1));
-        lags.iter().rev().find(|l| l.1 >= best - 0.03).map_or(SPLICE.start, |l| l.0)
+            let score = cross / (early * late).sqrt();
+            best = best.max(score);
+            self.lag_scratch.push((lag, score));
+        }
+        self.lag_scratch.iter().rev().find(|l| l.1 >= best - 0.03).map_or(SPLICE.start, |l| l.0)
     }
 }
 
@@ -562,7 +570,7 @@ mod tests {
         assert!(capacity >= HISTORY);
         // Deterministic spread with ties, negatives, outliers and values on both sides of the clamp.
         let mut state = 0x2545_f491_u32;
-        for n in [50usize, 51, 337, 999, HISTORY, HISTORY] {
+        for n in [50usize, 51, 337, HISTORY - 1, HISTORY, HISTORY] {
             buf.lateness.clear();
             for _ in 0..n {
                 state ^= state << 13;
@@ -588,7 +596,8 @@ mod tests {
         // Unclamped too: a percentile inside the range comes out exactly.
         buf.lateness = (0..HISTORY).map(|i| 20.0 + i as f64 / 100.0).collect();
         buf.update_jitter();
-        assert_eq!(buf.jitter_ms.to_bits(), (20.0 + 997.0 / 100.0f64).to_bits());
+        let expected_idx = ((HISTORY - 1) as f64 * COVERED) as usize;
+        assert_eq!(buf.jitter_ms.to_bits(), (20.0 + expected_idx as f64 / 100.0).to_bits());
         assert_eq!(buf.scratch.capacity(), capacity);
     }
 

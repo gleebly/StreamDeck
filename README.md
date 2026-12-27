@@ -16,17 +16,18 @@
 
 ---
 
-StreamDeck is an open-source, self-hosted game streaming suite written in Rust (Edition 2024). It includes a hardware-accelerated Linux streaming host, a Steam Deck OLED & desktop client with a built-in Steam game launcher, a GTK/WebKit desktop companion app, and a couch-friendly WebRTC browser/TV client. No accounts, no cloud relays, and no subscriptions — traffic travels directly between your devices over LAN, direct IPv6/IPv4, or Tailscale.
+StreamDeck is an open-source, self-hosted game streaming suite written in Rust (Edition 2024). It includes a hardware-accelerated Linux streaming host, a Steam Deck OLED & desktop client with a built-in Steam game launcher, a GTK/WebKit desktop companion app, and a couch-friendly WebRTC browser/TV client. No accounts, no cloud relays, and no subscriptions — traffic travels directly between your devices over LAN, direct IPv6/IPv4, Tailscale, or ZeroTier.
 
 ## Why StreamDeck vs. Fixed-Bitrate Streamers
 
 | Common streaming bottleneck | How StreamDeck handles it |
 | :--- | :--- |
 | **Fixed bitrate** causes bufferbloat and multi-second freezes when Wi-Fi slows down | **Queue-based ABR (`AbrController`)** slows down only for a *standing* queue rather than random packet loss, and retargets the VA-API encoder live without emitting a keyframe (`va_live`). |
-| **Bursty UDP frames** overflow Wi-Fi airtime buffers | **`FramePacer`** spreads each frame's UDP shards across a fraction of the frame window instead of dumping whole frames back-to-back. |
+| **Bursty UDP frames** overflow Wi-Fi airtime buffers | **`FramePacer`** sends each frame in small batches at about 200 Mbps on Wi-Fi instead of all at once, so small frames arrive within 1–2 ms. |
 | **Dropped packets freeze the image** until a full keyframe arrives | **Per-frame Reed-Solomon FEC** paired with immediate loss-driven NACK resends (`recovery.rs`). Encoded frames are never dropped on the host; a silent link pauses the encoder instead to keep the reference chain intact. |
+| **Wi-Fi gaps** deliver many frames at once, and dropping them breaks the picture | The client decodes the whole burst at full speed and shows the newest picture. Only a decoder that is still behind after 400 ms, or 48 frames behind, drops some and asks for a keyframe. |
 | **Input lag spikes** whenever video queues up | **Dedicated `ChaCha20-Poly1305` AEAD-encrypted input channel** with button-change duplication, injected directly into kernel `/dev/uinput` (Xbox 360 gamepad with rumble, mouse, and filtered keyboard). |
-| **Manual home vs. remote switching** and relay overhead | **Happy-Eyeballs endpoint racing** probes LAN IP, direct public IPv6/IPv4, and Tailscale simultaneously on connect and after Steam Deck sleep/wake, automatically picking the fastest direct UDP path. |
+| **Manual home vs. remote switching** and relay overhead | **Happy-Eyeballs endpoint racing** probes LAN IP, direct public IPv6/IPv4, Tailscale, and ZeroTier simultaneously on connect and after Steam Deck sleep/wake, automatically picking the fastest direct UDP path. |
 | **Resolution / monitor power mismatch** | Zero-popup KWin DMABuf monitor capture (with Portal or virtual display fallback) streams at the monitor's aspect ratio while the client scales and letterboxes. Switching off all physical monitors automatically spawns a virtual display while streaming. |
 
 ## Key Features
@@ -95,7 +96,7 @@ What each step does:
 **First launch on Steam Deck:**
 1. In Desktop Mode, add `~/Applications/streamdeck/launch-streamdeck.sh` as a **Non-Steam Game** in Steam.
 2. Launch **StreamDeck** from Gaming Mode.
-3. Pick your PC from **Available PCs on Your Network** (or use **Enter Address** for manual/Tailscale IPs).
+3. Pick your PC from **Available PCs on Your Network** (or use **Enter Address** for manual, Tailscale, or ZeroTier IPs).
 4. Enter the **6-digit PIN** shown in the **StreamDeck Desktop App** (or desktop notification). Credentials are saved securely in `~/.config/streamdeck/hosts.json`.
 
 ### Option B — Host & Desktop App Only (TV / Browser or Manual CLI)
@@ -128,14 +129,14 @@ Run the host manually in a terminal instead of as a login service (only one host
 ./target/release/streamdeck-host --no-web
 ```
 
-For pre-paired SSH deployment (generates/uses `~/.config/streamdeck/psk` and auto-detects LAN, global IPv6, and Tailscale endpoints):
+For pre-paired SSH deployment (generates/uses `~/.config/streamdeck/psk` and auto-detects LAN, global IPv6, Tailscale, and ZeroTier endpoints):
 
 ```bash
 ssh-copy-id deck@<your-deck-ip>   # optional, avoids SSH password prompts
 ./scripts/deploy-to-steamdeck.sh deck@<your-deck-ip>
 ```
 
-To install the systemd user service and print Tailscale, global IPv6, and UFW readiness checks:
+To install the systemd user service and print Tailscale, ZeroTier, global IPv6, and UFW readiness checks:
 
 ```bash
 ./scripts/setup-remote-host.sh
@@ -143,7 +144,7 @@ To install the systemd user service and print Tailscale, global IPv6, and UFW re
 
 ### Firewall Ports
 
-Open these ports on your host firewall (and forward UDP `47998` or use direct IPv6 / Tailscale for off-network streaming):
+Open these ports on your host firewall (and forward UDP `47998` or use direct IPv6, Tailscale, or ZeroTier for off-network streaming):
 
 | Port | Purpose |
 | :--- | :--- |
@@ -172,7 +173,7 @@ Launch **StreamDeck** from your application menu (or run `streamdeck-desktop`):
 - **Overview:** View host status, name, uptime, display, version, active streams, and **Quick Connect** addresses + QR code for phones/TVs. Start, stop, or restart the host and toggle **Start on login**.
 - **Devices & Sync:** Click **Sync new device** for Steam Deck or TV/browser instructions, view incoming **6-digit pairing PINs** live, rename paired devices, or revoke access (immediately disconnecting any active stream).
 - **Settings:** Configure friendly host name, LAN auto-discovery, preferred monitor, monitors-off streaming toggle and virtual display resolution, preferred codec, min/max bitrate, browser/TV streaming toggle & port, audio, and remote input.
-- **Diagnostics:** Run checks for host service, GPU VA-API encoders, network interface, Tailscale, firewall ports, and Steam library, and inspect a sanitized tail of `host.log`.
+- **Diagnostics:** Run checks for host service, GPU VA-API encoders, network interface, Tailscale, ZeroTier, firewall ports, and Steam library, and inspect a sanitized tail of `host.log`.
 
 For headless backend diagnostics (no window, pairing codes and secrets omitted):
 ```bash
@@ -187,7 +188,7 @@ streamdeck-desktop --check-backend
 | :--- | :--- | :--- |
 | Browse library | D-Pad / Left Stick | Arrow keys / `WASD` (`PageUp`/`PageDown`, `Home`/`End`) |
 | Launch game / Desktop | `A` | `Enter` / `Space` / Click |
-| Cycle quality preset (`1080p·90`, `800p·90`, `800p·60`, `1080p·60`) | `Y` | `Y` |
+| Cycle quality preset, not saved (`1080p·90`, `800p·90`, `800p·60`, `1080p·60`) | `Y` | `Y` |
 | Filter library (`All` / `Recent` / `Running`) | `LB` / `RB` | `Tab` / `Shift+Tab` / `1`–`3` |
 | Refresh Steam library | `X` | `R` / `F5` |
 | Open / close **Settings & PC Controls** drawer | `Menu` | `M` / `F2` |
@@ -195,6 +196,8 @@ streamdeck-desktop --check-backend
 | Quit launcher (or close drawer) | `B` | `Esc` |
 
 Inside the **Settings & PC Controls** drawer you can adjust **Quality Preset**, **Video Codec** (keyboard shortcut `C`), **Max Bitrate** (`10`–`120 Mbps`), **Frame Pacing**, **Performance HUD**, toggle **PC Browser / TV Client** (`B`), toggle **PC Monitors-Off Streaming** (`V`), **Switch or Pair Desktop PC**, or **Refresh Library**.
+
+A quality or codec picked in the drawer is remembered for that PC. The `Y` and `C` shortcuts are not saved: they last until you quit or switch PC, so a stray press cannot lower the picture for good. The line under the selected game's name shows the quality it will stream at.
 
 #### While Streaming
 
@@ -212,11 +215,12 @@ Inside the **Settings & PC Controls** drawer you can adjust **Quality Preset**, 
 
 - **Touchscreen & trackpads:** On Linux hosts, absolute pointer coordinates map accurately onto the streamed monitor (tapping clicks, dragging drags).
 - **Persistence:** HUD mode, frame pacing, and max bitrate cap are saved in `~/.config/streamdeck/client.conf`.
+- **One client per device:** A second copy of the client on the same device says so and closes, instead of taking the stream from the first every few seconds.
 - **Input safety:** Held state is refreshed 10 times per second, and the host automatically releases all buttons and keys after 0.7 s of silence so inputs cannot stick on Wi-Fi drops. Power, sleep, suspend, wake, radio toggles, and `Alt+SysRq` combinations are blocked on the virtual keyboard.
 
 ### Smart TV, Phone & Browser Streaming
 
-Open the QR code or `https://<host-ip>:47990` shown in the desktop app from any modern browser on your LAN, link-local network, or Tailscale.
+Open the QR code or `https://<host-ip>:47990` shown in the desktop app from any modern browser on your LAN, link-local network, Tailscale, or ZeroTier.
 
 - **Self-signed HTTPS:** The host generates `~/.config/streamdeck/web-cert.pem` so browsers expose the Gamepad API (which requires a secure origin). Plain `http://` on the same port redirects to `https://`. Accept the certificate prompt once, or trust `web-cert.pem` on the device.
 - **6-digit PIN pairing:** Select a label under **This device** (e.g. for a living room TV) and choose **Show a code on the PC**. The PIN appears in the desktop app, as a PC desktop notification, and in `$XDG_RUNTIME_DIR/streamdeck-web-code` (never logged). Codes are bound to the requesting IP address, expire after 5 minutes, allow 5 tries, and are rate-limited to 5 wrong tries/hour per address and 50/hour total.
@@ -246,7 +250,7 @@ Toggle live from the Desktop Companion App, the Steam Deck launcher drawer, or t
 | `scripts/deploy-to-steamdeck.sh` | Build matching client & host, deploy isolated SteamOS bundle (`--pair-on-deck`, `--native`, `--codec`) |
 | `scripts/host-autostart.sh` | Set up or remove (`--undo`) `streamdeck-host.service` |
 | `scripts/streamdeck-ctl.sh` | Inspect or toggle `web` and `virtual` live via Unix socket (or offline in `host.conf`) |
-| `scripts/setup-remote-host.sh` | Install user service and check Tailscale, global IPv6, and UFW readiness |
+| `scripts/setup-remote-host.sh` | Install user service and check Tailscale, ZeroTier, global IPv6, and UFW readiness |
 | `scripts/host-launch-deck-session.sh` | Launch Steam Big Picture inside a locked `1280×800 @ 90 Hz` Gamescope session |
 | `scripts/wifi-no-scan.sh` | Pin NetworkManager Wi-Fi profile to one BSSID (`--status`, `--bssid`, `--undo`) to prevent 5-minute roaming scans |
 | `scripts/stream-report.sh` | Summarize `host.log` quality buckets (`--since`, `--until`, `--every`) |
@@ -260,7 +264,7 @@ Toggle live from the Desktop Companion App, the Steam Deck launcher drawer, or t
 | `~/.config/streamdeck/psk` | Legacy shared pairing key (mode `0600`, used when deploying without `--pair-on-deck`) |
 | `~/.config/streamdeck/web-clients` | Paired browser/TV clients (mode `0600`) |
 | `~/.config/streamdeck/web-cert.pem` | Self-signed HTTPS certificate for the browser/TV server |
-| `~/.config/streamdeck/hosts.json` | Client-side paired PCs and per-PC quality profiles (mode `0600`) |
+| `~/.config/streamdeck/hosts.json` | Client-side paired PCs and the quality picked for each in the drawer (mode `0600`) |
 | `~/.config/streamdeck/client.conf` | Client-side remembered HUD, pacing, and bitrate cap |
 | `~/.local/state/streamdeck/host.log` | Host runtime and 5-second `quality:` telemetry log (UTC) |
 | `~/Applications/streamdeck/client.log` | Steam Deck client runtime and `quality:` log (UTC) |
@@ -284,7 +288,7 @@ Toggle live from the Desktop Companion App, the Steam Deck launcher drawer, or t
 ### Pipeline & UI Design
 1. **Capture & frame selection:** KWin DMABuf frames pass through `RateGate`, prioritizing new pictures over PipeWire keepalive repeats and giving games below 90 fps proportionally more bits per frame.
 2. **Color & encoding:** `vapostproc` converts to `P010_10LE` tagged `2:3:7:1` (BT.709 matrix/primaries with sRGB transfer curve so shadows are not washed out). `vah265enc` Main10 CBR uses `va_live` (`build.rs` exports `vaCreateBuffer` and `vaEndPicture`) to adjust bitrate live without keyframes, select Mesa's balanced preset with VBAQ, and disable CBR bit-stuffing.
-3. **Packetization & transport:** Every UDP packet stays under 1232 bytes (`MAX_SHARD_PAYLOAD = 1140`) for IPv6/WireGuard/Tailscale safety without fragmentation, and carries DSCP `AF41` (`STREAMDECK_WIFI_PRIORITY=0` disables marking).
+3. **Packetization & transport:** Every UDP packet stays under 1232 bytes (`MAX_SHARD_PAYLOAD = 1140`) for IPv6/WireGuard/Tailscale/ZeroTier MTU safety without fragmentation, and carries DSCP `AF41` (`STREAMDECK_WIFI_PRIORITY=0` disables marking).
 4. **Decode & playout:** `vah265dec` surfaces import directly into OpenGL via DMABuf with Lanczos scaling, proper chroma siting, and dithering (falling back to plane upload or SDL textures if unavailable). `Playout` adapts hold time to frame rhythm and jitter.
 5. **Native client audio:** 10 ms 160 kbps Opus frames with previous-packet redundancy (`AudioFrameRedundant`) feed `AudioBuffer`, adapting playout delay (~20–70 ms) via waveform splicing.
 6. **UI stack:** Dark-glass OLED design shared across the Steam Deck client (SDL2 primitives + embedded Noto Sans TTF via `ab_glyph`, zero FreeType/SDL2_ttf dependencies), the desktop companion app (WebView over custom protocol), and the TV browser page (zero external dependencies, overscan-safe viewport scaling, remote-first focus handling).
@@ -315,7 +319,7 @@ Both host (`~/.local/state/streamdeck/host.log`) and Deck (`~/Applications/strea
 | Host `capture` or `GPU` is high | GPU or compositor overload |
 | Deck `queue` is high, or host frames `held back` | Wi-Fi stalled |
 | Deck `rx` rate low / weak signal | Too far from the router or weak band |
-| Periodic pairs of stalls with `dropped` = 0 | Router scanning other channels |
+| Short stalls at a fixed interval (such as every 20 minutes) | Router scanning other channels: set a fixed channel in its settings, or connect the PC by cable |
 | Deck `sound` made up > a few hundred ms | Wi-Fi stalls longer than the audio jitter buffer |
 | Host `receiving` tens of Mbps or more | Background download on the host PC |
 

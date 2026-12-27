@@ -30,6 +30,10 @@ const MISC_QUALITY_LEVEL: u32 = 6;
 /// Measured on VCN 4 at 1080p: preset "quality" (21) gains at most 0.07 VMAF but takes 1.4 ms longer per frame.
 const MESA_BALANCED_VBAQ: u32 = 19;
 
+/// Has Mesa keep the encoder's clocks up between frames. Measured on VCN 4 at 1080p90: 0.4 ms sooner per frame, 0.3 to
+/// 0.9 ms with the GPU busy. The decoder's counterpart did nothing for the Deck.
+pub const MESA_DEBUG: (&str, &str) = ("AMD_DEBUG", "lowlatencyenc");
+
 /// Offset of `rc_flags` in a rate-control buffer (type tag, then six u32 fields), and its `disable_bit_stuffing`.
 /// Otherwise CBR pads simple pictures up to the target: a menu screen was 99% filler, all of it sent over Wi-Fi.
 const RC_FLAGS: std::ops::Range<usize> = 28..32;

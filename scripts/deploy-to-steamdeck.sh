@@ -59,8 +59,8 @@ if [[ "$PAIR_ON_DECK" -eq 0 ]]; then
   fi
   PSK="$(tr -d ' \r\n' < "$PSK_FILE")"
 
-  # Auto-detect ALL host paths (LAN + Global IPv6 + Tailscale IPv4 & IPv6)
-  # Note: Even if your ISP rotates your IPv6/IPv4 later, pinging Tailscale discovers your host's
+  # Auto-detect ALL host paths (LAN + Global IPv6 + Tailscale IPv4 & IPv6 + ZeroTier IPv4 & IPv6)
+  # Note: Even if your ISP rotates your IPv6/IPv4 later, pinging Tailscale or ZeroTier discovers your host's
   # fresh live direct endpoints automatically inside the Pong reply!
   if [[ -z "$LAN_IP" ]]; then
     LAN_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -n1 || true)"
@@ -72,11 +72,19 @@ if [[ "$PAIR_ON_DECK" -eq 0 ]]; then
   if [[ -z "$IPV6_IP" ]]; then
     IPV6_IP="$(ip -6 addr show scope global -deprecated -tentative 2>/dev/null | awk '/inet6/ && $2 !~ /^f[cd][0-9a-f][0-9a-f]:/ {sub(/\/.*/, "", $2); print $2; exit}' || true)"
   fi
+  ZT_V4="$(ip -4 -o addr show scope global 2>/dev/null | awk '$2 ~ /^zt/ {sub(/\/.*/, "", $4); print $4}' || true)"
+  ZT_V6="$(ip -6 -o addr show scope global 2>/dev/null | awk '$2 ~ /^zt/ && $4 !~ /^fe80:/ {sub(/\/.*/, "", $4); print $4}' || true)"
 
   [[ -n "$LAN_IP" ]] && HOST_FLAGS+=" --host $(printf '%q' "$LAN_IP")"
   [[ -n "$IPV6_IP" ]] && HOST_FLAGS+=" --host $(printf '%q' "[$IPV6_IP]:47998")"
   [[ -n "$REMOTE_IP" ]] && HOST_FLAGS+=" --host $(printf '%q' "$REMOTE_IP")"
   [[ -n "$REMOTE_V6" ]] && HOST_FLAGS+=" --host $(printf '%q' "[$REMOTE_V6]:47998")"
+  for zt_ip in $ZT_V4; do
+    HOST_FLAGS+=" --host $(printf '%q' "$zt_ip")"
+  done
+  for zt_v6 in $ZT_V6; do
+    HOST_FLAGS+=" --host $(printf '%q' "[$zt_v6]:47998")"
+  done
   [[ -n "$HOST_FLAGS" ]] || { echo "Error: could not detect any host IP (pass --lan-ip / --remote-ip / --ipv6)."; exit 1; }
   PSK_QUOTED="$(printf '%q' "$PSK")"
 fi

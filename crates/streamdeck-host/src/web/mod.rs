@@ -389,18 +389,9 @@ impl Drop for ConnectionPermit {
     }
 }
 
-/// Private and link-local IPv4 and IPv6, loopback, and Tailscale's 100.64.0.0/10 and fd7a:115c:a1e0::/48 (inside fc00::/7).
+/// Local network addresses, including peers on a local ZeroTier network.
 pub(crate) fn is_local_peer(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        IpAddr::V4(a) => {
-            let [first, second, ..] = a.octets();
-            a.is_loopback() || a.is_private() || a.is_link_local() || (first == 100 && (64..128).contains(&second))
-        }
-        IpAddr::V6(a) => {
-            let first = a.segments()[0];
-            a.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
-        }
-    }
+    crate::network::is_private_peer(ip) || crate::network::is_ip_in_local_zerotier(ip)
 }
 
 async fn serve_connection(server: Arc<Server>, stream: TcpStream, peer: SocketAddr) {

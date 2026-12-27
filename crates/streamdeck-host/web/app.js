@@ -675,7 +675,11 @@
     BTN.UP, BTN.DOWN, BTN.LEFT, BTN.RIGHT, BTN.GUIDE];
 
   let activeIndex = null;
-  const lastPadKey = {};
+  let lastPadKey = {};
+  let hadPad = false;
+  let padNeutralRetries = 0;
+  let nextPadNeutralAt = 0;
+  let chordSuppressed = 0;
 
   function readPad(p) {
     let buttons = 0;
@@ -721,6 +725,25 @@
   let lastPadButtons = 0;
   let padSuppress = false; // after the menu closes: a resting pad until every button is let go
 
+  function releasePad(now) {
+    activeIndex = null;
+    comboSince = 0;
+    chordSuppressed = 0;
+    menuPadPrev = 0;
+    if (current && current.input) sendSnapshot(encodePad(NEUTRAL));
+    padNeutralRetries = 2;
+    nextPadNeutralAt = now + 50;
+    hadPad = false;
+    lastPadKey = {};
+    lastPadButtons = 0;
+    lastSentPad = '';
+    lastPadSentAt = now;
+  }
+
+  window.addEventListener('gamepaddisconnected', (e) => {
+    if (activeIndex === null || e.gamepad.index === activeIndex) releasePad(performance.now());
+  });
+
   function pollPads(now) {
     const pads = navigator.getGamepads ? navigator.getGamepads() : [];
     let state = null;
@@ -735,14 +758,25 @@
       lastPadKey[i] = key;
       if (i === activeIndex) state = s;
     }
-    if (!state) return;
+    if (!state) {
+      if (hadPad) releasePad(now);
+      if (padNeutralRetries > 0 && now >= nextPadNeutralAt) {
+        if (current && current.input) sendSnapshot(encodePad(NEUTRAL));
+        padNeutralRetries--;
+        nextPadNeutralAt = now + 50;
+      }
+      return;
+    }
+    hadPad = true;
+    padNeutralRetries = 0;
     lastPadButtons = state.buttons;
 
     // Hold LB + RB + View for a moment: the menu, on any screen.
     const combo = BTN.LB | BTN.RB | BTN.BACK;
     if ((state.buttons & combo) === combo) {
+      chordSuppressed |= combo;
       if (!comboSince) comboSince = now;
-      if (now - comboSince > 600 && comboSince !== -1) {
+      if (now - comboSince >= 600 && comboSince !== -1) {
         comboSince = -1;
         if (streaming) toggleMenu();
       }
@@ -750,17 +784,19 @@
       comboSince = 0;
     }
 
+    chordSuppressed &= state.buttons;
+    let outState = chordSuppressed ? Object.assign({}, state, { buttons: state.buttons & ~chordSuppressed }) : state;
     if (!$('menu').hidden || !streaming) {
       menuWithPad(state, now);
-      state = NEUTRAL;
+      outState = NEUTRAL;
     } else if (padSuppress) {
       // The B or A that closed the menu is not the game's.
-      if (state.buttons) state = NEUTRAL; else padSuppress = false;
+      if (state.buttons) outState = NEUTRAL; else padSuppress = false;
     }
     if (!(current && current.input)) return;
-    const key = padKey(state) + '|' + state.lx + ',' + state.ly + ',' + state.rx + ',' + state.ry;
+    const key = padKey(outState) + '|' + outState.lx + ',' + outState.ly + ',' + outState.rx + ',' + outState.ry;
     if (key !== lastSentPad || now - lastPadSentAt > 100) {
-      sendSnapshot(encodePad(state));
+      sendSnapshot(encodePad(outState));
       lastSentPad = key;
       lastPadSentAt = now;
     }
@@ -1034,7 +1070,9 @@
     sendMouse(0, 0, 0, locked() ? null : pendingAt);
     pendingAt = null;
   }
+  const activePointers = new Set();
   video.addEventListener('pointerdown', (e) => {
+    activePointers.add(e.pointerId);
     const soundWasBlocked = soundBlocked();
     unlockSound();
     wakeUi();
@@ -1050,7 +1088,25 @@
     }
     onButton(e, true);
   });
-  video.addEventListener('pointerup', (e) => onButton(e, false));
+  video.addEventListener('pointerup', (e) => { activePointers.delete(e.pointerId); onButton(e, false); });
+  function cancelPointer(e) {
+    if (!activePointers.delete(e.pointerId)) return;
+    try { if (video.hasPointerCapture && video.hasPointerCapture(e.pointerId)) video.releasePointerCapture(e.pointerId); } catch (_) {}
+    if (activePointers.size === 0) {
+      pendingDx = 0; pendingDy = 0; pendingAt = null; mouseButtons = 0;
+      if (keysOn()) { sendMouse(0, 0, 0, null); sendSnapshot(encodeHeld()); }
+    }
+  }
+  video.addEventListener('pointercancel', cancelPointer);
+  video.addEventListener('lostpointercapture', cancelPointer);
+  function releaseInput() {
+    if (hadPad) releasePad(performance.now());
+    activePointers.clear();
+    mouseButtons = 0; heldKeys.clear(); pendingDx = 0; pendingDy = 0; pendingAt = null;
+    if (streaming && inputOn()) sendSnapshot(encodeHeld());
+  }
+  window.addEventListener('blur', releaseInput);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) releaseInput(); });
   video.addEventListener('contextmenu', (e) => e.preventDefault());
   video.addEventListener('wheel', (e) => {
     if (!keysOn()) return;

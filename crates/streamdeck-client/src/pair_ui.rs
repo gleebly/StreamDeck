@@ -281,7 +281,16 @@ impl PairUiState {
     /// The paired PCs changed (one was removed).
     pub fn set_saved(&mut self, saved: Vec<SavedHost>) {
         self.saved = saved;
-        self.clamp_focus();
+        self.confirm_remove = None;
+        if let BrowseFocus::Saved(i, SavedButton::Remove) = self.focus {
+            self.focus = if self.saved.is_empty() {
+                BrowseFocus::ScanAgain
+            } else {
+                BrowseFocus::Saved(i.min(self.saved.len() - 1), SavedButton::Connect)
+            };
+        } else {
+            self.clamp_focus();
+        }
     }
 
     /// The scan finished: split what answered into paired PCs that are online and PCs to pair with.
@@ -1399,7 +1408,10 @@ pub fn run_host_picker(app: &mut SdlApp, store: &mut HostStore, can_return: bool
                 Event::ControllerDeviceAdded { .. } | Event::ControllerDeviceRemoved { .. } => {
                     app.handle_controller_hotplug(&ev);
                 }
-                Event::KeyDown { scancode: Some(sc), keymod, .. } => {
+                Event::KeyDown { scancode: Some(sc), keymod, repeat, .. } => {
+                    if should_ignore_key_repeat(sc, repeat) {
+                        continue;
+                    }
                     let ctrl = keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD);
                     let shift = keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD);
                     let browse = state.view == View::Browse;
@@ -1619,6 +1631,20 @@ pub fn run_host_picker(app: &mut SdlApp, store: &mut HostStore, can_return: bool
     Ok(outcome)
 }
 
+/// Key repeats are allowed only for directional navigation and Backspace so holding an
+/// activation, removal, or mode-switch key never triggers unintended repeated actions.
+fn should_ignore_key_repeat(sc: Scancode, repeat: bool) -> bool {
+    repeat
+        && !matches!(
+            sc,
+            Scancode::Up
+                | Scancode::Down
+                | Scancode::Left
+                | Scancode::Right
+                | Scancode::Backspace
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1635,6 +1661,8 @@ mod tests {
             preferred_height: None,
             preferred_fps: None,
             preferred_codec: None,
+            quality_chosen: false,
+            codec_chosen: false,
         }
     }
 
@@ -1712,7 +1740,57 @@ mod tests {
         assert!(s.input(UiInput::Accept).is_empty());
         assert_eq!(s.input(UiInput::Accept), vec![PickCommand::Remove { host_id: "a".into() }]);
         s.set_saved(vec![saved("b", "Office")]);
+        assert_eq!(s.confirm_remove, None);
+        assert_eq!(s.focus, BrowseFocus::Saved(0, SavedButton::Connect));
+        // A fresh press after removal targets Connect on PC #2, not Remove.
+        assert_eq!(s.input(UiInput::Accept), vec![PickCommand::Connect { host_id: "b".into(), endpoints: vec![] }]);
+    }
+
+    #[test]
+    fn removing_the_only_saved_pc_moves_focus_to_scan_again() {
+        let mut s = PairUiState::new(vec![saved("a", "Den PC")], true);
+        s.on_scan(vec![found(2, "Office")]);
+        s.input(UiInput::Right);
         assert_eq!(s.focus, BrowseFocus::Saved(0, SavedButton::Remove));
+        assert!(s.input(UiInput::Accept).is_empty());
+        assert_eq!(s.confirm_remove.as_deref(), Some("a"));
+        assert_eq!(s.input(UiInput::Accept), vec![PickCommand::Remove { host_id: "a".into() }]);
+        assert_eq!(s.confirm_remove, None);
+        s.set_saved(vec![]);
+        assert_eq!(s.confirm_remove, None);
+        assert_eq!(s.focus, BrowseFocus::ScanAgain);
+    }
+
+    #[test]
+    fn key_repeat_is_ignored_except_for_navigation_and_backspace() {
+        let ignored_on_repeat = [
+            Scancode::Return,
+            Scancode::KpEnter,
+            Scancode::Space,
+            Scancode::Escape,
+            Scancode::Tab,
+            Scancode::X,
+            Scancode::R,
+            Scancode::F5,
+            Scancode::Y,
+            Scancode::M,
+            Scancode::F2,
+        ];
+        for sc in ignored_on_repeat {
+            assert!(!should_ignore_key_repeat(sc, false), "{sc:?} fresh press should work");
+            assert!(should_ignore_key_repeat(sc, true), "{sc:?} repeat should be ignored");
+        }
+        let allowed_on_repeat = [
+            Scancode::Up,
+            Scancode::Down,
+            Scancode::Left,
+            Scancode::Right,
+            Scancode::Backspace,
+        ];
+        for sc in allowed_on_repeat {
+            assert!(!should_ignore_key_repeat(sc, false), "{sc:?} fresh press should work");
+            assert!(!should_ignore_key_repeat(sc, true), "{sc:?} repeat should be allowed");
+        }
     }
 
     #[test]
