@@ -19,6 +19,8 @@ pub struct LocalAddrs {
     pub zerotier_v6: Vec<Ipv6Addr>,
     /// The interface holding `lan_v4`.
     pub lan_interface: Option<String>,
+    /// Active commercial/tunnel VPN interfaces (e.g. Mullvad `wg0-mullvad`, `tun0`).
+    pub vpn_interfaces: Vec<String>,
 }
 
 fn is_cgnat(ip: Ipv4Addr) -> bool {
@@ -39,13 +41,36 @@ fn is_zerotier_iface(name: &str) -> bool {
     low.starts_with("zt") || low.contains("zerotier")
 }
 
+pub fn is_vpn_iface(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    if is_tailscale_iface(&low) || is_zerotier_iface(&low) {
+        return false;
+    }
+    low.starts_with("wg")
+        || low.contains("mullvad")
+        || low.starts_with("tun")
+        || low.starts_with("tap")
+        || low.starts_with("nordlynx")
+        || low.starts_with("proton")
+        || low.starts_with("ppp")
+        || low.starts_with("utun")
+        || low.starts_with("ipsec")
+        || low.contains("wireguard")
+}
+
 fn is_virtual_non_lan_iface(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
     is_tailscale_iface(&low)
         || is_zerotier_iface(&low)
+        || is_vpn_iface(&low)
         || low.starts_with("docker")
         || low.starts_with("br-")
         || low.starts_with("veth")
+        || low.starts_with("virbr")
+        || low.starts_with("podman")
+        || low.starts_with("cni")
+        || low.starts_with("flannel")
+        || low.starts_with("kube")
 }
 
 fn usable_lan_v4(ip: Ipv4Addr) -> bool {
@@ -127,13 +152,15 @@ pub fn classify(addrs: &[(String, IpAddr)], routed_v4: Option<Ipv4Addr>) -> Loca
             }
             IpAddr::V6(v6)
                 if is_global_v6(*v6)
-                    && !is_tailscale_iface(name)
-                    && !is_zerotier_iface(name)
+                    && !is_virtual_non_lan_iface(name)
                     && !out.global_v6.contains(v6) =>
             {
                 out.global_v6.push(*v6);
             }
             _ => {}
+        }
+        if is_vpn_iface(name) && !out.vpn_interfaces.iter().any(|n| n == name) {
+            out.vpn_interfaces.push(name.clone());
         }
     }
     out
@@ -516,6 +543,22 @@ mod tests {
                 "2001:db8::1".parse::<Ipv6Addr>().unwrap()
             ]
         );
+    }
+
+    #[test]
+    fn excludes_mullvad_vpn_from_lan_and_records_it() {
+        let addrs = [
+            a("wg0-mullvad", "10.64.5.2"),
+            a("wg0-mullvad", "2001:db8:aaaa::2"),
+            a("wlan0", "192.168.5.13"),
+            a("tailscale0", "100.84.178.10"),
+            a("zt0", "10.51.2.48"),
+        ];
+        let l = classify(&addrs, Some("10.64.5.2".parse().unwrap()));
+        assert_eq!(l.lan_v4, Some("192.168.5.13".parse().unwrap()));
+        assert_eq!(l.lan_interface.as_deref(), Some("wlan0"));
+        assert!(l.global_v6.is_empty());
+        assert_eq!(l.vpn_interfaces, vec!["wg0-mullvad"]);
     }
 
     #[test]

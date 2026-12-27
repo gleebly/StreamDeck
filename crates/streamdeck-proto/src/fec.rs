@@ -21,6 +21,9 @@ pub fn parity_for(data_shards: usize, loss: f32, keyframe: bool) -> usize {
     }
     const BURST: f32 = 2.2;
     let loss = if keyframe { (loss * 2.0).max(0.01) } else { loss };
+    if data_shards <= 4 && !keyframe && loss < 0.01 {
+        return 1;
+    }
     let blocks = data_shards.div_ceil(MAX_BLOCK_DATA_SHARDS);
     let mean = data_shards as f32 / blocks as f32 * loss;
     let per_block = (mean + 2.0 * (mean * BURST).sqrt() + 1.0).ceil() as usize;
@@ -806,6 +809,9 @@ mod tests {
         assert!(share(100, 0.035) < share(20, 0.035));
         assert!(share(100, 0.002) < 0.04, "clean Wi-Fi should cost almost nothing");
         assert!(parity_for(8, 0.002, false) >= 2, "a two-packet burst must not kill a small frame");
+        assert_eq!(parity_for(3, 0.005, false), 1, "tiny non-keyframes on low loss use 1 parity shard");
+        assert!(parity_for(3, 0.005, true) >= 2, "keyframes keep >= 2 parity shards");
+        assert!(parity_for(3, 0.02, false) >= 2, "higher loss keeps >= 2 parity shards");
         assert!(parity_for(60, 0.01, true) > parity_for(60, 0.01, false));
         // Huge keyframes are striped; every stripe gets protection and stays within GF(256).
         let p = parity_for(520, 0.05, true);

@@ -52,7 +52,12 @@ impl Hold {
         }
         let idx = ((n - 1) as f64 * self.covered) as usize;
         let (_, &mut nth, _) = buf[..n].select_nth_unstable_by(idx, f64::total_cmp);
-        let want = nth.clamp(0.0, self.max_us);
+        let max_us = if self.max_us == 5_000.0 && nth > 5_000.0 {
+            16_000.0
+        } else {
+            self.max_us
+        };
+        let want = nth.clamp(0.0, max_us);
         // Widen promptly, narrow briskly enough that transient spikes clear in ~1 s instead of lingering 5+ s.
         self.us += (want - self.us) * if want > self.us { 0.2 } else { 0.05 };
         self.us
@@ -119,7 +124,8 @@ impl Playout {
         let ready_us = ready.saturating_duration_since(self.epoch).as_secs_f64() * 1e6;
         self.baseline = (self.baseline + BASELINE_CREEP_US).min(ready_us - sent);
         let hold = self.rhythm.update(sent - even) + self.jitter.update(ready_us - sent - self.baseline);
-        let wait_us = (even + self.baseline + hold - ready_us).clamp(0.0, 14_000.0);
+        let max_wait_us = if self.jitter.us > 5_000.0 { 24_000.0 } else { 14_000.0 };
+        let wait_us = (even + self.baseline + hold - ready_us).clamp(0.0, max_wait_us);
         ready + Duration::from_micros(wait_us as u64)
     }
 }

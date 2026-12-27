@@ -1048,14 +1048,14 @@ pub struct FrameMeta {
 /// up by a stall drags it far past the cut-off for a while, and turning every loss in that time into a keyframe
 /// makes the stall worse.
 fn nacks_allowed(min_rtt_us: u32, link_silent: bool) -> bool {
-    (min_rtt_us == u32::MAX || min_rtt_us <= 180_000) && !link_silent
+    (min_rtt_us == u32::MAX || min_rtt_us <= 320_000) && !link_silent
 }
 
 /// How long a request sent now takes to reach the host: the path plus whatever is queued on the way up, which
-/// is the RTT less the queue measured on the way down. Never less than the path, never more than 250 ms.
+/// is the RTT less the queue measured on the way down. Never less than the path, never more than 600 ms.
 fn request_delay_us(rtt_us: u32, min_rtt_us: u32, downlink_queue_us: u32) -> u32 {
     let base_rtt = if min_rtt_us == u32::MAX { rtt_us } else { min_rtt_us };
-    rtt_us.saturating_sub(downlink_queue_us).max(base_rtt).min(250_000)
+    rtt_us.saturating_sub(downlink_queue_us).max(base_rtt).min(600_000)
 }
 
 /// Largest slab one frame may reserve. A slab is allocated whole from a frame's first shard header, which comes
@@ -1385,7 +1385,7 @@ fn run_recv_loop_with_path(
             let mut window_owd_q_sum: u64 = 0;
             let mut window_owd_q_samples: u64 = 0;
             let mut window_owd_q_min: Option<u32> = None;
-            let mut last_queue_us: u32 = 0;
+            let mut ewma_queue_us: u32 = 0;
             let mut window_queue_max_us: u32 = 0;
             let mut window_bytes: u64 = 0;
             let mut has_seq = false;
@@ -1415,11 +1415,11 @@ fn run_recv_loop_with_path(
                     last_timer_tick = Some(now);
 
                     let rtt_ms = (rtt_us as f32) / 1000.0;
-                    // Adaptive PLI cooldown prevents keyframe storms over congested next-room Wi-Fi!
+                    // Adaptive PLI cooldown prevents keyframe storms over congested Wi-Fi and high-RTT WAN.
                     let pli_cooldown =
-                        Duration::from_millis(((rtt_ms * 2.5) + 140.0).clamp(180.0, 500.0) as u64);
+                        Duration::from_millis(((rtt_ms * 2.5) + 140.0).clamp(180.0, 900.0) as u64);
                     let kf_active_window =
-                        Duration::from_millis(((rtt_ms * 2.0) + 70.0).clamp(90.0, 240.0) as u64);
+                        Duration::from_millis(((rtt_ms * 2.0) + 70.0).clamp(90.0, 550.0) as u64);
                     let link_now = link.at(now);
                     let link_silent = link.is_silent(now);
                     let has_active_kf = inflight
@@ -1456,7 +1456,11 @@ fn run_recv_loop_with_path(
                         && last_failover_probe_at
                             .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(400))
                     {
-                        let roam_ping = encode_ping(session_id, start.elapsed().as_micros() as u64);
+                        let roam_ping = encode_ping_migrate(
+                            session_id,
+                            start.elapsed().as_micros() as u64,
+                            &auth_key,
+                        );
                         for &cand in &probe_pool {
                             if cand != target {
                                 let _ = socket.send_to(&roam_ping, cand);
@@ -1589,15 +1593,17 @@ fn run_recv_loop_with_path(
                     };
                     asked_frames.retain(|&id, _| id >= next_frame);
 
-                    let queue_ms = last_queue_us as f32 / 1000.0;
+                    let queue_ms = ewma_queue_us as f32 / 1000.0;
+                    let resend_slack_us = (ewma_jitter_us * 1.5).clamp(4_000.0, 30_000.0) as u32;
                     let seen = Evidence {
                         now,
                         highest_seq: arrived.0,
                         newest_send_us: arrived.1,
                         request_lands_us: owd_tracker
                             .host_clock_us(now)
-                            .wrapping_add(request_delay_us(rtt_us, min_rtt_us, last_queue_us)),
+                            .wrapping_add(request_delay_us(rtt_us, min_rtt_us, ewma_queue_us)),
                         patience: Duration::from_millis((rtt_ms * 2.0 + queue_ms + 40.0) as u64),
+                        resend_slack_us,
                     };
                     arrived = (highest_seq, newest_send_us);
                     let mut requests: Vec<(u32, Vec<u16>)> = Vec::new();
@@ -1621,9 +1627,10 @@ fn run_recv_loop_with_path(
                             if asked_frames.get(&id).is_some_and(|ask| !seen.is_overdue(ask)) {
                                 continue;
                             }
+                            let tail_stale_ms = (rtt_ms * 0.15 + 22.0).clamp(22.0, 75.0) as u64;
                             let tail_stale = id == next_frame
                                 && !link_silent
-                                && link_now.saturating_sub(f.last_shard_at) >= Duration::from_millis(22);
+                                && link_now.saturating_sub(f.last_shard_at) >= Duration::from_millis(tail_stale_ms);
                             let wanted = shards_to_request_with_tail(
                                 &seen,
                                 f.data_shards,
@@ -1650,9 +1657,9 @@ fn run_recv_loop_with_path(
                     // those queue behind everything already in flight, a backed-up link needs more patience.
                     let blocked_by_key = waiting_for_keyframe;
                     let limit_ms = if blocked_by_key {
-                        (rtt_ms * 3.0 + queue_ms * 1.5 + 100.0).clamp(130.0, 650.0)
+                        (rtt_ms * 3.0 + queue_ms * 1.5 + 100.0).clamp(130.0, 1100.0)
                     } else {
-                        (rtt_ms * 2.5 + queue_ms + 40.0).clamp(55.0, 420.0)
+                        (rtt_ms * 2.5 + queue_ms + 40.0).clamp(55.0, 750.0)
                     };
                     let blocked_for = inflight
                         .values()
@@ -1771,7 +1778,7 @@ fn run_recv_loop_with_path(
                         window_owd_q_sum = 0;
                         window_owd_q_samples = 0;
                         window_owd_q_min = None;
-                        last_queue_us = 0;
+                        ewma_queue_us = 0;
                         min_rtt_us = pm.probe_rtt_us;
                         rtt_us = pm.probe_rtt_us;
                         latest_rtt_sample_us = pm.probe_rtt_us;
@@ -1800,7 +1807,14 @@ fn run_recv_loop_with_path(
                         path_label = new_label;
                         last_target_packet_at = rx_now;
                         owd_tracker = OwdQueueTracker::new(rx_now);
+                        window_owd_q_sum = 0;
+                        window_owd_q_samples = 0;
+                        window_owd_q_min = None;
+                        ewma_queue_us = 0;
                         min_rtt_us = u32::MAX;
+                        rtt_us = 5_000;
+                        latest_rtt_sample_us = 0;
+                        elevated_rtt_since = None;
                         *peer_shared.lock().unwrap() = target;
                         let _ = socket.send_to(&make_keyframe_req(last_delivered_frame), target);
                     }
@@ -1907,7 +1921,11 @@ fn run_recv_loop_with_path(
                                     let q_us = owd_tracker.observe(hdr.send_time_us, pkt_now);
                                     window_owd_q_sum += q_us as u64;
                                     window_owd_q_samples += 1;
-                                    last_queue_us = q_us;
+                                    ewma_queue_us = if ewma_queue_us == 0 {
+                                        q_us
+                                    } else {
+                                        ((ewma_queue_us as u64 * 3 + q_us as u64) / 4) as u32
+                                    };
                                     window_queue_max_us = window_queue_max_us.max(q_us);
                                     window_owd_q_min = Some(window_owd_q_min.map_or(q_us, |m| m.min(q_us)));
                                 }

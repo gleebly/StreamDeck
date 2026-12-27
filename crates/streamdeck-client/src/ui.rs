@@ -1225,9 +1225,9 @@ pub fn run_ui_session(
     let mut last_resync: Option<Instant> = None;
 
     let result: Result<UiExitReason> = (|| loop {
-        let (connected, wifi, decoder_failed, bitrate_cap_ack) = {
+        let (connected, wifi, decoder_failed, bitrate_cap_ack, cur_rtt_ms) = {
             let mut st = stats.lock().unwrap();
-            (st.connected, st.wifi, st.decoder_error.is_some(), st.bitrate_cap_ack.take())
+            (st.connected, st.wifi, st.decoder_error.is_some(), st.bitrate_cap_ack.take(), st.rtt_ms)
         };
         if !connected || (decoder_failed && check_decoder_recovery(&stats, &mut app.frame_output, &input_sender)) {
             return Ok(UiExitReason::ReconnectNeeded);
@@ -1273,7 +1273,8 @@ pub fn run_ui_session(
         }
 
         // Frames after one the decoder dropped lack their references until the next keyframe.
-        if mailbox.needs_keyframe() && last_resync.is_none_or(|t| t.elapsed() >= DECODER_RESYNC_GAP) {
+        let resync_gap = Duration::from_millis((cur_rtt_ms * 2.5 + 180.0).clamp(250.0, 900.0) as u64);
+        if mailbox.needs_keyframe() && last_resync.is_none_or(|t| t.elapsed() >= resync_gap) {
             input_sender.send_keyframe_req();
             last_resync = Some(Instant::now());
         }
