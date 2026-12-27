@@ -34,6 +34,8 @@
     renameTarget: null,
     removeTarget: null,
     logShown: false,
+    selectedUrl: '',
+    qrCache: new Map(),
   };
 
   // ---------- DOM helpers ----------
@@ -550,18 +552,108 @@
     return '';
   }
 
+  function urlLabel(url, s) {
+    if (url.includes('://[')) return 'IPv6';
+    const host = (url.split('://')[1] || '').split(':')[0];
+    if ((s.zerotier_endpoints || []).some((e) => e.startsWith(host + ':'))) return 'ZeroTier';
+    if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host)) return 'Tailscale';
+    return 'Home';
+  }
+
+  function activeWebUrl(s) {
+    const urls = s.web_urls || [];
+    if (!urls.length) return '';
+    return urls.includes(ui.selectedUrl) ? ui.selectedUrl : urls[0];
+  }
+
+  function activeQrSvg(s, url) {
+    if (!url) return null;
+    if (ui.qrCache.has(url)) return ui.qrCache.get(url);
+    return url === (s.web_urls || [])[0] ? s.qr_svg : null;
+  }
+
+  async function selectWebUrl(url) {
+    ui.selectedUrl = url;
+    if (ui.snap) {
+      renderQuickConnect(ui.snap);
+      if ($('dlg-sync').open) renderSync();
+    }
+    if (!ui.qrCache.has(url)) {
+      try {
+        const res = await send('qr', { url });
+        if (res && typeof res.svg === 'string') {
+          ui.qrCache.set(url, res.svg);
+          if (ui.snap) {
+            renderQuickConnect(ui.snap);
+            if ($('dlg-sync').open) renderSync();
+          }
+        }
+      } catch (_err) {
+        // Fallback leaves the previously displayed QR hidden when unavailable.
+      }
+    }
+  }
+
+  function renderUrlSwitcher(container, s, current) {
+    const urls = s.web_urls || [];
+    const showSwitcher = urls.length > 1;
+    show(container.id, showSwitcher);
+    if (!showSwitcher) return;
+    rebuild(container, JSON.stringify([urls, current]), () =>
+      urls.map((u) => h('button', {
+        type: 'button',
+        class: 'url-pill',
+        'aria-pressed': String(u === current),
+        text: urlLabel(u, s),
+        onclick: () => selectWebUrl(u),
+      })));
+  }
+
+  function buildFriendInvite(s) {
+    const name = s.state.effective_host_name || 'this PC';
+    const remote = connectionEndpoints(s).filter(([, kind]) => kind !== 'Home network');
+    const lines = [
+      'StreamDeck Invite — ' + name,
+      '',
+      '1. Install/open StreamDeck Client (pair-on-client, no password or key needed).',
+      '2. Choose "Enter Address" and type one of these addresses:',
+    ];
+    if (remote.length) {
+      for (const [addr, kind] of remote) lines.push('   - ' + kind + ': ' + addr);
+    } else {
+      lines.push('   - Connect Tailscale or ZeroTier on both PCs first.');
+    }
+    lines.push('3. Enter the 6-digit PIN shown on ' + name + '.');
+    return lines.join('\n');
+  }
+
   function renderQuickConnect(s) {
     const st = s.state;
+    const caps = s.capabilities || { browser_client: true, virtual_display: true };
+    const vpn = Array.isArray(s.vpn_interfaces) ? s.vpn_interfaces : [];
+    show('vpn-banner', vpn.length > 0);
+    if (vpn.length > 0) {
+      setText('vpn-banner-text',
+        'Active VPN (' + vpn.join(', ') + '). Enable Local network sharing for home streaming, or use Tailscale / ZeroTier for away-from-home play.');
+    }
+    show('qc-web-section', caps.browser_client);
+    show('qc-qr-box', caps.browser_client);
+    show('sync-tab-tv', caps.browser_client);
+    show('set-group-web', caps.browser_client);
+    show('set-virtual-row', caps.virtual_display);
+    show('set-virtual-size-row', caps.virtual_display);
+
     setText('qc-name', st.effective_host_name || '—');
     const endpoints = connectionEndpoints(s);
     rebuild($('qc-endpoints'), JSON.stringify(endpoints), () => endpointItems(endpoints, 'qc-copy-'));
-    const url = (s.web_urls || [])[0] || '';
+    const url = activeWebUrl(s);
+    renderUrlSwitcher($('qc-url-switcher'), s, url);
     setText('qc-url', url || 'No address found');
     $('btn-copy-url').disabled = !url;
     const note = webNote(s);
     setText('qc-web-note', note);
     show('qc-web-note', Boolean(note));
-    setQr($('qc-qr'), s.qr_svg);
+    setQr($('qc-qr'), activeQrSvg(s, url));
   }
 
   async function serviceAction(action, button) {
@@ -775,13 +867,14 @@
     setText('sync-host-name', s.state.effective_host_name || 'this PC');
     const endpoints = connectionEndpoints(s);
     rebuild($('sync-deck-addrs'), JSON.stringify(endpoints), () => endpointItems(endpoints, 'sync-copy-'));
-    const url = (s.web_urls || [])[0] || '';
+    const url = activeWebUrl(s);
+    renderUrlSwitcher($('sync-url-switcher'), s, url);
     setText('sync-url', url || 'No address found');
     $('btn-copy-sync-url').disabled = !url;
     const note = webNote(s);
     setText('sync-web-note', note);
     show('sync-web-note', Boolean(note));
-    setQr($('sync-qr'), s.qr_svg);
+    setQr($('sync-qr'), activeQrSvg(s, url));
     watcher($('sync-deck-watch'), 'native');
     watcher($('sync-tv-watch'), 'browser');
   }
@@ -1086,12 +1179,27 @@
       $(id).addEventListener('change', (e) => setAutostart(e.currentTarget.checked, e.currentTarget));
     }
     $('btn-copy-url').addEventListener('click', (e) => {
-      const url = ui.snap && (ui.snap.web_urls || [])[0];
+      const url = ui.snap && activeWebUrl(ui.snap);
       if (url) copyText(url, e.currentTarget);
     });
     $('btn-copy-sync-url').addEventListener('click', (e) => {
-      const url = ui.snap && (ui.snap.web_urls || [])[0];
+      const url = ui.snap && activeWebUrl(ui.snap);
       if (url) copyText(url, e.currentTarget);
+    });
+    $('btn-copy-invite').addEventListener('click', (e) => {
+      if (ui.snap) copyText(buildFriendInvite(ui.snap), e.currentTarget);
+    });
+    $('btn-copy-sync-invite').addEventListener('click', (e) => {
+      if (ui.snap) copyText(buildFriendInvite(ui.snap), e.currentTarget);
+    });
+    $('btn-copy-diag-report').addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      try {
+        const res = await send('diag_report');
+        if (res && res.report) await copyText(res.report, btn);
+      } catch (err) {
+        showError('Could not build diagnostics report: ' + rawMessage(err));
+      }
     });
 
     // Devices and dialogs.

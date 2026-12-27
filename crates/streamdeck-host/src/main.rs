@@ -2123,7 +2123,37 @@ fn main() -> Result<()> {
     if std::env::var_os(va_live::MESA_DEBUG.0).is_none() {
         unsafe { std::env::set_var(va_live::MESA_DEBUG.0, va_live::MESA_DEBUG.1) };
     }
+    #[cfg(target_os = "windows")]
+    configure_bundled_gstreamer("host");
     run_host()
+}
+
+#[cfg(target_os = "windows")]
+fn configure_bundled_gstreamer(role: &str) {
+    let Some(exe_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf)) else {
+        return;
+    };
+    let plugins = exe_dir.join("gst-plugins");
+    if !plugins.is_dir() {
+        return;
+    }
+    // SAFETY: called on the main thread before spawning threads or initializing GStreamer.
+    unsafe {
+        if std::env::var_os("GST_PLUGIN_SYSTEM_PATH").is_none() {
+            std::env::set_var("GST_PLUGIN_SYSTEM_PATH", "");
+        }
+        if std::env::var_os("GST_PLUGIN_PATH").is_none() {
+            std::env::set_var("GST_PLUGIN_PATH", &plugins);
+        }
+        if std::env::var_os("GST_REGISTRY_1_0").is_none() {
+            let reg_dir = std::env::var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(|d| std::path::PathBuf::from(d).join("StreamDeck"))
+                .unwrap_or(exe_dir);
+            let _ = std::fs::create_dir_all(&reg_dir);
+            std::env::set_var("GST_REGISTRY_1_0", reg_dir.join(format!("gst-registry-{role}.bin")));
+        }
+    }
 }
 
 #[tokio::main]

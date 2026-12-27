@@ -42,6 +42,10 @@ pub enum UiRequest {
         enabled: bool,
     },
     Diagnostics {},
+    DiagReport {},
+    Qr {
+        url: String,
+    },
     Logs {
         lines: usize,
     },
@@ -52,7 +56,7 @@ impl UiRequest {
     pub fn changes_state(&self) -> bool {
         !matches!(
             self,
-            Self::Refresh {} | Self::Diagnostics {} | Self::Logs { .. }
+            Self::Refresh {} | Self::Diagnostics {} | Self::DiagReport {} | Self::Qr { .. } | Self::Logs { .. }
         )
     }
 }
@@ -114,6 +118,28 @@ pub fn dispatch(backend: &Backend, req: UiRequest) -> anyhow::Result<serde_json:
             let snapshot = backend.snapshot();
             let checks = diagnostics::full_checks(&backend.diag_input(&snapshot));
             json!({ "summary": diagnostics::summarize(&checks), "checks": checks })
+        }
+        UiRequest::DiagReport {} => {
+            let snapshot = backend.snapshot();
+            let checks = diagnostics::full_checks(&backend.diag_input(&snapshot));
+            let logs = diagnostics::read_recent_logs(60);
+            let report = diagnostics::build_report(
+                &snapshot.state.effective_host_name,
+                snapshot.host_online,
+                snapshot.state.version.as_deref(),
+                &checks,
+                &logs,
+            );
+            json!({ "report": report })
+        }
+        UiRequest::Qr { url } => {
+            let snapshot = backend.snapshot();
+            anyhow::ensure!(
+                snapshot.web_urls.iter().any(|allowed| allowed == &url),
+                "unknown link"
+            );
+            let svg = crate::qr::svg_for(&url)?;
+            json!({ "url": url, "svg": svg })
         }
         UiRequest::Logs { lines } => {
             let path = diagnostics::host_log_path().map(|p| p.display().to_string());

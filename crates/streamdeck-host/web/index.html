@@ -88,6 +88,10 @@
     pointer-events: none; }
   #menuButton { position: fixed; top: 5vh; right: 5vw; opacity: .85; text-align: center; }
   body.idle #menuButton { opacity: 0; pointer-events: none; }
+  @media (pointer: coarse) {
+    #menuButton { top: 14px; right: 14px; min-width: 68px; min-height: 44px; opacity: .75; }
+    body.idle #menuButton { opacity: .45; pointer-events: auto; }
+  }
   #menu { position: fixed; top: 0; right: 0; bottom: 0; left: 0; display: flex; align-items: center;
     justify-content: center; background: rgba(0,0,0,.55); padding: 5vh 5vw; }
   #menu .card { max-width: 30rem; padding: 1.2rem 1.4rem; }
@@ -142,8 +146,8 @@
         <button id="askCode" class="primary big" type="button">Show a code on the PC</button>
       </div>
       <p class="status" id="pairStatus" role="status"></p>
-      <p class="note">The code appears in the StreamDeck desktop app and as a notification on the PC (and in the Steam
-        Deck's picture, while it streams). It is also in <code>$XDG_RUNTIME_DIR/streamdeck-web-code</code> on the PC.</p>
+      <p class="note">The code appears in the StreamDeck desktop app and as a notification on the host PC (or in the Steam
+        Deck's picture while it streams).</p>
     </div>
     <div>
       <div class="boxes" id="codeBoxes" aria-label="Code">

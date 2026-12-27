@@ -164,13 +164,16 @@
     const boxes = $('codeBoxes').children;
     for (let i = 0; i < boxes.length; i++) {
       boxes[i].textContent = code[i] || '';
-      boxes[i].classList.toggle('next', i === code.length);
+      boxes[i].classList.toggle('next', codeAsked && i === code.length);
     }
     $('codeBoxes').setAttribute('aria-label', 'Code: ' + (code ? code.split('').join(' ') : 'empty'));
+    document.querySelectorAll('[data-digit]').forEach((el) => { el.disabled = !codeAsked || pairing; });
+    $('erase').disabled = !codeAsked || pairing || !code.length;
+    $('pairButton').disabled = !codeAsked || pairing || code.length !== 6;
   }
 
   function typeDigit(d) {
-    if (pairing || code.length >= 6) return;
+    if (!codeAsked || pairing || code.length >= 6) return;
     code += d;
     renderCode();
     setStatus('pairStatus', '');
@@ -178,7 +181,7 @@
   }
 
   function eraseDigit() {
-    if (pairing) return;
+    if (!codeAsked || pairing) return;
     code = code.slice(0, -1);
     renderCode();
   }
@@ -188,7 +191,8 @@
     try {
       await api('/api/pair/request', {});
       codeAsked = true;
-      setStatus('pairStatus', 'The code is on the PC\'s screen now. Enter its six digits.');
+      renderCode();
+      setStatus('pairStatus', 'Step 2: Enter the six-digit code shown on the PC.');
       if (!$('pair').hidden) focusEl($('pad1'));
     } catch (e) {
       setStatus('pairStatus', friendly(e), true);
@@ -483,6 +487,8 @@
     return e.status === 400 || e.status === 403 || e.status === 404;
   }
 
+  let iceFailures = 0;
+
   async function connect() {
     closePeer();
     const conn = new RTCPeerConnection({ bundlePolicy: 'max-bundle' });
@@ -518,12 +524,18 @@
       if (pc !== conn) return;
       if (conn.connectionState === 'connected') {
         retryMs = FIRST_RETRY_MS;
+        iceFailures = 0;
         setWaiting(false);
         toast('', 0);
         showMenuButton();
         clearTimeout(disconnectTimer);
       } else if (conn.connectionState === 'failed' || conn.connectionState === 'closed') {
-        retry('The connection to the PC broke.');
+        iceFailures += 1;
+        if (iceFailures >= 2) {
+          retry('Media connection blocked. Allow UDP ports 47991-47995 on the host PC firewall (sudo ufw allow 47991:47995/udp).');
+        } else {
+          retry('The connection to the PC broke.');
+        }
       } else if (conn.connectionState === 'disconnected') {
         // Browsers wait up to half a minute before calling this "failed"; the PC is either back within seconds or gone.
         clearTimeout(disconnectTimer);

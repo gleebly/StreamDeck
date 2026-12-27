@@ -57,6 +57,7 @@ pub enum View {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SavedButton {
     Connect,
+    RePair,
     Remove,
 }
 
@@ -142,6 +143,7 @@ pub enum ConfirmReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
     SavedConnect(usize),
+    SavedRePair(usize),
     SavedRemove(usize),
     Found(usize),
     ScanAgain,
@@ -364,8 +366,16 @@ impl PairUiState {
             UiInput::Left | UiInput::Right => {
                 let right = input == UiInput::Right;
                 self.focus = match self.focus {
-                    BrowseFocus::Saved(i, _) => {
-                        BrowseFocus::Saved(i, if right { SavedButton::Remove } else { SavedButton::Connect })
+                    BrowseFocus::Saved(i, b) => {
+                        let next = match (b, right) {
+                            (SavedButton::Connect, true) => SavedButton::RePair,
+                            (SavedButton::RePair, true) => SavedButton::Remove,
+                            (SavedButton::Remove, true) => SavedButton::Remove,
+                            (SavedButton::Remove, false) => SavedButton::RePair,
+                            (SavedButton::RePair, false) => SavedButton::Connect,
+                            (SavedButton::Connect, false) => SavedButton::Connect,
+                        };
+                        BrowseFocus::Saved(i, next)
                     }
                     BrowseFocus::ScanAgain | BrowseFocus::Manual => {
                         if right { BrowseFocus::Manual } else { BrowseFocus::ScanAgain }
@@ -411,6 +421,22 @@ impl PairUiState {
                     .map(|(_, addr, _)| *addr)
                     .collect();
                 vec![PickCommand::Connect { host_id: host.host_id.clone(), endpoints }]
+            }
+            BrowseFocus::Saved(i, SavedButton::RePair) => {
+                self.confirm_remove = None;
+                let Some(host) = self.saved.get(i) else { return Vec::new() };
+                let addr = self
+                    .online
+                    .iter()
+                    .find(|(id, _, _)| id.eq_ignore_ascii_case(&host.host_id))
+                    .map(|(_, addr, _)| *addr)
+                    .or_else(|| host.endpoint_addrs().into_iter().next());
+                let Some(addr) = addr else {
+                    self.open_manual();
+                    self.manual.error = Some("No saved address for this PC. Enter its IP address to re-pair.".into());
+                    return Vec::new();
+                };
+                vec![self.begin_pairing(addr, host.host_name.clone())]
             }
             BrowseFocus::Saved(i, SavedButton::Remove) => {
                 let Some(host) = self.saved.get(i) else { return Vec::new() };
@@ -684,6 +710,7 @@ impl PairUiState {
     pub fn tap(&mut self, target: Target) -> Vec<PickCommand> {
         match (self.view, target) {
             (View::Browse, Target::SavedConnect(i)) => self.focus = BrowseFocus::Saved(i, SavedButton::Connect),
+            (View::Browse, Target::SavedRePair(i)) => self.focus = BrowseFocus::Saved(i, SavedButton::RePair),
             (View::Browse, Target::SavedRemove(i)) => self.focus = BrowseFocus::Saved(i, SavedButton::Remove),
             (View::Browse, Target::Found(i)) => self.focus = BrowseFocus::Found(i),
             (View::Browse, Target::ScanAgain) => self.focus = BrowseFocus::ScanAgain,
@@ -736,13 +763,15 @@ const CARD_GAP: i32 = 12;
 const SECTION_TITLE_H: i32 = 34;
 const BUTTON_H: i32 = 40;
 
-fn saved_buttons(card: Rect) -> (Rect, Rect) {
-    let narrow = card.width() < 520;
-    let (cw, rw) = if narrow { (96, 84) } else { (124, 104) };
+fn saved_buttons(card: Rect) -> (Rect, Rect, Rect) {
+    let narrow = card.width() < 600;
+    let (cw, pw, rw) = if narrow { (86, 78, 76) } else { (112, 96, 96) };
+    let gap = 8;
     let y = card.y() + (SAVED_CARD_H - BUTTON_H) / 2;
     let remove = Rect::new(card.right() - 16 - rw, y, rw as u32, BUTTON_H as u32);
-    let connect = Rect::new(remove.x() - 10 - cw, y, cw as u32, BUTTON_H as u32);
-    (connect, remove)
+    let repair = Rect::new(remove.x() - gap - pw, y, pw as u32, BUTTON_H as u32);
+    let connect = Rect::new(repair.x() - gap - cw, y, cw as u32, BUTTON_H as u32);
+    (connect, repair, remove)
 }
 
 pub fn browse_layout(w: i32, h: i32, state: &PairUiState) -> BrowseLayout {
@@ -756,8 +785,9 @@ pub fn browse_layout(w: i32, h: i32, state: &PairUiState) -> BrowseLayout {
         y += SECTION_TITLE_H;
         for i in 0..state.saved.len() {
             let card = Rect::new(x, y, cw as u32, SAVED_CARD_H as u32);
-            let (connect, remove) = saved_buttons(card);
+            let (connect, repair, remove) = saved_buttons(card);
             items.push((Target::SavedConnect(i), connect));
+            items.push((Target::SavedRePair(i), repair));
             items.push((Target::SavedRemove(i), remove));
             y += SAVED_CARD_H + CARD_GAP;
         }
@@ -786,6 +816,7 @@ pub fn browse_layout(w: i32, h: i32, state: &PairUiState) -> BrowseLayout {
 pub fn focus_rect(layout: &BrowseLayout, focus: BrowseFocus) -> Option<Rect> {
     let target = match focus {
         BrowseFocus::Saved(i, SavedButton::Connect) => Target::SavedConnect(i),
+        BrowseFocus::Saved(i, SavedButton::RePair) => Target::SavedRePair(i),
         BrowseFocus::Saved(i, SavedButton::Remove) => Target::SavedRemove(i),
         BrowseFocus::Found(i) => Target::Found(i),
         BrowseFocus::ScanAgain => Target::ScanAgain,
@@ -1057,7 +1088,7 @@ fn draw_browse(
     for (i, host) in state.saved.iter().enumerate() {
         let Some(&(_, connect)) = l.items.iter().find(|(t, _)| *t == Target::SavedConnect(i)) else { continue };
         let card = shift(Rect::new(cx, connect.y() - (SAVED_CARD_H - BUTTON_H) / 2, cw as u32, SAVED_CARD_H as u32));
-        let (connect, remove) = saved_buttons(card);
+        let (connect, repair, remove) = saved_buttons(card);
         let card_focused = matches!(state.focus, BrowseFocus::Saved(f, _) if f == i);
         theme::draw_shadow(canvas, card, 18, 120);
         theme::fill_rounded_rect(canvas, card, 18, if card_focused { theme::BG_ELEVATED } else { theme::BG_SURFACE });
@@ -1084,8 +1115,10 @@ fn draw_browse(
         }
         let confirming = state.confirm_remove.as_deref() == Some(host.host_id.as_str());
         let f_connect = state.focus == BrowseFocus::Saved(i, SavedButton::Connect);
+        let f_repair = state.focus == BrowseFocus::Saved(i, SavedButton::RePair);
         let f_remove = state.focus == BrowseFocus::Saved(i, SavedButton::Remove);
         draw_button(canvas, fonts, connect, "Connect", 15, Some(theme::ACCENT_SKY), f_connect || hovered == Some(Target::SavedConnect(i)));
+        draw_button(canvas, fonts, repair, "Re-pair", 15, None, f_repair || hovered == Some(Target::SavedRePair(i)));
         let (rlabel, rfill) = if confirming { ("Sure?", Some(theme::ACCENT_CORAL)) } else { ("Remove", None) };
         draw_button(canvas, fonts, remove, rlabel, 15, rfill, f_remove || hovered == Some(Target::SavedRemove(i)));
     }
@@ -1525,12 +1558,29 @@ pub fn run_host_picker(app: &mut SdlApp, store: &mut HostStore, can_return: bool
         for cmd in commands {
             dirty = true;
             match cmd {
-                PickCommand::Scan => spawn_worker(
-                    &tx,
-                    "ds-discover",
-                    move || WorkerMsg::Scan(net::discover_lan_hosts(port, SCAN_FOR)),
-                    WorkerMsg::Scan(Vec::new()),
-                ),
+                PickCommand::Scan => {
+                    let saved_eps: Vec<SocketAddr> = state
+                        .saved
+                        .iter()
+                        .flat_map(SavedHost::endpoint_addrs)
+                        .collect();
+                    spawn_worker(
+                        &tx,
+                        "ds-discover",
+                        move || {
+                            let mut hosts = net::discover_lan_hosts(port, SCAN_FOR);
+                            let saved_online = net::probe_saved_hosts(&saved_eps, Duration::from_millis(700));
+                            for h in saved_online {
+                                if !hosts.iter().any(|k| k.host_id_hex.eq_ignore_ascii_case(&h.host_id_hex)) {
+                                    hosts.push(h);
+                                }
+                            }
+                            hosts.sort_by_key(|h| h.rtt);
+                            WorkerMsg::Scan(hosts)
+                        },
+                        WorkerMsg::Scan(Vec::new()),
+                    );
+                }
                 PickCommand::Probe { seq, text } => spawn_worker(
                     &tx,
                     "ds-probe",
@@ -1539,8 +1589,19 @@ pub fn run_host_picker(app: &mut SdlApp, store: &mut HostStore, can_return: bool
                         if addrs.is_empty() {
                             return WorkerMsg::Probe(seq, Err(format!("Could not find '{text}'")));
                         }
-                        let found = addrs.iter().find_map(|&a| net::probe_direct_host(a, PROBE_FOR));
-                        WorkerMsg::Probe(seq, found.ok_or_else(|| format!("No StreamDeck PC answered at {text}")))
+                        if let Some(found) = addrs.iter().find_map(|&a| net::probe_direct_host(a, PROBE_FOR)) {
+                            return WorkerMsg::Probe(seq, Ok(found));
+                        }
+                        let msg = if addrs.iter().any(|&a| net::ping_probe_alive(a, Duration::from_millis(450))) {
+                            format!(
+                                "PC at {text} responded, but discovery/pairing is unavailable on this path (enable Discoverable or connect via LAN/Tailscale/ZeroTier)."
+                            )
+                        } else {
+                            format!(
+                                "No StreamDeck PC answered at {text}. Check that StreamDeck Host is running, VPN/ZeroTier/Tailscale is connected, and UDP port {port} is allowed."
+                            )
+                        };
+                        WorkerMsg::Probe(seq, Err(msg))
                     },
                     WorkerMsg::Probe(seq, Err("Could not start the search".into())),
                 ),
@@ -1725,6 +1786,8 @@ mod tests {
         assert_eq!(s.found.len(), 2);
         assert_eq!(s.online.len(), 1);
         s.input(UiInput::Right);
+        assert_eq!(s.focus, BrowseFocus::Saved(0, SavedButton::RePair));
+        s.input(UiInput::Right);
         assert_eq!(s.focus, BrowseFocus::Saved(0, SavedButton::Remove));
         s.input(UiInput::Down);
         assert_eq!(s.focus, BrowseFocus::Found(0));
@@ -1739,6 +1802,7 @@ mod tests {
         s.input(UiInput::PrevSection);
         assert!(matches!(s.focus, BrowseFocus::Saved(0, _)));
         // Connect hands over where the PC was just seen.
+        s.input(UiInput::Left);
         s.input(UiInput::Left);
         let cmds = s.input(UiInput::Accept);
         assert_eq!(cmds, vec![PickCommand::Connect { host_id: "aa".repeat(16), endpoints: vec![found(0xAA, "").addr] }]);
@@ -1756,6 +1820,9 @@ mod tests {
     fn removing_a_paired_pc_needs_a_second_press() {
         let mut s = PairUiState::new(vec![saved("a", "Den PC"), saved("b", "Office")], true);
         s.input(UiInput::Right);
+        assert_eq!(s.focus, BrowseFocus::Saved(0, SavedButton::RePair));
+        s.input(UiInput::Right);
+        assert_eq!(s.focus, BrowseFocus::Saved(0, SavedButton::Remove));
         assert!(s.input(UiInput::Accept).is_empty());
         assert_eq!(s.confirm_remove.as_deref(), Some("a"));
         // Moving away forgets the first press.
@@ -1775,6 +1842,7 @@ mod tests {
     fn removing_the_only_saved_pc_moves_focus_to_scan_again() {
         let mut s = PairUiState::new(vec![saved("a", "Den PC")], true);
         s.on_scan(vec![found(2, "Office")]);
+        s.input(UiInput::Right);
         s.input(UiInput::Right);
         assert_eq!(s.focus, BrowseFocus::Saved(0, SavedButton::Remove));
         assert!(s.input(UiInput::Accept).is_empty());

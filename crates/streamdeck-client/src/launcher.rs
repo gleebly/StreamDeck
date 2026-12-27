@@ -70,6 +70,7 @@ const QUALITY_PRESETS: &[(u16, u16, u16, &str)] = &[
     (1920, 1080, 60, "1080p · 60 Hz"),
     (1920, 1080, 120, "1080p · 120 Hz"),
     (2560, 1440, 60, "1440p · 60 Hz"),
+    (1280, 720, 60, "720p · 60 Hz"),
 ];
 
 /// The bitrate caps the settings drawer steps through, in Mbps.
@@ -278,6 +279,22 @@ const FOOTER_HINTS: [&[(&str, &str)]; 4] = [
     &[("A", "Play"), ("B", "Quit")],
 ];
 
+const FOOTER_HINTS_KB: [&[(&str, &str)]; 4] = [
+    &[
+        ("Enter", "Play"),
+        ("/", "Search"),
+        ("Y", "Quality"),
+        ("Tab", "Filter"),
+        ("R", "Refresh"),
+        ("M", "Settings"),
+        ("P", "Switch PC"),
+        ("Esc", "Quit"),
+    ],
+    &[("Enter", "Play"), ("/", "Search"), ("Tab", "Filter"), ("M", "Settings"), ("Esc", "Quit")],
+    &[("Enter", "Play"), ("M", "Settings"), ("Esc", "Quit")],
+    &[("Enter", "Play"), ("Esc", "Quit")],
+];
+
 fn hints_width(hints: &[(&str, &str)]) -> i32 {
     let n = i32::try_from(hints.len()).unwrap_or(0);
     hints.iter().map(|(k, l)| theme::key_hint_width(k, l)).sum::<i32>() + HINT_GAP * (n - 1).max(0)
@@ -329,9 +346,21 @@ impl LibraryFilter {
 
 /// Indices into `apps` the grid shows under `filter`. The Desktop always comes first, so no tab is ever empty: Recent
 /// is the `RECENT_LIMIT` games played last, newest first; Running is what runs on the PC now.
+#[cfg(test)]
 fn filter_apps(apps: &[LauncherApp], filter: LibraryFilter) -> Vec<usize> {
-    let desktop = apps.iter().position(|a| a.app_id == 0);
-    let games = apps.iter().enumerate().filter(|(_, a)| a.app_id != 0);
+    filter_apps_with_query(apps, filter, "")
+}
+
+fn filter_apps_with_query(apps: &[LauncherApp], filter: LibraryFilter, query: &str) -> Vec<usize> {
+    let q = query.trim().to_ascii_lowercase();
+    let matches_q = |a: &LauncherApp| q.is_empty() || a.name.to_ascii_lowercase().contains(&q);
+    let desktop = apps
+        .iter()
+        .position(|a| a.app_id == 0 && (q.is_empty() || "desktop".contains(&q)));
+    let games = apps
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.app_id != 0 && matches_q(a));
     let mut out: Vec<usize> = desktop.into_iter().collect();
     match filter {
         LibraryFilter::All => out.extend(games.map(|(i, _)| i)),
@@ -509,7 +538,18 @@ fn icon_button_at(x: i32) -> Rect {
 }
 
 /// `pc_label` is what the Active PC pill says (PC name, path and round trip).
+#[cfg(test)]
 fn compute_chrome_layout(win_w: u32, win_h: u32, layout: &GridLayout, pc_label: &str) -> ChromeLayout {
+    compute_chrome_layout_for(win_w, win_h, layout, pc_label, true)
+}
+
+fn compute_chrome_layout_for(
+    win_w: u32,
+    win_h: u32,
+    layout: &GridLayout,
+    pc_label: &str,
+    gamepad_hints: bool,
+) -> ChromeLayout {
     let w = i32::try_from(win_w).unwrap_or(i32::MAX);
     let h = i32::try_from(win_h).unwrap_or(i32::MAX);
 
@@ -542,8 +582,9 @@ fn compute_chrome_layout(win_w: u32, win_h: u32, layout: &GridLayout, pc_label: 
     let (brand_px, brand_right, pc_rect) = chosen;
 
     // Footer: the most hints that still leave the selected title a readable width.
+    let hint_sets = if gamepad_hints { &FOOTER_HINTS } else { &FOOTER_HINTS_KB };
     let mut footer = None;
-    for hints in FOOTER_HINTS {
+    for &hints in hint_sets {
         let hints_x = w.saturating_sub(hints_width(hints)).saturating_sub(FOOTER_MARGIN_R);
         let title_max_w = hints_x.saturating_sub(FOOTER_CLEARANCE).saturating_sub(FOOTER_TITLE_X);
         footer = Some((hints, hints_x, title_max_w));
@@ -1135,7 +1176,10 @@ pub fn run_launcher(
     let mut fonts = FontCache::new(&texture_creator);
 
     let mut filter = LibraryFilter::All;
-    let mut view = filter_apps(&catalog.apps, filter);
+    let mut search_active = false;
+    let mut search_query = String::new();
+    let mut last_input_gamepad = !app.controllers.is_empty();
+    let mut view = filter_apps_with_query(&catalog.apps, filter, &search_query);
     let mut selected: usize = initial_selected_app_id
         .and_then(|aid| view.iter().position(|&i| catalog.apps.get(i).is_some_and(|a| a.app_id == aid)))
         .unwrap_or(0);
@@ -1242,7 +1286,7 @@ pub fn run_launcher(
         let total_apps = view.len();
         let max_scroll = max_scroll_for(total_apps, &layout);
         let thumb_h = scrollbar_thumb_h(&layout, max_scroll);
-        let chrome = compute_chrome_layout(win_w, win_h, &layout, &pc_label);
+        let chrome = compute_chrome_layout_for(win_w, win_h, &layout, &pc_label, last_input_gamepad);
         let dlayout = drawer_layout(win_w, win_h);
         let doffset = drawer_offset(&dlayout, drawer.anim);
 
@@ -1299,16 +1343,64 @@ pub fn run_launcher(
                     }
                     _ => {}
                 },
+                Event::TextInput { text, .. } if search_active && !drawer.open => {
+                    let prev = search_query.len();
+                    for ch in text.chars().filter(|c| !c.is_control()) {
+                        if search_query.chars().count() < 48 {
+                            search_query.push(ch);
+                        }
+                    }
+                    if search_query.len() != prev {
+                        view = filter_apps_with_query(&catalog.apps, filter, &search_query);
+                        selected = 0;
+                        target_scroll_y = 0.0;
+                        scroll_y = 0.0;
+                        needs_redraw = true;
+                    }
+                }
                 Event::KeyDown {
                     scancode: Some(sc),
                     keymod,
                     repeat,
                     ..
                 } => {
+                    last_input_gamepad = false;
                     let ctrl = keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD);
                     let shift = keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD);
                     if sc == Scancode::Q && ctrl && shift {
                         trigger_quit = true;
+                    } else if search_active && !drawer.open {
+                        match sc {
+                            Scancode::Escape => {
+                                search_active = false;
+                                if !search_query.is_empty() {
+                                    search_query.clear();
+                                    view = filter_apps_with_query(&catalog.apps, filter, &search_query);
+                                    selected = 0;
+                                    target_scroll_y = 0.0;
+                                    scroll_y = 0.0;
+                                }
+                                needs_redraw = true;
+                            }
+                            Scancode::Backspace => {
+                                if search_query.pop().is_some() {
+                                    view = filter_apps_with_query(&catalog.apps, filter, &search_query);
+                                    selected = 0;
+                                    target_scroll_y = 0.0;
+                                    scroll_y = 0.0;
+                                    needs_redraw = true;
+                                }
+                            }
+                            Scancode::Return | Scancode::KpEnter if !repeat => {
+                                search_active = false;
+                                needs_redraw = true;
+                            }
+                            Scancode::Left => move_delta = Some((-1, 0)),
+                            Scancode::Right => move_delta = Some((1, 0)),
+                            Scancode::Up => move_delta = Some((0, -1)),
+                            Scancode::Down => move_delta = Some((0, 1)),
+                            _ => {}
+                        }
                     } else if drawer.open {
                         match sc {
                             Scancode::Up | Scancode::W => move_delta = Some((0, -1)),
@@ -1332,21 +1424,36 @@ pub fn run_launcher(
                             Scancode::PageUp => move_delta = Some((0, -PAGE_ROWS)),
                             Scancode::PageDown => move_delta = Some((0, PAGE_ROWS)),
                             _ if repeat => {}
+                            Scancode::Slash => {
+                                search_active = true;
+                                needs_redraw = true;
+                            }
+                            Scancode::F if ctrl => {
+                                search_active = true;
+                                needs_redraw = true;
+                            }
                             Scancode::Home => jump_to = Some(0),
                             Scancode::End => jump_to = Some(total_apps.saturating_sub(1)),
                             Scancode::Return | Scancode::KpEnter | Scancode::Space => trigger_launch = true,
                             Scancode::R | Scancode::F5 => trigger_refresh = true,
                             Scancode::Y => quick_row = Some(DrawerRow::Quality),
                             Scancode::C => quick_row = Some(DrawerRow::Codec),
-                            Scancode::B => quick_row = Some(DrawerRow::Browser),
-                            Scancode::V => quick_row = Some(DrawerRow::MonitorsOff),
                             Scancode::Tab => set_filter = Some(filter.step(if shift { -1 } else { 1 })),
                             Scancode::Num1 => set_filter = Some(LibraryFilter::All),
                             Scancode::Num2 => set_filter = Some(LibraryFilter::Recent),
                             Scancode::Num3 => set_filter = Some(LibraryFilter::Running),
                             Scancode::M | Scancode::F2 => trigger_drawer = true,
                             Scancode::P => trigger_switch_host = true,
-                            Scancode::Escape => trigger_quit = true,
+                            Scancode::Escape => {
+                                if !search_query.is_empty() {
+                                    search_query.clear();
+                                    view = filter_apps_with_query(&catalog.apps, filter, &search_query);
+                                    selected = 0;
+                                    needs_redraw = true;
+                                } else {
+                                    trigger_quit = true;
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -1463,6 +1570,9 @@ pub fn run_launcher(
         if let Some(gp) = read_merged_controllers(&app.controllers) {
             if gp.buttons != last_gp_buttons {
                 last_gp_buttons = gp.buttons;
+                if gp.buttons != 0 {
+                    last_input_gamepad = true;
+                }
                 needs_redraw = true;
             }
             let lb_rb = buttons::LB | buttons::RB;
@@ -1689,7 +1799,7 @@ pub fn run_launcher(
         if let Some(f) = set_filter.filter(|f| *f != filter) {
             let keep = view.get(selected).and_then(|&i| catalog.apps.get(i)).map(|a| a.app_id);
             filter = f;
-            view = filter_apps(&catalog.apps, filter);
+            view = filter_apps_with_query(&catalog.apps, filter, &search_query);
             selected = keep.and_then(|id| view.iter().position(|&i| catalog.apps.get(i).is_some_and(|a| a.app_id == id))).unwrap_or(0);
             let max = max_scroll_for(view.len(), &layout);
             target_scroll_y = scroll_to_show(selected, &layout, 0.0, max);
@@ -1970,8 +2080,18 @@ pub fn run_launcher(
             draw_drawer(canvas, &mut fonts, &drawer, &prefs, &host, &catalog.host_name, hovered_drawer);
         }
 
-        // Optional toast pill (e.g. quality preset switch, library notice), cut to fit the window.
-        if let Some((ref msg, _, _, accent)) = toast {
+        // Optional toast pill (or live search bar when typing `/` or `Ctrl+F`).
+        if search_active || !search_query.is_empty() {
+            let label = if search_active {
+                format!("Search: {search_query}_")
+            } else {
+                format!("Filter: {search_query} (Esc to clear)")
+            };
+            let room = (win_w as i32).saturating_sub(40);
+            let tw = theme::pill_width(&label, true).max(240).min(room);
+            let rect = Rect::new(((win_w as i32 - tw) / 2).max(20), layout.viewport_top + 14, tw.max(1) as u32, theme::PILL_H as u32);
+            theme::draw_pill(canvas, &mut fonts, rect, &label, theme::ACCENT_SKY, true, PillStyle::Active, false);
+        } else if let Some((ref msg, _, _, accent)) = toast {
             let room = (win_w as i32).saturating_sub(40);
             let tw = theme::pill_width(msg, true).min(room);
             let rect = Rect::new(((win_w as i32 - tw) / 2).max(20), layout.viewport_top + 14, tw.max(1) as u32, theme::PILL_H as u32);
@@ -2263,7 +2383,7 @@ mod tests {
         assert_eq!(p.value(DrawerRow::Quality, &host), "800p · 90 Hz");
         p.activate(DrawerRow::Quality, -1);
         p.activate(DrawerRow::Quality, -1);
-        assert_eq!(p.value(DrawerRow::Quality, &host), "1440p · 60 Hz", "left wraps to the last preset");
+        assert_eq!(p.value(DrawerRow::Quality, &host), "720p · 60 Hz", "left wraps to the last preset");
 
         p.activate(DrawerRow::Codec, 1);
         assert_eq!(p.profile.codec, VideoCodec::Hevc);

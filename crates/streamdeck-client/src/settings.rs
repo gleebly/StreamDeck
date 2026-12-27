@@ -17,6 +17,7 @@ pub struct Settings {
     pub hud: Option<String>,
     pub pacing: Option<String>,
     pub max_bitrate_kbps: Option<u32>,
+    pub fullscreen: Option<bool>,
     file: Option<PathBuf>,
 }
 
@@ -55,6 +56,13 @@ impl Settings {
                         .filter(|&v| v > 0)
                         .map(|v| v.clamp(2_000, 300_000));
                 }
+                "fullscreen" => {
+                    s.fullscreen = match value {
+                        "true" | "1" | "on" | "yes" => Some(true),
+                        "false" | "0" | "off" | "no" => Some(false),
+                        _ => None,
+                    };
+                }
                 _ => {}
             }
         }
@@ -64,7 +72,13 @@ impl Settings {
     fn to_text(&self) -> String {
         let mut text = String::new();
         let bitrate = self.max_bitrate_kbps.map(|b| b.to_string());
-        for (key, value) in [("hud", &self.hud), ("pacing", &self.pacing), ("max_bitrate_kbps", &bitrate)] {
+        let fullscreen = self.fullscreen.map(|f| if f { "true" } else { "false" }.to_string());
+        for (key, value) in [
+            ("hud", &self.hud),
+            ("pacing", &self.pacing),
+            ("max_bitrate_kbps", &bitrate),
+            ("fullscreen", &fullscreen),
+        ] {
             if let Some(value) = value {
                 text += &format!("{key}={value}\n");
             }
@@ -112,9 +126,14 @@ mod tests {
 
     #[test]
     fn survives_a_round_trip_and_ignores_junk() {
-        let s = Settings { hud: Some("OFF".into()), max_bitrate_kbps: Some(85_000), ..Default::default() };
+        let s = Settings {
+            hud: Some("OFF".into()),
+            max_bitrate_kbps: Some(85_000),
+            fullscreen: Some(true),
+            ..Default::default()
+        };
         assert_eq!(Settings::parse(&s.to_text()), s);
-        assert_eq!(Settings::parse("garbage\nmax_bitrate_kbps=lots\n"), Settings::default());
+        assert_eq!(Settings::parse("garbage\nmax_bitrate_kbps=lots\nfullscreen=maybe\n"), Settings::default());
     }
 
     #[test]

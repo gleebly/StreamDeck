@@ -771,7 +771,37 @@ fn init_client_logger() -> Option<std::path::PathBuf> {
     path
 }
 
+#[cfg(target_os = "windows")]
+fn configure_bundled_gstreamer(role: &str) {
+    let Some(exe_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf)) else {
+        return;
+    };
+    let plugins = exe_dir.join("gst-plugins");
+    if !plugins.is_dir() {
+        return;
+    }
+    // SAFETY: called on the main thread before spawning threads or initializing GStreamer.
+    unsafe {
+        if std::env::var_os("GST_PLUGIN_SYSTEM_PATH").is_none() {
+            std::env::set_var("GST_PLUGIN_SYSTEM_PATH", "");
+        }
+        if std::env::var_os("GST_PLUGIN_PATH").is_none() {
+            std::env::set_var("GST_PLUGIN_PATH", &plugins);
+        }
+        if std::env::var_os("GST_REGISTRY_1_0").is_none() {
+            let reg_dir = std::env::var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(|d| std::path::PathBuf::from(d).join("StreamDeck"))
+                .unwrap_or(exe_dir);
+            let _ = std::fs::create_dir_all(&reg_dir);
+            std::env::set_var("GST_REGISTRY_1_0", reg_dir.join(format!("gst-registry-{role}.bin")));
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(target_os = "windows")]
+    configure_bundled_gstreamer("client");
     #[cfg(target_os = "windows")]
     unsafe {
         timeBeginPeriod(1);
@@ -854,7 +884,8 @@ fn main() -> Result<()> {
     });
 
     // Create the SDL2 window/canvas/controllers ONCE so Launcher <-> Game transitions never flicker!
-    let mut sdl_app = ui::SdlApp::init(args.width as u32, args.height as u32, args.fullscreen)?;
+    let start_fullscreen = args.fullscreen || settings::Settings::load().fullscreen.unwrap_or(false);
+    let mut sdl_app = ui::SdlApp::init(args.width as u32, args.height as u32, start_fullscreen)?;
     // Held to the end of `main`.
     let lock_file = settings::config_dir().map(|d| d.join("client.lock"));
     let Some(_only_client) = instance::acquire(lock_file.as_deref(), Duration::from_secs(2)) else {

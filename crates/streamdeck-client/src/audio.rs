@@ -4,7 +4,7 @@ use anyhow::{Result, bail};
 use sdl2::AudioSubsystem;
 use sdl2::audio::{AudioCallback, AudioDevice, AudioSpecDesired};
 use std::ffi::{c_int, c_void};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -160,6 +160,7 @@ struct Player {
     reported_at: Instant,
     /// Counts callbacks, so that the UI can tell a device that stopped asking for sound. Lock-free for this thread.
     callbacks: Arc<AtomicU64>,
+    muted: Arc<AtomicBool>,
 }
 
 impl AudioCallback for Player {
@@ -190,6 +191,9 @@ impl AudioCallback for Player {
         }
         self.buffer
             .fill(out, now.saturating_duration_since(e).as_secs_f64() * 1000.0);
+        if self.muted.load(Ordering::Relaxed) {
+            out.fill(0);
+        }
         if now.saturating_duration_since(self.reported_at) >= Duration::from_secs(1)
             && let Ok(mut stats) = self.stats.try_lock()
         {
@@ -219,13 +223,15 @@ fn no_packets() -> AudioPackets {
 pub struct AudioOutput {
     device: AudioDevice<Player>,
     callbacks: Arc<AtomicU64>,
+    muted: Arc<AtomicBool>,
 }
 
 impl AudioOutput {
-    pub fn open(
+    pub fn open_with_mute(
         audio: &AudioSubsystem,
         packets: AudioPackets,
         stats: Arc<Mutex<TelemetryStats>>,
+        muted: Arc<AtomicBool>,
     ) -> Result<Self, OpenFailed> {
         let decoder = match OpusDecoder::new() {
             Ok(decoder) => decoder,
@@ -238,6 +244,7 @@ impl AudioOutput {
         };
         let now = Instant::now();
         let callbacks = Arc::new(AtomicU64::new(0));
+        let muted_cb = Arc::clone(&muted);
         // SDL builds the player only once the device is open, so the packets stay here when it does not open.
         let mut packets = Some(packets);
         let opened = audio.open_playback(None, &spec, |_| Player {
@@ -248,18 +255,24 @@ impl AudioOutput {
             stats,
             reported_at: now,
             callbacks: Arc::clone(&callbacks),
+            muted: Arc::clone(&muted_cb),
         });
         match opened {
             Ok(device) => {
                 device.resume();
                 log::info!("Audio: {} samples per callback", device.spec().samples);
-                Ok(Self { device, callbacks })
+                Ok(Self { device, callbacks, muted })
             }
             Err(e) => Err(OpenFailed {
                 error: anyhow::anyhow!("SDL2 open_playback failed: {e}"),
                 packets: packets.unwrap_or_else(no_packets),
             }),
         }
+    }
+
+    /// Reopens with the same mute flag handle (or caller passes `muted`).
+    pub fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Relaxed);
     }
 
     /// How often the sound card has asked for sound so far.

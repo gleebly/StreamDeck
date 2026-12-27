@@ -331,6 +331,22 @@ pub struct UpdateOutcome {
     pub cli_overridden_fields: Vec<String>,
 }
 
+/// Features supported by this host platform so the UI hides controls that do not apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Capabilities {
+    pub browser_client: bool,
+    pub virtual_display: bool,
+}
+
+impl Default for Capabilities {
+    fn default() -> Self {
+        Self {
+            browser_client: cfg!(target_os = "linux"),
+            virtual_display: cfg!(target_os = "linux"),
+        }
+    }
+}
+
 /// Everything the window shows, gathered in one go.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AppSnapshot {
@@ -343,6 +359,8 @@ pub struct AppSnapshot {
     pub service: ServiceStatus,
     pub host_install_hint: &'static str,
     pub zerotier_endpoints: Vec<String>,
+    pub vpn_interfaces: Vec<String>,
+    pub capabilities: Capabilities,
     pub web_urls: Vec<String>,
     /// The QR code of `web_urls[0]`.
     pub qr_svg: Option<String>,
@@ -587,6 +605,7 @@ impl Backend {
             )
             .map(|ip| std::net::SocketAddr::new(ip, state.udp_port).to_string())
             .collect();
+        let vpn_interfaces = addrs.vpn_interfaces.clone();
         let input = DiagInput {
             host_online,
             host_version: state.version.clone(),
@@ -607,6 +626,8 @@ impl Backend {
             service,
             host_install_hint: service::NOT_INSTALLED,
             zerotier_endpoints,
+            vpn_interfaces,
+            capabilities: Capabilities::default(),
             web_urls,
             qr_svg,
             diagnostics_summary,
