@@ -101,7 +101,7 @@
             <div class="connect-info">
               <h3 class="label">This PC</h3>
               <p class="big-name" id="qc-name">—</p>
-              <h3 class="label">Addresses for your Steam Deck</h3>
+              <h3 class="label">Addresses for Steam Deck or PC client</h3>
               <ul class="endpoint-list" id="qc-endpoints"></ul>
               <h3 class="label" id="qc-url-label">Browser / TV link</h3>
               <div class="url-row">
@@ -278,7 +278,7 @@
           </div>
         </div>
         <p class="help" id="log-path"></p>
-        <pre class="log" id="log-view" tabindex="0" aria-label="Host log, newest last"></pre>
+        <pre class="log" id="log-view" tabindex="0" role="region" aria-label="Host log, newest last"></pre>
       </article>
     </section>
   </main>
@@ -294,9 +294,9 @@
   </div>
   <div role="tabpanel" class="tab-panel" id="sync-panel-deck" aria-labelledby="sync-tab-deck" tabindex="0">
     <ol class="steps">
-      <li><span class="step-title">Open StreamDeck on your Steam Deck</span><span>Choose <strong>Switch or Pair Desktop PC</strong>.</span></li>
+      <li><span class="step-title">Open StreamDeck on your Steam Deck or PC</span><span>Choose <strong>Switch or Pair Desktop PC</strong>.</span></li>
       <li><span class="step-title">Pick this PC</span><span>It is listed under <strong>Available PCs on Your Network</strong> as <strong id="sync-host-name">this PC</strong>. Not there? Choose <strong>Enter Address</strong> and type one of the addresses below.</span></li>
-      <li><span class="step-title">Type the PIN</span><span>A 6-digit PIN appears here. Enter it on the Deck. No SSH or passwords needed.</span></li>
+      <li><span class="step-title">Type the PIN</span><span>A 6-digit PIN appears here. Enter it on the client. No SSH or passwords needed.</span></li>
     </ol>
     <ul class="endpoint-list" id="sync-deck-addrs"></ul>
     <div class="pin-watch" id="sync-deck-watch" aria-live="polite"></div>

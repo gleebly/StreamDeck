@@ -96,7 +96,7 @@
   }
 
   function showError(text) {
-    setText('error-text', sentence(text) || 'Something went wrong.');
+    setText('error-text', sentence(text) || 'Could not complete the action. Try again.');
     show('error-banner', true);
   }
 
@@ -219,7 +219,7 @@
     window.clearTimeout(waiting.timer);
     ui.pending.delete(msg.id);
     if (msg.ok) waiting.resolve(msg.data);
-    else waiting.reject(new Error(String(msg.error || 'Something went wrong.')));
+    else waiting.reject(new Error(String(msg.error || 'Could not complete the action. Try again.')));
   }
 
   Object.defineProperty(window, '__streamdeck', {
@@ -912,7 +912,7 @@
     if (!ui.snap) return;
     const changed = Object.keys(settingsPatch()).length;
     show('save-bar', changed > 0 || ui.saving);
-    $('btn-save').disabled = ui.saving || Boolean(validateSettings()) || !changed;
+    $('btn-save').disabled = ui.saving || !changed;
     setText('save-status', (ui.saving ? 'Saving… ' : '') + (changed ? plural(changed, 'unsaved change', 'unsaved changes') + '.' : ''));
   }
 
@@ -1046,8 +1046,16 @@
 
   // ---------- Tabs ----------
 
+  const TAB_TITLE = {
+    overview: 'Overview',
+    devices: 'Devices & Sync',
+    settings: 'Settings',
+    diagnostics: 'Diagnostics',
+  };
+
   function switchTab(name, focusHeading) {
     ui.tab = name;
+    document.title = (TAB_TITLE[name] ? TAB_TITLE[name] + ' — ' : '') + 'StreamDeck';
     for (const button of document.querySelectorAll('.nav-item')) {
       if (button.dataset.tab === name) button.setAttribute('aria-current', 'page');
       else button.removeAttribute('aria-current');
