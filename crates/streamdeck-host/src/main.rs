@@ -732,6 +732,32 @@ where
     }
 }
 
+/// Do not start the sender until the kernel has accepted the Welcome datagram.
+fn start_after_welcome<T>(
+    socket: &UdpSocket,
+    peer: SocketAddr,
+    welcome: &[u8],
+    start: impl FnOnce() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    socket.send_to(welcome, peer)?;
+    start()
+}
+
+fn apply_bitrate_cap(
+    abr: &mut AbrController,
+    body: &[u8],
+    session_id: u32,
+    min: u32,
+    max: u32,
+    now: Instant,
+) -> Result<(u32, u32, Vec<u8>)> {
+    let (cap, req_id) = decode_set_bitrate_cap_with_id(body)?;
+    let clamped = cap.clamp(min, max);
+    abr.set_max_bitrate_kbps(clamped);
+    let target = abr.decision(now).target_bitrate_kbps;
+    Ok((clamped, target, encode_bitrate_cap_ack(session_id, req_id, clamped, min, max)))
+}
+
 struct ActiveSession {
     session_id: u32,
     /// The paired device the session is for; `None`: a client on the shared PSK.
@@ -744,6 +770,8 @@ struct ActiveSession {
     client_nonce: [u8; 16],
     welcome_packet: Vec<u8>,
     client_addr: Arc<Mutex<SocketAddr>>,
+    prev_client_addr: Option<(SocketAddr, Instant)>,
+    auth_key: String,
     cipher: InputCipher,
     abr: Arc<Mutex<AbrController>>,
     encoder: Arc<Mutex<video::VideoEncoder>>,
@@ -767,13 +795,8 @@ struct ActiveSession {
     path: ClientPath,
     last_heal_attempt: Instant,
     input_window: InputReplayWindow,
-    /// Sequence numbers of the newest gamepad and held-input snapshots applied: an older one arriving late would
-    /// undo a newer state.
-    last_gamepad_seq: Option<u32>,
-    last_held_seq: Option<u32>,
-    last_input_at: Instant,
-    /// The client keeps repeating what is held, so its silence means something.
-    repeats_input: bool,
+    input_order: InputOrderGuard,
+    input_freshness: NativeInputFreshness,
     report: QualityReport,
 }
 
@@ -802,21 +825,69 @@ impl ClientPath {
         self.heard_at = now;
     }
 
-    /// A ping of the session, sent at `sent_us` on the client's clock, from another address when `elsewhere`.
-    /// True when the stream should go there: the old address has gone quiet, and this is the newest ping rather
-    /// than one held up on the way.
+    fn heard_from(&mut self, now: Instant, current: SocketAddr, peer: SocketAddr) {
+        if current == peer {
+            self.heard(now);
+        }
+    }
+
+    fn force_move(&mut self, now: Instant, sent_us: u64) {
+        self.heard_at = now;
+        self.newest_ping_us = sent_us;
+    }
+
+    /// A ping from another address takes over after the path goes quiet.
     fn ping(&mut self, now: Instant, sent_us: u64, elsewhere: bool) -> bool {
         if !elsewhere {
+            self.heard(now);
             self.newest_ping_us = self.newest_ping_us.max(sent_us);
             return false;
         }
         if sent_us >= self.newest_ping_us && now.saturating_duration_since(self.heard_at) >= Self::QUIET {
-            self.newest_ping_us = sent_us;
-            self.heard_at = now;
+            self.force_move(now, sent_us);
             return true;
         }
         false
     }
+
+    /// An authenticated migration can move a path immediately. Legacy pings still use the quiet timer.
+    fn route_ping(
+        &mut self,
+        now: Instant,
+        peer: SocketAddr,
+        current: &mut SocketAddr,
+        session_id: u32,
+        auth_key: &str,
+        body: &[u8],
+    ) -> Result<(u64, u8, Option<SocketAddr>)> {
+        let (ts, flags, tag) = decode_ping_ex(body)?;
+        let elsewhere = *current != peer;
+        let moved = if flags & PING_FLAG_MIGRATE != 0 && let Some(tag) = tag {
+            if verify_ping_migrate(auth_key, session_id, ts, flags, &tag) && ts >= self.newest_ping_us {
+                self.force_move(now, ts);
+                elsewhere
+            } else {
+                false
+            }
+        } else {
+            self.ping(now, ts, elsewhere)
+        };
+        let old_addr = moved.then(|| std::mem::replace(current, peer));
+        let pong_flags = if *current == peer { PONG_FLAG_ROUTE_ACTIVE } else { 0 };
+        Ok((ts, pong_flags, old_addr))
+    }
+}
+
+const PREVIOUS_PATH_GRACE: Duration = Duration::from_millis(700);
+
+fn is_draining_peer(
+    previous: Option<(SocketAddr, Instant)>,
+    peer: SocketAddr,
+    now: Instant,
+) -> bool {
+    previous.is_some_and(|(old, moved_at)| {
+        old == peer && now.saturating_duration_since(moved_at) < PREVIOUS_PATH_GRACE
+    })
 }
 
 /// Nonces of the Hellos that started a session. A Hello carries no time, so a copy of an old one would otherwise
@@ -910,29 +981,111 @@ fn open_input(
     window.accept(seq).then_some(ev)
 }
 
-/// Whether authentic input `ev`, packet `seq`, should be applied. Gamepad and held-input packets each carry the
-/// whole state, so one overtaken by a later one of its kind is out of date; key and mouse events are changes, and
-/// count whatever their order.
-fn input_is_current(
-    ev: &InputEvent,
-    seq: u32,
-    last_gamepad_seq: &mut Option<u32>,
-    last_held_seq: &mut Option<u32>,
-) -> bool {
-    match ev {
-        InputEvent::Gamepad(_) => newer_snapshot(last_gamepad_seq, seq),
-        InputEvent::Held(_) => newer_snapshot(last_held_seq, seq),
-        InputEvent::Key { .. } | InputEvent::Mouse { .. } => true,
+/// Orders changes to the same input while allowing independent keys and relative motion to arrive late.
+#[derive(Default)]
+struct InputOrderGuard {
+    last_gamepad_seq: Option<u32>,
+    last_held_seq: Option<u32>,
+    key_seq: HashMap<u16, u32>,
+    latest_key_state: HashMap<u16, bool>,
+    mouse_btn_seq: Option<u32>,
+    last_mouse_buttons: u8,
+    mouse_at_seq: Option<u32>,
+}
+
+impl InputOrderGuard {
+    fn filter(&mut self, ev: InputEvent, seq: u32) -> Option<InputEvent> {
+        let newer = |last: Option<u32>| last.is_none_or(|last| seq > last);
+        match ev {
+            InputEvent::Gamepad(_) if newer(self.last_gamepad_seq) => {
+                self.last_gamepad_seq = Some(seq);
+            }
+            InputEvent::Key { linux_keycode, pressed }
+                if newer(self.key_seq.get(&linux_keycode).copied()) && newer(self.last_held_seq) =>
+            {
+                self.key_seq.insert(linux_keycode, seq);
+                self.latest_key_state.insert(linux_keycode, pressed);
+            }
+            InputEvent::Mouse { dx, dy, wheel_y, buttons, at } => {
+                let take_buttons = newer(self.mouse_btn_seq) && newer(self.last_held_seq);
+                if take_buttons {
+                    self.mouse_btn_seq = Some(seq);
+                    self.last_mouse_buttons = buttons;
+                }
+                let at = at.filter(|_| newer(self.mouse_at_seq));
+                if at.is_some() {
+                    self.mouse_at_seq = Some(seq);
+                }
+                if (dx, dy, wheel_y) == (0, 0, 0) && !take_buttons && at.is_none() {
+                    return None;
+                }
+                return Some(InputEvent::Mouse { dx, dy, wheel_y, buttons: self.last_mouse_buttons, at });
+            }
+            InputEvent::Held(mut held) if newer(self.last_held_seq) => {
+                self.last_held_seq = Some(seq);
+                // Free slots for newer presses first by applying newer releases.
+                self.key_seq.retain(|_, key_seq| *key_seq > seq);
+                self.latest_key_state.retain(|code, _| self.key_seq.contains_key(code));
+                for (&code, &pressed) in &self.latest_key_state {
+                    if !pressed {
+                        held.set_key(code, false);
+                    }
+                }
+                for (&code, &pressed) in &self.latest_key_state {
+                    if pressed {
+                        held.set_key(code, true);
+                    }
+                }
+                if newer(self.mouse_btn_seq) {
+                    self.last_mouse_buttons = held.mouse_buttons;
+                } else {
+                    held.mouse_buttons = self.last_mouse_buttons;
+                }
+                return Some(InputEvent::Held(held));
+            }
+            _ => return None,
+        }
+        Some(ev)
     }
 }
 
-/// True when snapshot `seq` is newer than the last one applied, which it then becomes.
-fn newer_snapshot(last: &mut Option<u32>, seq: u32) -> bool {
-    if last.is_some_and(|last| (seq.wrapping_sub(last) as i32) <= 0) {
-        return false;
+const RELEASE_AFTER_INPUT_SILENCE: Duration = Duration::from_millis(700);
+
+struct NativeInputFreshness {
+    last_gamepad_at: Option<Instant>,
+    gamepad_active: bool,
+    last_kb_mouse_at: Instant,
+    /// A Held snapshot confirms that the client repeats its keyboard and mouse state.
+    repeats_input: bool,
+}
+
+impl NativeInputFreshness {
+    fn new(now: Instant) -> Self {
+        Self { last_gamepad_at: None, gamepad_active: false, last_kb_mouse_at: now, repeats_input: false }
     }
-    *last = Some(seq);
-    true
+
+    fn record(&mut self, event: InputEvent, now: Instant) {
+        match event {
+            InputEvent::Gamepad(gamepad) => {
+                self.last_gamepad_at = Some(now);
+                self.gamepad_active = gamepad != GamepadState::default();
+            }
+            InputEvent::Key { .. } | InputEvent::Mouse { .. } | InputEvent::Held(_) => {
+                self.last_kb_mouse_at = now;
+                self.repeats_input |= matches!(event, InputEvent::Held(_));
+            }
+        }
+    }
+
+    fn poll(&mut self, now: Instant) -> (bool, bool) {
+        let reset_gamepad = self.gamepad_active && self.last_gamepad_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= RELEASE_AFTER_INPUT_SILENCE);
+        let reset_kb_mouse = self.repeats_input
+            && now.saturating_duration_since(self.last_kb_mouse_at) >= RELEASE_AFTER_INPUT_SILENCE;
+        self.gamepad_active &= !reset_gamepad;
+        self.repeats_input &= !reset_kb_mouse;
+        (reset_gamepad, reset_kb_mouse)
+    }
 }
 
 /// What the client reported since the last line in the log.
@@ -1027,6 +1180,11 @@ impl ActiveSession {
     /// Whether a packet of this session comes from the address the stream goes to.
     fn sent_by(&self, pkt_sid: u32, peer: SocketAddr) -> bool {
         from_session_client(self.session_id, &self.client_addr, pkt_sid, peer)
+    }
+
+    fn accepts_peer(&self, pkt_sid: u32, peer: SocketAddr, now: Instant) -> bool {
+        self.sent_by(pkt_sid, peer)
+            || (pkt_sid == self.session_id && is_draining_peer(self.prev_client_addr, peer, now))
     }
 }
 
@@ -2233,16 +2391,22 @@ async fn run_host() -> Result<()> {
             }
         }
 
-        // Let go of everything when the input stops coming: whoever sits at this PC needs its mouse, and no game
-        // character should run on for the eight seconds below. The client's next message restores what is held.
-        if watchdog_due
-            && let Some(ref mut s) = session
-            && s.repeats_input
-            && s.last_input_at.elapsed() > Duration::from_millis(700)
-        {
-            s.repeats_input = false;
+        // Gamepad snapshots and held keys/buttons have independent deadlines.
+        if watchdog_due && let Some(ref mut s) = session {
+            let (reset_gamepad, reset_kb_mouse) = s.input_freshness.poll(now);
+            if reset_kb_mouse {
+                s.input_order.last_mouse_buttons = 0;
+                for pressed in s.input_order.latest_key_state.values_mut() {
+                    *pressed = false;
+                }
+            }
             if let Some(ref mut inp) = virtual_input {
-                inp.reset_all();
+                if reset_gamepad {
+                    inp.reset_gamepad();
+                }
+                if reset_kb_mouse {
+                    inp.reset_kb_mouse();
+                }
             }
         }
 
@@ -2300,43 +2464,48 @@ async fn run_host() -> Result<()> {
                 continue;
             }
         };
-        if let Some(ref mut s) = session
+        let now = Instant::now();
+        if ptype != PacketType::Ping
+            && let Some(ref mut s) = session
             && s.session_id == pkt_sid
-            && *s.client_addr.lock().unwrap() == peer
         {
-            s.path.heard(Instant::now());
+            s.path.heard_from(now, *s.client_addr.lock().unwrap(), peer);
         }
 
         match ptype {
             PacketType::Ping => {
-                if let Ok(ts) = decode_ping_pong(body) {
-                    // Advertise live direct endpoints during pre-session probe (pkt_sid == 0).
-                    // Never reply to unknown/expired non-zero session IDs so a client after host restart
-                    // or session timeout sees silence immediately and reconnects cleanly.
-                    if pkt_sid == 0 {
+                // Advertise live endpoints during pre-session probes. Unknown sessions get no reply.
+                if pkt_sid == 0 {
+                    if let Ok(ts) = decode_ping_pong(body) {
                         let pong = encode_pong_with_endpoints(0, ts, &host_endpoints.snapshot());
                         let _ = socket.send_to(&pong, peer);
-                    } else if let Some(ref mut s) = session
-                        && s.session_id == pkt_sid
-                    {
-                        let game_fps = s.encoder.lock().unwrap().game_fps();
-                        let pong = encode_pong(pkt_sid, ts, game_fps);
-                        let _ = socket.send_to(&pong, peer);
-                        let now = Instant::now();
-                        s.last_activity = now;
-                        // A new address (another path, or the Deck's Wi-Fi got another one) takes the stream once
-                        // the old one has gone quiet.
-                        let mut cur = s.client_addr.lock().unwrap();
-                        if s.path.ping(now, ts, *cur != peer) {
-                            log::info!("Client moved: {} -> {}", *cur, peer);
-                            *cur = peer;
-                        }
                     }
+                } else if let Some(ref mut s) = session
+                    && s.session_id == pkt_sid
+                {
+                    let mut cur = s.client_addr.lock().unwrap();
+                    let Ok((ts, flags, old_addr)) =
+                        s.path.route_ping(now, peer, &mut cur, s.session_id, &s.auth_key, body)
+                    else {
+                        continue;
+                    };
+                    if let Some(old_addr) = old_addr {
+                        s.prev_client_addr = Some((old_addr, now));
+                        s.abr.lock().unwrap().on_route_change(now, None);
+                        log::info!("Client moved: {old_addr} -> {peer}");
+                    }
+                    drop(cur);
+                    if flags & PONG_FLAG_ROUTE_ACTIVE != 0 {
+                        s.last_activity = now;
+                    }
+                    let game_fps = s.encoder.lock().unwrap().game_fps();
+                    let pong = encode_pong_with_flags(pkt_sid, ts, game_fps.into(), flags);
+                    let _ = socket.send_to(&pong, peer);
                 }
             }
 
             PacketType::Hello => {
-                let hello = match decode_hello(body) {
+                let (hello, probe_rtt_us) = match decode_hello_with_rtt(body) {
                     Ok(h) => h,
                     Err(e) => {
                         log::warn!("Malformed Hello from {peer}: {e}");
@@ -2404,14 +2573,11 @@ async fn run_host() -> Result<()> {
                 let max_br = hello.max_bitrate_kbps.min(run.max_bitrate).max(run.min_bitrate);
                 // Start cleanly at <=24 Mbps on LAN (<=12 Mbps on Tailscale/remote) so frame 1's keyframe
                 // never floods a remote uplink or DERP relay into 200+ ms of startup bufferbloat.
-                let peer_is_lan = match peer.ip().to_canonical() {
-                    std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
-                    std::net::IpAddr::V6(v6) => {
-                        let s0 = v6.segments()[0];
-                        v6.is_loopback() || ((s0 & 0xfe00) == 0xfc00 && s0 != 0xfd7a) || (s0 & 0xffc0) == 0xfe80
-                    }
-                };
-                let start_cap = if peer_is_lan { 24_000u64 } else { 12_000u64 };
+                let peer_is_lan = host_endpoints.is_local_peer(peer.ip());
+                let remote_start = probe_rtt_us.is_some_and(|rtt| rtt > 18_000)
+                    || host_endpoints.is_overlay_ip(peer.ip())
+                    || !peer_is_lan;
+                let start_cap = if remote_start { 12_000u64 } else { 24_000u64 };
                 let init_cap = start_cap.clamp(run.min_bitrate as u64, max_br as u64);
                 let init_br = ((max_br as u64 * 50) / 100)
                     .clamp(run.min_bitrate as u64, init_cap) as u32;
@@ -2422,9 +2588,13 @@ async fn run_host() -> Result<()> {
                 welcome_extra[4..20].copy_from_slice(&hello.nonce);
                 let auth_tag = handshake_tag(&auth.key, "WELCOME", &server_nonce, &welcome_extra);
 
-                let (frame_tx, frame_rx) = video::frame_channel();
+                let (mut frame_tx, mut frame_rx) = video::frame_channel();
                 let frame_id_counter = Arc::new(std::sync::atomic::AtomicU32::new(1));
-                let abr = Arc::new(Mutex::new(AbrController::new(init_br, run.min_bitrate, max_br, fps)));
+                let mut abr = AbrController::new(init_br, run.min_bitrate, max_br, fps);
+                if let Some(rtt_us) = probe_rtt_us {
+                    abr.seed_initial_rtt_us(rtt_us, Instant::now());
+                }
+                let abr = Arc::new(Mutex::new(abr));
                 let encoder = match video::VideoEncoder::start(
                     &video_source,
                     codec,
@@ -2440,6 +2610,7 @@ async fn run_host() -> Result<()> {
                     Err(e) if codec == VideoCodec::Hevc10 => {
                         log::warn!("10-bit HEVC10 unavailable on host ({e}); falling back cleanly to 8-bit HEVC");
                         codec = VideoCodec::Hevc;
+                        (frame_tx, frame_rx) = video::frame_channel();
                         match video::VideoEncoder::start(
                             &video_source,
                             codec,
@@ -2464,30 +2635,29 @@ async fn run_host() -> Result<()> {
                     }
                 };
 
-                log::info!(
-                    "Authenticated client {peer} ({}): session={session_id} {width}x{height}@{fps}Hz codec={} max={}kbps init={}kbps",
-                    auth.device_name,
-                    codec.name(),
-                    max_br,
-                    init_br
-                );
-                device_seen(&mut device_store, &auth, peer);
-
-                // Asked anew each time: monitors may have been moved around since the last session.
-                #[cfg(target_os = "linux")]
-                update_pointer_area(&mut virtual_input, &kwin_guard);
-
+                let welcome = WelcomePayload {
+                    session_id,
+                    width,
+                    height,
+                    fps,
+                    codec,
+                    initial_bitrate_kbps: init_br,
+                    nonce: server_nonce,
+                    auth_tag,
+                };
+                let welcome_packet = encode_welcome(&welcome);
                 let retransmit_cache = Arc::new(Mutex::new(ShardRetransmitCache::new(RETRANSMIT_CACHE_SHARDS)));
                 let stop_flag = Arc::new(AtomicBool::new(false));
                 let client_addr_shared = Arc::new(Mutex::new(peer));
 
                 // Spawn A-MPDU-batched, zero-spin `sendmmsg` video sender thread + immediate per-batch NACK cache
-                let video_thread = {
+                let start_video = || {
                     let sock = Arc::clone(&socket);
                     let abr_c = Arc::clone(&abr);
                     let cache_c = Arc::clone(&retransmit_cache);
                     let stop_c = Arc::clone(&stop_flag);
                     let peer_c = Arc::clone(&client_addr_shared);
+                    let endpoints_c = host_endpoints.clone();
                     std::thread::Builder::new()
                         .name("ds-video-tx".into())
                         .spawn(move || {
@@ -2497,8 +2667,9 @@ async fn run_host() -> Result<()> {
                                 libc::prctl(libc::PR_SET_TIMERSLACK, 1, 0, 0, 0);
                             }
                             let mut fec = FecCodecCache::new();
-                            let pacer = FramePacer::new(fps);
+                            let mut pacer = FramePacer::new(fps);
                             let mut packet_seq = 1u32;
+                            let mut sent_keyframe = false;
 
                             while !stop_c.load(Ordering::Relaxed) {
                                 let frame = match frame_rx.recv_timeout(Duration::from_millis(50)) {
@@ -2506,23 +2677,21 @@ async fn run_host() -> Result<()> {
                                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                                 };
+                                if !sent_keyframe && !frame.is_keyframe {
+                                    continue;
+                                }
                                 let frame_id = frame.frame_id;
 
-                                let (decision, wire_kbps) = {
+                                let (dst, decision, wire_kbps) = {
+                                    let dst = peer_c.lock().unwrap();
                                     let guard = abr_c.lock().unwrap();
-                                    (guard.decision(Instant::now()), guard.wire_kbps())
+                                    (*dst, guard.decision(Instant::now()), guard.wire_kbps())
                                 };
-                                let dst = *peer_c.lock().unwrap();
-                                let dst_is_lan = match dst.ip().to_canonical() {
-                                    std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
-                                    std::net::IpAddr::V6(v6) => {
-                                        let s0 = v6.segments()[0];
-                                        v6.is_loopback()
-                                            || ((s0 & 0xfe00) == 0xfc00 && s0 != 0xfd7a)
-                                            || (s0 & 0xffc0) == 0xfe80
-                                    }
-                                };
-                                let max_payload = if decision.link_class == LinkClass::RemoteWan || !dst_is_lan {
+                                let dst_is_lan = endpoints_c.is_local_peer(dst.ip());
+                                let max_payload = if decision.link_class == LinkClass::RemoteWan
+                                    || !dst_is_lan
+                                    || endpoints_c.is_overlay_ip(dst.ip())
+                                {
                                     REMOTE_SHARD_PAYLOAD
                                 } else {
                                     MAX_SHARD_PAYLOAD
@@ -2547,12 +2716,13 @@ async fn run_host() -> Result<()> {
                                     }
                                 };
 
-                                let total = shards.len();
-                                let plan = pacer.plan_frame_at_rate(
-                                    total,
+                                let total_shards = shards.len();
+                                let (frame_start, plan) = pacer.plan_frame_paced(
+                                    total_shards,
                                     decision.link_class,
                                     frame.is_keyframe,
                                     wire_kbps,
+                                    Instant::now(),
                                 );
                                 let flags = if frame.is_keyframe {
                                     VIDEO_FLAG_KEYFRAME
@@ -2561,13 +2731,14 @@ async fn run_host() -> Result<()> {
                                 };
                                 let frame_len = frame.data.len() as u32;
 
-                                let mut next_send = Instant::now();
+                                FramePacer::sleep_until(frame_start);
+                                let mut next_send = frame_start;
                                 let mut sent_bytes = 0usize;
 
                                 // Shards come with room for the headers in front: each becomes its datagram in place.
                                 let batch_size = plan.batch_size.max(1);
                                 let mut shard_iter = shards.into_iter().enumerate();
-                                for batch_i in 0..total.div_ceil(batch_size) {
+                                for batch_i in 0..total_shards.div_ceil(batch_size) {
                                     if stop_c.load(Ordering::Relaxed) {
                                         break;
                                     }
@@ -2580,7 +2751,7 @@ async fn run_host() -> Result<()> {
                                     }
                                     let send_time_us = epoch.elapsed().as_micros() as u32;
                                     let mut batch_pkts: Vec<(u16, Arc<Vec<u8>>)> =
-                                        Vec::with_capacity(batch_size.min(total));
+                                        Vec::with_capacity(batch_size.min(total_shards));
                                     for (i, mut shard) in shard_iter.by_ref().take(batch_size) {
                                         let idx = i as u16;
                                         let hdr = VideoShardHeader {
@@ -2609,6 +2780,7 @@ async fn run_host() -> Result<()> {
                                     cache_c.lock().unwrap().insert_batch(frame_id, batch_pkts);
                                 }
                                 if sent_bytes > 0 {
+                                    sent_keyframe |= frame.is_keyframe;
                                     abr_c.lock().unwrap().on_frame_sent(
                                         packet_seq.wrapping_sub(1),
                                         sent_bytes,
@@ -2617,98 +2789,113 @@ async fn run_host() -> Result<()> {
                                 }
                             }
                             log::debug!("Video sender thread exited for session {session_id}");
-                        })?
+                        })
                 };
+                let video_thread = match start_after_welcome(&socket, peer, &welcome_packet, start_video) {
+                    Ok(thread) => thread,
+                    Err(e) => {
+                        log::warn!("Could not start stream for {peer}: {e}");
+                        continue;
+                    }
+                };
+                encoder.lock().unwrap().request_keyframe();
 
-                // Spawn low-latency 10ms 160kbps Opus audio sender thread with RFC-2198 previous-frame piggyback
                 let mut audio_tx_opt = None;
                 let mut audio_thread = None;
-                let audio_enc = if run.audio {
-                    // Tight 2-frame (20 ms) cap so audio never queues 160 ms of stale packets if TX stalls.
+                let mut audio = None;
+                let mut audio_heal_rx = None;
+                let mut last_audio_heal = Instant::now();
+                if run.audio {
+                    // A 2-frame cap keeps audio current if its sender stalls.
                     let (audio_tx, audio_rx) = mpsc::sync_channel::<Vec<u8>>(2);
-                    // The sender runs even when capture cannot start yet: the audio watchdog keeps retrying, and
-                    // the pipeline it starts sends into this same channel.
-                    let aenc = match audio::AudioEncoder::start(
-                        matches!(args.source, SourceMode::Test),
-                        audio_tx.clone(),
-                    ) {
-                        Ok(aenc) => Some(aenc),
-                        Err(e) => {
-                            log::warn!("Audio capture unavailable ({e:#}); retrying in the background");
-                            None
-                        }
-                    };
-                    audio_tx_opt = Some(audio_tx);
                     let sock = Arc::clone(&socket);
                     let stop_c = Arc::clone(&stop_flag);
                     let peer_c = Arc::clone(&client_addr_shared);
-                    audio_thread = Some(
-                        std::thread::Builder::new()
-                            .name("ds-audio-tx".into())
-                            .spawn(move || {
-                                let mut seq = 1u32;
-                                let mut prev_opus: Option<Vec<u8>> = None;
-                                while !stop_c.load(Ordering::Relaxed) {
-                                    let opus = match audio_rx
-                                        .recv_timeout(Duration::from_millis(50))
-                                    {
-                                        Ok(d) => d,
-                                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                                            prev_opus = None;
-                                            continue;
-                                        }
-                                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                                    };
-                                    let ts = epoch.elapsed().as_micros() as u32;
-                                    let pkt = encode_audio_frame_redundant(
-                                        session_id,
-                                        seq,
-                                        ts,
-                                        &opus,
-                                        prev_opus.as_deref(),
-                                    );
-                                    let dst = *peer_c.lock().unwrap();
-                                    let _ = sock.send_to(&pkt, dst);
-                                    prev_opus = Some(opus);
-                                    seq = seq.wrapping_add(1);
-                                }
-                            })?,
-                    );
-                    aenc
-                } else {
-                    None
-                };
+                    match std::thread::Builder::new()
+                        .name("ds-audio-tx".into())
+                        .spawn(move || {
+                            let mut seq = 1u32;
+                            let mut prev_opus: Option<Vec<u8>> = None;
+                            while !stop_c.load(Ordering::Relaxed) {
+                                let opus = match audio_rx
+                                    .recv_timeout(Duration::from_millis(50))
+                                {
+                                    Ok(d) => d,
+                                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                                        prev_opus = None;
+                                        continue;
+                                    }
+                                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                                };
+                                let ts = epoch.elapsed().as_micros() as u32;
+                                let pkt = encode_audio_frame_redundant(
+                                    session_id,
+                                    seq,
+                                    ts,
+                                    &opus,
+                                    prev_opus.as_deref(),
+                                );
+                                let dst = *peer_c.lock().unwrap();
+                                let _ = sock.send_to(&pkt, dst);
+                                prev_opus = Some(opus);
+                                seq = seq.wrapping_add(1);
+                            }
+                        }) {
+                        Ok(thread) => {
+                            audio_thread = Some(thread);
+                            let test_tone = matches!(args.source, SourceMode::Test);
+                            let result = heal_in_background(
+                                "ds-audio-init",
+                                &mut audio,
+                                &mut audio_heal_rx,
+                                &mut last_audio_heal,
+                                Duration::ZERO,
+                                audio::AudioEncoder::needs_restart,
+                                || {
+                                    let audio_tx = audio_tx.clone();
+                                    move || audio::AudioEncoder::start(test_tone, audio_tx)
+                                },
+                            );
+                            if let HealStep::Failed(e) = result {
+                                log::warn!("Audio capture unavailable ({e:#}); retrying in the background");
+                            }
+                            audio_tx_opt = Some(audio_tx);
+                        }
+                        Err(e) => log::warn!("Could not start audio sender: {e}"),
+                    }
+                }
 
-                // Send Welcome!
-                let welcome = WelcomePayload {
-                    session_id,
-                    width,
-                    height,
-                    fps,
-                    codec,
-                    initial_bitrate_kbps: init_br,
-                    nonce: server_nonce,
-                    auth_tag,
-                };
-                let welcome_packet = encode_welcome(&welcome);
-                let _ = socket.send_to(&welcome_packet, peer);
+                log::info!(
+                    "Authenticated client {peer} ({}): session={session_id} {width}x{height}@{fps}Hz codec={} max={}kbps init={}kbps",
+                    auth.device_name,
+                    codec.name(),
+                    max_br,
+                    init_br
+                );
+                device_seen(&mut device_store, &auth, peer);
+
+                // Asked anew each time: monitors may have been moved around since the last session.
+                #[cfg(target_os = "linux")]
+                update_pointer_area(&mut virtual_input, &kwin_guard);
 
                 session = Some(ActiveSession {
                     session_id,
                     device_id: auth.device_id,
                     device_name: auth.device_name,
                     started_at_unix: now_unix(),
-                    last_rtt_us: 0,
+                    last_rtt_us: probe_rtt_us.unwrap_or_default(),
                     last_loss_permille: 0,
                     client_nonce: hello.nonce,
                     welcome_packet,
                     client_addr: client_addr_shared,
+                    prev_client_addr: None,
                     cipher: InputCipher::new_with_nonces(
                         &auth.key,
                         session_id,
                         Some(&hello.nonce),
                         Some(&server_nonce),
                     ),
+                    auth_key: auth.key,
                     abr,
                     encoder,
                     frame_tx,
@@ -2718,10 +2905,10 @@ async fn run_host() -> Result<()> {
                     fps,
                     codec,
                     retransmit_cache,
-                    audio: audio_enc,
+                    audio,
                     audio_tx: audio_tx_opt,
-                    last_audio_heal: Instant::now(),
-                    audio_heal_rx: None,
+                    last_audio_heal,
+                    audio_heal_rx,
                     stop_flag,
                     video_thread: Some(video_thread),
                     audio_thread,
@@ -2730,22 +2917,21 @@ async fn run_host() -> Result<()> {
                     path: ClientPath::new(Instant::now()),
                     last_heal_attempt: Instant::now(),
                     input_window: InputReplayWindow::default(),
-                    last_gamepad_seq: None,
-                    last_held_seq: None,
-                    last_input_at: Instant::now(),
-                    repeats_input: false,
+                    input_order: InputOrderGuard::default(),
+                    input_freshness: NativeInputFreshness::new(Instant::now()),
                     report: QualityReport::new(0),
                 });
             }
 
             PacketType::Feedback => {
                 if let Some(ref mut s) = session
-                    && s.sent_by(pkt_sid, peer)
+                    && s.accepts_peer(pkt_sid, peer, now)
                     && let Ok(fb) = decode_feedback(body)
                 {
                     s.last_activity = Instant::now();
                     s.last_rtt_us = fb.rtt_us;
                     s.last_loss_permille = fb.loss_permille;
+                    #[cfg(target_os = "linux")]
                     web::rate::note_deck_feedback(fb.queue_min_us);
                     let decision = s.abr.lock().unwrap().on_feedback(&fb, Instant::now());
                     s.encoder
@@ -2768,7 +2954,7 @@ async fn run_host() -> Result<()> {
 
             PacketType::KeyframeReq => {
                 if let Some(ref mut s) = session
-                    && s.sent_by(pkt_sid, peer)
+                    && s.accepts_peer(pkt_sid, peer, now)
                 {
                     s.last_activity = Instant::now();
                     // Requests in the first moments are just the client waiting for its first frame.
@@ -2783,7 +2969,7 @@ async fn run_host() -> Result<()> {
                 // Only to the client's own address: a request is a few bytes, the shards it asks for up to hundreds
                 // of times as many.
                 if let Some(ref mut s) = session
-                    && s.sent_by(pkt_sid, peer)
+                    && s.accepts_peer(pkt_sid, peer, now)
                     && let Ok((frame_id, missing_shards)) = decode_nack(body)
                 {
                     s.last_activity = Instant::now();
@@ -2807,21 +2993,17 @@ async fn run_host() -> Result<()> {
 
             PacketType::SetBitrateCap => {
                 if let Some(ref mut s) = session
-                    && s.sent_by(pkt_sid, peer)
-                    && let Ok(new_cap) = decode_set_bitrate_cap(body)
+                    && s.accepts_peer(pkt_sid, peer, now)
                 {
-                    s.last_activity = Instant::now();
-                    let clamped = new_cap.clamp(run.min_bitrate, run.max_bitrate);
-                    let decision = {
-                        let mut abr = s.abr.lock().unwrap();
-                        abr.set_max_bitrate_kbps(clamped);
-                        abr.decision(Instant::now())
-                    };
-                    s.encoder
-                        .lock()
-                        .unwrap()
-                        .force_update_rate(decision.target_bitrate_kbps);
-                    log::info!("Client adjusted live bitrate cap -> {clamped} kbps");
+                    let update = apply_bitrate_cap(
+                        &mut s.abr.lock().unwrap(), body, s.session_id, run.min_bitrate, run.max_bitrate, now,
+                    );
+                    if let Ok((clamped, target, ack)) = update {
+                        s.last_activity = now;
+                        s.encoder.lock().unwrap().force_update_rate(target);
+                        let _ = socket.send_to(&ack, peer);
+                        log::info!("Client adjusted live bitrate cap -> {clamped} kbps");
+                    }
                 }
             }
 
@@ -2934,25 +3116,30 @@ async fn run_host() -> Result<()> {
 
             PacketType::InputEncrypted => {
                 if let Some(ref mut s) = session
-                    && s.session_id == pkt_sid
+                    && s.accepts_peer(pkt_sid, peer, now)
                     && let Ok((seq, ct)) = decode_input_encrypted(body)
                     && let Some(ev) = open_input(&mut s.input_window, &s.cipher, s.session_id, seq, ct)
                 {
-                    let now = Instant::now();
                     s.last_activity = now;
-                    s.last_input_at = now;
-                    s.repeats_input |= matches!(ev, InputEvent::Held(_));
-                    if input_is_current(&ev, seq, &mut s.last_gamepad_seq, &mut s.last_held_seq)
+                    if let Some(ev) = s.input_order.filter(ev, seq)
                         && let Some(ref mut inp) = virtual_input
                     {
-                        let _ = inp.apply(ev);
+                        let _ = match ev {
+                            // A Held packet has only 12 key slots. Preserve newer keys even if they
+                            // did not fit when the filter merged their states into the snapshot.
+                            InputEvent::Held(held) => {
+                                inp.apply_held(held, |code| s.input_order.key_seq.contains_key(&code))
+                            }
+                            _ => inp.apply(ev),
+                        };
+                        s.input_freshness.record(ev, now);
                     }
                 }
             }
 
             PacketType::Disconnect => {
                 if let Some(ref s) = session
-                    && s.sent_by(pkt_sid, peer)
+                    && s.accepts_peer(pkt_sid, peer, now)
                 {
                     log::info!("Client {peer} disconnected cleanly");
                     session = None;
@@ -2992,9 +3179,10 @@ async fn run_host() -> Result<()> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::{
-        Every, HealStep, InputReplayWindow, LauncherJob, NonceHistory, ShardRetransmitCache, bind_dual_stack_udp,
-        fit_stream_size, from_session_client, heal_in_background, input_is_current, open_input, queue_launcher_job,
-        spawn_launcher,
+        ClientPath, Every, HealStep, InputOrderGuard, InputReplayWindow, LauncherJob, NativeInputFreshness,
+        NonceHistory, ShardRetransmitCache, apply_bitrate_cap, bind_dual_stack_udp, fit_stream_size,
+        from_session_client, heal_in_background, is_draining_peer, open_input, queue_launcher_job, spawn_launcher,
+        start_after_welcome,
     };
     use super::{
         CliPins, DeckSessionInfo, JsonContext, JsonEffects, RunSettings, RuntimeFacts, authenticate_settings,
@@ -3281,6 +3469,162 @@ mod tests {
     }
 
     #[test]
+    fn authenticated_ping_moves_the_stream_and_marks_its_pong_active() {
+        use streamdeck_proto::packet::{
+            PONG_FLAG_ROUTE_ACTIVE, decode_pong_flags, encode_ping_migrate, encode_pong_with_flags,
+        };
+        let now = Instant::now();
+        let old = "127.0.0.1:40000".parse().unwrap();
+        let next = "127.0.0.1:40001".parse().unwrap();
+        let mut current = old;
+        let mut path = ClientPath::new(now);
+        let packet = encode_ping_migrate(7, 100, "paired");
+        let (_, sid, body) = parse_header(&packet).unwrap();
+
+        let moved_at = now + Duration::from_millis(10);
+        let (ts, flags, previous) = path.route_ping(moved_at, next, &mut current, sid, "paired", body).unwrap();
+        assert_eq!(current, next);
+        assert_eq!(previous, Some(old));
+        assert_eq!(path.heard_at, moved_at);
+        let pong = encode_pong_with_flags(sid, ts, 60, flags);
+        let (kind, reply_sid, reply_body) = parse_header(&pong).unwrap();
+        assert_eq!((kind, reply_sid, ts), (PacketType::Pong, 7, 100));
+        assert_eq!(decode_pong_flags(reply_body), PONG_FLAG_ROUTE_ACTIVE);
+
+        let stale = encode_ping_migrate(7, 99, "paired");
+        let (_, _, body) = parse_header(&stale).unwrap();
+        assert_eq!(path.route_ping(now + Duration::from_secs(1), old, &mut current, sid, "paired", body).unwrap(),
+            (99, 0, None));
+        assert_eq!(current, next);
+    }
+
+    #[test]
+    fn forged_migration_does_not_switch_even_after_quiet() {
+        use streamdeck_proto::packet::encode_ping_migrate;
+        let now = Instant::now();
+        let old = "127.0.0.1:40000".parse().unwrap();
+        let next = "127.0.0.1:40001".parse().unwrap();
+        let mut current = old;
+        let mut path = ClientPath::new(now);
+        let packet = encode_ping_migrate(7, 200, "wrong key");
+        let (_, sid, body) = parse_header(&packet).unwrap();
+
+        let quiet = now + ClientPath::QUIET;
+        assert_eq!(path.route_ping(quiet, next, &mut current, sid, "paired", body).unwrap(), (200, 0, None));
+        assert_eq!(current, old);
+        assert_eq!(path.heard_at, now);
+        assert_eq!(path.newest_ping_us, 0);
+    }
+
+    #[test]
+    fn draining_packets_do_not_delay_the_next_route_move() {
+        use streamdeck_proto::packet::{encode_ping, encode_ping_migrate};
+        let now = Instant::now();
+        let old = "127.0.0.1:40000".parse().unwrap();
+        let next = "127.0.0.1:40001".parse().unwrap();
+        let third = "127.0.0.1:40002".parse().unwrap();
+        let mut current = old;
+        let mut path = ClientPath::new(now);
+        let ping = encode_ping_migrate(7, 100, "paired");
+        let (_, sid, body) = parse_header(&ping).unwrap();
+        let (_, _, previous) = path.route_ping(now, next, &mut current, sid, "paired", body).unwrap();
+        let draining = previous.map(|addr| (addr, now));
+
+        let old_packet_at = now + ClientPath::QUIET - Duration::from_millis(1);
+        assert!(is_draining_peer(draining, old, old_packet_at));
+        assert!(is_draining_peer(draining, old, now + Duration::from_millis(699)));
+        assert!(!is_draining_peer(draining, old, now + Duration::from_millis(700)));
+        assert!(!is_draining_peer(draining, third, old_packet_at));
+        path.heard_from(old_packet_at, current, old);
+        assert_eq!(path.heard_at, now);
+        let probe = encode_ping(sid, 101);
+        let (_, _, body) = parse_header(&probe).unwrap();
+        let (_, _, previous) = path.route_ping(now + ClientPath::QUIET, third, &mut current, sid, "paired", body).unwrap();
+        assert_eq!(previous, Some(next));
+        assert_eq!(current, third);
+    }
+
+    #[test]
+    fn bitrate_cap_ack_confirms_clamped_value_and_request_id() {
+        use streamdeck_proto::abr::AbrController;
+        use streamdeck_proto::packet::{decode_bitrate_cap_ack, encode_set_bitrate_cap_with_id};
+        let mut abr = AbrController::new(12_000, 2_000, 24_000, 60);
+        for (cap, req_id, expected) in [(25_000, 17, 24_000), (500, 18, 2_000)] {
+            let request = encode_set_bitrate_cap_with_id(7, cap, req_id);
+            let (_, sid, body) = parse_header(&request).unwrap();
+            let (applied, target, ack) = apply_bitrate_cap(&mut abr, body, sid, 2_000, 24_000, Instant::now()).unwrap();
+            assert_eq!(applied, expected);
+            assert!(target <= expected);
+            assert!(abr.wire_kbps() <= expected);
+            let (kind, ack_sid, body) = parse_header(&ack).unwrap();
+            assert_eq!((kind, ack_sid), (PacketType::BitrateCapAck, sid));
+            assert_eq!(decode_bitrate_cap_ack(body).unwrap(), (req_id, expected, 2_000, 24_000));
+        }
+    }
+
+    #[test]
+    fn welcome_precedes_video_while_audio_initializes() {
+        use streamdeck_proto::packet::{
+            VIDEO_FLAG_KEYFRAME, VideoCodec, VideoShardHeader, WelcomePayload, encode_video_shard, encode_welcome,
+        };
+
+        let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let deck = UdpSocket::bind("127.0.0.1:0").unwrap();
+        deck.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let peer = deck.local_addr().unwrap();
+        let welcome = encode_welcome(&WelcomePayload {
+            session_id: 7,
+            width: 1280,
+            height: 800,
+            fps: 60,
+            codec: VideoCodec::H264,
+            initial_bitrate_kbps: 12_000,
+            nonce: [0; 16],
+            auth_tag: [0; 16],
+        });
+        let mut audio = None;
+        let mut pending = None;
+        let mut last_try = Instant::now();
+        let (video_received_tx, video_received_rx) = std::sync::mpsc::channel();
+        let (audio_started_tx, audio_started_rx) = std::sync::mpsc::channel();
+        assert!(matches!(heal_in_background(
+            "ds-audio-init", &mut audio, &mut pending, &mut last_try, Duration::ZERO,
+            |_: &()| false, || move || {
+                audio_started_tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+                video_received_rx.recv_timeout(Duration::from_secs(2))?;
+                Ok(())
+            },
+        ), HealStep::Started));
+
+        audio_started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // The sender may have a keyframe ready as soon as it starts.
+        start_after_welcome(&host, peer, &welcome, || {
+            let shard = VideoShardHeader {
+                frame_id: 1,
+                packet_seq: 1,
+                send_time_us: 0,
+                frame_len: 1,
+                shard_idx: 0,
+                data_shards: 1,
+                parity_shards: 0,
+                flags: VIDEO_FLAG_KEYFRAME,
+            };
+            host.send_to(&encode_video_shard(7, &shard, &[1]), peer)
+        }).unwrap();
+        let mut buf = [0; 256];
+        for expected in [PacketType::Welcome, PacketType::VideoShard] {
+            let n = deck.recv(&mut buf).unwrap();
+            let (kind, sid, _) = parse_header(&buf[..n]).unwrap();
+            assert_eq!((kind, sid), (expected, 7));
+        }
+        let pending = pending.unwrap();
+        assert!(matches!(pending.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        video_received_tx.send(()).unwrap();
+        pending.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+    }
+
+    #[test]
     fn control_packets_count_only_from_the_clients_address() {
         let client: SocketAddr = "[::ffff:192.168.1.20]:40000".parse().unwrap();
         let addr = std::sync::Mutex::new(client);
@@ -3461,25 +3805,68 @@ mod tests {
     }
 
     #[test]
-    fn late_snapshots_are_ignored_and_late_keys_and_clicks_are_not() {
-        let (mut pad, mut held) = (None, None);
-        let mut current = |ev: InputEvent, seq| input_is_current(&ev, seq, &mut pad, &mut held);
+    fn input_guard_orders_snapshots_and_accepts_independent_relative_motion() {
+        let mut guard = InputOrderGuard::default();
         let stick = |lx| InputEvent::Gamepad(GamepadState { lx, ..Default::default() });
-        let click = InputEvent::Mouse { dx: 1, dy: 0, wheel_y: 0, buttons: 1, at: None };
-        let key = InputEvent::Key { linux_keycode: 30, pressed: true };
-        assert!(current(stick(100), 10));
-        assert!(current(InputEvent::Held(HeldInput::default()), 11));
-        // 12 and 13 arrive before 9 and 8: the newer snapshots win, the key and the click still count.
-        assert!(current(stick(200), 13));
-        assert!(current(InputEvent::Held(HeldInput::default()), 12));
-        assert!(!current(stick(50), 9), "a stale gamepad state would undo a newer one");
-        assert!(!current(InputEvent::Held(HeldInput::default()), 8), "so would a stale held state");
-        assert!(current(key, 7));
-        assert!(current(click, 6));
-        // Each kind keeps its own order: a gamepad state between two held states is still current.
-        assert!(current(stick(0), 14));
-        assert!(!current(stick(0), 14), "the same number twice");
-        assert!(current(InputEvent::Held(HeldInput::default()), 15));
+        let held = InputEvent::Held(HeldInput::default());
+        let mouse = |dx, buttons, at| InputEvent::Mouse { dx, dy: 0, wheel_y: 0, buttons, at };
+        assert_eq!(guard.filter(stick(100), 10), Some(stick(100)));
+        assert_eq!(guard.filter(held, 11), Some(held));
+        assert_eq!(guard.filter(stick(200), 13), Some(stick(200)));
+        assert_eq!(guard.filter(held, 12), Some(held));
+        assert_eq!(guard.filter(stick(50), 9), None);
+        assert_eq!(guard.filter(held, 8), None);
+        assert_eq!(guard.filter(stick(0), 14), Some(stick(0)));
+        assert_eq!(guard.filter(stick(0), 14), None);
+
+        assert_eq!(guard.filter(mouse(0, 0, Some((1, 2))), 22), Some(mouse(0, 0, Some((1, 2)))));
+        assert_eq!(guard.filter(mouse(10, 1, Some((3, 4))), 21), Some(mouse(10, 0, None)));
+        assert_eq!(guard.filter(mouse(0, 1, Some((3, 4))), 20), None);
+        assert_eq!(guard.filter(mouse(0, 1, None), 23), Some(mouse(0, 1, None)));
+        let old_held = HeldInput::default();
+        let mut corrected = old_held;
+        corrected.mouse_buttons = 1;
+        assert_eq!(guard.filter(InputEvent::Held(old_held), 19), Some(InputEvent::Held(corrected)));
+
+        assert_eq!(guard.filter(held, 25), Some(held));
+        assert_eq!(guard.filter(mouse(0, 1, None), 24), None);
+        assert_eq!(guard.filter(mouse(10, 1, None), 24), Some(mouse(10, 0, None)));
+    }
+
+    #[test]
+    fn input_guard_orders_per_key_and_merges_newer_edges_into_held() {
+        let mut guard = InputOrderGuard::default();
+        let key = |linux_keycode, pressed| InputEvent::Key { linux_keycode, pressed };
+        assert_eq!(guard.filter(key(30, false), 22), Some(key(30, false)));
+        assert_eq!(guard.filter(key(30, true), 21), None);
+        assert_eq!(guard.filter(key(31, true), 21), Some(key(31, true)));
+
+        let mut held = HeldInput::default();
+        held.set_key(30, true);
+        held.set_key(32, true);
+        let mut corrected = held;
+        corrected.set_key(30, false);
+        corrected.set_key(31, true);
+        assert_eq!(guard.filter(InputEvent::Held(held), 20), Some(InputEvent::Held(corrected)));
+        assert_eq!(guard.filter(key(32, false), 19), None);
+        assert_eq!(guard.filter(key(32, false), 23), Some(key(32, false)));
+        assert_eq!(guard.filter(InputEvent::Held(held), 24), Some(InputEvent::Held(held)));
+    }
+
+    #[test]
+    fn native_held_snapshots_keep_keys_held_without_refreshing_gamepad() {
+        let start = Instant::now();
+        let mut freshness = NativeInputFreshness::new(start);
+        freshness.record(InputEvent::Gamepad(GamepadState { lx: 100, ..Default::default() }), start);
+        let mut held = HeldInput::default();
+        held.set_key(30, true);
+        for ms in (0..=700).step_by(100) {
+            let now = start + Duration::from_millis(ms);
+            freshness.record(InputEvent::Held(held), now);
+            assert_eq!(freshness.poll(now), (ms == 700, false));
+        }
+        assert_eq!(freshness.poll(start + Duration::from_millis(1399)), (false, false));
+        assert_eq!(freshness.poll(start + Duration::from_millis(1400)), (false, true));
     }
 
     #[test]

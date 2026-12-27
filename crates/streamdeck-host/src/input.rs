@@ -161,11 +161,15 @@ mod linux_impl {
     /// The key changes that bring the keyboard to what the Deck says is held, without those [`key_allowed`] refuses.
     /// Each change is judged after the ones before it, as they will be sent. Leaving the refused ones out here keeps a
     /// snapshot from counting as a correction ten times a second while one is held.
-    pub(super) fn allowed_corrections(down: &HashSet<u16>, held: &HeldInput) -> Vec<(u16, bool)> {
+    pub(super) fn allowed_corrections(
+        down: &HashSet<u16>,
+        held: &HeldInput,
+        keep_key: impl Fn(u16) -> bool,
+    ) -> Vec<(u16, bool)> {
         let mut down = down.clone();
         let mut keys = super::key_corrections(&down, held);
         keys.retain(|&(code, pressed)| {
-            let allowed = key_allowed(code, pressed, &down);
+            let allowed = !keep_key(code) && key_allowed(code, pressed, &down);
             if allowed && pressed {
                 down.insert(code);
             } else if allowed {
@@ -547,18 +551,20 @@ mod linux_impl {
                     }
                     Ok(())
                 }
-                InputEvent::Held(held) => {
-                    let keys = allowed_corrections(&self.pressed_keys, &held);
-                    if held.mouse_buttons != self.last_mouse_btns || !keys.is_empty() {
-                        log::info!("Corrected mouse buttons or keys after a lost message");
-                    }
-                    self.apply_mouse(0, 0, 0, held.mouse_buttons, None)?;
-                    for (linux_keycode, pressed) in keys {
-                        self.apply(InputEvent::Key { linux_keycode, pressed })?;
-                    }
-                    Ok(())
-                }
+                InputEvent::Held(held) => self.apply_held(held, |_| false),
             }
+        }
+
+        pub(crate) fn apply_held(&mut self, held: HeldInput, keep_key: impl Fn(u16) -> bool) -> Result<()> {
+            let keys = allowed_corrections(&self.pressed_keys, &held, keep_key);
+            if held.mouse_buttons != self.last_mouse_btns || !keys.is_empty() {
+                log::info!("Corrected mouse buttons or keys after a lost message");
+            }
+            self.apply_mouse(0, 0, 0, held.mouse_buttons, None)?;
+            for (linux_keycode, pressed) in keys {
+                self.apply(InputEvent::Key { linux_keycode, pressed })?;
+            }
+            Ok(())
         }
 
         fn apply_gamepad(&mut self, g: GamepadState) -> Result<()> {
@@ -675,9 +681,12 @@ mod linux_impl {
             Ok(())
         }
 
-        pub fn reset_all(&mut self) {
+        pub fn reset_gamepad(&mut self) {
             self.rumble.reset();
             let _ = self.apply_gamepad(GamepadState::default());
+        }
+
+        pub fn reset_kb_mouse(&mut self) {
             let _ = self.apply_mouse(0, 0, 0, 0, None);
             if !self.pressed_keys.is_empty() {
                 let release: Vec<(u16, u16, i32)> = self
@@ -687,6 +696,11 @@ mod linux_impl {
                     .collect();
                 let _ = write_events(&mut self.kb_mouse, &release);
             }
+        }
+
+        pub fn reset_all(&mut self) {
+            self.reset_gamepad();
+            self.reset_kb_mouse();
         }
     }
 
@@ -840,7 +854,7 @@ mod linux_impl {
 #[cfg(target_os = "windows")]
 mod windows_impl {
     use anyhow::Result;
-    use streamdeck_proto::packet::{GamepadState, InputEvent, buttons};
+    use streamdeck_proto::packet::{GamepadState, HeldInput, InputEvent, buttons};
     use std::collections::HashSet;
     use std::ffi::{c_char, c_int, c_uint, c_void};
     use std::sync::{Arc, Mutex};
@@ -1216,11 +1230,16 @@ mod windows_impl {
                     }
                     self.send_key(linux_keycode, pressed);
                 }
-                InputEvent::Held(held) => {
-                    self.apply_mouse(0, 0, 0, held.mouse_buttons);
-                    for (linux_keycode, pressed) in super::key_corrections(&self.pressed_keys, &held) {
-                        self.apply(InputEvent::Key { linux_keycode, pressed })?;
-                    }
+                InputEvent::Held(held) => self.apply_held(held, |_| false)?,
+            }
+            Ok(())
+        }
+
+        pub(crate) fn apply_held(&mut self, held: HeldInput, keep_key: impl Fn(u16) -> bool) -> Result<()> {
+            self.apply_mouse(0, 0, 0, held.mouse_buttons);
+            for (linux_keycode, pressed) in super::key_corrections(&self.pressed_keys, &held) {
+                if !keep_key(linux_keycode) {
+                    self.apply(InputEvent::Key { linux_keycode, pressed })?;
                 }
             }
             Ok(())
@@ -1299,15 +1318,26 @@ mod windows_impl {
             }
         }
 
-        pub fn reset_all(&mut self) {
+        pub fn reset_gamepad(&mut self) {
             if let Some(ref v) = self.vigem {
                 v.update(GamepadState::default());
+                if let Ok(mut queue) = v.rumble_queue.lock() {
+                    queue.clear();
+                }
             }
+        }
+
+        pub fn reset_kb_mouse(&mut self) {
             self.apply_mouse(0, 0, 0, 0);
             let held: Vec<u16> = self.pressed_keys.drain().collect();
             for code in held {
                 self.send_key(code, false);
             }
+        }
+
+        pub fn reset_all(&mut self) {
+            self.reset_gamepad();
+            self.reset_kb_mouse();
         }
     }
 
@@ -1443,7 +1473,7 @@ mod tests {
         }
         input.apply(InputEvent::Held(held)).unwrap();
         assert_eq!(events(), [(30, 1)]);
-        assert_eq!(linux_impl::allowed_corrections(&HashSet::from([29, 56, 111, 152, 30]), &held), []);
+        assert_eq!(linux_impl::allowed_corrections(&HashSet::from([29, 56, 111, 152, 30]), &held, |_| false), []);
         input.reset_all();
         let mut released = events();
         released.sort_unstable();
@@ -1484,7 +1514,7 @@ mod tests {
         held.set_key(SYSRQ, true);
         input.apply(InputEvent::Held(held)).unwrap();
         assert_eq!(events(), [(56, 1)]);
-        assert_eq!(linux_impl::allowed_corrections(&HashSet::from([56]), &held), []);
+        assert_eq!(linux_impl::allowed_corrections(&HashSet::from([56]), &held, |_| false), []);
         input.apply(InputEvent::Held(HeldInput::default())).unwrap();
         assert_eq!(events(), [(56, 0)]);
         // In the other order PrintScreen comes first, which is safe as above.
