@@ -10,9 +10,9 @@ use streamdeck_proto::{
 };
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, ToSocketAddrs, UdpSocket};
 #[cfg(target_os = "linux")]
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::SocketAddrV4;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::sync::{
@@ -20,6 +20,9 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
+
+/// Request ID, applied cap, and host minimum and maximum, in kbps.
+pub type BitrateCapAck = (u32, u32, u32, u32);
 
 #[derive(Debug, Clone, Default)]
 pub struct TelemetryStats {
@@ -43,6 +46,7 @@ pub struct TelemetryStats {
     pub decoded_frames: u64,
     pub frames_dropped: u64,
     pub decoder_error: Option<String>,
+    pub bitrate_cap_ack: Option<BitrateCapAck>,
     pub wifi: Option<WifiLink>,
     /// How long nothing at all has arrived from the host.
     pub silent_ms: u32,
@@ -106,16 +110,137 @@ pub fn spawn_quality_log(stats: Arc<Mutex<TelemetryStats>>, stop_flag: Arc<Atomi
     }
 }
 
-/// Classifies the selected peer IP into a clean HUD label (LAN / DIRECT-V6 / DIRECT-V4 / TAILSCALE).
-pub fn classify_path(addr: SocketAddr) -> &'static str {
-    let ip = match addr.ip() {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
-        other => other,
+#[derive(Default)]
+struct ZeroTierNetworks {
+    v4_subnets: Vec<(u32, u32)>,
+    v6_prefixes: Vec<u64>,
+}
+
+impl ZeroTierNetworks {
+    fn add_v4(&mut self, ip: Ipv4Addr, mask: u32) {
+        let subnet = (u32::from(ip) & mask, mask);
+        if mask != 0 && !ip.is_loopback() && !ip.is_unspecified() && !self.v4_subnets.contains(&subnet) {
+            self.v4_subnets.push(subnet);
+        }
+    }
+
+    fn add_v6(&mut self, ip: Ipv6Addr) {
+        let prefix = (u128::from(ip) >> 64) as u64;
+        if !ip.is_unicast_link_local() && !ip.is_loopback() && !ip.is_unspecified()
+            && !self.v6_prefixes.contains(&prefix)
+        {
+            self.v6_prefixes.push(prefix);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn zerotier_interfaces() -> Option<ZeroTierNetworks> {
+    let mut list = std::ptr::null_mut();
+    // SAFETY: getifaddrs writes an allocated list to list on success, freed below.
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return None;
+    }
+    let mut networks = ZeroTierNetworks::default();
+    let mut cur = list;
+    while !cur.is_null() {
+        // SAFETY: the node, name, and non-null addresses are owned by the list.
+        let ifa = unsafe { &*cur };
+        cur = ifa.ifa_next;
+        if ifa.ifa_flags & libc::IFF_UP as libc::c_uint == 0
+            || ifa.ifa_name.is_null()
+            || ifa.ifa_addr.is_null()
+        {
+            continue;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }.to_string_lossy().to_ascii_lowercase();
+        if !name.starts_with("zt") && !name.contains("zerotier") {
+            continue;
+        }
+        // SAFETY: each cast is guarded by the corresponding address family.
+        unsafe {
+            match i32::from((*ifa.ifa_addr).sa_family) {
+                libc::AF_INET if !ifa.ifa_netmask.is_null()
+                    && i32::from((*ifa.ifa_netmask).sa_family) == libc::AF_INET =>
+                {
+                    let addr = &*ifa.ifa_addr.cast::<libc::sockaddr_in>();
+                    let mask = &*ifa.ifa_netmask.cast::<libc::sockaddr_in>();
+                    networks.add_v4(
+                        Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr)),
+                        u32::from_be(mask.sin_addr.s_addr),
+                    );
+                }
+                libc::AF_INET6 => {
+                    let addr = &*ifa.ifa_addr.cast::<libc::sockaddr_in6>();
+                    networks.add_v6(Ipv6Addr::from(addr.sin6_addr.s6_addr));
+                }
+                _ => {}
+            }
+        }
+    }
+    // SAFETY: the list came from a successful getifaddrs and is freed once.
+    unsafe { libc::freeifaddrs(list) };
+    Some(networks)
+}
+
+fn read_zerotier_networks() -> ZeroTierNetworks {
+    #[cfg(target_os = "linux")]
+    if let Some(networks) = zerotier_interfaces() {
+        return networks;
+    }
+
+    let mut networks = ZeroTierNetworks::default();
+    let mut cmd = std::process::Command::new("zerotier-cli");
+    cmd.args(["-j", "listnetworks"]);
+    let Some(entries) = overlay_cli_output(&mut cmd, &AtomicBool::new(false))
+        .and_then(|out| serde_json::from_slice::<Vec<serde_json::Value>>(&out).ok())
+    else {
+        return networks;
     };
-    match ip {
+    for network in entries.iter().filter(|n| n["status"] == "OK") {
+        if let Some(addresses) = network["assignedAddresses"].as_array() {
+            for cidr in addresses.iter().filter_map(|addr| addr.as_str()) {
+                let Some((addr, prefix)) = cidr.split_once('/') else { continue };
+                match (addr.parse::<IpAddr>(), prefix.parse::<u32>()) {
+                    (Ok(IpAddr::V4(ip)), Ok(prefix @ 1..=32)) => networks.add_v4(ip, u32::MAX << (32 - prefix)),
+                    (Ok(IpAddr::V6(ip)), Ok(1..=128)) => networks.add_v6(ip),
+                    _ => {}
+                }
+            }
+        }
+    }
+    networks
+}
+
+fn with_zerotier_networks<T>(read: impl FnOnce(&ZeroTierNetworks) -> T) -> T {
+    static CACHE: Mutex<Option<(Instant, ZeroTierNetworks)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.as_ref().is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(5)) {
+        *cache = Some((Instant::now(), read_zerotier_networks()));
+    }
+    read(&cache.as_ref().unwrap().1)
+}
+
+/// Classifies the selected peer IP for path selection and the HUD.
+pub fn classify_path(addr: SocketAddr) -> &'static str {
+    with_zerotier_networks(|zt| classify_path_with_zerotier(addr, &zt.v4_subnets, &zt.v6_prefixes))
+}
+
+pub fn is_overlay_path(label: &str) -> bool {
+    matches!(label, "TAILSCALE" | "ZEROTIER")
+}
+
+pub(crate) fn classify_path_with_zerotier(
+    addr: SocketAddr,
+    zt_v4_subnets: &[(u32, u32)],
+    zt_v6_prefixes: &[u64],
+) -> &'static str {
+    match addr.ip().to_canonical() {
         IpAddr::V4(v4) => {
             let o = v4.octets();
-            if v4.is_loopback() || v4.is_private() {
+            if zt_v4_subnets.iter().any(|&(net, mask)| u32::from(v4) & mask == net) {
+                "ZEROTIER"
+            } else if v4.is_loopback() || v4.is_private() {
                 "LAN"
             } else if o[0] == 100 && (o[1] & 0xC0) == 64 {
                 "TAILSCALE"
@@ -125,7 +250,9 @@ pub fn classify_path(addr: SocketAddr) -> &'static str {
         }
         IpAddr::V6(v6) => {
             let s0 = v6.segments()[0];
-            if v6.is_loopback() {
+            if zt_v6_prefixes.contains(&((u128::from(v6) >> 64) as u64)) {
+                "ZEROTIER"
+            } else if v6.is_loopback() {
                 "LAN"
             } else if s0 == 0xfd7a {
                 "TAILSCALE"
@@ -612,9 +739,49 @@ pub fn race_endpoints_discovering(
     socket: &UdpSocket,
     candidates: &[SocketAddr],
 ) -> Result<(SocketAddr, Duration, Vec<SocketAddr>)> {
+    race_endpoints_discovering_cancellable(socket, candidates, &AtomicBool::new(false))
+}
+
+const CANCEL_POLL: Duration = Duration::from_millis(25);
+
+/// Bounds a pre-session read without leaving the stream socket on a slower timeout.
+struct ProbeTimeout<'a> {
+    socket: &'a UdpSocket,
+    previous: Option<Duration>,
+}
+
+impl<'a> ProbeTimeout<'a> {
+    fn new(socket: &'a UdpSocket) -> std::io::Result<Self> {
+        let previous = socket.read_timeout()?;
+        let timeout = previous.map_or(CANCEL_POLL, |t| t.min(CANCEL_POLL));
+        socket.set_read_timeout(Some(timeout))?;
+        Ok(Self { socket, previous })
+    }
+}
+
+impl Drop for ProbeTimeout<'_> {
+    fn drop(&mut self) {
+        let _ = self.socket.set_read_timeout(self.previous);
+    }
+}
+
+fn check_cancelled(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        bail!("Request cancelled");
+    }
+    Ok(())
+}
+
+pub fn race_endpoints_discovering_cancellable(
+    socket: &UdpSocket,
+    candidates: &[SocketAddr],
+    cancel: &AtomicBool,
+) -> Result<(SocketAddr, Duration, Vec<SocketAddr>)> {
+    check_cancelled(cancel)?;
     if candidates.is_empty() {
         bail!("No valid host endpoints provided");
     }
+    let _timeout = ProbeTimeout::new(socket)?;
 
     let start = Instant::now();
     let mut probed: Vec<SocketAddr> = candidates.iter().map(|&c| to_v6_mapped(c)).collect();
@@ -632,16 +799,17 @@ pub fn race_endpoints_discovering(
     let mut sent_wave2 = false;
     let mut sent_wave3 = false;
     let mut discovered_extra_at: Option<Instant> = None;
-    // Allow up to 1.2s while no path has replied yet so cold Tailscale WireGuard/DERP handshakes can complete
+    // Allow up to 1.2s while no path has replied yet so cold overlay paths can connect
     // on the first try; once any path replies we bound the remaining wait to keep healthy connects fast.
     let mut deadline = start + Duration::from_millis(1200);
     let mut buf = [0u8; 512];
     let mut other_build: Option<u8> = None;
 
     while Instant::now() < deadline {
+        check_cancelled(cancel)?;
         let have_lan = best.is_some_and(|(bp, _)| is_lan(classify_path(bp)));
         if !sent_wave1 && start.elapsed() >= Duration::from_millis(120) {
-            // Always retry if we don't have a direct LAN reply yet (prevents getting stuck on Tailscale
+            // Always retry if we don't have a direct LAN reply yet (prevents getting stuck on an overlay
             // when a single initial LAN ping/ARP packet drops over next-room Wi-Fi!)
             if !have_lan || best.is_none_or(|(_, r)| r > Duration::from_millis(12)) {
                 let ping1 = encode_ping(0, start.elapsed().as_micros() as u64);
@@ -656,9 +824,8 @@ pub fn race_endpoints_discovering(
                 let ping2 = encode_ping(0, start.elapsed().as_micros() as u64);
                 let any_reply = best.is_some();
                 for &c in &probed {
-                    // Only skip Tailscale when a path has already answered; if nothing has answered yet,
-                    // re-ping Tailscale too so a cold WireGuard handshake gets another probe once it is up.
-                    if !any_reply || classify_path(c) != "TAILSCALE" {
+                    // Give a cold overlay another chance while no path has answered.
+                    if !any_reply || !is_overlay_path(classify_path(c)) {
                         let _ = socket.send_to(&ping2, c);
                     }
                 }
@@ -702,16 +869,16 @@ pub fn race_endpoints_discovering(
                 extra_eps.len()
             );
 
-            // Strongly prefer direct LAN / Direct IPv6 over Tailscale (avoids WireGuard CPU + 1280 MTU overhead)
+            // Give nearby direct paths priority over an overlay.
             let is_better = match best {
                 None => true,
                 Some((bp, br)) => {
                     let old_label = classify_path(bp);
-                    let new_direct = label != "TAILSCALE";
-                    let old_direct = old_label != "TAILSCALE";
-                    if is_lan(label) && old_label == "TAILSCALE" {
+                    let new_direct = !is_overlay_path(label);
+                    let old_direct = !is_overlay_path(old_label);
+                    if is_lan(label) && !old_direct {
                         rtt <= br + Duration::from_millis(15)
-                    } else if label == "TAILSCALE" && is_lan(old_label) {
+                    } else if !new_direct && is_lan(old_label) {
                         rtt + Duration::from_millis(15) < br
                     } else if new_direct && !old_direct {
                         rtt <= br + Duration::from_millis(6)
@@ -762,6 +929,7 @@ pub fn race_endpoints_discovering(
         }
     }
 
+    check_cancelled(cancel)?;
     if best.is_none()
         && let Some(theirs) = other_build
     {
@@ -778,7 +946,7 @@ pub struct HandshakeResult {
     pub client_nonce: [u8; 16],
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn handshake(
     socket: &UdpSocket,
     peer: SocketAddr,
@@ -789,6 +957,26 @@ pub fn handshake(
     codec: VideoCodec,
     max_bitrate_kbps: u32,
 ) -> Result<HandshakeResult> {
+    handshake_cancellable(
+        socket, peer, psk, width, height, fps, codec, max_bitrate_kbps, None, &AtomicBool::new(false),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn handshake_cancellable(
+    socket: &UdpSocket,
+    peer: SocketAddr,
+    psk: &str,
+    width: u16,
+    height: u16,
+    fps: u16,
+    codec: VideoCodec,
+    max_bitrate_kbps: u32,
+    probe_rtt_us: Option<u32>,
+    cancel: &AtomicBool,
+) -> Result<HandshakeResult> {
+    check_cancelled(cancel)?;
+    let _timeout = ProbeTimeout::new(socket)?;
     let nonce: [u8; 16] = rand::random();
     let auth_tag = handshake_tag(psk, "HELLO", &nonce, b"");
     let hello = HelloPayload {
@@ -800,15 +988,17 @@ pub fn handshake(
         nonce,
         auth_tag,
     };
-    let pkt = encode_hello(&hello);
+    let pkt = encode_hello_with_rtt(&hello, probe_rtt_us);
     let target = to_v6_mapped(peer);
 
     let mut buf = [0u8; 512];
     let mut saw_bad_auth = false;
     for attempt in 0..5 {
+        check_cancelled(cancel)?;
         socket.send_to(&pkt, target)?;
         let deadline = Instant::now() + Duration::from_millis(750);
         while Instant::now() < deadline {
+            check_cancelled(cancel)?;
             if let Ok((n, from)) = socket.recv_from(&mut buf)
                 && to_v6_mapped(from) == target
                 && let Ok((PacketType::Welcome, sid, body)) = parse_header(&buf[..n])
@@ -837,6 +1027,7 @@ pub fn handshake(
         log::debug!("Handshake retry {}/5...", attempt + 1);
     }
 
+    check_cancelled(cancel)?;
     if saw_bad_auth {
         bail!("Host failed PSK verification (wrong PSK or mismatched build?)");
     }
@@ -971,8 +1162,8 @@ impl InputSender {
         st.rtt_ms > 2.0 || st.loss_pct > 0.3
     }
 
-    pub fn send_bitrate_cap(&self, max_kbps: u32) {
-        let pkt = encode_set_bitrate_cap(self.session_id, max_kbps);
+    pub fn send_bitrate_cap_with_id(&self, max_kbps: u32, req_id: u32) {
+        let pkt = encode_set_bitrate_cap_with_id(self.session_id, max_kbps, req_id);
         let _ = self.socket.send_to(&pkt, self.current_peer());
     }
 
@@ -996,10 +1187,47 @@ pub fn shared_peer(peer: SocketAddr) -> Arc<Mutex<SocketAddr>> {
     Arc::new(Mutex::new(to_v6_mapped(peer)))
 }
 
+struct PendingMigration {
+    candidate: SocketAddr,
+    label: &'static str,
+    probe_rtt_us: u32,
+    started_at: Instant,
+    last_ping_at: Instant,
+}
+
+impl PendingMigration {
+    const TIMEOUT: Duration = Duration::from_millis(1500);
+    const RETRY_GAP: Duration = Duration::from_millis(100);
+
+    fn confirms_route(ptype: PacketType, body: &[u8]) -> bool {
+        match ptype {
+            PacketType::Pong => decode_pong_flags(body) & PONG_FLAG_ROUTE_ACTIVE != 0,
+            PacketType::VideoShard => valid_video_shard(body).is_some(),
+            PacketType::AudioFrame => decode_audio_frame(body).is_ok(),
+            PacketType::AudioFrameRedundant => decode_audio_frame_redundant(body).is_ok(),
+            _ => false,
+        }
+    }
+}
+
+fn valid_video_shard(body: &[u8]) -> Option<(VideoShardHeader, &[u8])> {
+    let (hdr, payload) = decode_video_shard(body).ok()?;
+    let k = hdr.data_shards as usize;
+    let p = hdr.parity_shards as usize;
+    let frame_len = hdr.frame_len as usize;
+    if k == 0 || k > 4096 || p > 2048 || hdr.shard_idx as usize >= k + p || frame_len == 0
+        || frame_len > k * streamdeck_proto::MAX_SHARD_PAYLOAD
+    {
+        return None;
+    }
+    // Every shard of a frame is the same size, so its slab can be laid out from the first packet.
+    (payload.len() == frame_len.div_ceil(k)).then_some((hdr, payload))
+}
+
 /// High-priority UDP receive loop with:
 /// - Instant Multi-Block MTU-Safe Reed-Solomon FEC recovery
 /// - Sub-5ms Fast Selective NACK retransmission BEFORE frames expire
-/// - Seamless zero-drop live path upgrade (Tailscale -> Direct IPv6 / LAN mid-game!)
+/// - Coordinated live path upgrade from an overlay to Direct IPv6 / LAN
 /// - Hardware Force Feedback / Rumble delivery
 /// - Video-only stall watchdog + strict reference-chain continuity guard
 #[allow(clippy::too_many_arguments)]
@@ -1008,6 +1236,7 @@ pub fn run_recv_loop(
     peer_shared: Arc<Mutex<SocketAddr>>,
     candidates: Vec<SocketAddr>,
     session_id: u32,
+    auth_key: String,
     codec: VideoCodec,
     on_video_frame: impl Fn(Vec<u8>, FrameMeta) + Send + 'static,
     on_audio_frame: impl Fn(u32, u32, &[u8], Option<&[u8]>) + Send + 'static,
@@ -1015,8 +1244,29 @@ pub fn run_recv_loop(
     stats: Arc<Mutex<TelemetryStats>>,
     stop_flag: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
+    let path_label = classify_path(*peer_shared.lock().unwrap());
+    run_recv_loop_with_path(
+        socket, peer_shared, candidates, session_id, auth_key, codec, on_video_frame, on_audio_frame,
+        on_rumble, stats, stop_flag, path_label,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_recv_loop_with_path(
+    socket: Arc<UdpSocket>,
+    peer_shared: Arc<Mutex<SocketAddr>>,
+    candidates: Vec<SocketAddr>,
+    session_id: u32,
+    auth_key: String,
+    codec: VideoCodec,
+    on_video_frame: impl Fn(Vec<u8>, FrameMeta) + Send + 'static,
+    on_audio_frame: impl Fn(u32, u32, &[u8], Option<&[u8]>) + Send + 'static,
+    on_rumble: impl Fn(u16, u16, u16) + Send + 'static,
+    stats: Arc<Mutex<TelemetryStats>>,
+    stop_flag: Arc<AtomicBool>,
+    mut path_label: &'static str,
+) -> std::thread::JoinHandle<()> {
     let mut target = *peer_shared.lock().unwrap();
-    let mut path_label = classify_path(target).to_string();
     let mut probe_pool: Vec<SocketAddr> = candidates.into_iter().map(to_v6_mapped).collect();
     let allow_loopback =
         std::iter::once(target).chain(probe_pool.iter().copied()).any(|c| c.ip().to_canonical().is_loopback());
@@ -1060,6 +1310,7 @@ pub fn run_recv_loop(
             let mut latest_rtt_sample_us: u32 = 0;
             let mut elevated_rtt_since: Option<Instant> = None;
             let mut prev_target: Option<(SocketAddr, Instant)> = None;
+            let mut pending_migration: Option<PendingMigration> = None;
             let mut ewma_jitter_us: f32 = 1_500.0;
             let mut prev_frame_send_us: Option<u32> = None;
             let mut prev_frame_recv_us: Option<u64> = None;
@@ -1123,7 +1374,17 @@ pub fn run_recv_loop(
                         stats.lock().unwrap().connected = false;
                         break;
                     }
-                    if target_silent > Duration::from_millis(800)
+                    if let Some(pm) = &mut pending_migration {
+                        if now.duration_since(pm.started_at) >= PendingMigration::TIMEOUT {
+                            log::info!("Live path migration to {} timed out; keeping {target}", pm.candidate);
+                            pending_migration = None;
+                        } else if now.duration_since(pm.last_ping_at) >= PendingMigration::RETRY_GAP {
+                            let ping = encode_ping_migrate(session_id, start.elapsed().as_micros() as u64, &auth_key);
+                            let _ = socket.send_to(&ping, pm.candidate);
+                            pm.last_ping_at = now;
+                        }
+                    }
+                    if pending_migration.is_none() && target_silent > Duration::from_millis(800)
                         && last_failover_probe_at
                             .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(400))
                     {
@@ -1158,14 +1419,14 @@ pub fn run_recv_loop(
                         last_ping_at = Some(now);
                     }
 
-                    // Seamless zero-drop live path upgrade: if on TAILSCALE, probe direct paths every 8s
-                    if path_label == "TAILSCALE"
+                    // An overlay can stay active while we probe for a better direct path.
+                    if is_overlay_path(path_label) && pending_migration.is_none()
                         && now.saturating_duration_since(last_upgrade_probe_at) >= Duration::from_secs(8)
                     {
                         let probe = encode_ping(0, start.elapsed().as_micros() as u64);
                         let _ = socket.send_to(&probe, target);
                         for &cand in &probe_pool {
-                            if cand != target && classify_path(cand) != "TAILSCALE" {
+                            if cand != target && !is_overlay_path(classify_path(cand)) {
                                 let _ = socket.send_to(&probe, cand);
                             }
                         }
@@ -1233,7 +1494,7 @@ pub fn run_recv_loop(
                             let mut st = stats.lock().unwrap();
                             st.connected = true;
                             st.endpoint = target.to_string();
-                            st.path_label = path_label.clone();
+                            st.path_label = path_label.to_string();
                             st.codec = codec.name().to_string();
                             st.fps = current_fps;
                             st.bitrate_mbps = ewma_bitrate_mbps;
@@ -1384,54 +1645,38 @@ pub fn run_recv_loop(
                         Err(_) => continue,
                     };
 
-                    // Handle live background path-upgrade probe replies (pkt_sid == 0).
-                    // Only accept replies from known probed endpoints while currently on TAILSCALE,
-                    // so stray/spoofed pkt_sid == 0 Pongs can never hijack an active session!
+                    let rx_now = Instant::now();
+                    let from_mapped = to_v6_mapped(from);
                     if pkt_sid == 0 && ptype == PacketType::Pong {
-                        let from_mapped = to_v6_mapped(from);
-                        if path_label == "TAILSCALE"
+                        // Discovery may add candidates. Only a confirmed session packet can move the stream.
+                        if is_overlay_path(path_label)
                             && (from_mapped == target || probe_pool.contains(&from_mapped))
                             && let Ok((sent_us, extra_eps)) = decode_pong_endpoints(body)
                         {
                             for m in add_discovered_endpoints(&mut probe_pool, extra_eps, allow_loopback) {
-                                if classify_path(m) != "TAILSCALE" {
-                                    let p = encode_ping(0, start.elapsed().as_micros() as u64);
-                                    let _ = socket.send_to(&p, m);
+                                if !is_overlay_path(classify_path(m)) {
+                                    let ping = encode_ping(0, start.elapsed().as_micros() as u64);
+                                    let _ = socket.send_to(&ping, m);
                                 }
                             }
                             let new_label = classify_path(from_mapped);
-                            let elapsed_us = start.elapsed().as_micros() as u64;
-                            if new_label != "TAILSCALE"
-                                && from_mapped != target
-                                && probe_pool.contains(&from_mapped)
-                                && sent_us <= elapsed_us
+                            let elapsed_us = rx_now.duration_since(start).as_micros() as u64;
+                            if pending_migration.is_none() && !is_overlay_path(new_label)
+                                && from_mapped != target && sent_us <= elapsed_us
                             {
                                 let probe_rtt_us = (elapsed_us - sent_us).min(u32::MAX as u64) as u32;
                                 if probe_rtt_us < rtt_us.saturating_add(3_000)
                                     || matches!(new_label, "LAN" | "LAN-V6")
                                 {
-                                    log::info!(
-                                        "Live path upgrade: {} [{}] -> {} [{}] ({:.2} ms) — zero-drop hot-swap!",
-                                        target,
-                                        path_label,
-                                        from_mapped,
-                                        new_label,
-                                        probe_rtt_us as f64 / 1000.0
-                                    );
-                                    let swap_now = Instant::now();
-                                    // Keep receiving in-flight media from the old path while the host's
-                                    // ClientPath::QUIET window finishes moving over to the new address.
-                                    prev_target = Some((target, swap_now));
-                                    target = from_mapped;
-                                    path_label = new_label.to_string();
-                                    last_target_packet_at = swap_now;
-                                    owd_tracker = OwdQueueTracker::new(swap_now);
-                                    min_rtt_us = probe_rtt_us;
-                                    rtt_us = probe_rtt_us;
-                                    *peer_shared.lock().unwrap() = target;
-                                    let roam_ping =
-                                        encode_ping(session_id, start.elapsed().as_micros() as u64);
-                                    let _ = socket.send_to(&roam_ping, target);
+                                    let ping = encode_ping_migrate(session_id, elapsed_us, &auth_key);
+                                    let _ = socket.send_to(&ping, from_mapped);
+                                    pending_migration = Some(PendingMigration {
+                                        candidate: from_mapped,
+                                        label: new_label,
+                                        probe_rtt_us,
+                                        started_at: rx_now,
+                                        last_ping_at: rx_now,
+                                    });
                                 }
                             }
                         }
@@ -1441,32 +1686,53 @@ pub fn run_recv_loop(
                     if pkt_sid != session_id {
                         continue;
                     }
-                    let rx_now = Instant::now();
-                    let from_mapped = to_v6_mapped(from);
-
+                    let mut migrated = false;
+                    if pending_migration.as_ref().is_some_and(|pm| from_mapped == pm.candidate) {
+                        let pm = pending_migration.as_ref().unwrap();
+                        if rx_now.duration_since(pm.started_at) >= PendingMigration::TIMEOUT
+                            || !PendingMigration::confirms_route(ptype, body)
+                        {
+                            continue;
+                        }
+                        let pm = pending_migration.take().unwrap();
+                        log::info!(
+                            "Live path upgraded: {target} [{path_label}] -> {} [{}] ({:.2} ms)",
+                            pm.candidate, pm.label, pm.probe_rtt_us as f64 / 1000.0
+                        );
+                        prev_target = Some((target, rx_now));
+                        target = pm.candidate;
+                        path_label = pm.label;
+                        owd_tracker = OwdQueueTracker::new(rx_now);
+                        window_owd_q_sum = 0;
+                        window_owd_q_samples = 0;
+                        window_owd_q_min = None;
+                        last_queue_us = 0;
+                        min_rtt_us = pm.probe_rtt_us;
+                        rtt_us = pm.probe_rtt_us;
+                        latest_rtt_sample_us = pm.probe_rtt_us;
+                        elevated_rtt_since = None;
+                        *peer_shared.lock().unwrap() = target;
+                        migrated = true;
+                    }
+                    let from_draining_prev = prev_target.is_some_and(|(old, since)| {
+                        from_mapped == old && rx_now.duration_since(since) < Duration::from_millis(700)
+                    });
                     if from_mapped == target {
                         last_target_packet_at = rx_now;
-                        if prev_target.is_some() {
-                            prev_target = None;
-                        }
-                    } else if rx_now.saturating_duration_since(last_target_packet_at)
-                        > Duration::from_millis(650)
+                    } else if pending_migration.is_none() && !from_draining_prev
+                        && rx_now.duration_since(last_target_packet_at) > Duration::from_millis(650)
                         && probe_pool.contains(&from_mapped)
+                        && (PendingMigration::confirms_route(ptype, body)
+                            || (ptype == PacketType::Pong && body.len() < 11 && decode_ping_pong(body).is_ok()))
                     {
-                        // Bidirectional Failover completion: even if VideoShard/AudioFrame arrives on the
-                        // backup path before Pong (or if Pong was lost), hot-swap target immediately and
-                        // reset OWD/RTT baselines so the new path isn't misread as queueing!
+                        // A silent path can also fail over to any known backup, including either overlay.
                         let new_label = classify_path(from_mapped);
                         log::info!(
-                            "Bidirectional live failover: {} [{}] -> {} [{}]!",
-                            target,
-                            path_label,
-                            from_mapped,
-                            new_label
+                            "Bidirectional live failover: {target} [{path_label}] -> {from_mapped} [{new_label}]"
                         );
                         prev_target = None;
                         target = from_mapped;
-                        path_label = new_label.to_string();
+                        path_label = new_label;
                         last_target_packet_at = rx_now;
                         owd_tracker = OwdQueueTracker::new(rx_now);
                         min_rtt_us = u32::MAX;
@@ -1476,9 +1742,6 @@ pub fn run_recv_loop(
                             target,
                         );
                     }
-                    let from_draining_prev = prev_target.is_some_and(|(old, since)| {
-                        from_mapped == old && rx_now.saturating_duration_since(since) < Duration::from_millis(700)
-                    });
                     // The session id travels in the clear: anything not from the host's address (or one of its
                     // own that the stream failed over to, or the previous address draining during a live swap)
                     // is somebody else's, and must neither keep the watchdogs quiet nor reach the decoders.
@@ -1489,9 +1752,15 @@ pub fn run_recv_loop(
                     link.heard(rx_now);
 
                     match ptype {
-                        PacketType::Pong => {
-                            stats.lock().unwrap().game_fps = decode_pong_game_fps(body);
-                            if let Ok(sent_us) = decode_ping_pong(body) {
+                        PacketType::Pong if !from_draining_prev => {
+                            if body.len() == 11 {
+                                let fps_x10 = u16::from_le_bytes([body[8], body[9]]);
+                                stats.lock().unwrap().game_fps = (fps_x10 > 0)
+                                    .then(|| (fps_x10.saturating_add(5) / 10).min(u8::MAX as u16) as u8);
+                            } else {
+                                stats.lock().unwrap().game_fps = decode_pong_game_fps(body);
+                            }
+                            if !migrated && let Ok(sent_us) = decode_ping_pong(body) {
                                 let sample = (start.elapsed().as_micros() as u64)
                                     .saturating_sub(sent_us)
                                     .min(u32::MAX as u64) as u32;
@@ -1521,6 +1790,12 @@ pub fn run_recv_loop(
                             }
                         }
 
+                        PacketType::BitrateCapAck => {
+                            if let Ok(ack) = decode_bitrate_cap_ack(body) {
+                                stats.lock().unwrap().bitrate_cap_ack = Some(ack);
+                            }
+                        }
+
                         PacketType::Rumble => {
                             if let Ok((low, high, dur)) = decode_rumble(body) {
                                 on_rumble(low, high, dur);
@@ -1541,34 +1816,12 @@ pub fn run_recv_loop(
 
                         PacketType::VideoShard => {
                             let pkt_now = Instant::now();
-                            let (hdr, payload) = match decode_video_shard(body) {
-                                Ok(x) => x,
-                                Err(_) => continue,
-                            };
-                            // Malformed shards are dropped before they count as video for the watchdog or touch
-                            // the loss and delay figures.
+                            let Some((hdr, payload)) = valid_video_shard(body) else { continue };
                             let k = hdr.data_shards as usize;
                             let p = hdr.parity_shards as usize;
                             let idx = hdr.shard_idx as usize;
                             let frame_len = hdr.frame_len as usize;
-                            if k == 0
-                                || k > 4096
-                                || p > 2048
-                                || idx >= k + p
-                                || frame_len == 0
-                                || frame_len > k.saturating_mul(streamdeck_proto::MAX_SHARD_PAYLOAD)
-                            {
-                                continue;
-                            }
-                            // Every shard of a frame is the same size, so a frame's slab can be laid out from its
-                            // first packet; anything else is malformed.
-                            let shard_size = frame_len.div_ceil(k);
-                            if payload.len() != shard_size
-                                || shard_size == 0
-                                || shard_size > streamdeck_proto::MAX_SHARD_PAYLOAD
-                            {
-                                continue;
-                            }
+                            let shard_size = payload.len();
                             // The host numbers frames one by one, so a leap this far ahead is no frame of this
                             // stream; taking it would leave every real frame behind it "already delivered".
                             if last_delivered_frame > 0
@@ -1586,14 +1839,16 @@ pub fn run_recv_loop(
                                 highest_seq = hdr.packet_seq;
                                 newest_send_us = hdr.send_time_us;
                                 latest_send_time_us = hdr.send_time_us;
-                                // Measure exact downlink one-way queueing delay on every fresh packet!
-                                // (Excludes NACK retransmits whose send_time_us is intentionally older!)
-                                let q_us = owd_tracker.observe(hdr.send_time_us, pkt_now);
-                                window_owd_q_sum += q_us as u64;
-                                window_owd_q_samples += 1;
-                                last_queue_us = q_us;
-                                window_queue_max_us = window_queue_max_us.max(q_us);
-                                window_owd_q_min = Some(window_owd_q_min.map_or(q_us, |m| m.min(q_us)));
+                                if !from_draining_prev {
+                                    // The new path's queue estimate uses fresh packets from that path.
+                                    // NACK retransmits carry older timestamps and do not enter this branch.
+                                    let q_us = owd_tracker.observe(hdr.send_time_us, pkt_now);
+                                    window_owd_q_sum += q_us as u64;
+                                    window_owd_q_samples += 1;
+                                    last_queue_us = q_us;
+                                    window_queue_max_us = window_queue_max_us.max(q_us);
+                                    window_owd_q_min = Some(window_owd_q_min.map_or(q_us, |m| m.min(q_us)));
+                                }
                             }
 
                             if hdr.frame_id <= last_delivered_frame {
@@ -1850,10 +2105,22 @@ pub fn fetch_app_list(
     peer: SocketAddr,
     psk: &str,
 ) -> Result<LauncherAppList> {
+    fetch_app_list_cancellable(socket, peer, psk, &AtomicBool::new(false))
+}
+
+pub fn fetch_app_list_cancellable(
+    socket: &UdpSocket,
+    peer: SocketAddr,
+    psk: &str,
+    cancel: &AtomicBool,
+) -> Result<LauncherAppList> {
+    check_cancelled(cancel)?;
+    let _timeout = ProbeTimeout::new(socket)?;
     let target = to_v6_mapped(peer);
     let mut buf = [0u8; 2048];
 
     for attempt in 0..4 {
+        check_cancelled(cancel)?;
         let nonce: [u8; 16] = rand::random();
         let tag = handshake_tag(psk, "APPLIST", &nonce, b"");
         let req = encode_app_list_req(&nonce, &tag);
@@ -1864,6 +2131,7 @@ pub fn fetch_app_list(
         let deadline = Instant::now() + Duration::from_millis(650);
 
         while Instant::now() < deadline {
+            check_cancelled(cancel)?;
             if let Ok((n, from)) = socket.recv_from(&mut buf)
                 && to_v6_mapped(from) == target
                 && let Ok((PacketType::AppListChunk, _, body)) = parse_header(&buf[..n])
@@ -1888,7 +2156,10 @@ pub fn fetch_app_list(
                         combined.extend_from_slice(&c);
                     }
                     match LauncherAppList::decode(&combined) {
-                        Ok(list) => return Ok(list),
+                        Ok(list) => {
+                            check_cancelled(cancel)?;
+                            return Ok(list);
+                        }
                         Err(e) => {
                             log::warn!("AppList decode error (retrying): {e}");
                             break;
@@ -1900,16 +2171,61 @@ pub fn fetch_app_list(
         log::debug!("AppListReq retry {}/4...", attempt + 1);
     }
 
+    check_cancelled(cancel)?;
     bail!("Timed out fetching Steam game list from {peer}")
 }
 
+#[derive(Debug)]
+pub enum LaunchError {
+    Rejected(String),
+    TimedOut(String),
+    Cancelled,
+    Transport(anyhow::Error),
+}
+
+impl std::fmt::Display for LaunchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rejected(msg) | Self::TimedOut(msg) => f.write_str(msg),
+            Self::Cancelled => f.write_str("Launch cancelled"),
+            Self::Transport(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for LaunchError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Transport(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
+
 /// Asks the host to launch (or resume) a Steam game (`app_id > 0`) or prepare Desktop (`app_id == 0`).
+#[allow(dead_code)]
 pub fn launch_remote_app(
     socket: &UdpSocket,
     peer: SocketAddr,
     psk: &str,
     app_id: u32,
 ) -> Result<String> {
+    Ok(launch_remote_app_cancellable(socket, peer, psk, app_id, &AtomicBool::new(false))?)
+}
+
+pub fn launch_remote_app_cancellable(
+    socket: &UdpSocket,
+    peer: SocketAddr,
+    psk: &str,
+    app_id: u32,
+    cancel: &AtomicBool,
+) -> std::result::Result<String, LaunchError> {
+    let check_cancel = || {
+        if cancel.load(Ordering::Relaxed) { Err(LaunchError::Cancelled) } else { Ok(()) }
+    };
+    let transport = |error: std::io::Error| LaunchError::Transport(error.into());
+    check_cancel()?;
+    let _timeout = ProbeTimeout::new(socket).map_err(transport)?;
     let target = to_v6_mapped(peer);
     let nonce: [u8; 16] = rand::random();
     let tag = handshake_tag(psk, "LAUNCH", &nonce, &app_id.to_le_bytes());
@@ -1917,11 +2233,18 @@ pub fn launch_remote_app(
     let mut buf = [0u8; 1024];
 
     for attempt in 0..4 {
-        socket.send_to(&req, target)?;
+        check_cancel()?;
+        socket.send_to(&req, target).map_err(transport)?;
         let deadline = Instant::now() + Duration::from_millis(650);
         while Instant::now() < deadline {
-            if let Ok((n, from)) = socket.recv_from(&mut buf)
-                && to_v6_mapped(from) == target
+            check_cancel()?;
+            let (n, from) = match socket.recv_from(&mut buf) {
+                Ok(packet) => packet,
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::Interrupted) => continue,
+                Err(e) => return Err(transport(e)),
+            };
+            if to_v6_mapped(from) == target
                 && let Ok((PacketType::LaunchAppAck, _, body)) = parse_header(&buf[..n])
                 && let Ok((rx_id, ok, rx_nonce, rx_tag, msg)) = decode_launch_app_ack(body)
                 && rx_id == app_id
@@ -1932,8 +2255,9 @@ pub fn launch_remote_app(
                     log::warn!("Ignoring LaunchAppAck with invalid auth tag from {from}");
                     continue;
                 }
+                check_cancel()?;
                 if !ok {
-                    bail!("{msg}");
+                    return Err(LaunchError::Rejected(msg));
                 }
                 return Ok(msg);
             }
@@ -1941,7 +2265,8 @@ pub fn launch_remote_app(
         log::debug!("LaunchApp retry {}/4 for app_id={app_id}...", attempt + 1);
     }
 
-    bail!("Timed out waiting for host to launch app_id={app_id}")
+    check_cancel()?;
+    Err(LaunchError::TimedOut(format!("Timed out waiting for host to launch app_id={app_id}")))
 }
 
 pub struct DecodedCover {
@@ -2601,21 +2926,51 @@ fn tailscale_cli_candidates() -> Vec<std::path::PathBuf> {
 /// Online peers' Tailscale addresses on `port` from the local Tailscale daemon (`tailscale status --json`).
 /// Returns empty cleanly if Tailscale is not installed or not running.
 pub fn tailscale_peer_addrs(port: u16) -> Vec<SocketAddr> {
+    tailscale_peer_addrs_cancellable(port, &AtomicBool::new(false))
+}
+
+fn tailscale_peer_addrs_cancellable(port: u16, cancel: &AtomicBool) -> Vec<SocketAddr> {
     for bin in tailscale_cli_candidates() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         if bin.is_absolute() && !bin.is_file() {
             continue;
         }
         let mut cmd = std::process::Command::new(&bin);
-        cmd.args(["status", "--json"])
-            .env_remove("LD_LIBRARY_PATH")
-            .env_remove("LD_PRELOAD");
-        if let Ok(out) = cmd.output()
-            && out.status.success()
-        {
-            return parse_tailscale_status_peers(&String::from_utf8_lossy(&out.stdout), port);
+        cmd.args(["status", "--json"]);
+        if let Some(out) = overlay_cli_output(&mut cmd, cancel) {
+            return parse_tailscale_status_peers(&String::from_utf8_lossy(&out), port);
         }
     }
     Vec::new()
+}
+
+fn overlay_cli_output(cmd: &mut std::process::Command, cancel: &AtomicBool) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut child = cmd.env_remove("LD_LIBRARY_PATH").env_remove("LD_PRELOAD")
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .spawn().ok()?;
+    let mut stdout = child.stdout.take().unwrap();
+    // Drain the pipe concurrently so a large peer list cannot block the CLI from exiting.
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        stdout.read_to_end(&mut out).ok().map(|_| out)
+    });
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(status)) if !status.success() => return None,
+            Ok(Some(_)) if reader.is_finished() => return reader.join().ok().flatten(),
+            Ok(_) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
 }
 
 /// Asks every StreamDeck PC on the local IPv4 networks (and any online Tailscale peers) to say who it is:
@@ -2664,22 +3019,56 @@ pub fn discover_lan_hosts(port: u16, timeout: Duration) -> Vec<DiscoveredHost> {
     collect_discover_replies(&sock, &nonce, start, start + timeout, send_all, |_| true)
 }
 
-/// Probes online Tailscale peers for a specific paired PC (`host_id_hex`). Used when none of a paired PC's
-/// saved endpoints respond (for example, when leaving home Wi-Fi before the PC's Tailscale IP was saved).
+fn local_zerotier_broadcasts() -> Vec<Ipv4Addr> {
+    with_zerotier_networks(|zt| {
+        zt.v4_subnets.iter()
+            .filter(|(_, mask)| *mask < u32::MAX - 1)
+            .map(|&(net, mask)| Ipv4Addr::from(net | !mask))
+            .take(MAX_BROADCASTS)
+            .collect()
+    })
+}
+
+/// Probes online Tailscale peers and ZeroTier subnets for a paired PC whose saved endpoints are unreachable.
+#[allow(dead_code)]
+pub fn discover_remote_host(host_id_hex: &str, port: u16, timeout: Duration) -> Option<DiscoveredHost> {
+    discover_remote_host_cancellable(host_id_hex, port, timeout, &AtomicBool::new(false))
+}
+
+#[allow(dead_code)]
 pub fn discover_tailscale_host(host_id_hex: &str, port: u16, timeout: Duration) -> Option<DiscoveredHost> {
-    let peers = tailscale_peer_addrs(port);
-    if peers.is_empty() {
+    discover_remote_host(host_id_hex, port, timeout)
+}
+
+pub fn discover_remote_host_cancellable(
+    host_id_hex: &str, port: u16, timeout: Duration, cancel: &AtomicBool,
+) -> Option<DiscoveredHost> {
+    let peers: Vec<_> = tailscale_peer_addrs_cancellable(port, cancel).into_iter().map(to_v6_mapped).collect();
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let broadcasts = local_zerotier_broadcasts();
+    if peers.is_empty() && broadcasts.is_empty() {
         return None;
     }
     let nonce: [u8; 16] = streamdeck_proto::pairing::random_bytes().ok()?;
     let sock = create_dual_stack_client_socket()
-        .inspect_err(|e| log::warn!("No socket for Tailscale discovery: {e}"))
+        .inspect_err(|e| log::warn!("No socket for overlay discovery: {e}"))
         .ok()?;
-    let targets: Vec<SocketAddr> = peers.into_iter().map(to_v6_mapped).collect();
+    let may_broadcast = !broadcasts.is_empty() && sock.set_broadcast(true)
+        .inspect_err(|e| log::warn!("Could not enable ZeroTier broadcast discovery: {e}")).is_ok();
+    if peers.is_empty() && !may_broadcast {
+        return None;
+    }
     let req = encode_discover_req(&nonce);
     let send_all = || {
-        for &t in &targets {
+        for &t in &peers {
             let _ = sock.send_to(&req, t);
+        }
+        if may_broadcast {
+            for &ip in &broadcasts {
+                let _ = sock.send_to(&req, to_v6_mapped(SocketAddr::from((ip, port))));
+            }
         }
     };
     let start = Instant::now();
@@ -2690,7 +3079,7 @@ pub fn discover_tailscale_host(host_id_hex: &str, port: u16, timeout: Duration) 
     let mut buf = [0u8; 1500];
     loop {
         let now = Instant::now();
-        if now >= deadline {
+        if now >= deadline || cancel.load(Ordering::Relaxed) {
             return None;
         }
         if !wave1 && start.elapsed() >= timeout / 3 {
@@ -2703,13 +3092,15 @@ pub fn discover_tailscale_host(host_id_hex: &str, port: u16, timeout: Duration) 
         }
         let wait = deadline
             .saturating_duration_since(now)
-            .min(Duration::from_millis(30))
+            .min(CANCEL_POLL)
             .max(Duration::from_millis(1));
         if sock.set_read_timeout(Some(wait)).is_err() {
             return None;
         }
         let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
-        if !targets.contains(&to_v6_mapped(from)) {
+        if !(peers.contains(&to_v6_mapped(from))
+            || (may_broadcast && from.ip().to_canonical().is_ipv4() && classify_path(from) == "ZEROTIER"))
+        {
             continue;
         }
         if let Some(found) = parse_discover_reply(&buf[..n], from, &nonce, start.elapsed())
@@ -2974,6 +3365,246 @@ pub fn detect_device_kind() -> PairDeviceKind {
 mod tests {
     use super::*;
 
+    #[test]
+    fn zerotier_subnets_take_precedence_over_lan_path_labels() {
+        let v4 = [(0x0a93_1400, 0xffff_ff00)];
+        let v6 = [0xfd12_3456_789a_000b];
+        for (addr, label) in [
+            ("10.147.20.4:47998", "ZEROTIER"),
+            ("[::ffff:10.147.20.4]:47998", "ZEROTIER"),
+            ("[fd12:3456:789a:b::9]:47998", "ZEROTIER"),
+            ("10.147.21.4:47998", "LAN"),
+            ("[fd12:3456:789a:c::9]:47998", "LAN-V6"),
+            ("100.64.16.1:47998", "TAILSCALE"),
+        ] {
+            assert_eq!(classify_path_with_zerotier(addr.parse().unwrap(), &v4, &v6), label);
+        }
+        assert!(is_overlay_path("ZEROTIER"));
+        assert!(is_overlay_path("TAILSCALE"));
+        assert!(!is_overlay_path("LAN") && !is_overlay_path("DIRECT-V6"));
+    }
+
+    fn cancel_during_request<T: Send + 'static>(
+        expected: PacketType,
+        work: impl FnOnce(&UdpSocket, SocketAddr, &AtomicBool) -> T + Send + 'static,
+    ) -> (T, Vec<u8>) {
+        let host = UdpSocket::bind("[::1]:0").unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let peer = host.local_addr().unwrap();
+        let socket = UdpSocket::bind("[::1]:0").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let result = work(&socket, peer, &cancel_worker);
+            tx.send((result, socket.read_timeout().unwrap())).unwrap();
+        });
+        let mut buf = [0; 512];
+        let (n, _) = host.recv_from(&mut buf).unwrap();
+        let (ptype, _, body) = parse_header(&buf[..n]).unwrap();
+        assert_eq!(ptype, expected);
+        let now = Instant::now();
+        cancel.store(true, Ordering::Relaxed);
+        let (result, read_timeout) = rx.recv_timeout(Duration::from_millis(100)).unwrap();
+        assert!(now.elapsed() < Duration::from_millis(100));
+        assert_eq!(read_timeout, None);
+        thread.join().unwrap();
+        (result, body.to_vec())
+    }
+
+    #[test]
+    fn endpoint_race_cancels_during_a_silent_probe() {
+        let (result, _) = cancel_during_request(PacketType::Ping, |socket, peer, cancel| {
+            race_endpoints_discovering_cancellable(socket, &[peer], cancel)
+        });
+        assert_eq!(result.unwrap_err().to_string(), "Request cancelled");
+    }
+
+    #[test]
+    fn fetch_app_list_cancels_during_a_silent_request() {
+        let (result, _) = cancel_during_request(PacketType::AppListReq, |socket, peer, cancel| {
+            fetch_app_list_cancellable(socket, peer, "test-psk", cancel)
+        });
+        assert_eq!(result.err().unwrap().to_string(), "Request cancelled");
+    }
+
+    #[test]
+    fn launch_cancels_during_a_silent_request() {
+        let (result, _) = cancel_during_request(PacketType::LaunchApp, |socket, peer, cancel| {
+            launch_remote_app_cancellable(socket, peer, "test-psk", 724, cancel)
+        });
+        assert!(matches!(result, Err(LaunchError::Cancelled)));
+    }
+
+    #[test]
+    fn handshake_sends_probe_rtt_and_cancels_during_a_silent_request() {
+        let (result, body) = cancel_during_request(PacketType::Hello, |socket, peer, cancel| {
+            handshake_cancellable(socket, peer, "test-psk", 1920, 1080, 60, VideoCodec::Hevc, 65_000, Some(20_000), cancel)
+        });
+        assert_eq!(decode_hello_with_rtt(&body).unwrap().1, Some(20_000));
+        assert_eq!(result.err().unwrap().to_string(), "Request cancelled");
+    }
+
+    #[test]
+    fn launch_distinguishes_a_rejected_request_from_a_timeout() {
+        let host = UdpSocket::bind("[::1]:0").unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let peer = host.local_addr().unwrap();
+        let responder = std::thread::spawn(move || {
+            let mut buf = [0; 512];
+            let (n, from) = host.recv_from(&mut buf).unwrap();
+            let (ptype, _, body) = parse_header(&buf[..n]).unwrap();
+            assert_eq!(ptype, PacketType::LaunchApp);
+            let (app_id, nonce, _) = decode_launch_app(body).unwrap();
+            let tag = handshake_tag("test-psk", "LAUNCH_ACK", &nonce, &app_id.to_le_bytes());
+            let reply = encode_launch_app_ack(app_id, false, &nonce, &tag, "Steam is offline");
+            host.send_to(&reply, from).unwrap();
+            host
+        });
+        let socket = UdpSocket::bind("[::1]:0").unwrap();
+        let cancel = AtomicBool::new(false);
+        let result = launch_remote_app_cancellable(&socket, peer, "test-psk", 724, &cancel);
+        assert!(matches!(result, Err(LaunchError::Rejected(reason)) if reason == "Steam is offline"));
+        let _silent_host = responder.join().unwrap();
+        assert!(matches!(
+            launch_remote_app_cancellable(&socket, peer, "test-psk", 724, &cancel),
+            Err(LaunchError::TimedOut(_))
+        ));
+    }
+
+    struct MigrationHost {
+        old: UdpSocket,
+        candidate: UdpSocket,
+        client: SocketAddr,
+        active_peer: Arc<Mutex<SocketAddr>>,
+        audio: std::sync::mpsc::Receiver<u32>,
+        stop: Arc<AtomicBool>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MigrationHost {
+        const SID: u32 = 42;
+        const KEY: &str = "test-psk";
+
+        fn new() -> Self {
+            let old = UdpSocket::bind("[::1]:0").unwrap();
+            let candidate = UdpSocket::bind("[::1]:0").unwrap();
+            candidate.set_read_timeout(Some(Duration::from_millis(350))).unwrap();
+            let client = UdpSocket::bind("[::1]:0").unwrap();
+            client.set_read_timeout(Some(Duration::from_millis(2))).unwrap();
+            let addr = client.local_addr().unwrap();
+            let active_peer = shared_peer(old.local_addr().unwrap());
+            let (audio_tx, audio) = std::sync::mpsc::channel();
+            let stop = Arc::new(AtomicBool::new(false));
+            let worker = run_recv_loop_with_path(
+                Arc::new(client), Arc::clone(&active_peer), vec![candidate.local_addr().unwrap()],
+                Self::SID, Self::KEY.into(), VideoCodec::Hevc, |_, _| {},
+                move |seq, _, _, _| { let _ = audio_tx.send(seq); },
+                |_, _, _| {}, Arc::default(), Arc::clone(&stop), "ZEROTIER",
+            );
+            Self { old, candidate, client: addr, active_peer, audio, stop, worker: Some(worker) }
+        }
+
+        fn begin(&self) -> u64 {
+            self.candidate.send_to(&encode_pong_with_endpoints(0, 0, &[]), self.client).unwrap();
+            self.next_migration_ping()
+        }
+
+        fn next_migration_ping(&self) -> u64 {
+            let mut buf = [0; 512];
+            let (len, _) = self.candidate.recv_from(&mut buf).unwrap();
+            let (ptype, sid, body) = parse_header(&buf[..len]).unwrap();
+            assert_eq!((ptype, sid), (PacketType::Ping, Self::SID));
+            let (ts, flags, tag) = decode_ping_ex(body).unwrap();
+            assert_eq!(flags, PING_FLAG_MIGRATE);
+            assert!(verify_ping_migrate(Self::KEY, sid, ts, flags, &tag.unwrap()));
+            ts
+        }
+
+        fn pong(&self, ts: u64, flags: u8) {
+            self.candidate.send_to(&encode_pong_with_flags(Self::SID, ts, 600, flags), self.client).unwrap();
+        }
+
+        fn send_audio(&self, from: &UdpSocket, seq: u32) {
+            from.send_to(&encode_audio_frame(Self::SID, seq, 0, &[1, 2, 3]), self.client).unwrap();
+        }
+
+        fn expect_audio(&self, seq: u32) {
+            assert_eq!(self.audio.recv_timeout(Duration::from_millis(250)).unwrap(), seq);
+        }
+
+        fn expect_peer(&self, socket: &UdpSocket) {
+            assert_eq!(*self.active_peer.lock().unwrap(), socket.local_addr().unwrap());
+        }
+    }
+
+    impl Drop for MigrationHost {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            self.worker.take().unwrap().join().unwrap();
+        }
+    }
+
+    #[test]
+    fn early_migration_pong_keeps_the_old_path_and_retries() {
+        let host = MigrationHost::new();
+        let first = host.begin();
+        host.pong(first, 0);
+        host.send_audio(&host.old, 1);
+        host.expect_audio(1);
+        let retry = host.next_migration_ping();
+        assert!(retry >= first + 100_000);
+        host.expect_peer(&host.old);
+    }
+
+    #[test]
+    fn route_active_pong_switches_and_drains_old_media_for_700_ms() {
+        let host = MigrationHost::new();
+        let ts = host.begin();
+        host.pong(ts, PONG_FLAG_ROUTE_ACTIVE);
+        host.send_audio(&host.candidate, 1);
+        host.expect_audio(1);
+        host.expect_peer(&host.candidate);
+
+        host.send_audio(&host.old, 2);
+        host.expect_audio(2);
+        std::thread::sleep(Duration::from_millis(710));
+        host.send_audio(&host.candidate, 3);
+        host.expect_audio(3);
+        host.send_audio(&host.old, 4);
+        host.send_audio(&host.candidate, 5);
+        host.expect_audio(5);
+        host.expect_peer(&host.candidate);
+    }
+
+    #[test]
+    fn candidate_media_can_confirm_migration_before_pong() {
+        let host = MigrationHost::new();
+        host.begin();
+        host.send_audio(&host.candidate, 1);
+        host.expect_audio(1);
+        host.expect_peer(&host.candidate);
+    }
+
+    #[test]
+    fn unconfirmed_migration_expires_on_the_old_path() {
+        let host = MigrationHost::new();
+        let ts = host.begin();
+        std::thread::sleep(PendingMigration::TIMEOUT + Duration::from_millis(25));
+        host.send_audio(&host.old, 1);
+        host.expect_audio(1);
+        host.pong(ts, PONG_FLAG_ROUTE_ACTIVE);
+        host.send_audio(&host.old, 2);
+        host.expect_audio(2);
+        host.expect_peer(&host.old);
+        // Discard packets queued before the previous migration expired. A fresh probe can start another.
+        host.candidate.set_nonblocking(true).unwrap();
+        let mut buf = [0; 512];
+        while host.candidate.recv_from(&mut buf).is_ok() {}
+        host.candidate.set_nonblocking(false).unwrap();
+        assert!(host.begin() >= ts + PendingMigration::TIMEOUT.as_micros() as u64);
+    }
+
 
     #[test]
     fn disconnect_goes_out_twice_only_on_wifi_or_lossy_links() {
@@ -3223,6 +3854,7 @@ mod tests {
                 shared_peer(socket.local_addr().unwrap()),
                 Vec::new(),
                 Self::SESSION,
+                "test-psk".into(),
                 VideoCodec::Hevc,
                 move |_, meta| log.lock().unwrap().push((meta.frame_id, Instant::now())),
                 |_, _, _, _| {},
@@ -3540,6 +4172,7 @@ mod tests {
             Arc::clone(&peer_shared),
             vec![primary_addr, backup_addr],
             99,
+            "test-psk".into(),
             VideoCodec::Hevc,
             |_, _| {},
             |_, _, _, _| {},

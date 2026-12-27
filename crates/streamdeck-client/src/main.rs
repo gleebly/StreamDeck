@@ -22,8 +22,9 @@ use streamdeck_proto::packet::{LauncherApp, LauncherAppList, VideoCodec, buttons
 use hosts::{HostStore, SavedHost};
 use launcher::{LauncherExit, LauncherOutcome, StreamProfile};
 use pair_ui::HostPickOutcome;
-use sdl2::event::Event;
-use sdl2::keyboard::Scancode;
+use sdl2::controller::Button;
+use sdl2::event::{Event, WindowEvent};
+use sdl2::keyboard::{Mod, Scancode};
 use sdl2::pixels::Color;
 use std::net::SocketAddr;
 use std::sync::{
@@ -189,6 +190,78 @@ fn wait_on_splash(app: &mut ui::SdlApp, can_switch: bool) -> SplashChoice {
     SplashChoice::Wait
 }
 
+enum SplashWork<T> {
+    Done(T),
+    Cancelled,
+    Quit,
+}
+
+fn run_cancellable_splash<T: Send + 'static>(
+    sdl_app: &mut ui::SdlApp,
+    title: &str,
+    detail: &str,
+    accent: Color,
+    allow_cancel: bool,
+    next_req_id: &mut u64,
+    work: impl FnOnce(Arc<AtomicBool>) -> T + Send + 'static,
+) -> SplashWork<T> {
+    let req_id = *next_req_id;
+    *next_req_id += 1;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_worker = Arc::clone(&cancel);
+    let (tx, rx) = mpsc::channel::<(u64, T)>();
+    std::thread::spawn(move || {
+        let result = work(cancel_worker);
+        let _ = tx.send((req_id, result));
+    });
+
+    let mut redraw = true;
+    let mut events = Vec::new();
+    loop {
+        if redraw {
+            sdl_app.show_status_splash(title, detail, accent);
+            redraw = false;
+        }
+        events.extend(sdl_app.event_pump.poll_iter());
+        for ev in events.drain(..) {
+            match ev {
+                Event::Quit { .. } => {
+                    cancel.store(true, Ordering::Relaxed);
+                    return SplashWork::Quit;
+                }
+                Event::KeyDown { scancode: Some(Scancode::Q), keymod, repeat: false, .. }
+                    if keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD)
+                        && keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD) =>
+                {
+                    cancel.store(true, Ordering::Relaxed);
+                    return SplashWork::Quit;
+                }
+                Event::KeyDown { scancode: Some(Scancode::Escape), repeat: false, .. }
+                | Event::ControllerButtonDown { button: Button::B, .. } if allow_cancel => {
+                    cancel.store(true, Ordering::Relaxed);
+                    return SplashWork::Cancelled;
+                }
+                Event::ControllerDeviceAdded { .. } | Event::ControllerDeviceRemoved { .. } => {
+                    sdl_app.handle_controller_hotplug(&ev);
+                }
+                Event::Window { win_event: WindowEvent::Exposed | WindowEvent::SizeChanged(..), .. } => {
+                    redraw = true;
+                }
+                _ => {}
+            }
+        }
+        match rx.try_recv() {
+            Ok((id, result)) if id == req_id => return SplashWork::Done(result),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                log::error!("Splash worker exited without a result");
+                return SplashWork::Cancelled;
+            }
+            _ => {}
+        }
+        std::thread::sleep(Duration::from_millis(16));
+    }
+}
+
 /// Who to stream from: the endpoints and key given on the command line, or a PC paired on this device.
 struct Target {
     candidates: Vec<SocketAddr>,
@@ -281,6 +354,8 @@ fn open_session(
     psk: &str,
     profile: &StreamProfile,
     output: decoder::FrameOutput,
+    probe_rtt: Duration,
+    cancel: &AtomicBool,
 ) -> Result<Session> {
     let stats = Arc::new(Mutex::new(net::TelemetryStats {
         connected: true,
@@ -292,7 +367,7 @@ fn open_session(
     let start_decoder =
         |codec| decoder::VideoDecoder::start(codec, output, Arc::clone(&mailbox), Arc::clone(&stats));
     let mut video_dec = start_decoder(profile.codec)?;
-    let hs = net::handshake(
+    let hs = net::handshake_cancellable(
         socket,
         peer,
         psk,
@@ -301,11 +376,17 @@ fn open_session(
         profile.fps,
         profile.codec,
         profile.max_bitrate_kbps,
+        Some(probe_rtt.as_micros().min(u32::MAX as u128) as u32),
+        cancel,
     )?;
     let welcome = hs.welcome;
     if video_dec.codec() != welcome.codec {
         drop(video_dec);
         video_dec = start_decoder(welcome.codec)?;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        let _ = socket.send_to(&streamdeck_proto::packet::encode_disconnect(welcome.session_id), peer);
+        anyhow::bail!("Session opening cancelled");
     }
     video_dec.expect_size(welcome.width as u32, welcome.height as u32);
     stats.lock().unwrap().codec = welcome.codec.name().to_string();
@@ -348,7 +429,9 @@ fn run_headless_benchmark(
         stats,
         mailbox,
         video_dec,
-    } = open_session(&socket, peer, psk, &profile, decoder::FrameOutput::TenBit)?;
+    } = open_session(
+        &socket, peer, psk, &profile, decoder::FrameOutput::TenBit, probe_rtt, &AtomicBool::new(false),
+    )?;
     let (audio_tx, audio_rx) = mpsc::sync_channel::<(Instant, audio_buffer::AudioPacket)>(64);
     let (rumble_tx, _rumble_rx) = mpsc::sync_channel::<(u16, u16, u16)>(16);
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -361,6 +444,7 @@ fn run_headless_benchmark(
         Arc::clone(&peer_shared),
         candidates.to_vec(),
         welcome.session_id,
+        psk.to_string(),
         welcome.codec,
         move |bytes, meta| {
             if let Some(d) = &dump {
@@ -640,6 +724,9 @@ fn main() -> Result<()> {
     };
     let mut active_peer: Option<(SocketAddr, Duration)> = None;
     let mut last_selected_app_id: Option<u32> = None;
+    let mut pending_library_notice: Option<String> = None;
+    let mut launcher_catalog = None;
+    let mut next_req_id: u64 = 1;
     let mut switch_host = false;
 
     loop {
@@ -650,6 +737,8 @@ fn main() -> Result<()> {
                     profile = profile_for(&host, base_profile, profile.max_bitrate_kbps);
                     target = Target::saved(host);
                     last_selected_app_id = None;
+                    pending_library_notice = None;
+                    launcher_catalog = None;
                 }
                 HostPickOutcome::Back => {}
                 HostPickOutcome::Quit => return Ok(()),
@@ -660,7 +749,7 @@ fn main() -> Result<()> {
         // A paired PC can be switched from every waiting splash; a command-line one only from the launcher.
         let can_switch = target.host.is_some();
         let switch_hint = if can_switch { " · Press Y / View for Switch or Pair PC" } else { "" };
-        let socket = Arc::new(net::create_dual_stack_client_socket()?);
+        let mut socket = Arc::new(net::create_dual_stack_client_socket()?);
 
         // 1. Discover fastest host path (reuse recent probe when launching directly from Launcher!)
         let (peer, probe_rtt) = match active_peer.take() {
@@ -670,37 +759,53 @@ fn main() -> Result<()> {
                     Some(h) => format!("Connecting to {}…", h.host_name),
                     None => "Connecting to your PC…".to_string(),
                 };
-                sdl_app.show_status_splash("StreamDeck", &connecting, Color::RGB(56, 189, 248));
-                let mut race_result = net::race_endpoints_discovering(&socket, &target.candidates);
-                // If none of a paired PC's saved addresses answered (for instance, off home Wi-Fi before its
-                // Tailscale IP was saved or after an address change), look it up directly on Tailscale by host_id.
-                if let Err(ref e) = race_result
-                    && e.downcast_ref::<net::OtherBuild>().is_none()
-                    && let Some(saved) = target.host.as_ref()
-                    && let Some(found) =
-                        net::discover_tailscale_host(&saved.host_id, args.port, Duration::from_millis(1200))
-                {
-                    log::info!(
-                        "Discovered paired PC '{}' over Tailscale at {} ({:.2} ms)",
-                        found.host_name,
-                        found.addr,
-                        found.rtt.as_secs_f64() * 1000.0
-                    );
-                    let mut seen = vec![found.addr];
-                    seen.extend(found.endpoints.iter().copied());
-                    let host_id = saved.host_id.clone();
-                    if let Err(me) = store.merge_endpoints(&host_id, &seen) {
-                        log::warn!("Could not save Tailscale addresses for {host_id}: {me:#}");
+                let probe_socket = Arc::clone(&socket);
+                let mut candidates = target.candidates.clone();
+                let host_id = target.host.as_ref().map(|saved| saved.host_id.clone());
+                let port = args.port;
+                let race_result = match run_cancellable_splash(
+                    &mut sdl_app,
+                    "StreamDeck",
+                    &connecting,
+                    Color::RGB(56, 189, 248),
+                    true,
+                    &mut next_req_id,
+                    move |cancel| {
+                        let result = net::race_endpoints_discovering_cancellable(&probe_socket, &candidates, &cancel);
+                        if let Err(ref error) = result
+                            && error.downcast_ref::<net::OtherBuild>().is_none()
+                            && let Some(host_id) = host_id
+                            && let Some(found) = net::discover_remote_host_cancellable(
+                                &host_id, port, Duration::from_millis(1200), &cancel,
+                            )
+                        {
+                            log::info!(
+                                "Discovered paired PC '{}' at {} [{}] ({:.2} ms)",
+                                found.host_name, found.addr, net::classify_path(found.addr),
+                                found.rtt.as_secs_f64() * 1000.0
+                            );
+                            let mut seen = found.endpoints;
+                            seen.insert(0, found.addr);
+                            candidates.extend(seen.iter().copied());
+                            return match net::race_endpoints_discovering_cancellable(&probe_socket, &candidates, &cancel) {
+                                Ok((peer, rtt, mut advertised)) => {
+                                    advertised.extend(seen);
+                                    Ok((peer, rtt, advertised))
+                                }
+                                Err(error) if cancel.load(Ordering::Relaxed) => Err(error),
+                                Err(_) => Ok((found.addr, found.rtt, seen)),
+                            };
+                        }
+                        result
+                    },
+                ) {
+                    SplashWork::Done(result) => result,
+                    SplashWork::Cancelled => {
+                        switch_host = true;
+                        continue;
                     }
-                    if let Some(updated) = store.get(&host_id) {
-                        target.candidates = updated.endpoint_addrs();
-                        target.host = Some(updated.clone());
-                    } else if !target.candidates.contains(&found.addr) {
-                        target.candidates.push(found.addr);
-                    }
-                    race_result = net::race_endpoints_discovering(&socket, &target.candidates)
-                        .or_else(|_| Ok((found.addr, found.rtt, found.endpoints)));
-                }
+                    SplashWork::Quit => return Ok(()),
+                };
                 match race_result {
                     Ok((peer, rtt, advertised)) => {
                         // A paired PC's saved endpoints follow its address changes.
@@ -760,30 +865,52 @@ fn main() -> Result<()> {
             probe_rtt.as_secs_f64() * 1000.0
         );
 
+        let mut launch_unconfirmed = false;
         // 2. Moonlight-style Steam Game Launcher mode
         if mode == AppMode::Launcher {
-            sdl_app.show_status_splash(
-                "StreamDeck",
-                &format!("Loading your Steam library over {path_label}…"),
-                Color::RGB(56, 189, 248),
-            );
-            let (catalog, library_notice) = match net::fetch_app_list(&socket, peer, &target.psk) {
-                Ok(list) => (list, None),
-                Err(e) => {
-                    log::warn!("Could not fetch Steam library ({e}); showing Desktop fallback");
-                    let host_name = target.host.as_ref().map_or_else(|| "Host PC".to_string(), |h| h.host_name.clone());
-                    let fallback = LauncherAppList {
-                        host_name,
-                        running_app_id: 0,
-                        apps: vec![LauncherApp {
-                            app_id: 0,
-                            name: "Desktop".to_string(),
-                            last_played: 0,
-                            has_cover: false,
-                            is_running: false,
-                        }],
-                    };
-                    (fallback, Some("Could not load the Steam library · press X to retry"))
+            let mut library_notice = pending_library_notice.take();
+            let catalog = if let Some(cached) = launcher_catalog.take() {
+                cached
+            } else {
+                let library_socket = Arc::clone(&socket);
+                let psk = target.psk.clone();
+                let fetch = run_cancellable_splash(
+                    &mut sdl_app,
+                    "StreamDeck",
+                    &format!("Loading your Steam library over {path_label}…"),
+                    Color::RGB(56, 189, 248),
+                    true,
+                    &mut next_req_id,
+                    move |cancel| net::fetch_app_list_cancellable(&library_socket, peer, &psk, &cancel),
+                );
+                match fetch {
+                    SplashWork::Done(Ok(list)) => list,
+                    SplashWork::Quit => return Ok(()),
+                    failed => {
+                        let message = match failed {
+                            SplashWork::Done(Err(e)) => {
+                                log::warn!("Could not fetch Steam library ({e}); showing Desktop fallback");
+                                "Could not load the Steam library · press X to retry"
+                            }
+                            _ => {
+                                socket = Arc::new(net::create_dual_stack_client_socket()?);
+                                "Library loading cancelled · press X to retry"
+                            }
+                        };
+                        library_notice.get_or_insert_with(|| message.into());
+                        let host_name = target.host.as_ref().map_or_else(|| "Host PC".to_string(), |h| h.host_name.clone());
+                        LauncherAppList {
+                            host_name,
+                            running_app_id: 0,
+                            apps: vec![LauncherApp {
+                                app_id: 0,
+                                name: "Desktop".to_string(),
+                                last_played: 0,
+                                has_cover: false,
+                                is_running: false,
+                            }],
+                        }
+                    }
                 }
             };
 
@@ -796,7 +923,7 @@ fn main() -> Result<()> {
                 &catalog,
                 profile,
                 last_selected_app_id,
-                library_notice,
+                library_notice.as_deref(),
             )?;
             // Whatever comes next, a refresh or another PC included, the choices made here stand.
             if chosen_profile.max_bitrate_kbps != profile.max_bitrate_kbps {
@@ -827,39 +954,82 @@ fn main() -> Result<()> {
                     app_name,
                 } => {
                     last_selected_app_id = Some(app_id);
-                    let headline = if app_id == 0 {
-                        "Connecting to Desktop".to_string()
-                    } else {
-                        format!("Launching {app_name}")
-                    };
-                    sdl_app.show_status_splash(
-                        &headline,
-                        &format!("Starting {} stream over {}…", profile.short_label(), path_label),
-                        Color::RGB(72, 232, 152),
-                    );
+                    launcher_catalog = Some(catalog);
                     if app_id != 0 {
-                        match net::launch_remote_app(&socket, peer, &target.psk, app_id) {
-                            Ok(msg) => log::info!("Host launch ack: {msg}"),
-                            Err(e) => log::warn!("Host launch warning for app_id={app_id}: {e}"),
+                        let launch_socket = Arc::clone(&socket);
+                        let psk = target.psk.clone();
+                        let launch = run_cancellable_splash(
+                            &mut sdl_app,
+                            &format!("Launching {app_name}"),
+                            &format!("Starting {} stream over {path_label}…", profile.short_label()),
+                            Color::RGB(72, 232, 152),
+                            true,
+                            &mut next_req_id,
+                            move |cancel| net::launch_remote_app_cancellable(&launch_socket, peer, &psk, app_id, &cancel),
+                        );
+                        use net::LaunchError;
+                        match launch {
+                            SplashWork::Done(Ok(msg)) => log::info!("Host launch ack: {msg}"),
+                            SplashWork::Done(Err(LaunchError::TimedOut(msg))) => {
+                                log::warn!("Host launch warning for app_id={app_id}: {msg}");
+                                launch_unconfirmed = true;
+                            }
+                            SplashWork::Done(Err(LaunchError::Rejected(reason))) => {
+                                pending_library_notice = Some(format!("Could not launch {app_name}: {reason}"));
+                                active_peer = Some((peer, probe_rtt));
+                                continue;
+                            }
+                            SplashWork::Done(Err(LaunchError::Transport(e))) => {
+                                log::warn!("Could not reach PC to launch app_id={app_id}: {e}");
+                                pending_library_notice = Some(format!("Could not reach PC to launch {app_name}"));
+                                active_peer = Some((peer, probe_rtt));
+                                continue;
+                            }
+                            SplashWork::Done(Err(LaunchError::Cancelled)) | SplashWork::Cancelled => {
+                                active_peer = Some((peer, probe_rtt));
+                                continue;
+                            }
+                            SplashWork::Quit => return Ok(()),
                         }
                     }
-                    active_peer = Some((peer, probe_rtt));
                     mode = AppMode::Stream;
-                    continue;
                 }
             }
         }
 
         // 3. Authenticated Streaming Session Handshake
+        let session_socket = Arc::clone(&socket);
+        let output = sdl_app.frame_output;
+        let psk = target.psk.clone();
+        let opening_title = if launch_unconfirmed {
+            "Launch not confirmed — connecting to PC…"
+        } else {
+            "Opening stream"
+        };
+        let opening = run_cancellable_splash(
+            &mut sdl_app,
+            opening_title,
+            &format!("Starting {} stream over {path_label}…", profile.short_label()),
+            Color::RGB(72, 232, 152),
+            true,
+            &mut next_req_id,
+            move |cancel| open_session(&session_socket, peer, &psk, &profile, output, probe_rtt, &cancel),
+        );
         let Session {
             welcome,
             client_nonce,
             stats,
             mailbox,
             video_dec,
-        } = match open_session(&socket, peer, &target.psk, &profile, sdl_app.frame_output) {
-            Ok(session) => session,
-            Err(e) => {
+        } = match opening {
+            SplashWork::Done(Ok(session)) => session,
+            SplashWork::Quit => return Ok(()),
+            SplashWork::Cancelled => {
+                mode = AppMode::Launcher;
+                active_peer = Some((peer, probe_rtt));
+                continue;
+            }
+            SplashWork::Done(Err(e)) => {
                 log::error!("Handshake failed: {e}");
                 let detail = if target.host.is_some() {
                     format!("Your PC did not accept this device · retrying…{switch_hint}")
@@ -899,6 +1069,7 @@ fn main() -> Result<()> {
             Arc::clone(&peer_shared),
             target.candidates.clone(),
             welcome.session_id,
+            target.psk.clone(),
             welcome.codec,
             move |bytes, meta| vdec_cb.push_encoded(bytes, meta),
             move |seq, sent_us, cur, prev| {
@@ -954,6 +1125,7 @@ fn main() -> Result<()> {
             }
             ui::UiExitReason::ReturnToLauncher => {
                 log::info!("Returning to Steam Game Launcher...");
+                launcher_catalog = None;
                 mode = AppMode::Launcher;
                 active_peer = None;
             }

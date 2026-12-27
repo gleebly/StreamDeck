@@ -120,7 +120,7 @@ impl SavedHost {
 
     /// Merges freshly discovered/advertised endpoints. Unlike `add_endpoints`, when the list is already at
     /// `MAX_ENDPOINTS` it evicts an older stale entry (preferring the most-crowded path class, such as rotated
-    /// IPv6 addresses) rather than dropping a newly discovered Tailscale or LAN address.
+    /// IPv6 addresses) to make room for a newly discovered endpoint.
     fn merge_live_endpoints(&mut self, eps: impl IntoIterator<Item = SocketAddr>) -> bool {
         let mut incoming: Vec<String> = Vec::new();
         for ep in eps.into_iter().map(canonical).filter(|e| usable_endpoint(*e)) {
@@ -135,8 +135,8 @@ impl SavedHost {
                 continue;
             }
             if self.endpoints.len() >= MAX_ENDPOINTS {
-                let Some(victim) = self.eviction_index(&incoming, text) else {
-                    break;
+                let Some(victim) = self.eviction_index(&incoming, text, crate::net::classify_path) else {
+                    continue;
                 };
                 self.endpoints.remove(victim);
             }
@@ -147,49 +147,46 @@ impl SavedHost {
     }
 
     /// Picks which existing endpoint to drop when the list is full, protecting sole entries of other path
-    /// classes (so a flood of rotated IPv6 addresses cannot evict the sole LAN or Tailscale endpoint).
-    fn eviction_index(&self, keep: &[String], incoming: &str) -> Option<usize> {
-        let bucket = |s: &str| -> u8 {
-            match s.parse::<SocketAddr>().ok().map(|a| crate::net::classify_path(a)) {
+    /// classes and keeping ZeroTier endpoints when direct addresses rotate.
+    fn eviction_index(
+        &self,
+        keep: &[String],
+        incoming: &str,
+        classify_path: impl Fn(SocketAddr) -> &'static str,
+    ) -> Option<usize> {
+        const ZEROTIER: usize = 2;
+        const OTHER: usize = 3;
+        let bucket = |s: &str| -> usize {
+            match s.parse::<SocketAddr>().ok().map(&classify_path) {
                 Some("LAN" | "LAN-V6") => 0,
                 Some("TAILSCALE") => 1,
-                _ => 2,
+                Some("ZEROTIER") => ZEROTIER,
+                _ => OTHER,
             }
         };
-        let mut counts = [0usize; 3];
-        for ep in &self.endpoints {
-            counts[bucket(ep) as usize] += 1;
+        let buckets: Vec<_> = self.endpoints.iter().map(|ep| bucket(ep)).collect();
+        let mut counts = [0usize; 4];
+        for &b in &buckets {
+            counts[b] += 1;
         }
         let incoming_bucket = bucket(incoming);
+        let candidates = || self.endpoints.iter().zip(&buckets).enumerate()
+            .filter(|&(_, (_, &b))| incoming_bucket != OTHER || b != ZEROTIER);
         // 1. Prefer a non-incoming entry from any crowded class (count > 1) or from the incoming class itself.
-        if let Some((idx, _)) = self
-            .endpoints
-            .iter()
-            .enumerate()
-            .filter(|(_, ep)| !keep.contains(ep))
-            .filter(|(_, ep)| {
-                let b = bucket(ep);
-                counts[b as usize] > 1 || b == incoming_bucket
-            })
-            .max_by_key(|&(idx, ep)| {
-                let b = bucket(ep);
-                (counts[b as usize], b == incoming_bucket, std::cmp::Reverse(idx))
+        if let Some((idx, _)) = candidates()
+            .filter(|&(_, (ep, &b))| !keep.contains(ep) && (counts[b] > 1 || b == incoming_bucket))
+            .max_by_key(|&(idx, (_, &b))| {
+                (counts[b], b == incoming_bucket, std::cmp::Reverse(idx))
             })
         {
             return Some(idx);
         }
         // 2. Otherwise evict the oldest entry from the most-crowded class (count > 1) without touching a
         //    sole entry of another class, or fall back to any non-incoming entry.
-        self.endpoints
-            .iter()
-            .enumerate()
-            .filter(|(_, ep)| {
-                let b = bucket(ep);
-                counts[b as usize] > 1 || !keep.contains(ep)
-            })
-            .max_by_key(|&(idx, ep)| {
-                let b = bucket(ep);
-                (counts[b as usize] > 1, counts[b as usize], b == incoming_bucket, std::cmp::Reverse(idx))
+        candidates()
+            .filter(|&(_, (ep, &b))| counts[b] > 1 || !keep.contains(ep))
+            .max_by_key(|&(idx, (_, &b))| {
+                (counts[b] > 1, counts[b], b == incoming_bucket, std::cmp::Reverse(idx))
             })
             .map(|(idx, _)| idx)
     }
@@ -682,6 +679,20 @@ mod tests {
         assert!(eps.contains(&"192.168.5.13:47998".to_string()), "LAN kept: {eps:?}");
         assert!(eps.contains(&"100.84.178.10:47998".to_string()), "Tailscale v4 saved: {eps:?}");
         assert!(eps.contains(&"[fd7a:115c:a1e0::4d30:b20b]:47998".to_string()), "Tailscale v6 saved: {eps:?}");
+    }
+
+    #[test]
+    fn rotated_ipv6_cannot_evict_saved_zerotier_endpoints() {
+        let mut host = HostStore::host_from_bundle(&bundle("a1", "k"), addr("10.147.20.5:47998"), 10);
+        let rotated = "[2403:581b::2]:47998".to_string();
+        let stale = "[2403:581b::1]:47998".to_string();
+        host.endpoints = (1..MAX_ENDPOINTS).map(|i| format!("10.147.20.{i}:47998")).collect();
+        host.endpoints.push(stale.clone());
+        let classify = |addr| crate::net::classify_path_with_zerotier(addr, &[(0x0a93_1400, 0xffff_ff00)], &[]);
+        let victim = host.eviction_index(std::slice::from_ref(&rotated), &rotated, classify).unwrap();
+        assert_eq!(host.endpoints[victim], stale);
+        host.endpoints[victim] = "10.147.20.250:47998".into();
+        assert_eq!(host.eviction_index(std::slice::from_ref(&rotated), &rotated, classify), None);
     }
 
     #[test]

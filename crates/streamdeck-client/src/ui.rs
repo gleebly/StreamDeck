@@ -1015,6 +1015,52 @@ fn nearest_bitrate_preset_idx(max_bitrate_kbps: u32) -> usize {
         .unwrap_or(3)
 }
 
+struct PendingBitrateCap {
+    req_id: u32,
+    requested_kbps: u32,
+    attempts: u8,
+    last_sent: Instant,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BitrateCapUpdate {
+    Retry { req_id: u32, requested_kbps: u32 },
+    Toast(String),
+}
+
+fn update_pending_bitrate(
+    pending: &mut Option<PendingBitrateCap>,
+    ack: Option<crate::net::BitrateCapAck>,
+    now: Instant,
+    preset_idx: &mut usize,
+    settings: &mut Settings,
+) -> Option<BitrateCapUpdate> {
+    let request = pending.as_mut()?;
+    if let Some((req_id, applied_kbps, _, _)) = ack
+        && req_id == request.req_id
+    {
+        let suffix = if applied_kbps == request.requested_kbps { "" } else { " (HOST LIMIT)" };
+        *pending = None;
+        *preset_idx = nearest_bitrate_preset_idx(applied_kbps);
+        settings.max_bitrate_kbps = Some(applied_kbps);
+        settings.save();
+        return Some(BitrateCapUpdate::Toast(format!("MAX BITRATE: {} MBPS{suffix}", applied_kbps / 1000)));
+    }
+    if now.duration_since(request.last_sent) < Duration::from_millis(250) {
+        return None;
+    }
+    if request.attempts < 4 {
+        request.attempts += 1;
+        request.last_sent = now;
+        return Some(BitrateCapUpdate::Retry {
+            req_id: request.req_id,
+            requested_kbps: request.requested_kbps,
+        });
+    }
+    *pending = None;
+    Some(BitrateCapUpdate::Toast("MAX BITRATE NOT CONFIRMED".into()))
+}
+
 /// Switches how the mouse reaches the PC, and says so. Relative mode holds the Deck's pointer in the window, but only
 /// while the window has focus: the Steam menu needs it free.
 fn switch_mouse_mode(app: &SdlApp, pointer: &mut Pointer, mode: MouseMode, has_focus: bool) -> (String, Instant, Duration) {
@@ -1093,6 +1139,8 @@ pub fn run_ui_session(
     let mut last_gp = GamepadState::default();
     let mut last_gp_sent = Instant::now();
     let mut had_controller = !app.controllers.is_empty();
+    let mut neutral_gp_retries: u8 = 0;
+    let mut next_neutral_gp_at = Instant::now();
     let mut suppressed_until_release: u32 = 0;
     let mut last_present: Option<Instant> = None;
     let mut has_video = false;
@@ -1126,43 +1174,49 @@ pub fn run_ui_session(
     let mut help_chord_armed = true;
     let mut help_overlay_until: Option<Instant> = None;
     let mut preset_idx: usize = nearest_bitrate_preset_idx(initial_max_bitrate_kbps);
+    let mut bitrate_req_id: u32 = 0;
+    let mut pending_bitrate: Option<PendingBitrateCap> = None;
     let mut toast: Option<(String, Instant, Duration)> = None;
     let mut last_timing_log = Instant::now();
     let mut events: Vec<Event> = Vec::with_capacity(16);
     let mut last_resync: Option<Instant> = None;
 
     let result: Result<UiExitReason> = (|| loop {
-        let is_wifi_rtt = {
-            let st = stats.lock().unwrap();
-            if !st.connected {
-                return Ok(UiExitReason::ReconnectNeeded);
-            }
-            match st.wifi.filter(WifiLink::is_weak) {
-                Some(wifi) => {
-                    let since = *weak_wifi_since.get_or_insert_with(Instant::now);
-                    if !warned_about_wifi && has_video && since.elapsed() > WEAK_WIFI_FOR {
-                        warned_about_wifi = true;
-                        let band = wifi.band().to_ascii_uppercase();
-                        toast = Some((
-                            format!("WEAK {band} WI-FI ({} DBM): EXPECT HITCHES", wifi.signal_dbm),
-                            Instant::now(),
-                            Duration::from_secs(5),
-                        ));
-                        force_redraw = true;
-                    }
-                }
-                None => weak_wifi_since = None,
-            }
-            // A decoder that failed makes no more pictures: reopen it, one output simpler each time.
-            if let Some(e) = &st.decoder_error {
-                let next = next_frame_output_on_decoder_error(app.frame_output);
-                log::error!("Decoder failed with {:?} output ({e}); reconnecting with {next:?}", app.frame_output);
-                app.frame_output = next;
-                input_sender.send_disconnect();
-                return Ok(UiExitReason::ReconnectNeeded);
-            }
-            st.wifi.is_some()
+        let (connected, wifi, decoder_failed, bitrate_cap_ack) = {
+            let mut st = stats.lock().unwrap();
+            (st.connected, st.wifi, st.decoder_error.is_some(), st.bitrate_cap_ack.take())
         };
+        if !connected || (decoder_failed && check_decoder_recovery(&stats, &mut app.frame_output, &input_sender)) {
+            return Ok(UiExitReason::ReconnectNeeded);
+        }
+        let is_wifi_rtt = wifi.is_some();
+        match wifi.filter(WifiLink::is_weak) {
+            Some(wifi) => {
+                let since = *weak_wifi_since.get_or_insert_with(Instant::now);
+                if !warned_about_wifi && has_video && since.elapsed() > WEAK_WIFI_FOR {
+                    warned_about_wifi = true;
+                    let band = wifi.band().to_ascii_uppercase();
+                    toast = Some((
+                        format!("WEAK {band} WI-FI ({} DBM): EXPECT HITCHES", wifi.signal_dbm),
+                        Instant::now(),
+                        Duration::from_secs(5),
+                    ));
+                    force_redraw = true;
+                }
+            }
+            None => weak_wifi_since = None,
+        }
+        let now = Instant::now();
+        match update_pending_bitrate(&mut pending_bitrate, bitrate_cap_ack, now, &mut preset_idx, &mut app.settings) {
+            Some(BitrateCapUpdate::Retry { req_id, requested_kbps }) => {
+                input_sender.send_bitrate_cap_with_id(requested_kbps, req_id);
+            }
+            Some(BitrateCapUpdate::Toast(message)) => {
+                toast = Some((message, now, Duration::from_secs(2)));
+                force_redraw = true;
+            }
+            None => {}
+        }
 
         // Forward real-time hardware Force Feedback (FF_RUMBLE) to Steam Deck HD haptics!
         // Without focus the Steam menu has the controller: drop the game's rumble rather than shake it.
@@ -1287,6 +1341,8 @@ pub fn run_ui_session(
                         suppressed_until_release = 0;
                         input_sender.send_input(InputEvent::Gamepad(last_gp), true);
                         last_gp_sent = Instant::now();
+                        neutral_gp_retries = 2;
+                        next_neutral_gp_at = last_gp_sent + Duration::from_millis(50);
                     }
                     force_redraw = true;
                 }
@@ -1407,6 +1463,7 @@ pub fn run_ui_session(
 
         // Poll ALL merged Steam Deck controllers + intercept StreamDeck chords cleanly (no leaking to game!)
         // Not while the window is away: the Steam menu is using the controller then.
+        let has_controller = !app.controllers.is_empty();
         if has_focus && let Some(mut gp) = read_merged_controllers(&app.controllers) {
             let lb_rb = buttons::LB | buttons::RB;
             let holding_lb_rb = (gp.buttons & lb_rb) == lb_rb;
@@ -1481,18 +1538,26 @@ pub fn run_ui_session(
             if br_up || br_dn {
                 suppress_mask |= buttons::DPAD_UP | buttons::DPAD_DOWN;
                 if bitrate_chord_armed {
-                    if br_up && preset_idx + 1 < BITRATE_PRESETS_KBPS.len() {
-                        preset_idx += 1;
-                    } else if br_dn && preset_idx > 0 {
-                        preset_idx -= 1;
-                    }
-                    let cap = BITRATE_PRESETS_KBPS[preset_idx];
-                    input_sender.send_bitrate_cap(cap);
-                    app.settings.max_bitrate_kbps = Some(cap);
-                    app.settings.save();
+                    let current_idx = pending_bitrate.as_ref()
+                        .map_or(preset_idx, |p| nearest_bitrate_preset_idx(p.requested_kbps));
+                    let requested_idx = if br_up {
+                        (current_idx + 1).min(BITRATE_PRESETS_KBPS.len() - 1)
+                    } else {
+                        current_idx.saturating_sub(1)
+                    };
+                    let cap = BITRATE_PRESETS_KBPS[requested_idx];
+                    bitrate_req_id = bitrate_req_id.wrapping_add(1).max(1);
+                    input_sender.send_bitrate_cap_with_id(cap, bitrate_req_id);
+                    let now = Instant::now();
+                    pending_bitrate = Some(PendingBitrateCap {
+                        req_id: bitrate_req_id,
+                        requested_kbps: cap,
+                        attempts: 1,
+                        last_sent: now,
+                    });
                     toast = Some((
-                        format!("MAX BITRATE: {} MBPS", cap / 1000),
-                        Instant::now(),
+                        format!("MAX BITRATE: {} MBPS (APPLYING…)", cap / 1000),
+                        now,
                         Duration::from_secs(2),
                     ));
                     force_redraw = true;
@@ -1583,7 +1648,6 @@ pub fn run_ui_session(
             suppressed_until_release |= suppress_mask;
             suppressed_until_release &= raw_buttons;
             gp.buttons &= !suppressed_until_release;
-            had_controller = true;
 
             let buttons_changed = gp.buttons != last_gp.buttons;
             if buttons_changed
@@ -1591,17 +1655,23 @@ pub fn run_ui_session(
                 || last_gp_sent.elapsed() >= Duration::from_millis(35)
             {
                 input_sender.send_input(InputEvent::Gamepad(gp), buttons_changed);
+                neutral_gp_retries = 0;
                 last_gp = gp;
                 last_gp_sent = Instant::now();
             }
-        } else if has_focus && had_controller {
-            // Controller disconnected: send a neutral state once so sticks/buttons cannot stay stuck,
-            // without spamming neutral gamepad packets forever for keyboard/mouse users!
-            had_controller = false;
+        } else if !has_controller && had_controller {
             suppressed_until_release = 0;
             last_gp = GamepadState::default();
             input_sender.send_input(InputEvent::Gamepad(last_gp), true);
             last_gp_sent = Instant::now();
+            neutral_gp_retries = 2;
+            next_neutral_gp_at = last_gp_sent + Duration::from_millis(50);
+        }
+        had_controller = has_controller;
+        if neutral_gp_retries > 0 && Instant::now() >= next_neutral_gp_at {
+            input_sender.send_input(InputEvent::Gamepad(GamepadState::default()), true);
+            neutral_gp_retries -= 1;
+            next_neutral_gp_at = Instant::now() + Duration::from_millis(70);
         }
 
         // Wakes for a new frame, for a held one coming due, or after 1 ms to poll the controls again: a longer gap
@@ -1798,6 +1868,7 @@ pub fn run_ui_session(
                 let analog_due = analog_moved(&gp, &last_gp) && last_gp_sent.elapsed() >= analog_min_gap;
                 if (gp.buttons & lb_rb) != lb_rb && (buttons_changed || analog_due) {
                     input_sender.send_input(InputEvent::Gamepad(gp), buttons_changed);
+                    neutral_gp_retries = 0;
                     last_gp = gp;
                     last_gp_sent = Instant::now();
                 }
@@ -1833,6 +1904,20 @@ fn next_frame_output_on_decoder_error(current: FrameOutput) -> FrameOutput {
         FrameOutput::DmaBuf => FrameOutput::TenBit,
         FrameOutput::TenBit | FrameOutput::Nv12 => FrameOutput::Nv12,
     }
+}
+
+fn check_decoder_recovery(
+    stats: &Arc<Mutex<TelemetryStats>>,
+    frame_output: &mut FrameOutput,
+    input_sender: &InputSender,
+) -> bool {
+    let decoder_error = stats.lock().unwrap().decoder_error.take();
+    let Some(error) = decoder_error else { return false };
+    let next = next_frame_output_on_decoder_error(*frame_output);
+    log::error!("Decoder failed with {frame_output:?} output ({error}); reconnecting with {next:?}");
+    *frame_output = next;
+    input_sender.send_disconnect();
+    true
 }
 
 /// The session's sound output. Closed, it keeps the packets for the next attempt.
@@ -1927,6 +2012,104 @@ fn fit_aspect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoder_failure_sends_disconnect_and_falls_back_even_with_wifi_redundancy() {
+        use std::net::UdpSocket;
+        use streamdeck_proto::packet::{PacketType, parse_header};
+
+        let host = UdpSocket::bind("[::1]:0").unwrap();
+        host.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let peer = crate::net::shared_peer(host.local_addr().unwrap());
+        let socket = Arc::new(UdpSocket::bind("[::1]:0").unwrap());
+        let stats = Arc::new(Mutex::new(TelemetryStats {
+            rtt_ms: 20.0,
+            decoder_error: Some("decode failed".into()),
+            ..Default::default()
+        }));
+        let input = InputSender::new(socket, peer, 42, "test-psk", &[1; 16], &[2; 16], Arc::clone(&stats));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut output = FrameOutput::DmaBuf;
+            let start = Instant::now();
+            let recovered = check_decoder_recovery(&stats, &mut output, &input);
+            tx.send((recovered, output, start.elapsed())).unwrap();
+        });
+        let (recovered, output, elapsed) = rx.recv_timeout(Duration::from_millis(100)).unwrap();
+        worker.join().unwrap();
+        assert!(recovered);
+        assert_eq!(output, FrameOutput::TenBit);
+        assert!(elapsed < Duration::from_millis(100));
+        for _ in 0..2 {
+            let mut buf = [0; 64];
+            let (len, _) = host.recv_from(&mut buf).unwrap();
+            let (ptype, session_id, _) = parse_header(&buf[..len]).unwrap();
+            assert_eq!((ptype, session_id), (PacketType::Disconnect, 42));
+        }
+    }
+
+    fn pending_bitrate_at(now: Instant) -> Option<PendingBitrateCap> {
+        Some(PendingBitrateCap { req_id: 7, requested_kbps: 65_000, attempts: 1, last_sent: now })
+    }
+
+    #[test]
+    fn bitrate_request_retries_after_a_dropped_packet_and_saves_on_ack() {
+        let start = Instant::now();
+        let mut pending = pending_bitrate_at(start);
+        let mut settings = Settings::default();
+        let mut preset = nearest_bitrate_preset_idx(40_000);
+        let mut tick = |ms, ack| {
+            update_pending_bitrate(&mut pending, ack, start + Duration::from_millis(ms), &mut preset, &mut settings)
+        };
+        assert_eq!(tick(249, Some((6, 40_000, 5_000, 120_000))), None);
+        assert_eq!(tick(250, None), Some(BitrateCapUpdate::Retry { req_id: 7, requested_kbps: 65_000 }));
+        assert_eq!(tick(499, None), None);
+        assert_eq!(
+            tick(499, Some((7, 65_000, 5_000, 120_000))),
+            Some(BitrateCapUpdate::Toast("MAX BITRATE: 65 MBPS".into()))
+        );
+        assert!(pending.is_none());
+        assert_eq!(settings.max_bitrate_kbps, Some(65_000));
+        assert_eq!(BITRATE_PRESETS_KBPS[preset], 65_000);
+    }
+
+    #[test]
+    fn bitrate_ack_saves_the_host_limit_and_shows_it_in_the_toast() {
+        let now = Instant::now();
+        let mut pending = pending_bitrate_at(now);
+        let mut settings = Settings::default();
+        let mut preset = nearest_bitrate_preset_idx(85_000);
+        assert_eq!(
+            update_pending_bitrate(&mut pending, Some((7, 39_000, 5_000, 39_000)), now, &mut preset, &mut settings),
+            Some(BitrateCapUpdate::Toast("MAX BITRATE: 39 MBPS (HOST LIMIT)".into()))
+        );
+        assert!(pending.is_none());
+        assert_eq!(settings.max_bitrate_kbps, Some(39_000));
+        assert_eq!(BITRATE_PRESETS_KBPS[preset], 40_000);
+    }
+
+    #[test]
+    fn unconfirmed_bitrate_request_expires_after_four_attempts_without_saving() {
+        let now = Instant::now();
+        let mut pending = pending_bitrate_at(now);
+        let mut settings = Settings::default();
+        settings.max_bitrate_kbps = Some(40_000);
+        let mut preset = nearest_bitrate_preset_idx(40_000);
+        for ms in [250, 500, 750] {
+            let tick = now + Duration::from_millis(ms);
+            assert_eq!(
+                update_pending_bitrate(&mut pending, None, tick, &mut preset, &mut settings),
+                Some(BitrateCapUpdate::Retry { req_id: 7, requested_kbps: 65_000 })
+            );
+        }
+        assert_eq!(
+            update_pending_bitrate(&mut pending, None, now + Duration::from_secs(1), &mut preset, &mut settings),
+            Some(BitrateCapUpdate::Toast("MAX BITRATE NOT CONFIRMED".into()))
+        );
+        assert!(pending.is_none());
+        assert_eq!(settings.max_bitrate_kbps, Some(40_000));
+        assert_eq!(BITRATE_PRESETS_KBPS[preset], 40_000);
+    }
 
     #[test]
     fn a_long_freeze_says_where_the_picture_is_stuck() {
