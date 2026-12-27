@@ -166,6 +166,7 @@
   }
 
   function endpointKind(addr) {
+    if (/^\[fd7a:115c:a1e0:/i.test(addr)) return 'Tailscale IPv6';
     if (addr.startsWith('[')) return 'IPv6';
     const m = /^100\.(\d+)\./.exec(addr);
     if (m && Number(m[1]) >= 64 && Number(m[1]) <= 127) return 'Tailscale';
@@ -513,7 +514,12 @@
     const advertised = (snapshot.state.runtime || {}).endpoints || [];
     return Array.from(new Set([...advertised, ...zeroTier]))
       .filter((addr) => typeof addr === 'string')
-      .map((addr) => [addr, zeroTier.has(addr) ? 'ZeroTier' : endpointKind(addr)]);
+      .map((addr) => [
+        addr,
+        zeroTier.has(addr)
+          ? (addr.startsWith('[') ? 'ZeroTier IPv6' : 'ZeroTier')
+          : endpointKind(addr),
+      ]);
   }
 
   function endpointItems(endpoints, prefix) {
