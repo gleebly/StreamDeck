@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark light">
   <title>StreamDeck</title>
   <meta name="description" content="StreamDeck streams your PC’s games to your Steam Deck and smart TV browsers without bufferbloat. Free, open-source game streaming built for real Wi-Fi.">
-  <link rel="icon" type="image/svg+xml" href="./favicon.svg?v=20261220i">
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg?v=20261227a">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet">
@@ -20,8 +20,8 @@
       } catch {}
     })();
   </script>
-  <link rel="stylesheet" href="./styles.css?v=20261220i">
-  <script src="./app.js?v=20261220i" defer></script>
+  <link rel="stylesheet" href="./styles.css?v=20261227a">
+  <script src="./app.js?v=20261227a" defer></script>
 </head>
 <body id="top">
   <a class="skip-link" href="#main">Skip to content</a>
@@ -317,11 +317,12 @@
             <span class="bento-tag">Zero switching</span>
           </div>
           <h3>Home or away, automatically</h3>
-          <p>Wake your Steam Deck and StreamDeck checks home Wi-Fi, direct internet, and Tailscale at once, picking the fastest route for you.</p>
+          <p>Wake your Steam Deck and StreamDeck checks home Wi-Fi, direct internet, Tailscale, and ZeroTier at once, picking the fastest route for you.</p>
           <div class="route-pills" aria-hidden="true">
             <span class="route-pill route-pill--active">Home Wi-Fi</span>
             <span class="route-pill">Direct</span>
             <span class="route-pill">Tailscale</span>
+            <span class="route-pill">ZeroTier</span>
           </div>
         </article>
 
@@ -393,7 +394,7 @@
           <div class="compare-row" role="row">
             <div class="compare-cell compare-cell--topic" role="rowheader">Home vs. away from home</div>
             <div class="compare-cell compare-cell--other" role="cell" data-label="Other platforms">Switch between home and remote profiles or slow relays manually.</div>
-            <div class="compare-cell compare-cell--us" role="cell" data-label="StreamDeck">Checks home Wi-Fi, direct internet, and Tailscale at once and picks the fastest path.</div>
+            <div class="compare-cell compare-cell--us" role="cell" data-label="StreamDeck">Checks home Wi-Fi, direct internet, Tailscale, and ZeroTier at once and picks the fastest path.</div>
           </div>
 
           <div class="compare-row" role="row">
@@ -489,7 +490,7 @@
 
           <details>
             <summary>Can I play away from home? <span class="faq-plus" aria-hidden="true">+</span></summary>
-            <p>Yes, without switching between home and away settings manually. Every time you connect or wake your Steam Deck from sleep, StreamDeck tests your home Wi-Fi, direct internet connection, and Tailscale at the same time and picks whichever path is fastest.</p>
+            <p>Yes, without switching between home and away settings manually. Every time you connect or wake your Steam Deck from sleep, StreamDeck tests your home Wi-Fi, direct internet connection, Tailscale, and ZeroTier at the same time and picks whichever path is fastest.</p>
           </details>
 
           <details>
