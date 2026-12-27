@@ -1,5 +1,5 @@
-//! Talking to the host: its control socket (`crates/streamdeck-host/src/control.rs`, one `json <request>` line in,
-//! one JSON line out), and, when no host listens there, its files (`offline`), so the app works the same either way.
+//! Talking to the host over a Unix socket or authenticated Windows loopback TCP, with its files (`offline`) as a
+//! fallback while the host is stopped. Both transports use one JSON request and response per connection.
 //!
 //! Everything the host answers is read into the typed views of `model`, which have no field for a secret, and the
 //! answer is bounded (`MAX_RESPONSE`) and time-limited.
@@ -16,6 +16,9 @@ use crate::service::{self, ServiceStatus};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+#[cfg(any(target_os = "windows", test))]
+use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -28,6 +31,12 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// The longest request the host takes (`MAX_JSON_LINE`).
 const MAX_REQUEST: usize = 16_384;
+#[cfg(any(target_os = "windows", test))]
+const MAX_CONTROL_METADATA: u64 = 2048;
+#[cfg(unix)]
+const HOST_UPDATE_HINT: &str = "update it with scripts/host-install.sh";
+#[cfg(target_os = "windows")]
+const HOST_UPDATE_HINT: &str = "update it with the StreamDeck Windows Installer";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -42,6 +51,8 @@ pub enum DisconnectTarget {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum HostRequest {
     GetState {},
+    #[cfg(any(target_os = "windows", test))]
+    Shutdown {},
     UpdateConfig {
         patch: ConfigPatch,
     },
@@ -83,7 +94,7 @@ impl std::fmt::Display for IpcError {
             Self::OldHost(answer) => write!(
                 f,
                 "the running host is older than this app and does not understand it (it answered {answer:?}); \
-                 update it with scripts/host-install.sh"
+                 {HOST_UPDATE_HINT}"
             ),
             Self::Host(e) => write!(f, "{e}"),
             Self::Io(e) => write!(f, "talking to the host failed: {e}"),
@@ -95,6 +106,7 @@ impl std::fmt::Display for IpcError {
 impl std::error::Error for IpcError {}
 
 /// `$XDG_RUNTIME_DIR/streamdeck-host.sock`, else `/tmp/streamdeck-host-<uid>.sock`, as the host.
+#[cfg(unix)]
 pub fn default_socket_path() -> PathBuf {
     match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir).join("streamdeck-host.sock"),
@@ -102,6 +114,59 @@ pub fn default_socket_path() -> PathBuf {
         None => PathBuf::from(format!("/tmp/streamdeck-host-{}.sock", unsafe {
             libc::getuid()
         })),
+    }
+}
+
+/// The host's loopback port and token are published here while it runs.
+#[cfg(target_os = "windows")]
+pub fn default_socket_path() -> PathBuf {
+    match std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        Some(dir) => PathBuf::from(dir)
+            .join("streamdeck")
+            .join("host-control.json"),
+        None => std::env::var_os("TEMP")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("streamdeck-host-control.json"),
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Deserialize)]
+struct ControlMetadata {
+    port: u16,
+    token: String,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl ControlMetadata {
+    fn read(path: &Path) -> Result<Self, IpcError> {
+        let file = std::fs::File::open(path).map_err(connection_error)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_CONTROL_METADATA + 1)
+            .read_to_end(&mut bytes)
+            .map_err(IpcError::Io)?;
+        if bytes.len() as u64 > MAX_CONTROL_METADATA {
+            return Err(IpcError::Protocol(
+                "the control metadata file is too large".into(),
+            ));
+        }
+        // Report malformed metadata without including any part of the token in the error.
+        let data: Self = serde_json::from_slice(&bytes)
+            .map_err(|_| IpcError::Protocol("invalid host control metadata".into()))?;
+        if data.port == 0
+            || data.token.len() != 64
+            || !data
+                .token
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(IpcError::Protocol(
+                "invalid host control port or token".into(),
+            ));
+        }
+        Ok(data)
     }
 }
 
@@ -125,54 +190,92 @@ impl IpcClient {
         if body.len() + 5 > MAX_REQUEST {
             return Err(IpcError::Protocol("the request is too long".into()));
         }
-        let stream = match UnixStream::connect(&self.path) {
-            Ok(s) => s,
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
-                return Err(IpcError::Offline);
-            }
-            Err(e) => return Err(IpcError::Io(e)),
-        };
+        self.send(&body)
+    }
+
+    #[cfg(unix)]
+    fn send(&self, body: &str) -> Result<serde_json::Value, IpcError> {
+        let stream = UnixStream::connect(&self.path).map_err(connection_error)?;
         stream
             .set_write_timeout(Some(WRITE_TIMEOUT))
             .map_err(IpcError::Io)?;
         stream
             .set_read_timeout(Some(READ_TIMEOUT))
             .map_err(IpcError::Io)?;
-        let mut writer = &stream;
-        writer
-            .write_all(format!("json {body}\n").as_bytes())
-            .map_err(IpcError::Io)?;
-        let line = read_bounded_line(&stream, READ_TIMEOUT)?;
-        parse_answer(&line)
+        exchange(&stream, &format!("json {body}\n"))
+    }
+
+    #[cfg(target_os = "windows")]
+    fn send(&self, body: &str) -> Result<serde_json::Value, IpcError> {
+        let metadata = ControlMetadata::read(&self.path)?;
+        send_loopback_request(
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, metadata.port),
+            &metadata.token,
+            body,
+        )
     }
 }
 
+fn connection_error(e: std::io::Error) -> IpcError {
+    match e.kind() {
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused => IpcError::Offline,
+        _ => IpcError::Io(e),
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn send_loopback_request(
+    addr: SocketAddrV4,
+    token: &str,
+    body: &str,
+) -> Result<serde_json::Value, IpcError> {
+    let stream =
+        TcpStream::connect_timeout(&addr.into(), WRITE_TIMEOUT).map_err(connection_error)?;
+    stream
+        .set_write_timeout(Some(WRITE_TIMEOUT))
+        .map_err(IpcError::Io)?;
+    stream
+        .set_read_timeout(Some(READ_TIMEOUT))
+        .map_err(IpcError::Io)?;
+    exchange(&stream, &format!("auth {token} json {body}\n"))
+}
+
+fn exchange(mut stream: impl Read + Write, request: &str) -> Result<serde_json::Value, IpcError> {
+    stream.write_all(request.as_bytes()).map_err(IpcError::Io)?;
+    parse_answer(&read_bounded_line(stream, READ_TIMEOUT)?)
+}
+
 /// One line of at most `MAX_RESPONSE` bytes, within `deadline` in all.
-fn read_bounded_line(stream: &UnixStream, deadline: Duration) -> Result<String, IpcError> {
+fn read_bounded_line<R: Read>(stream: R, deadline: Duration) -> Result<String, IpcError> {
     let started = Instant::now();
     let mut reader = BufReader::new(stream.take(MAX_RESPONSE as u64 + 1));
     let mut buf = Vec::with_capacity(4096);
+    let timed_out = || {
+        IpcError::Io(std::io::Error::new(
+            ErrorKind::TimedOut,
+            "the host did not answer in time",
+        ))
+    };
     loop {
-        if started.elapsed() > deadline {
-            return Err(IpcError::Io(std::io::Error::new(
-                ErrorKind::TimedOut,
-                "the host did not answer in time",
-            )));
+        if started.elapsed() >= deadline {
+            return Err(timed_out());
         }
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) => break,
-            Ok(_) if buf.last() == Some(&b'\n') => break,
-            Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                return Err(IpcError::Io(std::io::Error::new(
-                    ErrorKind::TimedOut,
-                    "the host did not answer in time",
-                )));
+                return Err(timed_out());
             }
             Err(e) => return Err(IpcError::Io(e)),
+        };
+        if started.elapsed() >= deadline {
+            return Err(timed_out());
         }
-        if buf.len() > MAX_RESPONSE {
+        let newline = chunk.iter().position(|&b| b == b'\n');
+        let len = newline.map_or(chunk.len(), |at| at + 1);
+        buf.extend_from_slice(&chunk[..len]);
+        reader.consume(len);
+        if len == 0 || newline.is_some() || buf.len() > MAX_RESPONSE {
             break;
         }
     }
@@ -238,6 +341,8 @@ pub struct AppSnapshot {
     pub devices: DeviceList,
     pub devices_error: Option<String>,
     pub service: ServiceStatus,
+    pub host_install_hint: &'static str,
+    pub zerotier_endpoints: Vec<String>,
     pub web_urls: Vec<String>,
     /// The QR code of `web_urls[0]`.
     pub qr_svg: Option<String>,
@@ -277,7 +382,7 @@ impl Backend {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn with_host_running(mut self, host_running: fn() -> bool) -> Self {
         self.host_running = host_running;
         self
@@ -289,7 +394,7 @@ impl Backend {
         match self.client.request(request) {
             Ok(data) => Ok(Route::Online(data)),
             Err(IpcError::Offline) if (self.host_running)() => bail!(
-                "the host is running but its control socket ({}) does not answer; restart the host and try again",
+                "the host is running but its control interface ({}) does not answer; restart the host and try again",
                 self.client.path().display()
             ),
             Err(IpcError::Offline) => Ok(Route::Offline),
@@ -468,11 +573,26 @@ impl Backend {
             .unwrap_or(state.config.web_port);
         let web_urls = net::web_urls(&addrs, port);
         let qr_svg = web_urls.first().and_then(|url| qr::svg_for(url).ok());
+        let zerotier_endpoints = addrs
+            .zerotier_v4
+            .iter()
+            .copied()
+            .map(std::net::IpAddr::from)
+            .chain(
+                addrs
+                    .zerotier_v6
+                    .iter()
+                    .copied()
+                    .map(std::net::IpAddr::from),
+            )
+            .map(|ip| std::net::SocketAddr::new(ip, state.udp_port).to_string())
+            .collect();
         let input = DiagInput {
             host_online,
             host_version: state.version.clone(),
             host_error: host_error.clone(),
             service: service.clone(),
+            #[cfg(unix)]
             web_port: port,
             udp_port: state.udp_port,
             addrs,
@@ -485,6 +605,8 @@ impl Backend {
             devices,
             devices_error,
             service,
+            host_install_hint: service::NOT_INSTALLED,
+            zerotier_endpoints,
             web_urls,
             qr_svg,
             diagnostics_summary,
@@ -502,6 +624,7 @@ impl Backend {
             host_version: snapshot.state.version.clone(),
             host_error: snapshot.host_error.clone(),
             service: snapshot.service.clone(),
+            #[cfg(unix)]
             web_port: snapshot
                 .state
                 .runtime
@@ -510,6 +633,69 @@ impl Backend {
             udp_port: snapshot.state.udp_port,
             addrs: net::local_addrs(),
         }
+    }
+}
+
+#[cfg(test)]
+mod loopback_tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn authenticates_and_parses_one_reply_then_reports_connection_refused() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let std::net::SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
+            panic!("expected an IPv4 listener");
+        };
+        let dir = crate::offline::tests::temp_dir("loopback");
+        let path = dir.join("host-control.json");
+        let token = "ab".repeat(32);
+        let metadata = serde_json::json!({"port": addr.port(), "token": token, "pid": 321});
+        std::fs::write(&path, metadata.to_string()).unwrap();
+        let metadata = ControlMetadata::read(&path).unwrap();
+        assert_eq!(metadata.port, addr.port());
+        let request = serde_json::to_string(&HostRequest::Shutdown {}).unwrap();
+        assert_eq!(request, r#"{"op":"shutdown"}"#);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            assert_eq!(line, format!("auth {token} json {{\"op\":\"shutdown\"}}\n"));
+            stream
+                .write_all(b"{\"ok\":true,\"data\":{\"stopping\":true}}\r\nignored\n")
+                .unwrap();
+        });
+        let data = send_loopback_request(addr, &metadata.token, &request).unwrap();
+        server.join().unwrap();
+        assert_eq!(data, serde_json::json!({"stopping": true}));
+        assert!(matches!(
+            send_loopback_request(addr, &metadata.token, &request),
+            Err(IpcError::Offline)
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_an_oversized_reply_and_does_not_include_bad_metadata_in_errors() {
+        let bytes = vec![b'x'; MAX_RESPONSE + 1];
+        assert!(matches!(
+            read_bounded_line(bytes.as_slice(), READ_TIMEOUT),
+            Err(IpcError::Protocol(_))
+        ));
+        let dir = crate::offline::tests::temp_dir("bad-control-metadata");
+        let path = dir.join("host-control.json");
+        let token = "AB".repeat(32);
+        std::fs::write(
+            &path,
+            serde_json::json!({"port": 123, "token": token}).to_string(),
+        )
+        .unwrap();
+        match ControlMetadata::read(&path) {
+            Err(e @ IpcError::Protocol(_)) => assert!(!e.to_string().contains(&token)),
+            _ => panic!("invalid token accepted"),
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
@@ -532,7 +718,7 @@ fn offline_host_state(config: HostConfigView, addrs: &LocalAddrs) -> HostState {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::offline::tests::{HASH_1, KEY_A, KEY_B, devices_json, temp_dir};

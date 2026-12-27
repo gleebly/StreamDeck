@@ -32,17 +32,19 @@ pub struct ConfigFiles {
 }
 
 impl ConfigFiles {
-    /// `$XDG_CONFIG_HOME/streamdeck`, else `$HOME/.config/streamdeck`, as the host.
+    /// The host's per-user StreamDeck config directory.
     pub fn from_env() -> Self {
         let non_empty = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
-        let base = non_empty("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                non_empty("HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from("."))
-                    .join(".config")
-            });
+        #[cfg(unix)]
+        let (config, home) = ("XDG_CONFIG_HOME", "HOME");
+        #[cfg(target_os = "windows")]
+        let (config, home) = ("APPDATA", "USERPROFILE");
+        let base = non_empty(config).map(PathBuf::from).unwrap_or_else(|| {
+            non_empty(home)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".config")
+        });
         Self {
             dir: base.join("streamdeck"),
         }
@@ -80,9 +82,10 @@ impl Default for HostConfigView {
     }
 }
 
-/// Writes `path` whole or not at all: a private (0600) temporary file next to it, synced, then renamed over it.
+/// Writes through a synced temporary file next to `path`, with mode 0600 on Unix.
 pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
+    #[cfg(unix)]
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
@@ -95,17 +98,30 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     tmp_name.push(".tmp");
     let tmp = path.with_file_name(tmp_name);
     let written = (|| -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut f = options.open(&tmp)?;
         // A temporary file left over with other permissions keeps them through `mode`: set them anyway.
+        #[cfg(unix)]
         f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         f.write_all(bytes)?;
         f.sync_all()?;
-        std::fs::rename(&tmp, path)
+        drop(f);
+        let renamed = std::fs::rename(&tmp, path);
+        #[cfg(target_os = "windows")]
+        if let Err(e) = &renamed
+            && matches!(
+                e.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            )
+            && path.is_file()
+        {
+            std::fs::remove_file(path)?;
+            return std::fs::rename(&tmp, path);
+        }
+        renamed
     })();
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
@@ -640,6 +656,7 @@ pub fn remove_browser(path: &Path, id_or_hash: &str) -> Result<bool> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     pub(crate) fn temp_dir(name: &str) -> PathBuf {
@@ -650,6 +667,7 @@ pub(crate) mod tests {
         dir
     }
 
+    #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
@@ -739,6 +757,7 @@ pub(crate) mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "web=on\nvirtual_display=off\nvirtual_size=1280x800\nhost_name=Den\nweb_port=48001\n# my notes\nfuture_key=42\n"
         );
+        #[cfg(unix)]
         assert_eq!(mode(&path), 0o600);
         assert!(!dir.join("host.conf.tmp").exists());
         let before = std::fs::read_to_string(&path).unwrap();
@@ -854,6 +873,7 @@ pub(crate) mod tests {
         );
         assert_eq!(file["devices"][0]["future_field"], 7);
         assert_eq!(file["version"], 1);
+        #[cfg(unix)]
         assert_eq!(mode(&path), 0o600);
 
         assert!(
@@ -970,6 +990,7 @@ pub(crate) mod tests {
             format!("{HASH_1} 1700000000 Kitchen TV rm\n# a note\n{HASH_2} 0 Phone\nnot a line\n"),
             "other lines are kept as they were"
         );
+        #[cfg(unix)]
         assert_eq!(mode(&path), 0o600);
         assert!(remove_browser(&path, &HASH_2[..16]).unwrap());
         assert_eq!(
@@ -992,28 +1013,21 @@ pub(crate) mod tests {
         let dir = temp_dir("atomic");
         let path = dir.join("nested").join("file");
         write_private_atomic(&path, b"one").unwrap();
-        assert_eq!(
-            (
-                std::fs::read_to_string(&path).unwrap().as_str(),
-                mode(&path)
-            ),
-            ("one", 0o600)
-        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one");
+        #[cfg(unix)]
+        assert_eq!(mode(&path), 0o600);
         // A stale temporary file with loose permissions does not loosen the result.
         std::fs::write(dir.join("nested").join("file.tmp"), "stale").unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(
             dir.join("nested").join("file.tmp"),
             std::fs::Permissions::from_mode(0o666),
         )
         .unwrap();
         write_private_atomic(&path, b"two").unwrap();
-        assert_eq!(
-            (
-                std::fs::read_to_string(&path).unwrap().as_str(),
-                mode(&path)
-            ),
-            ("two", 0o600)
-        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
+        #[cfg(unix)]
+        assert_eq!(mode(&path), 0o600);
         assert!(!dir.join("nested").join("file.tmp").exists());
         let blocker = dir.join("blocker");
         std::fs::write(&blocker, "").unwrap();

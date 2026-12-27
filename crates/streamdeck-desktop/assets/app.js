@@ -5,7 +5,7 @@
 
 (function () {
   const SVG_NS = 'http://www.w3.org/2000/svg';
-  // Starting or restarting the host through systemd may take a while; the app gives up on its own before this.
+  // Host control and diagnostics can take several seconds.
   const REQUEST_TIMEOUT_MS = 45000;
   const LOG_FOLLOW_MS = 3000;
   const MAX_NAME_CHARS = 48;
@@ -439,9 +439,9 @@
 
     let note = '';
     if (svc.error) note = svc.error;
-    else if (!svc.installed) note = 'The host service is not installed yet. Run scripts/host-autostart.sh once from the StreamDeck folder.';
+    else if (!svc.installed) note = s.host_install_hint || 'Install the StreamDeck host to enable host controls.';
     else if (s.host_error) note = sentence(s.host_error) + '.';
-    else if (s.host_online && !svc.running) note = 'The host runs outside systemd. Stop it where it was started.';
+    else if (s.host_online && !svc.running) note = 'Stop the host where you started it.';
     setText('host-note', note);
     show('host-note', Boolean(note));
 
@@ -508,10 +508,18 @@
     }
   }
 
+  function connectionEndpoints(snapshot) {
+    const zeroTier = new Set(snapshot.zerotier_endpoints || []);
+    const advertised = (snapshot.state.runtime || {}).endpoints || [];
+    return Array.from(new Set([...advertised, ...zeroTier]))
+      .filter((addr) => typeof addr === 'string')
+      .map((addr) => [addr, zeroTier.has(addr) ? 'ZeroTier' : endpointKind(addr)]);
+  }
+
   function endpointItems(endpoints, prefix) {
     if (!endpoints.length) return [h('li', { class: 'help', text: 'No network address found. Is this PC connected?' })];
-    return endpoints.map((addr) => h('li', { class: 'endpoint' },
-      h('span', { class: 'tag' + (endpointKind(addr) === 'Home network' ? ' tag-ok' : ''), text: endpointKind(addr) }),
+    return endpoints.map(([addr, kind]) => h('li', { class: 'endpoint' },
+      h('span', { class: 'tag' + (kind === 'Home network' ? ' tag-ok' : ''), text: kind }),
       h('code', { text: addr }),
       copyButton(addr, 'address ' + addr, prefix + addr)));
   }
@@ -538,9 +546,8 @@
 
   function renderQuickConnect(s) {
     const st = s.state;
-    const rt = st.runtime || {};
     setText('qc-name', st.effective_host_name || '—');
-    const endpoints = (rt.endpoints || []).filter((e) => typeof e === 'string');
+    const endpoints = connectionEndpoints(s);
     rebuild($('qc-endpoints'), JSON.stringify(endpoints), () => endpointItems(endpoints, 'qc-copy-'));
     const url = (s.web_urls || [])[0] || '';
     setText('qc-url', url || 'No address found');
@@ -759,9 +766,8 @@
   function renderSync() {
     if (!ui.snap) return;
     const s = ui.snap;
-    const rt = s.state.runtime || {};
     setText('sync-host-name', s.state.effective_host_name || 'this PC');
-    const endpoints = (rt.endpoints || []).filter((e) => typeof e === 'string');
+    const endpoints = connectionEndpoints(s);
     rebuild($('sync-deck-addrs'), JSON.stringify(endpoints), () => endpointItems(endpoints, 'sync-copy-'));
     const url = (s.web_urls || [])[0] || '';
     setText('sync-url', url || 'No address found');

@@ -1,4 +1,4 @@
-//! The page, served to the WebView from the binary over the `streamdeck://localhost/` custom protocol: no TCP port
+//! The page, served to the WebView from the binary over the `streamdeck` custom protocol: no TCP port
 //! is opened. Three files and a 404 for anything else, each with a strict Content-Security-Policy (scripts and
 //! styles only from these files, images only from them or `data:` for the QR code, nothing fetched or framed).
 
@@ -10,6 +10,9 @@ use http::{Method, Request, Response, StatusCode};
 use std::borrow::Cow;
 
 pub const SCHEME: &str = "streamdeck";
+#[cfg(target_os = "windows")]
+pub const START_URL: &str = "http://streamdeck.localhost/";
+#[cfg(not(target_os = "windows"))]
 pub const START_URL: &str = "streamdeck://localhost/";
 
 pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
@@ -56,7 +59,9 @@ pub fn respond<B>(request: &Request<B>) -> Response<Cow<'static, [u8]>> {
         );
     }
     let uri = request.uri();
-    let ours = uri.scheme_str() == Some(SCHEME) && uri.host() == Some("localhost");
+    let ours = (uri.scheme_str() == Some(SCHEME) && uri.host() == Some("localhost"))
+        || (matches!(uri.scheme_str(), Some("http" | "https"))
+            && uri.host() == Some("streamdeck.localhost"));
     match lookup(uri.path()).filter(|_| ours) {
         Some((body, mime)) => response(StatusCode::OK, mime, body.as_bytes()),
         None => response(
@@ -91,6 +96,15 @@ mod tests {
                 "streamdeck://localhost/app.js",
                 "text/javascript; charset=utf-8",
             ),
+            ("http://streamdeck.localhost/", "text/html; charset=utf-8"),
+            (
+                "http://streamdeck.localhost/app.js",
+                "text/javascript; charset=utf-8",
+            ),
+            (
+                "https://streamdeck.localhost/style.css",
+                "text/css; charset=utf-8",
+            ),
         ] {
             let r = get(uri);
             assert_eq!(r.status(), StatusCode::OK, "{uri}");
@@ -108,6 +122,7 @@ mod tests {
             "streamdeck://localhost/%2e%2e/etc/passwd",
             "streamdeck://localhost/devices.json",
             "streamdeck://evil.example/",
+            "http://evil.localhost/",
             "https://localhost/",
             "streamdeck://localhost/app.js/x",
         ] {

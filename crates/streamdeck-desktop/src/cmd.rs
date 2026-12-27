@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 /// At most this much of a helper's stdout and of its stderr is kept.
 const MAX_OUTPUT: u64 = 64 * 1024;
 const POLL: Duration = Duration::from_millis(10);
+#[cfg(target_os = "windows")]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CmdOutput {
@@ -18,8 +20,15 @@ pub struct CmdOutput {
 
 /// `program args...`, killed if it is not done within `timeout`.
 pub fn run(program: &str, args: &[&str], timeout: Duration) -> std::io::Result<CmdOutput> {
-    let mut child = Command::new(program)
-        .args(args)
+    let mut command = Command::new(program);
+    command.args(args);
+    run_command(command, timeout)
+}
+
+pub fn run_command(mut command: Command, timeout: Duration) -> std::io::Result<CmdOutput> {
+    #[cfg(target_os = "windows")]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
+    let mut child = command
         // As the host does: a library path meant for something else must not leak into system tools.
         .env_remove("LD_PRELOAD")
         .env_remove("LD_LIBRARY_PATH")
@@ -60,7 +69,8 @@ pub fn run(program: &str, args: &[&str], timeout: Duration) -> std::io::Result<C
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     format!(
-                        "{program} did not finish within {} s",
+                        "{} did not finish within {} s",
+                        command.get_program().to_string_lossy(),
                         timeout.as_secs_f32()
                     ),
                 ));
@@ -83,7 +93,7 @@ pub fn run(program: &str, args: &[&str], timeout: Duration) -> std::io::Result<C
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

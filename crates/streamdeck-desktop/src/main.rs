@@ -1,11 +1,13 @@
 //! StreamDeck Desktop: the companion app for the StreamDeck host on this PC. It shows the host's state, its settings,
 //! paired Decks and browsers/TVs (with live pairing codes and a QR code for the browser link), runs the host's
-//! systemd service, and checks that the PC is ready to stream. It talks to the host over its user-only control socket,
+//! lifecycle, and checks that the PC is ready to stream. It talks to the host over its local control interface,
 //! and edits the host's files directly while it does not run. The page is embedded and served without any network
 //! port.
 //!
 //! `--check-backend` gathers everything the window would show, plus the full diagnostics, without a window, and
 //! prints it as JSON (pairing codes and secrets left out).
+
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod app;
 mod assets;
@@ -82,6 +84,20 @@ fn check_backend(backend: &ipc_client::Backend) -> Result<serde_json::Value> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(target_os = "windows")]
+    if std::env::args_os().any(|arg| {
+        ["--check-backend", "--help", "-h", "--version", "-V"]
+            .into_iter()
+            .any(|flag| arg == flag)
+    }) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn AttachConsole(dw_process_id: u32) -> i32;
+        }
+        const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+        // SAFETY: AttachConsole takes a process ID by value. A parent without a console is fine.
+        unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let args = Args::parse();
     let backend = ipc_client::Backend::from_env();

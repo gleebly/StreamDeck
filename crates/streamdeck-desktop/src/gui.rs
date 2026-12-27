@@ -1,4 +1,4 @@
-//! The window: a `tao` window holding a `wry` WebView that shows the embedded page over `streamdeck://localhost/`.
+//! The window: a `tao` window holding a `wry` WebView serving the embedded page over the StreamDeck custom protocol.
 //!
 //! The UI thread only moves messages. Requests from the page go, bounded, to a worker thread; a poller thread reads
 //! the host's state every `POLL_EVERY` (so a pairing code shows up within that) or right after a change; both hand
@@ -128,7 +128,20 @@ pub fn run(backend: Backend) -> Result<()> {
     }
 
     let ipc_proxy = proxy.clone();
-    let builder = WebViewBuilder::new()
+    #[cfg(unix)]
+    let builder = WebViewBuilder::new();
+    #[cfg(target_os = "windows")]
+    let mut context = {
+        // WebView2's default profile would be next to the executable, which can be in Program Files.
+        let local = std::env::var_os("LOCALAPPDATA")
+            .filter(|dir| !dir.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        wry::WebContext::new(Some(local.join("streamdeck").join("WebView2")))
+    };
+    #[cfg(target_os = "windows")]
+    let builder = WebViewBuilder::new_with_web_context(&mut context);
+    let builder = builder
         .with_custom_protocol(assets::SCHEME.into(), |_webview, request| {
             assets::respond(&request)
         })
@@ -143,6 +156,7 @@ pub fn run(backend: Backend) -> Result<()> {
         .with_download_started_handler(|_, _| false)
         .with_ipc_handler(move |request| on_ipc(request.body(), &requests_tx, &ipc_proxy));
 
+    #[cfg(unix)]
     let webview = {
         use tao::platform::unix::WindowExtUnix;
         use wry::WebViewBuilderExtUnix;
@@ -153,6 +167,10 @@ pub fn run(backend: Backend) -> Result<()> {
             .build_gtk(vbox)
             .context("creating the WebView (is WebKitGTK 4.1 installed?)")?
     };
+    #[cfg(target_os = "windows")]
+    let webview = builder
+        .build(&window)
+        .context("creating the WebView2 control (install Microsoft Edge WebView2 Runtime)")?;
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;

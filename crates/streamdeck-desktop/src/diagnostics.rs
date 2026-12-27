@@ -19,6 +19,7 @@ const MAX_LINE_CHARS: usize = 2000;
 /// A run of this many hex digits or more is a key, token, hash or PSK, and is not shown.
 const SECRET_HEX_RUN: usize = 32;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(unix)]
 const ENCODERS: [(&str, &str); 3] = [
     ("vah265enc", "HEVC"),
     ("vah264enc", "H.264"),
@@ -102,11 +103,13 @@ pub struct DiagInput {
     pub host_version: Option<String>,
     pub host_error: Option<String>,
     pub service: ServiceStatus,
+    #[cfg(unix)]
     pub web_port: u16,
     pub udp_port: u16,
     pub addrs: LocalAddrs,
 }
 
+#[cfg(unix)]
 pub fn host_check(input: &DiagInput) -> Check {
     const T: &str = "StreamDeck host";
     let s = &input.service;
@@ -168,6 +171,7 @@ pub fn host_check(input: &DiagInput) -> Check {
 
 /// `render_nodes`: the `/dev/dri/renderD*` found; `encoders`: each VA-API encoder and whether GStreamer has it
 /// (`None`: `gst-inspect-1.0` could not be run).
+#[cfg(unix)]
 pub fn gpu_check(render_nodes: &[String], encoders: Option<&[(&str, bool)]>) -> Check {
     const T: &str = "GPU hardware encoding";
     if render_nodes.is_empty() {
@@ -221,6 +225,7 @@ pub fn gpu_check(render_nodes: &[String], encoders: Option<&[(&str, bool)]>) -> 
 }
 
 /// The interface of the default IPv4 route (lowest metric) in `/proc/net/route`.
+#[cfg(unix)]
 pub fn parse_default_route(text: &str) -> Option<String> {
     let mut best: Option<(u32, String)> = None;
     for line in text.lines().skip(1) {
@@ -243,6 +248,7 @@ pub fn parse_default_route(text: &str) -> Option<String> {
     best.map(|(_, iface)| iface)
 }
 
+#[cfg(unix)]
 pub fn network_check(
     iface: Option<&str>,
     wireless: bool,
@@ -316,6 +322,7 @@ pub fn zerotier_check(addrs: &LocalAddrs) -> Check {
 }
 
 /// The firewall units of `units` that `systemctl is-active <units...>` (one state per line, in order) says are active.
+#[cfg(unix)]
 pub fn parse_is_active<'a>(units: &[&'a str], stdout: &str) -> Vec<&'a str> {
     units
         .iter()
@@ -325,6 +332,7 @@ pub fn parse_is_active<'a>(units: &[&'a str], stdout: &str) -> Vec<&'a str> {
         .collect()
 }
 
+#[cfg(unix)]
 pub fn firewall_check(active: Option<&[&str]>, udp_port: u16, web_port: u16) -> Check {
     const T: &str = "Firewall ports";
     let ports = format!(
@@ -372,6 +380,7 @@ pub fn firewall_check(active: Option<&[&str]>, udp_port: u16, web_port: u16) -> 
 }
 
 /// Where Steam keeps its library under `home`, native or Flatpak.
+#[cfg(unix)]
 pub fn steam_check(home: &Path) -> Check {
     const T: &str = "Steam library";
     let candidates = [
@@ -400,6 +409,7 @@ pub fn steam_check(home: &Path) -> Check {
     }
 }
 
+#[cfg(unix)]
 fn render_nodes() -> Vec<String> {
     let mut nodes: Vec<String> = std::fs::read_dir("/dev/dri")
         .map(|dir| {
@@ -413,6 +423,7 @@ fn render_nodes() -> Vec<String> {
     nodes
 }
 
+#[cfg(unix)]
 fn probe_encoders() -> Option<Vec<(&'static str, bool)>> {
     let mut found = Vec::new();
     for (name, _) in ENCODERS {
@@ -428,6 +439,7 @@ fn probe_encoders() -> Option<Vec<(&'static str, bool)>> {
     Some(found)
 }
 
+#[cfg(unix)]
 fn default_route_is_wireless() -> (Option<String>, bool) {
     let iface = std::fs::read_to_string("/proc/net/route")
         .ok()
@@ -444,6 +456,7 @@ fn default_route_is_wireless() -> (Option<String>, bool) {
     (iface, wireless)
 }
 
+#[cfg(unix)]
 fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
@@ -452,6 +465,7 @@ fn home_dir() -> PathBuf {
 }
 
 /// The cheap checks (files only, no helper programs), for every refresh.
+#[cfg(unix)]
 pub fn quick_checks(input: &DiagInput) -> Vec<Check> {
     let (iface, wireless) = default_route_is_wireless();
     vec![
@@ -464,6 +478,7 @@ pub fn quick_checks(input: &DiagInput) -> Vec<Check> {
 }
 
 /// Every check, the GPU probe and firewall look included; takes up to a few seconds.
+#[cfg(unix)]
 pub fn full_checks(input: &DiagInput) -> Vec<Check> {
     let mut checks = quick_checks(input);
     let encoders = probe_encoders();
@@ -484,10 +499,298 @@ pub fn full_checks(input: &DiagInput) -> Vec<Check> {
     checks
 }
 
-/// `~/.local/state/streamdeck/host.log` (`$XDG_STATE_HOME` first), where the host logs.
+#[cfg(target_os = "windows")]
+pub use windows::{full_checks, quick_checks};
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_netsh_wlan_connected(text: &str, interface: Option<&str>) -> bool {
+    let mut name = None;
+    for (key, value) in text.lines().filter_map(|line| line.split_once(':')) {
+        match key.trim() {
+            key if key.eq_ignore_ascii_case("Name") => name = Some(value.trim()),
+            key if key.eq_ignore_ascii_case("State")
+                && value.trim().eq_ignore_ascii_case("connected")
+                && interface
+                    .is_none_or(|iface| name.is_some_and(|n| n.eq_ignore_ascii_case(iface))) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
+mod windows {
+    use super::*;
+    use crate::service::{NOT_INSTALLED, configure_bundled_gstreamer, find_host_exe};
+    use std::process::Command;
+
+    const ENCODERS: [(&str, &str); 11] = [
+        ("amfh265enc", "HEVC"),
+        ("nvh265enc", "HEVC"),
+        ("qsvh265enc", "HEVC"),
+        ("mfh265enc", "HEVC"),
+        ("amfh264enc", "H.264"),
+        ("nvh264enc", "H.264"),
+        ("qsvh264enc", "H.264"),
+        ("mfh264enc", "H.264"),
+        ("amfav1enc", "AV1"),
+        ("nvav1enc", "AV1"),
+        ("qsvav1enc", "AV1"),
+    ];
+
+    fn host_check(input: &DiagInput) -> Check {
+        const T: &str = "StreamDeck host";
+        let s = &input.service;
+        if let Some(error) = &input.host_error {
+            return Check::new("host", T, CheckStatus::Warn, error.clone())
+                .hint("Update the host with the StreamDeck Windows Installer, then restart it from Overview.");
+        }
+        if input.host_online {
+            let version = input.host_version.as_deref().unwrap_or("unknown version");
+            let check = Check::new(
+                "host",
+                T,
+                CheckStatus::Pass,
+                format!("Running (version {version})."),
+            );
+            return if s.installed && !s.autostart {
+                check.hint("Turn on Start on Login to start the host when you sign in.")
+            } else {
+                check
+            };
+        }
+        if !s.installed {
+            return Check::new("host", T, CheckStatus::Fail, NOT_INSTALLED);
+        }
+        if s.running {
+            return Check::new(
+                "host",
+                T,
+                CheckStatus::Warn,
+                "The host is starting or its control interface is unavailable.",
+            )
+            .hint("Give it a few seconds. If this continues, restart the host from Overview.");
+        }
+        Check::new("host", T, CheckStatus::Fail, "The host is stopped.")
+            .hint("Press Start on Overview.")
+    }
+
+    fn gpu_check() -> Check {
+        const T: &str = "GPU hardware encoding";
+        const INSPECT: &str = "gst-inspect-1.0.exe";
+        let bundled = [find_host_exe(), std::env::current_exe().ok()]
+            .into_iter()
+            .flatten()
+            .map(|exe| exe.with_file_name(INSPECT))
+            .find(|exe| exe.is_file());
+        let mut codecs = Vec::new();
+        for (encoder, codec) in ENCODERS {
+            let mut command =
+                Command::new(bundled.as_deref().unwrap_or_else(|| Path::new(INSPECT)));
+            command.args(["--exists", encoder]);
+            if let Some(dir) = bundled.as_deref().and_then(Path::parent)
+                && let Err(e) = configure_bundled_gstreamer(&mut command, dir)
+            {
+                return Check::new(
+                    "gpu",
+                    T,
+                    CheckStatus::Warn,
+                    format!("Could not set up bundled GStreamer: {e:#}"),
+                );
+            }
+            match cmd::run_command(command, PROBE_TIMEOUT) {
+                Ok(out) if out.success && !codecs.contains(&codec) => codecs.push(codec),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Check::new("gpu", T, CheckStatus::Info, "GStreamer hardware encoding could not be checked because gst-inspect-1.0.exe is missing.")
+                        .hint("Install the StreamDeck Windows bundle or add the GStreamer tools to PATH.");
+                }
+                Err(e) => {
+                    return Check::new(
+                        "gpu",
+                        T,
+                        CheckStatus::Warn,
+                        format!("gst-inspect-1.0.exe could not check hardware encoders: {e}"),
+                    );
+                }
+            }
+        }
+        if codecs.is_empty() {
+            return Check::new(
+                "gpu",
+                T,
+                CheckStatus::Warn,
+                "No Windows hardware encoder was found.",
+            )
+            .hint("Update your GPU drivers and check the StreamDeck GStreamer installation.");
+        }
+        let status = if codecs.contains(&"HEVC") {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Warn
+        };
+        Check::new(
+            "gpu",
+            T,
+            status,
+            format!("Hardware encoders: {}.", codecs.join(", ")),
+        )
+    }
+
+    fn network_check(addrs: &LocalAddrs) -> Check {
+        const T: &str = "Network connection";
+        let address = addrs
+            .lan_v4
+            .map(|ip| ip.to_string())
+            .or_else(|| addrs.global_v6.first().map(|ip| ip.to_string()));
+        let Some(address) = address else {
+            return Check::new(
+                "network",
+                T,
+                CheckStatus::Fail,
+                "No LAN or global IPv6 address was found.",
+            )
+            .hint("Connect this PC to your home network.");
+        };
+        let iface = addrs.lan_interface.as_deref();
+        let wireless = cmd::run("netsh.exe", &["wlan", "show", "interfaces"], PROBE_TIMEOUT)
+            .is_ok_and(|out| out.success && parse_netsh_wlan_connected(&out.stdout, iface));
+        let location = iface.map_or_else(|| address.clone(), |name| format!("{name} at {address}"));
+        if wireless {
+            Check::new("network", T, CheckStatus::Warn, format!("Wi-Fi ({location})."))
+                .hint("Wired Ethernet on the PC gives the smoothest stream; on Wi-Fi, prefer 5 or 6 GHz close to the router.")
+        } else {
+            Check::new(
+                "network",
+                T,
+                CheckStatus::Pass,
+                format!("Connected ({location})."),
+            )
+        }
+    }
+
+    fn firewall_check(udp_port: u16) -> Check {
+        const T: &str = "Firewall ports";
+        let rule = cmd::run(
+            "netsh.exe",
+            &[
+                "advfirewall",
+                "firewall",
+                "show",
+                "rule",
+                "name=StreamDeck Host",
+            ],
+            PROBE_TIMEOUT,
+        );
+        if rule.as_ref().is_ok_and(|out| {
+            out.success
+                && out.stdout.lines().any(|line| {
+                    line.split_once(':').is_some_and(|(_, name)| {
+                        name.trim().eq_ignore_ascii_case("StreamDeck Host")
+                    })
+                })
+        }) {
+            return Check::new(
+                "firewall",
+                T,
+                CheckStatus::Pass,
+                "Found the StreamDeck Host firewall rule.",
+            );
+        }
+        let udp_port = if udp_port == 0 {
+            crate::model::DEFAULT_UDP_PORT
+        } else {
+            udp_port
+        };
+        let detail = match rule {
+            Ok(_) => "The StreamDeck Host firewall rule was not found.".into(),
+            Err(e) => format!("Could not query Windows Firewall: {e}"),
+        };
+        Check::new("firewall", T, CheckStatus::Warn, detail)
+            .hint("Allow inbound Deck streaming in an administrator PowerShell window.")
+            .command(format!(
+                r#"New-NetFirewallRule -DisplayName "StreamDeck Host" -Direction Inbound -Protocol UDP -LocalPort {udp_port} -Action Allow"#
+            ))
+    }
+
+    fn steam_check() -> Check {
+        const T: &str = "Steam library";
+        let registry_path = cmd::run(
+            "reg.exe",
+            &["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"],
+            PROBE_TIMEOUT,
+        )
+        .ok()
+        .filter(|out| out.success)
+        .and_then(|out| {
+            out.stdout.lines().find_map(|line| {
+                let (name, path) = line.split_once("REG_SZ")?;
+                (name.trim().eq_ignore_ascii_case("SteamPath") && !path.trim().is_empty())
+                    .then(|| PathBuf::from(path.trim()))
+            })
+        });
+        let found = registry_path
+            .into_iter()
+            .chain([r"C:\Program Files (x86)\Steam", r"C:\Program Files\Steam"].map(PathBuf::from))
+            .find(|dir| dir.join("steamapps").is_dir());
+        match found {
+            Some(dir) => Check::new(
+                "steam",
+                T,
+                CheckStatus::Pass,
+                format!("Found at {}.", dir.display()),
+            ),
+            None => Check::new(
+                "steam",
+                T,
+                CheckStatus::Info,
+                "No Steam library found. The Deck's launcher will only offer the desktop.",
+            )
+            .hint("Install Steam on this PC to launch games from the Deck."),
+        }
+    }
+
+    fn vigem_check() -> Check {
+        const T: &str = "Virtual Xbox 360 controller";
+        if find_host_exe().is_some_and(|exe| exe.with_file_name("ViGEmClient.dll").is_file()) {
+            return Check::new(
+                "vigem",
+                T,
+                CheckStatus::Pass,
+                "Found ViGEmClient.dll alongside streamdeck-host.exe.",
+            );
+        }
+        Check::new("vigem", T, CheckStatus::Info, "ViGEmClient.dll was not found alongside streamdeck-host.exe.")
+            .hint("For optional virtual Xbox 360 controller hosting, install ViGEmBus and place ViGEmClient.dll beside the host.")
+    }
+
+    pub fn quick_checks(input: &DiagInput) -> Vec<Check> {
+        vec![
+            host_check(input),
+            network_check(&input.addrs),
+            tailscale_check(&input.addrs),
+            zerotier_check(&input.addrs),
+            steam_check(),
+            vigem_check(),
+        ]
+    }
+
+    pub fn full_checks(input: &DiagInput) -> Vec<Check> {
+        let mut checks = quick_checks(input);
+        checks.insert(1, gpu_check());
+        checks.insert(5, firewall_check(input.udp_port));
+        checks
+    }
+}
+
+/// The host log path, using XDG_STATE_HOME, LOCALAPPDATA or HOME in that order.
 pub fn host_log_path() -> Option<PathBuf> {
     let non_empty = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
     non_empty("XDG_STATE_HOME")
+        .or_else(|| non_empty("LOCALAPPDATA"))
         .map(PathBuf::from)
         .or_else(|| non_empty("HOME").map(|h| PathBuf::from(h).join(".local/state")))
         .map(|state| state.join("streamdeck").join("host.log"))
@@ -595,6 +898,26 @@ mod tests {
     use crate::offline::tests::temp_dir;
 
     #[test]
+    fn recognizes_connected_windows_wlan_interfaces() {
+        let output = "There are 2 interfaces on the system:\r\n\r\n\
+                      Name : Wi-Fi\r\nDescription : Adapter\r\nState : disconnected\r\n\
+                      Name : Wi-Fi 2\r\nState : connected\r\nSSID : Home\r\n";
+        assert!(parse_netsh_wlan_connected(output, None));
+        assert!(parse_netsh_wlan_connected(output, Some("wi-fi 2")));
+        assert!(!parse_netsh_wlan_connected(output, Some("Wi-Fi")));
+        assert!(!parse_netsh_wlan_connected(output, Some("Ethernet")));
+        assert!(!parse_netsh_wlan_connected(
+            "Hosted network status: connected",
+            None
+        ));
+        assert!(!parse_netsh_wlan_connected(
+            "There is no wireless interface on the system.",
+            None
+        ));
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn host_check_says_what_to_do() {
         let installed_stopped = ServiceStatus {
             systemd_available: true,
@@ -650,6 +973,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn gpu_check_wants_hevc() {
         let nodes = ["renderD128".to_string()];
         assert_eq!(gpu_check(&[], None).status, CheckStatus::Fail);
@@ -701,6 +1025,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn finds_the_default_route_and_its_kind() {
         let table = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
                      wlan0\t00000000\t0105A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n\
@@ -728,6 +1053,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn tailscale_firewall_and_steam_checks() {
         let mut addrs = LocalAddrs::default();
         assert_eq!(tailscale_check(&addrs).status, CheckStatus::Info);

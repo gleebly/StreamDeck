@@ -206,6 +206,7 @@ fn routed_v4() -> Option<Ipv4Addr> {
 }
 
 /// Every address of every interface that is up, from getifaddrs(3).
+#[cfg(unix)]
 pub fn interface_addrs() -> Vec<(String, IpAddr)> {
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: `head` is a valid out-pointer; on success getifaddrs stores a list that we free below exactly once.
@@ -254,6 +255,152 @@ pub fn interface_addrs() -> Vec<(String, IpAddr)> {
     out
 }
 
+#[cfg(target_os = "windows")]
+use windows_adapters::interface_addrs;
+
+#[cfg(target_os = "windows")]
+mod windows_adapters {
+    use super::{IpAddr, Ipv4Addr, Ipv6Addr, is_tailscale_iface, is_zerotier_iface};
+    use std::ffi::c_void;
+    use std::{ptr, slice};
+
+    const AF_UNSPEC: u32 = 0;
+    const AF_INET: u16 = 2;
+    const AF_INET6: u16 = 23;
+    const ERROR_BUFFER_OVERFLOW: u32 = 111;
+    const IF_OPER_STATUS_UP: u32 = 1;
+    // GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER
+    const UNICAST_ONLY: u32 = 0x0002 | 0x0004 | 0x0008;
+
+    // Prefix of IP_ADAPTER_ADDRESSES_LH, through OperStatus.
+    #[repr(C)]
+    struct Adapter {
+        alignment: u64,
+        next: *const Adapter,
+        adapter_name: *const u8,
+        first_unicast_address: *const UnicastAddress,
+        first_anycast_address: *const c_void,
+        first_multicast_address: *const c_void,
+        first_dns_server_address: *const c_void,
+        dns_suffix: *const u16,
+        description: *const u16,
+        friendly_name: *const u16,
+        physical_address: [u8; 8],
+        physical_address_length: u32,
+        flags: u32,
+        mtu: u32,
+        if_type: u32,
+        oper_status: u32,
+    }
+
+    // Prefix of IP_ADAPTER_UNICAST_ADDRESS_LH, through its embedded SOCKET_ADDRESS.
+    #[repr(C)]
+    struct UnicastAddress {
+        alignment: u64,
+        next: *const UnicastAddress,
+        sockaddr: *const u8,
+        sockaddr_len: i32,
+    }
+
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn GetAdaptersAddresses(
+            family: u32,
+            flags: u32,
+            reserved: *mut c_void,
+            addresses: *mut Adapter,
+            size: *mut u32,
+        ) -> u32;
+    }
+
+    /// Reads both address families from each active Windows adapter.
+    pub(super) fn interface_addrs() -> Vec<(String, IpAddr)> {
+        // Start with Win32's recommended 15 KiB and retry if the adapter list has grown.
+        let mut size = 15 * 1024;
+        for _ in 0..3 {
+            let mut buffer = vec![0u64; (size as usize).div_ceil(size_of::<u64>())];
+            let head = buffer.as_mut_ptr().cast::<Adapter>();
+            // SAFETY: the buffer is aligned and writable for at least `size` bytes. Win32 fills it with
+            // linked records whose pointers remain valid until the buffer is dropped.
+            match unsafe {
+                GetAdaptersAddresses(AF_UNSPEC, UNICAST_ONLY, ptr::null_mut(), head, &mut size)
+            } {
+                0 => {
+                    // SAFETY: GetAdaptersAddresses succeeded and `buffer` is still live.
+                    return unsafe { collect_addrs(head) };
+                }
+                ERROR_BUFFER_OVERFLOW => {}
+                _ => break,
+            }
+        }
+        Vec::new()
+    }
+
+    unsafe fn collect_addrs(mut cursor: *const Adapter) -> Vec<(String, IpAddr)> {
+        let mut out = Vec::new();
+        // SAFETY: all nodes and strings belong to the successful Win32 result.
+        while let Some(adapter) = unsafe { cursor.as_ref() } {
+            cursor = adapter.next;
+            if adapter.oper_status != IF_OPER_STATUS_UP {
+                continue;
+            }
+            let (friendly, description) = unsafe {
+                (
+                    wide_string(adapter.friendly_name),
+                    wide_string(adapter.description),
+                )
+            };
+            let overlay = |name: &str| is_tailscale_iface(name) || is_zerotier_iface(name);
+            let name = if friendly.is_empty() || (!overlay(&friendly) && overlay(&description)) {
+                description
+            } else {
+                friendly
+            };
+            let mut unicast = adapter.first_unicast_address;
+            while let Some(address) = unsafe { unicast.as_ref() } {
+                if let Some(ip) = unsafe { ip_address(address) } {
+                    out.push((name.clone(), ip));
+                }
+                unicast = address.next;
+            }
+        }
+        out
+    }
+
+    unsafe fn wide_string(text: *const u16) -> String {
+        if text.is_null() {
+            return String::new();
+        }
+        let mut len = 0;
+        // SAFETY: Adapter strings from Win32 are NUL-terminated UTF-16.
+        unsafe {
+            while *text.add(len) != 0 {
+                len += 1;
+            }
+            String::from_utf16_lossy(slice::from_raw_parts(text, len))
+        }
+    }
+
+    unsafe fn ip_address(address: &UnicastAddress) -> Option<IpAddr> {
+        let len = usize::try_from(address.sockaddr_len).ok()?;
+        if address.sockaddr.is_null() || len < size_of::<u16>() {
+            return None;
+        }
+        // SAFETY: Win32 provides a readable SOCKADDR of `len` bytes. The family is in native byte order;
+        // IPv4 starts at offset 4 in SOCKADDR_IN and IPv6 at offset 8 in SOCKADDR_IN6, in network order.
+        let bytes = unsafe { slice::from_raw_parts(address.sockaddr, len) };
+        match u16::from_ne_bytes(bytes[..2].try_into().ok()?) {
+            AF_INET if len >= 16 => {
+                Some(Ipv4Addr::from(<[u8; 4]>::try_from(&bytes[4..8]).ok()?).into())
+            }
+            AF_INET6 if len >= 28 => {
+                Some(Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[8..24]).ok()?).into())
+            }
+            _ => None,
+        }
+    }
+}
+
 /// This PC's addresses now.
 pub fn local_addrs() -> LocalAddrs {
     classify(&interface_addrs(), routed_v4())
@@ -261,16 +408,19 @@ pub fn local_addrs() -> LocalAddrs {
 
 /// The system's host name, as the host falls back to when host.conf sets none.
 pub fn system_host_name() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/hostname")
+    #[cfg(unix)]
+    let name = std::fs::read_to_string("/proc/sys/kernel/hostname")
         .or_else(|_| std::fs::read_to_string("/etc/hostname"))
-        .map(|s| {
+        .ok();
+    #[cfg(target_os = "windows")]
+    let name = std::env::var("COMPUTERNAME").ok();
+    name.map(|s| {
             s.trim()
                 .chars()
                 .filter(|c| !c.is_control())
                 .take(64)
                 .collect::<String>()
         })
-        .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "This PC".into())
 }
