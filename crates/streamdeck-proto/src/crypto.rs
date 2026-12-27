@@ -41,6 +41,48 @@ pub fn verify_handshake_tag(
     std::hint::black_box(diff) == 0
 }
 
+/// Computes a 16-byte session-bound MAC for sensitive in-session UDP control packets
+/// (`Disconnect`, `SetBitrateCap`, `KeyframeReq`). Bound to the session id and both nonces so
+/// neither cross-session replays nor forged LAN/on-path packets can pass.
+pub fn session_control_tag(
+    psk: &str,
+    domain: &str,
+    session_id: u32,
+    client_nonce: &[u8; 16],
+    server_nonce: &[u8; 16],
+    payload: &[u8],
+) -> [u8; 16] {
+    let key = derive_key(psk, "streamdeck-session-ctrl-v2");
+    let mut hasher = blake3::Hasher::new_keyed(&key);
+    hasher.update(&(domain.len() as u32).to_le_bytes());
+    hasher.update(domain.as_bytes());
+    hasher.update(&session_id.to_le_bytes());
+    hasher.update(client_nonce);
+    hasher.update(server_nonce);
+    hasher.update(payload);
+    let out = hasher.finalize();
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&out.as_bytes()[..16]);
+    tag
+}
+
+pub fn verify_session_control_tag(
+    psk: &str,
+    domain: &str,
+    session_id: u32,
+    client_nonce: &[u8; 16],
+    server_nonce: &[u8; 16],
+    payload: &[u8],
+    expected: &[u8; 16],
+) -> bool {
+    let actual = session_control_tag(psk, domain, session_id, client_nonce, server_nonce, payload);
+    let mut diff = 0u8;
+    for (a, b) in actual.iter().zip(expected.iter()) {
+        diff |= a ^ b;
+    }
+    std::hint::black_box(diff) == 0
+}
+
 /// AEAD cipher for encrypting & authenticating sensitive input/control packets.
 pub struct InputCipher {
     session_id: u32,
@@ -157,5 +199,20 @@ mod tests {
         assert!(b.open(1, 10, &ct).is_err());
         assert!(a.open(2, 10, &ct).is_err());
         assert!(a.open(1, 11, &ct).is_err());
+    }
+
+    #[test]
+    fn session_control_tag_binds_domain_session_nonces_and_payload() {
+        let cn = [4u8; 16];
+        let sn = [9u8; 16];
+        let payload = 25_000u32.to_le_bytes();
+        let tag = session_control_tag("secret", "BITRATE_CAP", 77, &cn, &sn, &payload);
+        assert!(verify_session_control_tag("secret", "BITRATE_CAP", 77, &cn, &sn, &payload, &tag));
+        assert!(!verify_session_control_tag("other", "BITRATE_CAP", 77, &cn, &sn, &payload, &tag));
+        assert!(!verify_session_control_tag("secret", "KEYFRAME", 77, &cn, &sn, &payload, &tag));
+        assert!(!verify_session_control_tag("secret", "BITRATE_CAP", 78, &cn, &sn, &payload, &tag));
+        assert!(!verify_session_control_tag("secret", "BITRATE_CAP", 77, &[5u8; 16], &sn, &payload, &tag));
+        assert!(!verify_session_control_tag("secret", "BITRATE_CAP", 77, &cn, &[8u8; 16], &payload, &tag));
+        assert!(!verify_session_control_tag("secret", "BITRATE_CAP", 77, &cn, &sn, &10_000u32.to_le_bytes(), &tag));
     }
 }

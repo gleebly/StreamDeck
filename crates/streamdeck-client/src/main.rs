@@ -425,7 +425,15 @@ fn open_session(
         video_dec = start_decoder_with_fallback(welcome.codec)?;
     }
     if cancel.load(Ordering::Relaxed) {
-        let _ = socket.send_to(&streamdeck_proto::packet::encode_disconnect(welcome.session_id), peer);
+        let _ = socket.send_to(
+            &streamdeck_proto::packet::encode_disconnect_auth(
+                welcome.session_id,
+                psk,
+                &hs.client_nonce,
+                &welcome.nonce,
+            ),
+            peer,
+        );
         return Err(OpenSessionError::Handshake(anyhow::anyhow!("Session opening cancelled")));
     }
     video_dec.expect_size(welcome.width as u32, welcome.height as u32);
@@ -479,12 +487,14 @@ fn run_headless_benchmark(
 
     let dump = args.bench_dump.as_deref().map(StreamDump::create).transpose()?.map(Mutex::new);
     let vdec_cb = Arc::clone(&video_dec);
-    let rx_handle = net::run_recv_loop(
+    let rx_handle = net::run_recv_loop_auth(
         Arc::clone(&socket),
         Arc::clone(&peer_shared),
         candidates.to_vec(),
         welcome.session_id,
         psk.to_string(),
+        client_nonce,
+        welcome.nonce,
         welcome.codec,
         move |bytes, meta| {
             if let Some(d) = &dump {
@@ -686,17 +696,27 @@ fn format_utc_now() -> String {
 fn open_client_log() -> Option<(std::path::PathBuf, std::io::BufWriter<std::fs::File>)> {
     let dir = settings::config_dir()?;
     let _ = std::fs::create_dir_all(&dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
     let path = dir.join("client.log");
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_CLIENT_LOG_BYTES) {
         let old = dir.join("client.log.old");
         let _ = std::fs::remove_file(&old);
         let _ = std::fs::rename(&path, &old);
     }
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .ok()?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let file = opts.open(&path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
     Some((path, std::io::BufWriter::new(file)))
 }
 
@@ -1240,12 +1260,14 @@ fn main() -> Result<()> {
         let peer_shared = net::shared_peer(peer);
 
         let vdec_cb = Arc::clone(&video_dec);
-        let rx_handle = net::run_recv_loop(
+        let rx_handle = net::run_recv_loop_auth(
             Arc::clone(&socket),
             Arc::clone(&peer_shared),
             target.candidates.clone(),
             welcome.session_id,
             target.psk.clone(),
+            client_nonce,
+            welcome.nonce,
             welcome.codec,
             move |bytes, meta| vdec_cb.push_encoded(bytes, meta),
             move |seq, sent_us, cur, prev| {

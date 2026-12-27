@@ -579,6 +579,9 @@ pub fn decode_set_bitrate_cap(body: &[u8]) -> Result<u32> {
     Ok(u32::from_le_bytes(body[0..4].try_into()?))
 }
 
+pub const HELLO_CAP_AUTH_CTRL: u8 = 1;
+pub const CTRL_TAG_LEN: usize = 16;
+
 pub fn encode_set_bitrate_cap_with_id(
     session_id: u32,
     max_bitrate_kbps: u32,
@@ -591,6 +594,32 @@ pub fn encode_set_bitrate_cap_with_id(
     buf
 }
 
+pub fn encode_set_bitrate_cap_auth(
+    session_id: u32,
+    max_bitrate_kbps: u32,
+    req_id: u32,
+    auth_key: &str,
+    client_nonce: &[u8; 16],
+    server_nonce: &[u8; 16],
+) -> Vec<u8> {
+    let mut payload = [0u8; 8];
+    payload[0..4].copy_from_slice(&max_bitrate_kbps.to_le_bytes());
+    payload[4..8].copy_from_slice(&req_id.to_le_bytes());
+    let tag = crate::crypto::session_control_tag(
+        auth_key,
+        "BITRATE_CAP",
+        session_id,
+        client_nonce,
+        server_nonce,
+        &payload,
+    );
+    let mut buf = Vec::with_capacity(HEADER_LEN + 8 + CTRL_TAG_LEN);
+    write_header(&mut buf, PacketType::SetBitrateCap, session_id);
+    buf.extend_from_slice(&payload);
+    buf.extend_from_slice(&tag);
+    buf
+}
+
 pub fn decode_set_bitrate_cap_with_id(body: &[u8]) -> Result<(u32, u32)> {
     let kbps = decode_set_bitrate_cap(body)?;
     let req_id = if body.len() == 4 {
@@ -600,6 +629,23 @@ pub fn decode_set_bitrate_cap_with_id(body: &[u8]) -> Result<(u32, u32)> {
         u32::from_le_bytes(body[4..8].try_into()?)
     };
     Ok((kbps, req_id))
+}
+
+pub fn decode_set_bitrate_cap_auth(body: &[u8]) -> Result<(u32, u32, Option<[u8; CTRL_TAG_LEN]>)> {
+    match body.len() {
+        4 => Ok((decode_set_bitrate_cap(body)?, 0, None)),
+        8 => {
+            let (kbps, req_id) = decode_set_bitrate_cap_with_id(body)?;
+            Ok((kbps, req_id, None))
+        }
+        24 => {
+            let kbps = u32::from_le_bytes(body[0..4].try_into()?);
+            let req_id = u32::from_le_bytes(body[4..8].try_into()?);
+            let tag: [u8; CTRL_TAG_LEN] = body[8..24].try_into()?;
+            Ok((kbps, req_id, Some(tag)))
+        }
+        n => bail!("SetBitrateCap body length {n} invalid (expected 4, 8, or 24)"),
+    }
 }
 
 pub fn encode_bitrate_cap_ack(
@@ -632,7 +678,18 @@ pub fn encode_hello(p: &HelloPayload) -> Vec<u8> {
 }
 
 pub fn encode_hello_with_rtt(p: &HelloPayload, probe_rtt_us: Option<u32>) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(HEADER_LEN + if probe_rtt_us.is_some() { 47 } else { 43 });
+    encode_hello_ex(p, probe_rtt_us, 0)
+}
+
+pub fn encode_hello_ex(p: &HelloPayload, probe_rtt_us: Option<u32>, client_caps: u8) -> Vec<u8> {
+    let extra = if client_caps != 0 {
+        5
+    } else if probe_rtt_us.is_some() {
+        4
+    } else {
+        0
+    };
+    let mut buf = Vec::with_capacity(HEADER_LEN + 43 + extra);
     write_header(&mut buf, PacketType::Hello, 0);
     buf.extend_from_slice(&p.width.to_le_bytes());
     buf.extend_from_slice(&p.height.to_le_bytes());
@@ -641,7 +698,10 @@ pub fn encode_hello_with_rtt(p: &HelloPayload, probe_rtt_us: Option<u32>) -> Vec
     buf.extend_from_slice(&p.max_bitrate_kbps.to_le_bytes());
     buf.extend_from_slice(&p.nonce);
     buf.extend_from_slice(&p.auth_tag);
-    if let Some(rtt_us) = probe_rtt_us {
+    if client_caps != 0 {
+        buf.extend_from_slice(&probe_rtt_us.unwrap_or(0).to_le_bytes());
+        buf.push(client_caps);
+    } else if let Some(rtt_us) = probe_rtt_us {
         buf.extend_from_slice(&rtt_us.to_le_bytes());
     }
     buf
@@ -665,13 +725,20 @@ pub fn decode_hello(body: &[u8]) -> Result<HelloPayload> {
 }
 
 pub fn decode_hello_with_rtt(body: &[u8]) -> Result<(HelloPayload, Option<u32>)> {
+    let (hello, rtt, _) = decode_hello_ex(body)?;
+    Ok((hello, rtt))
+}
+
+pub fn decode_hello_ex(body: &[u8]) -> Result<(HelloPayload, Option<u32>, u8)> {
     let hello = decode_hello(body)?;
     let probe_rtt_us = body
         .get(43..)
         .and_then(|tail| tail.first_chunk())
         .copied()
-        .map(u32::from_le_bytes);
-    Ok((hello, probe_rtt_us))
+        .map(u32::from_le_bytes)
+        .filter(|&rtt| rtt > 0);
+    let caps = body.get(47).copied().unwrap_or(0);
+    Ok((hello, probe_rtt_us, caps))
 }
 
 pub fn encode_welcome(p: &WelcomePayload) -> Vec<u8> {
@@ -877,15 +944,78 @@ pub fn encode_keyframe_req(session_id: u32, last_good_frame_id: u32) -> Vec<u8> 
     buf
 }
 
+pub fn encode_keyframe_req_auth(
+    session_id: u32,
+    last_good_frame_id: u32,
+    auth_key: &str,
+    client_nonce: &[u8; 16],
+    server_nonce: &[u8; 16],
+) -> Vec<u8> {
+    let payload = last_good_frame_id.to_le_bytes();
+    let tag = crate::crypto::session_control_tag(
+        auth_key,
+        "KEYFRAME",
+        session_id,
+        client_nonce,
+        server_nonce,
+        &payload,
+    );
+    let mut buf = Vec::with_capacity(HEADER_LEN + 4 + CTRL_TAG_LEN);
+    write_header(&mut buf, PacketType::KeyframeReq, session_id);
+    buf.extend_from_slice(&payload);
+    buf.extend_from_slice(&tag);
+    buf
+}
+
 pub fn decode_keyframe_req(body: &[u8]) -> Result<u32> {
     ensure_len(body, 4)?;
     Ok(u32::from_le_bytes(body[0..4].try_into()?))
+}
+
+pub fn decode_keyframe_req_auth(body: &[u8]) -> Result<(u32, Option<[u8; CTRL_TAG_LEN]>)> {
+    match body.len() {
+        4 => Ok((decode_keyframe_req(body)?, None)),
+        20 => {
+            let last_good = u32::from_le_bytes(body[0..4].try_into()?);
+            let tag: [u8; CTRL_TAG_LEN] = body[4..20].try_into()?;
+            Ok((last_good, Some(tag)))
+        }
+        n => bail!("KeyframeReq body length {n} invalid (expected 4 or 20)"),
+    }
 }
 
 pub fn encode_disconnect(session_id: u32) -> Vec<u8> {
     let mut buf = Vec::with_capacity(HEADER_LEN);
     write_header(&mut buf, PacketType::Disconnect, session_id);
     buf
+}
+
+pub fn encode_disconnect_auth(
+    session_id: u32,
+    auth_key: &str,
+    client_nonce: &[u8; 16],
+    server_nonce: &[u8; 16],
+) -> Vec<u8> {
+    let tag = crate::crypto::session_control_tag(
+        auth_key,
+        "DISCONNECT",
+        session_id,
+        client_nonce,
+        server_nonce,
+        b"",
+    );
+    let mut buf = Vec::with_capacity(HEADER_LEN + CTRL_TAG_LEN);
+    write_header(&mut buf, PacketType::Disconnect, session_id);
+    buf.extend_from_slice(&tag);
+    buf
+}
+
+pub fn decode_disconnect_tag(body: &[u8]) -> Result<Option<[u8; CTRL_TAG_LEN]>> {
+    match body.len() {
+        0 => Ok(None),
+        CTRL_TAG_LEN => Ok(Some(body.try_into()?)),
+        n => bail!("Disconnect body length {n} invalid (expected 0 or {CTRL_TAG_LEN})"),
+    }
 }
 
 /// Encodes a hardware gamepad rumble command (Host -> Steam Deck HD haptics).
@@ -2446,5 +2576,61 @@ mod tests {
             assert_eq!(PacketType::from_u8(n).unwrap(), t);
             assert_eq!(t as u8, n);
         }
+    }
+
+    #[test]
+    fn hello_ex_supports_legacy_rtt_and_caps() {
+        let hello = HelloPayload {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            preferred_codec: VideoCodec::Hevc10,
+            max_bitrate_kbps: 40_000,
+            nonce: [3u8; 16],
+            auth_tag: [7u8; 16],
+        };
+        let p43 = encode_hello(&hello);
+        let (_, _, b43) = parse_header(&p43).unwrap();
+        assert_eq!(b43.len(), 43);
+        assert_eq!(decode_hello_ex(b43).unwrap().1, None);
+        assert_eq!(decode_hello_ex(b43).unwrap().2, 0);
+
+        let p47 = encode_hello_with_rtt(&hello, Some(15_000));
+        let (_, _, b47) = parse_header(&p47).unwrap();
+        assert_eq!(b47.len(), 47);
+        assert_eq!(decode_hello_ex(b47).unwrap().1, Some(15_000));
+        assert_eq!(decode_hello_ex(b47).unwrap().2, 0);
+
+        let p48 = encode_hello_ex(&hello, None, HELLO_CAP_AUTH_CTRL);
+        let (_, _, b48) = parse_header(&p48).unwrap();
+        assert_eq!(b48.len(), 48);
+        let (_, rtt, caps) = decode_hello_ex(b48).unwrap();
+        assert_eq!((rtt, caps), (None, HELLO_CAP_AUTH_CTRL));
+    }
+
+    #[test]
+    fn auth_session_control_packets_round_trip() {
+        let cn = [1u8; 16];
+        let sn = [2u8; 16];
+        let pkt = encode_disconnect_auth(55, "psk", &cn, &sn);
+        let (_, sid, body) = parse_header(&pkt).unwrap();
+        assert_eq!(sid, 55);
+        let tag = decode_disconnect_tag(body).unwrap().unwrap();
+        assert!(crate::crypto::verify_session_control_tag("psk", "DISCONNECT", 55, &cn, &sn, b"", &tag));
+        assert!(decode_disconnect_tag(&[0u8; 4]).is_err());
+
+        let pkt = encode_keyframe_req_auth(55, 123, "psk", &cn, &sn);
+        let (_, _, body) = parse_header(&pkt).unwrap();
+        let (frame, tag) = decode_keyframe_req_auth(body).unwrap();
+        assert_eq!(frame, 123);
+        assert!(crate::crypto::verify_session_control_tag("psk", "KEYFRAME", 55, &cn, &sn, &123u32.to_le_bytes(), &tag.unwrap()));
+        assert!(decode_keyframe_req_auth(&[0u8; 8]).is_err());
+
+        let pkt = encode_set_bitrate_cap_auth(55, 25_000, 9, "psk", &cn, &sn);
+        let (_, _, body) = parse_header(&pkt).unwrap();
+        let (kbps, req_id, tag) = decode_set_bitrate_cap_auth(body).unwrap();
+        assert_eq!((kbps, req_id), (25_000, 9));
+        assert!(crate::crypto::verify_session_control_tag("psk", "BITRATE_CAP", 55, &cn, &sn, &body[..8], &tag.unwrap()));
+        assert!(decode_set_bitrate_cap_auth(&[0u8; 12]).is_err());
     }
 }

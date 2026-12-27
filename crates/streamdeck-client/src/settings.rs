@@ -73,13 +73,32 @@ impl Settings {
     }
 
     pub fn save(&self) {
+        use std::io::Write;
         let Some(file) = &self.file else { return };
         let tmp = file.with_extension("conf.tmp");
-        let result = file
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&tmp, self.to_text()))
-            .and_then(|()| std::fs::rename(&tmp, file));
+        let result = (|| -> std::io::Result<()> {
+            if let Some(parent) = file.parent() {
+                std::fs::create_dir_all(parent)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).write(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            let mut f = opts.open(&tmp)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            f.write_all(self.to_text().as_bytes())?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, file)
+        })();
         if let Err(e) = result {
             let _ = std::fs::remove_file(&tmp);
             log::warn!("Could not save settings to {}: {e}", file.display());
@@ -112,6 +131,16 @@ mod tests {
         std::fs::write(config.join("deckstream").join("client.conf"), "pacing=VSYNC\n").unwrap();
         let s = Settings::load_from(file);
         assert_eq!((s.pacing.as_deref(), s.max_bitrate_kbps), (Some("LOW-LAG"), Some(40_000)));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(config.join("streamdeck").join("client.conf"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         std::fs::remove_dir_all(&config).unwrap();
     }
 }

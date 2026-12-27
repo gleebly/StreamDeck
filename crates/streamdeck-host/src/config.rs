@@ -277,20 +277,11 @@ impl HostConfig {
         Ok(next)
     }
 
-    /// Writes the file whole or not at all: a temporary file renamed over it.
+    /// Writes the file whole or not at all: a private (0600) temporary file renamed over it.
     pub fn save(&self) -> Result<()> {
         let Some(file) = &self.file else { return Ok(()) };
-        let tmp = file.with_extension("conf.tmp");
-        let result = file
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&tmp, self.to_text()))
-            .and_then(|()| std::fs::rename(&tmp, file));
-        if let Err(e) = result {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e).with_context(|| format!("saving host settings to {}", file.display()));
-        }
-        Ok(())
+        crate::devices::write_private_atomic(file, self.to_text().as_bytes())
+            .with_context(|| format!("saving host settings to {}", file.display()))
     }
 }
 
@@ -425,6 +416,12 @@ mod tests {
         assert_eq!(c, HostConfig { web_enabled: false, virtual_size: (1920, 1080), file: Some(file.clone()), ..HostConfig::default() });
         c.save().unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), old, "no new keys while they are at their defaults");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

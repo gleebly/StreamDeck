@@ -32,7 +32,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum, parser::ValueSourc
 use streamdeck_proto::{
     DEFAULT_PORT, MAX_SHARD_PAYLOAD, REMOTE_SHARD_PAYLOAD, VIDEO_SHARD_OVERHEAD,
     abr::{AbrController, LinkClass},
-    crypto::{InputCipher, handshake_tag, verify_handshake_tag},
+    crypto::{InputCipher, handshake_tag, verify_handshake_tag, verify_session_control_tag},
     fec::{FecCodecCache, parity_for},
     pacer::FramePacer,
     packet::*,
@@ -758,6 +758,79 @@ fn apply_bitrate_cap(
     Ok((clamped, target, encode_bitrate_cap_ack(session_id, req_id, clamped, min, max)))
 }
 
+/// Cross-platform token bucket rate limiter for unauthenticated `Ping(sid=0)` probes and
+/// protocol-mismatch replies so the host cannot be used for UDP reflection/flooding.
+struct PingRateLimiter {
+    peers: HashMap<std::net::IpAddr, (f64, Instant)>,
+    global: (f64, Instant),
+}
+
+impl PingRateLimiter {
+    const PEER_RATE: f64 = 8.0;
+    const GLOBAL_RATE: f64 = 40.0;
+    const MAX_PEERS: usize = 64;
+
+    fn new(now: Instant) -> Self {
+        Self { peers: HashMap::new(), global: (Self::GLOBAL_RATE, now) }
+    }
+
+    fn refill(bucket: &mut (f64, Instant), rate: f64, now: Instant) {
+        let elapsed = now.saturating_duration_since(bucket.1).as_secs_f64();
+        bucket.0 = (bucket.0 + elapsed * rate).min(rate);
+        bucket.1 = now;
+    }
+
+    fn allow(&mut self, ip: std::net::IpAddr, now: Instant) -> bool {
+        let ip = ip.to_canonical();
+        if !self.peers.contains_key(&ip) && self.peers.len() >= Self::MAX_PEERS {
+            self.peers.retain(|_, b| now.saturating_duration_since(b.1) < Duration::from_secs(1));
+            if self.peers.len() >= Self::MAX_PEERS {
+                return false;
+            }
+        }
+        Self::refill(&mut self.global, Self::GLOBAL_RATE, now);
+        let peer = self.peers.entry(ip).or_insert((Self::PEER_RATE, now));
+        Self::refill(peer, Self::PEER_RATE, now);
+        if peer.0 < 1.0 || self.global.0 < 1.0 {
+            return false;
+        }
+        peer.0 -= 1.0;
+        self.global.0 -= 1.0;
+        true
+    }
+}
+
+fn ping0_endpoints<'a>(
+    peer_ip: std::net::IpAddr,
+    host_endpoints: &network::HostEndpoints,
+    snapshot: &'a [SocketAddr],
+) -> &'a [SocketAddr] {
+    if host_endpoints.is_local_peer(peer_ip) {
+        snapshot
+    } else {
+        &[]
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_ctrl_tag(
+    auth_key: &str,
+    session_id: u32,
+    client_nonce: &[u8; 16],
+    server_nonce: &[u8; 16],
+    require_auth_ctrl: bool,
+    domain: &str,
+    payload: &[u8],
+    tag: Option<[u8; CTRL_TAG_LEN]>,
+) -> bool {
+    match tag {
+        Some(t) => verify_session_control_tag(
+            auth_key, domain, session_id, client_nonce, server_nonce, payload, &t,
+        ),
+        None => !require_auth_ctrl,
+    }
+}
+
 struct ActiveSession {
     session_id: u32,
     /// The paired device the session is for; `None`: a client on the shared PSK.
@@ -768,6 +841,8 @@ struct ActiveSession {
     last_rtt_us: u32,
     last_loss_permille: u16,
     client_nonce: [u8; 16],
+    server_nonce: [u8; 16],
+    require_auth_ctrl: bool,
     welcome_packet: Vec<u8>,
     client_addr: Arc<Mutex<SocketAddr>>,
     prev_client_addr: Option<(SocketAddr, Instant)>,
@@ -798,6 +873,22 @@ struct ActiveSession {
     input_order: InputOrderGuard,
     input_freshness: NativeInputFreshness,
     report: QualityReport,
+}
+
+impl ActiveSession {
+    #[allow(clippy::too_many_arguments)]
+fn verify_ctrl_tag(&self, domain: &str, payload: &[u8], tag: Option<[u8; CTRL_TAG_LEN]>) -> bool {
+        verify_ctrl_tag(
+            &self.auth_key,
+            self.session_id,
+            &self.client_nonce,
+            &self.server_nonce,
+            self.require_auth_ctrl,
+            domain,
+            payload,
+            tag,
+        )
+    }
 }
 
 /// Which of the client's addresses the stream goes to. After 0.8 s without packets the client pings the host on
@@ -2181,6 +2272,7 @@ async fn run_host() -> Result<()> {
     let mut recv_buf = vec![0u8; 65536];
     let mut session: Option<ActiveSession> = None;
     let mut seen_hello_nonces = NonceHistory::default();
+    let mut ping_limiter = PingRateLimiter::new(Instant::now());
     #[cfg(target_os = "linux")]
     let mut settings_gate = remote_settings::RemoteSettings::new(Instant::now());
     // LAN discovery and native pairing (`pairing`).
@@ -2457,7 +2549,7 @@ async fn run_host() -> Result<()> {
                         );
                     }
                     // A probe gets an empty reply in our version, so a client newer than v2 can say what is wrong.
-                    if pkt[4..8] == [0; 4] {
+                    if pkt[4..8] == [0; 4] && ping_limiter.allow(peer.ip(), Instant::now()) {
                         let _ = socket.send_to(&encode_pong_with_endpoints(0, 0, &[]), peer);
                     }
                 }
@@ -2474,10 +2566,15 @@ async fn run_host() -> Result<()> {
 
         match ptype {
             PacketType::Ping => {
-                // Advertise live endpoints during pre-session probes. Unknown sessions get no reply.
+                // Advertise live endpoints only to local/overlay peers during pre-session probes.
+                // Rate-limit all unauthenticated probes and return empty endpoint lists to public IPs.
                 if pkt_sid == 0 {
-                    if let Ok(ts) = decode_ping_pong(body) {
-                        let pong = encode_pong_with_endpoints(0, ts, &host_endpoints.snapshot());
+                    if ping_limiter.allow(peer.ip(), now)
+                        && let Ok(ts) = decode_ping_pong(body)
+                    {
+                        let snapshot = host_endpoints.snapshot();
+                        let advertised = ping0_endpoints(peer.ip(), &host_endpoints, &snapshot);
+                        let pong = encode_pong_with_endpoints(0, ts, advertised);
                         let _ = socket.send_to(&pong, peer);
                     }
                 } else if let Some(ref mut s) = session
@@ -2510,13 +2607,14 @@ async fn run_host() -> Result<()> {
             }
 
             PacketType::Hello => {
-                let (hello, probe_rtt_us) = match decode_hello_with_rtt(body) {
+                let (hello, probe_rtt_us, hello_caps) = match decode_hello_ex(body) {
                     Ok(h) => h,
                     Err(e) => {
                         log::warn!("Malformed Hello from {peer}: {e}");
                         continue;
                     }
                 };
+                let require_auth_ctrl = hello_caps & HELLO_CAP_AUTH_CTRL != 0;
                 let Some(auth) =
                     authenticate_tag(&device_store, &psk, "HELLO", &hello.nonce, b"", &hello.auth_tag)
                 else {
@@ -2891,6 +2989,8 @@ async fn run_host() -> Result<()> {
                     last_rtt_us: probe_rtt_us.unwrap_or_default(),
                     last_loss_permille: 0,
                     client_nonce: hello.nonce,
+                    server_nonce,
+                    require_auth_ctrl,
                     welcome_packet,
                     client_addr: client_addr_shared,
                     prev_client_addr: None,
@@ -2960,7 +3060,12 @@ async fn run_host() -> Result<()> {
             PacketType::KeyframeReq => {
                 if let Some(ref mut s) = session
                     && s.accepts_peer(pkt_sid, peer, now)
+                    && let Ok((last_good, tag)) = decode_keyframe_req_auth(body)
                 {
+                    if !s.verify_ctrl_tag("KEYFRAME", &last_good.to_le_bytes(), tag) {
+                        log::debug!("Ignored unauthenticated KeyframeReq from {peer}");
+                        continue;
+                    }
                     s.last_activity = Instant::now();
                     // Requests in the first moments are just the client waiting for its first frame.
                     if s.started_at.elapsed() >= Duration::from_millis(1500) {
@@ -2999,11 +3104,34 @@ async fn run_host() -> Result<()> {
             PacketType::SetBitrateCap => {
                 if let Some(ref mut s) = session
                     && s.accepts_peer(pkt_sid, peer, now)
+                    && let Ok((cap, req_id, tag)) = decode_set_bitrate_cap_auth(body)
                 {
+                    let payload = if body.len() == 4 {
+                        &body[..4]
+                    } else {
+                        &body[..8]
+                    };
+                    if !s.verify_ctrl_tag("BITRATE_CAP", payload, tag) {
+                        log::debug!("Ignored unauthenticated SetBitrateCap from {peer}");
+                        continue;
+                    }
                     let update = apply_bitrate_cap(
-                        &mut s.abr.lock().unwrap(), body, s.session_id, run.min_bitrate, run.max_bitrate, now,
+                        &mut s.abr.lock().unwrap(),
+                        &cap.to_le_bytes(),
+                        s.session_id,
+                        run.min_bitrate,
+                        run.max_bitrate,
+                        now,
                     );
-                    if let Ok((clamped, target, ack)) = update {
+                    if let Ok((clamped, _target, _)) = update {
+                        let target = s.abr.lock().unwrap().decision(now).target_bitrate_kbps;
+                        let ack = encode_bitrate_cap_ack(
+                            s.session_id,
+                            req_id,
+                            clamped,
+                            run.min_bitrate,
+                            run.max_bitrate,
+                        );
                         s.last_activity = now;
                         s.encoder.lock().unwrap().force_update_rate(target);
                         let _ = socket.send_to(&ack, peer);
@@ -3145,7 +3273,12 @@ async fn run_host() -> Result<()> {
             PacketType::Disconnect => {
                 if let Some(ref s) = session
                     && s.accepts_peer(pkt_sid, peer, now)
+                    && let Ok(tag) = decode_disconnect_tag(body)
                 {
+                    if !s.verify_ctrl_tag("DISCONNECT", b"", tag) {
+                        log::debug!("Ignored unauthenticated Disconnect from {peer}");
+                        continue;
+                    }
                     log::info!("Client {peer} disconnected cleanly");
                     session = None;
                     if let Some(ref mut inp) = virtual_input {
@@ -4568,5 +4701,36 @@ mod tests {
         assert!(authenticate(&f, 2).is_none(), "a revoked key is refused");
         let text = std::fs::read_to_string(f.dir.join("devices.json")).unwrap();
         assert!(!text.contains(&bundle.device_key));
+    }
+
+    #[test]
+    fn ping_limiter_and_public_endpoint_scoping() {
+        let now = Instant::now();
+        let mut limiter = crate::PingRateLimiter::new(now);
+        let peer: std::net::IpAddr = "203.0.113.10".parse().unwrap();
+        let allowed = (0..12).filter(|_| limiter.allow(peer, now)).count();
+        assert_eq!(allowed, crate::PingRateLimiter::PEER_RATE as usize);
+        assert!(limiter.allow(peer, now + Duration::from_millis(200)));
+
+        let endpoints = crate::network::HostEndpoints::none();
+        let snap = [SocketAddr::from(([192, 168, 5, 13], 47998))];
+        assert!(crate::ping0_endpoints("203.0.113.10".parse().unwrap(), &endpoints, &snap).is_empty());
+        assert_eq!(crate::ping0_endpoints("192.168.5.20".parse().unwrap(), &endpoints, &snap), &snap);
+        assert_eq!(crate::ping0_endpoints("100.84.178.10".parse().unwrap(), &endpoints, &snap), &snap);
+    }
+
+    #[test]
+    fn ctrl_tag_verification_is_strict_for_capable_clients_and_compat_for_legacy() {
+        use streamdeck_proto::crypto::session_control_tag;
+        let cn = [1u8; 16];
+        let sn = [2u8; 16];
+        let payload = 42u32.to_le_bytes();
+        let valid = session_control_tag("key", "KEYFRAME", 9, &cn, &sn, &payload);
+        let bad = [0xAAu8; 16];
+        assert!(crate::verify_ctrl_tag("key", 9, &cn, &sn, true, "KEYFRAME", &payload, Some(valid)));
+        assert!(!crate::verify_ctrl_tag("key", 9, &cn, &sn, true, "KEYFRAME", &payload, Some(bad)));
+        assert!(!crate::verify_ctrl_tag("key", 9, &cn, &sn, true, "KEYFRAME", &payload, None));
+        assert!(crate::verify_ctrl_tag("key", 9, &cn, &sn, false, "KEYFRAME", &payload, None));
+        assert!(!crate::verify_ctrl_tag("key", 9, &cn, &sn, false, "KEYFRAME", &payload, Some(bad)));
     }
 }
