@@ -8,7 +8,8 @@
 
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
-use std::collections::VecDeque;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -29,6 +30,16 @@ enum Profile {
     /// A good link whose router leaves the channel every 2.5 s: 210 ms, three times with 25 ms between, as recorded
     /// at home (where it happens every 20 minutes). Nothing is lost; both directions are held back, then delivered.
     Scan,
+    /// Nearby WAN / regional fiber: 35-55 Mbps, 40 ms RTT, 5 ms jitter, 0.3% loss.
+    WanNear,
+    /// Cross-country / distant WAN: 20-35 Mbps, 150 ms RTT, 12 ms jitter, 0.8% bursty loss.
+    WanFar,
+    /// Long-distance intercontinental WAN: 15-25 Mbps, 220 ms RTT, 18 ms jitter, 1.5% bursty loss.
+    WanLong,
+    /// Distant WAN step-down: 35 Mbps -> 10 Mbps (t=8..16s) -> 35 Mbps, 150 ms RTT, 8 ms jitter, 0.5% loss.
+    WanStep,
+    /// Double-encapsulated VPN MTU stress test: 30 Mbps, 150 ms RTT, drops UDP payloads > 1040 bytes.
+    VpnMtu,
 }
 
 /// Until when the router is away, if it is.
@@ -59,6 +70,8 @@ struct Link {
     queue_bytes: usize,
     loss_enter: f64,
     loss_stay: f64,
+    /// Optional UDP payload ceiling simulating double-encapsulated VPN/overlay MTU blackholes.
+    max_udp_payload: Option<usize>,
 }
 
 impl Profile {
@@ -67,26 +80,57 @@ impl Profile {
             Profile::Near => Link {
                 min_mbps: 300.0, max_mbps: 400.0, fade_s: 10.0, stalls_per_s: 0.2, stall_ms: (4.0, 10.0),
                 base_delay_ms: 1.5, jitter_ms: 0.5, queue_bytes: 1_000_000, loss_enter: 0.0, loss_stay: 0.0,
+                max_udp_payload: None,
             },
             Profile::Nextroom => Link {
                 min_mbps: 40.0, max_mbps: 80.0, fade_s: 9.0, stalls_per_s: 1.5, stall_ms: (10.0, 40.0),
                 base_delay_ms: 2.0, jitter_ms: 1.5, queue_bytes: 500_000, loss_enter: 0.0025, loss_stay: 0.4,
+                max_udp_payload: None,
             },
             Profile::Far => Link {
                 min_mbps: 14.0, max_mbps: 32.0, fade_s: 9.0, stalls_per_s: 3.0, stall_ms: (15.0, 60.0),
                 base_delay_ms: 3.0, jitter_ms: 3.0, queue_bytes: 300_000, loss_enter: 0.007, loss_stay: 0.4,
+                max_udp_payload: None,
             },
             Profile::Lossy => Link {
                 min_mbps: 400.0, max_mbps: 400.0, fade_s: 10.0, stalls_per_s: 1.0, stall_ms: (10.0, 35.0),
                 base_delay_ms: 4.0, jitter_ms: 6.0, queue_bytes: 1_000_000, loss_enter: 0.023, loss_stay: 0.35,
+                max_udp_payload: None,
             },
             Profile::Step => Link {
                 min_mbps: 60.0, max_mbps: 60.0, fade_s: 10.0, stalls_per_s: 0.5, stall_ms: (8.0, 20.0),
                 base_delay_ms: 2.0, jitter_ms: 1.0, queue_bytes: 400_000, loss_enter: 0.0, loss_stay: 0.0,
+                max_udp_payload: None,
             },
             Profile::Scan => Link {
                 min_mbps: 200.0, max_mbps: 300.0, fade_s: 10.0, stalls_per_s: 0.5, stall_ms: (4.0, 15.0),
                 base_delay_ms: 2.0, jitter_ms: 1.0, queue_bytes: 2_000_000, loss_enter: 0.0, loss_stay: 0.0,
+                max_udp_payload: None,
+            },
+            Profile::WanNear => Link {
+                min_mbps: 35.0, max_mbps: 55.0, fade_s: 12.0, stalls_per_s: 0.2, stall_ms: (8.0, 20.0),
+                base_delay_ms: 20.0, jitter_ms: 5.0, queue_bytes: 200_000, loss_enter: 0.002, loss_stay: 0.3,
+                max_udp_payload: None,
+            },
+            Profile::WanFar => Link {
+                min_mbps: 20.0, max_mbps: 35.0, fade_s: 11.0, stalls_per_s: 0.4, stall_ms: (12.0, 35.0),
+                base_delay_ms: 75.0, jitter_ms: 12.0, queue_bytes: 350_000, loss_enter: 0.005, loss_stay: 0.35,
+                max_udp_payload: None,
+            },
+            Profile::WanLong => Link {
+                min_mbps: 15.0, max_mbps: 25.0, fade_s: 10.0, stalls_per_s: 0.5, stall_ms: (15.0, 45.0),
+                base_delay_ms: 110.0, jitter_ms: 18.0, queue_bytes: 400_000, loss_enter: 0.009, loss_stay: 0.4,
+                max_udp_payload: None,
+            },
+            Profile::WanStep => Link {
+                min_mbps: 35.0, max_mbps: 35.0, fade_s: 10.0, stalls_per_s: 0.2, stall_ms: (10.0, 25.0),
+                base_delay_ms: 75.0, jitter_ms: 8.0, queue_bytes: 300_000, loss_enter: 0.003, loss_stay: 0.3,
+                max_udp_payload: None,
+            },
+            Profile::VpnMtu => Link {
+                min_mbps: 30.0, max_mbps: 30.0, fade_s: 10.0, stalls_per_s: 0.2, stall_ms: (10.0, 20.0),
+                base_delay_ms: 75.0, jitter_ms: 10.0, queue_bytes: 350_000, loss_enter: 0.0025, loss_stay: 0.3,
+                max_udp_payload: Some(1040),
             },
         }
     }
@@ -125,39 +169,68 @@ impl Rng {
     }
 }
 
-/// Packets in delivery order (the model never reorders, so a queue is enough).
+struct ScheduledPkt {
+    at: Instant,
+    seq: u64,
+    data: Vec<u8>,
+    dst: SocketAddr,
+}
+
+impl PartialEq for ScheduledPkt {
+    fn eq(&self, other: &Self) -> bool {
+        (self.at, self.seq) == (other.at, other.seq)
+    }
+}
+impl Eq for ScheduledPkt {}
+impl PartialOrd for ScheduledPkt {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for ScheduledPkt {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.at, self.seq).cmp(&(other.at, other.seq))
+    }
+}
+
+/// Time-ordered packet scheduler so independent WAN jitter is delivered at its true instant
+/// without monotonic running-max drift.
 struct Wire {
-    q: Mutex<VecDeque<(Instant, Vec<u8>, SocketAddr)>>,
+    q: Mutex<(BinaryHeap<Reverse<ScheduledPkt>>, u64)>,
     cv: Condvar,
 }
 
 impl Wire {
     fn new() -> Arc<Self> {
-        Arc::new(Self { q: Mutex::new(VecDeque::new()), cv: Condvar::new() })
+        Arc::new(Self { q: Mutex::new((BinaryHeap::new(), 0)), cv: Condvar::new() })
     }
 
     fn push(&self, at: Instant, data: Vec<u8>, dst: SocketAddr) {
-        self.q.lock().unwrap().push_back((at, data, dst));
+        let mut guard = self.q.lock().unwrap();
+        let seq = guard.1;
+        guard.1 = seq + 1;
+        guard.0.push(Reverse(ScheduledPkt { at, seq, data, dst }));
         self.cv.notify_one();
     }
 
     fn run(&self, sock: &UdpSocket, stop: &AtomicBool) {
         low_timer_slack();
         while !stop.load(Ordering::Relaxed) {
-            let mut q = self.q.lock().unwrap();
-            let Some(&(at, _, _)) = q.front() else {
-                let _ = self.cv.wait_timeout(q, Duration::from_millis(20)).unwrap();
+            let guard = self.q.lock().unwrap();
+            let Some(Reverse(head)) = guard.0.peek() else {
+                let _ = self.cv.wait_timeout(guard, Duration::from_millis(20)).unwrap();
                 continue;
             };
+            let at = head.at;
             let now = Instant::now();
             if at > now {
-                drop(q);
+                drop(guard);
                 std::thread::sleep((at - now).min(Duration::from_millis(20)));
                 continue;
             }
-            let (_, data, dst) = q.pop_front().unwrap();
-            drop(q);
-            let _ = sock.send_to(&data, dst);
+            drop(guard);
+            let pkt = self.q.lock().unwrap().0.pop().unwrap().0;
+            let _ = sock.send_to(&pkt.data, pkt.dst);
         }
     }
 }
@@ -176,6 +249,7 @@ struct Second {
     qdelay_ms: Vec<f64>,
     tail_drops: u32,
     rf_drops: u32,
+    mtu_drops: u32,
 }
 
 fn is_timeout(e: &std::io::Error) -> bool {
@@ -252,6 +326,9 @@ fn main() -> Result<()> {
         if matches!(args.profile, Profile::Step) {
             return if (8.0..16.0).contains(&t) { 15e6 } else { 60e6 };
         }
+        if matches!(args.profile, Profile::WanStep) {
+            return if (8.0..16.0).contains(&t) { 10e6 } else { 35e6 };
+        }
         // Two incommensurate sines: smooth, but never quite periodic.
         let w = 0.5 + 0.32 * (t / link.fade_s * std::f64::consts::TAU).sin()
             + 0.18 * (t / (link.fade_s * 0.37) * std::f64::consts::TAU + args.seed as f64).sin();
@@ -286,6 +363,12 @@ fn main() -> Result<()> {
         }
         let sec = &mut secs[t as usize];
         let cap = capacity(t);
+        if let Some(max_mtu) = link.max_udp_payload
+            && n > max_mtu
+        {
+            sec.mtu_drops += 1;
+            continue;
+        }
 
         if link.stalls_per_s > 0.0 {
             while next_stall_s <= t {
@@ -322,26 +405,40 @@ fn main() -> Result<()> {
             continue;
         }
         let extra = (link.base_delay_ms + rng.next() * link.jitter_ms) / 1000.0;
-        last_delivery = last_delivery.max(busy_until + Duration::from_secs_f64(extra));
+        let is_wan = matches!(
+            args.profile,
+            Profile::WanNear
+                | Profile::WanFar
+                | Profile::WanLong
+                | Profile::WanStep
+                | Profile::VpnMtu
+        );
+        let deliver_at = if is_wan {
+            busy_until + Duration::from_secs_f64(extra)
+        } else {
+            last_delivery = last_delivery.max(busy_until + Duration::from_secs_f64(extra));
+            last_delivery
+        };
         sec.sent_bytes += n as u64;
         sec.qdelay_ms.push(backlog.as_secs_f64() * 1000.0);
-        down.push(last_delivery, buf[..n].to_vec(), dst);
+        down.push(deliver_at, buf[..n].to_vec(), dst);
     }
     stop.store(true, Ordering::Relaxed);
     for t in threads {
         let _ = t.join();
     }
 
-    println!("sec  capacity  delivered  q_p95_ms  tail_drop  rf_drop");
+    println!("sec  capacity  delivered  q_p95_ms  tail_drop  rf_drop  mtu_drop");
     for (i, s) in secs.iter_mut().enumerate() {
         s.qdelay_ms.sort_by(f64::total_cmp);
         let p95 = s.qdelay_ms.get(s.qdelay_ms.len() * 95 / 100).copied().unwrap_or(0.0);
         println!(
-            "{i:3}  {:7.1}M  {:8.1}M  {p95:8.1}  {:9}  {:7}",
+            "{i:3}  {:7.1}M  {:8.1}M  {p95:8.1}  {:9}  {:7}  {:8}",
             s.cap_bits / 1e6,
             s.sent_bytes as f64 * 8.0 / 1e6,
             s.tail_drops,
-            s.rf_drops
+            s.rf_drops,
+            s.mtu_drops
         );
     }
     Ok(())

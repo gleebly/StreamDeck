@@ -160,9 +160,11 @@ impl VideoEncoder {
         frame_id_counter: Arc<std::sync::atomic::AtomicU32>,
         abr: Arc<Mutex<AbrController>>,
     ) -> Result<Self> {
-        // Tight 1000 Kb VBV/CPB keeps IDR keyframes compact (~60-130 KB) even at 6-12 Mbps on Wi-Fi!
+        // Scale VBV/CPB modestly with initial bitrate (1-3.5 Mbit) so keyframes stay compact on Wi-Fi
+        // without over-quantizing high-detail 1080p/1440p WAN scenes.
         #[cfg(not(target_os = "windows"))]
-        let initial_cpb_kb: u32 = 1_000;
+        let initial_cpb_kb: u32 =
+            (initial_bitrate_kbps * 2 / u32::from(fps.max(30))).clamp(1_000, 3_500);
 
         #[cfg(target_os = "linux")]
         let mut owned_pw_fd: Option<OwnedFd> = None;
@@ -684,12 +686,21 @@ impl VideoEncoder {
 
     /// Requests an immediate IDR/keyframe from the hardware encoder (PLI),
     /// rate-limited to >=260ms so lossy Wi-Fi never triggers back-to-back IDR keyframe storms.
-    pub fn request_keyframe(&mut self) {
-        if self
-            .last_keyframe_req
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(260))
-        {
-            return;
+    /// Returns `true` when a keyframe request was actually emitted.
+    pub fn request_keyframe(&mut self) -> bool {
+        self.request_keyframe_with_cooldown(Duration::from_millis(260))
+    }
+
+    /// RTT-scaled keyframe request for remote WAN sessions so a 200 ms round trip cannot trigger
+    /// duplicate back-to-back IDRs while the first one is still in flight.
+    pub fn request_keyframe_with_rtt(&mut self, rtt_ms: f32) -> bool {
+        let cooldown_ms = (rtt_ms * 1.5 + 120.0).clamp(150.0, 600.0) as u64;
+        self.request_keyframe_with_cooldown(Duration::from_millis(cooldown_ms))
+    }
+
+    fn request_keyframe_with_cooldown(&mut self, cooldown: Duration) -> bool {
+        if self.last_keyframe_req.is_some_and(|t| t.elapsed() < cooldown) {
+            return false;
         }
         self.last_keyframe_req = Some(Instant::now());
         if let Some(src_pad) = self.encoder.static_pad("src") {
@@ -698,7 +709,9 @@ impl VideoEncoder {
                 .build();
             let ok = src_pad.send_event(ev);
             log::debug!("Requested immediate keyframe (PLI): sent={ok}");
+            return ok;
         }
+        false
     }
 }
 

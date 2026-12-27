@@ -315,6 +315,32 @@ pub fn zerotier_check(addrs: &LocalAddrs) -> Check {
     }
 }
 
+pub fn vpn_check(addrs: &LocalAddrs, default_route_iface: Option<&str>) -> Option<Check> {
+    let mut names = addrs.vpn_interfaces.clone();
+    if let Some(iface) = default_route_iface
+        && crate::net::is_vpn_iface(iface)
+        && !names.iter().any(|n| n == iface)
+    {
+        names.push(iface.to_string());
+    }
+    if names.is_empty() {
+        return None;
+    }
+    Some(
+        Check::new(
+            "vpn",
+            "VPN tunnel active",
+            CheckStatus::Warn,
+            format!("Active VPN interface(s): {}.", names.join(", ")),
+        )
+        .hint(
+            "Commercial VPNs (like Mullvad) can block home LAN discovery or add latency. \
+             Enable 'Local network sharing' in your VPN app for home streaming, or use \
+             Tailscale / ZeroTier for away-from-home play.",
+        ),
+    )
+}
+
 /// The firewall units of `units` that `systemctl is-active <units...>` (one state per line, in order) says are active.
 pub fn parse_is_active<'a>(units: &[&'a str], stdout: &str) -> Vec<&'a str> {
     units
@@ -454,13 +480,17 @@ fn home_dir() -> PathBuf {
 /// The cheap checks (files only, no helper programs), for every refresh.
 pub fn quick_checks(input: &DiagInput) -> Vec<Check> {
     let (iface, wireless) = default_route_is_wireless();
-    vec![
+    let mut checks = vec![
         host_check(input),
         network_check(iface.as_deref(), wireless, input.addrs.lan_v4),
         tailscale_check(&input.addrs),
         zerotier_check(&input.addrs),
-        steam_check(&home_dir()),
-    ]
+    ];
+    if let Some(vpn) = vpn_check(&input.addrs, iface.as_deref()) {
+        checks.push(vpn);
+    }
+    checks.push(steam_check(&home_dir()));
+    checks
 }
 
 /// Every check, the GPU probe and firewall look included; takes up to a few seconds.
@@ -758,6 +788,10 @@ mod tests {
         let with_v4 = zerotier_check(&zt);
         assert_eq!(with_v4.status, CheckStatus::Pass);
         assert_eq!(with_v4.detail, "Connected as 10.147.20.5.");
+        assert!(vpn_check(&zt, Some("wlan0")).is_none());
+        let vpn = vpn_check(&zt, Some("wg0-mullvad")).expect("VPN check expected");
+        assert_eq!((vpn.id, vpn.status), ("vpn", CheckStatus::Warn));
+        assert!(vpn.detail.contains("wg0-mullvad"));
 
         let units = ["ufw.service", "firewalld.service"];
         assert_eq!(

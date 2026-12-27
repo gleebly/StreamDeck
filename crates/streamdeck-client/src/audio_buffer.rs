@@ -89,6 +89,7 @@ pub struct AudioBuffer<D> {
     lag_scratch: Vec<(usize, f32)>,
     /// Receiving what a hopeless stall held back.
     catching_up: bool,
+    catching_up_pkts: u32,
     jitter_ms: f64,
     /// The same against the host's clock, which tells a late packet from one that was recorded late.
     sent: Option<(u32, f64)>,
@@ -118,6 +119,7 @@ impl<D: FrameDecoder> AudioBuffer<D> {
             splice_scratch: Vec::with_capacity((SPLICE.end + FADE) * CHANNELS * 2),
             lag_scratch: Vec::with_capacity((SPLICE.end - SPLICE.start) / 2 + 1),
             catching_up: false,
+            catching_up_pkts: 0,
             jitter_ms: INITIAL_JITTER_MS,
             sent: None,
             fastest_transit: RecentMin::NEW,
@@ -197,9 +199,20 @@ impl<D: FrameDecoder> AudioBuffer<D> {
     }
 
     fn note_lateness(&mut self, ms: f64) {
-        self.catching_up = ms > HOPELESS_MS || (self.catching_up && ms > *JITTER_MS.start());
-        if self.catching_up {
+        if ms > HOPELESS_MS {
+            self.catching_up = true;
+            self.catching_up_pkts = 0;
             return;
+        }
+        if self.catching_up {
+            self.catching_up_pkts = self.catching_up_pkts.saturating_add(1);
+            let release_threshold = (self.jitter_ms * 1.25).max(16.0);
+            if ms <= release_threshold || self.catching_up_pkts >= 100 {
+                self.catching_up = false;
+                self.catching_up_pkts = 0;
+            } else {
+                return;
+            }
         }
         if self.lateness.len() == HISTORY {
             self.lateness.pop_front();
@@ -639,5 +652,26 @@ mod tests {
             "stale pre-silence packet 10 was re-queued!"
         );
         assert!(buf.waiting.contains_key(&11));
+    }
+
+    #[test]
+    fn catching_up_releases_after_wan_jitter_without_freezing_estimates() {
+        let mut buf = AudioBuffer::new(Tone);
+        buf.jitter_ms = 20.0;
+        // One >90 ms stall latches catching_up.
+        buf.note_lateness(120.0);
+        assert!(buf.catching_up);
+        // Normal WAN jitter (18 ms) is below (jitter_ms * 1.25 = 25 ms) so it must unlatch immediately.
+        buf.note_lateness(18.0);
+        assert!(!buf.catching_up);
+        assert_eq!(buf.lateness.back().copied(), Some(18.0));
+
+        // Even sustained elevated jitter (35 ms) must unlatch after 100 packets (1 second).
+        buf.note_lateness(120.0);
+        assert!(buf.catching_up);
+        for _ in 0..100 {
+            buf.note_lateness(35.0);
+        }
+        assert!(!buf.catching_up);
     }
 }

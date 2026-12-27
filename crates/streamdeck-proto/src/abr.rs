@@ -15,7 +15,7 @@
 
 use crate::fec::parity_for;
 use crate::packet::FeedbackPayload;
-use crate::{MAX_SHARD_PAYLOAD, VIDEO_SHARD_OVERHEAD};
+use crate::{MAX_SHARD_PAYLOAD, REMOTE_SHARD_PAYLOAD, VIDEO_SHARD_OVERHEAD};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -103,6 +103,8 @@ pub struct AbrController {
     /// Minimum queueing delay (ms) of the last few windows that contained packets, newest last.
     queue_ms: [f32; QUEUE_WINDOWS],
     recv_kbps: [f32; RATE_WINDOWS],
+    /// Number of populated feedback samples in `recv_kbps` (avoids zero-padding bias at startup/route change).
+    recv_samples: usize,
     sent_kbps: [f32; RATE_WINDOWS],
     /// What the encoder was allowed to send in each of those windows.
     offered_kbps: [f32; RATE_WINDOWS],
@@ -115,6 +117,8 @@ pub struct AbrController {
     /// Since when the queue has been non-trivial without a break.
     queued_since: Option<Instant>,
     futile_cuts: u8,
+    futile_loss_cuts: u8,
+    has_cut: bool,
     last_cut_queue_ms: f32,
     kbps_before_cuts: f32,
     /// Since when something we sent has gone without any sign of arriving. None while there is nothing to wait
@@ -150,6 +154,7 @@ impl AbrController {
             ceiling_kbps: None,
             queue_ms: [0.0; QUEUE_WINDOWS],
             recv_kbps: [0.0; RATE_WINDOWS],
+            recv_samples: 0,
             sent_kbps: [0.0; RATE_WINDOWS],
             offered_kbps: [initial; RATE_WINDOWS],
             sent_bytes: 0,
@@ -157,6 +162,8 @@ impl AbrController {
             queue_limit_ms: QUEUE_BASE_MS,
             queued_since: None,
             futile_cuts: 0,
+            futile_loss_cuts: 0,
+            has_cut: false,
             last_cut_queue_ms: f32::MAX,
             kbps_before_cuts: initial,
             waiting_since: None,
@@ -176,6 +183,17 @@ impl AbrController {
     /// so low-RTT local-city WAN links still use `LinkClass::RemoteWan` pacing and congestion rules.
     pub fn set_remote_peer(&mut self, remote: bool) {
         self.remote_peer = remote;
+        if remote && self.queue_limit_ms < self.remote_queue_base_ms() {
+            self.queue_limit_ms = self.remote_queue_base_ms();
+        }
+    }
+
+    fn remote_queue_base_ms(&self) -> f32 {
+        if self.link_class() == LinkClass::RemoteWan {
+            14.0
+        } else {
+            QUEUE_BASE_MS
+        }
     }
 
     pub fn link_class(&self) -> LinkClass {
@@ -206,12 +224,15 @@ impl AbrController {
         self.min_rtt_us = u32::MAX;
         self.smoothed_rtt_us = u32::MAX;
         self.queue_ms = [0.0; QUEUE_WINDOWS];
-        self.queue_limit_ms = QUEUE_BASE_MS;
+        self.queue_limit_ms = if self.remote_peer { 14.0 } else { QUEUE_BASE_MS };
         self.queued_since = None;
         self.futile_cuts = 0;
+        self.futile_loss_cuts = 0;
+        self.has_cut = false;
         self.last_cut_queue_ms = f32::MAX;
         self.kbps_before_cuts = self.wire_kbps;
         self.recv_kbps = [0.0; RATE_WINDOWS];
+        self.recv_samples = 0;
         self.sent_kbps = [0.0; RATE_WINDOWS];
         self.offered_kbps = [0.0; RATE_WINDOWS];
         self.sent_bytes = 0;
@@ -225,13 +246,16 @@ impl AbrController {
         self.state = CongestionState::Normal;
         if let Some(rtt_us) = initial_rtt_us {
             self.seed_initial_rtt_us(rtt_us, now);
+            if self.link_class() == LinkClass::RemoteWan {
+                self.queue_limit_ms = self.queue_limit_ms.max(self.remote_queue_base_ms());
+            }
         }
     }
 
-    /// Current RTT estimate in ms (smoothed current RTT when known, otherwise 20 ms default).
+    /// Current RTT estimate in ms (smoothed current RTT when known, otherwise 80 ms on remote / 20 ms LAN).
     fn current_rtt_ms(&self) -> f32 {
         if self.smoothed_rtt_us == u32::MAX {
-            20.0
+            if self.remote_peer { 80.0 } else { 20.0 }
         } else {
             self.smoothed_rtt_us as f32 / 1000.0
         }
@@ -294,6 +318,7 @@ impl AbrController {
             history.rotate_left(1);
             history[RATE_WINDOWS - 1] = latest;
         }
+        self.recv_samples = (self.recv_samples + 1).min(RATE_WINDOWS);
 
         while self.unacked.front().is_some_and(|f| fb.latest_packet_seq.wrapping_sub(f.0) as i32 >= 0) {
             self.unacked.pop_front();
@@ -343,23 +368,32 @@ impl AbrController {
             now.saturating_duration_since(*self.queued_since.get_or_insert(now))
         };
         // A small queue is tolerable for a moment, a persistent one is simply latency.
+        let base_limit = self.remote_queue_base_ms();
         let congested = !draining
             && (standing > self.queue_limit_ms || queued_for > Duration::from_millis(350));
-        self.queue_limit_ms += (QUEUE_BASE_MS - self.queue_limit_ms) * dt / 15.0;
+        self.queue_limit_ms += (base_limit - self.queue_limit_ms) * dt / 15.0;
 
         // Best stretch of the recent past on LAN; on RemoteWan (which may be a TCP DERP relay whose bursty
-        // deliveries spike individual windows above true capacity), use the median window average instead of max.
+        // deliveries spike individual windows above true capacity), use the median over populated samples only.
         let best = |h: &[f32]| {
             h.windows(RATE_AVERAGE).map(|w| w.iter().sum::<f32>() / RATE_AVERAGE as f32).fold(0.0, f32::max)
         };
         let remote = self.link_class() == LinkClass::RemoteWan;
         let delivered = if remote {
-            let mut avgs: [f32; RATE_WINDOWS - RATE_AVERAGE + 1] = [0.0; RATE_WINDOWS - RATE_AVERAGE + 1];
-            for (slot, w) in avgs.iter_mut().zip(self.recv_kbps.windows(RATE_AVERAGE)) {
-                *slot = w.iter().sum::<f32>() / RATE_AVERAGE as f32;
+            let valid = &self.recv_kbps[RATE_WINDOWS - self.recv_samples..];
+            if valid.is_empty() {
+                0.0
+            } else if valid.len() < RATE_AVERAGE {
+                valid.iter().sum::<f32>() / valid.len() as f32
+            } else {
+                let mut avgs = [0.0f32; RATE_WINDOWS - RATE_AVERAGE + 1];
+                let count = valid.len() - RATE_AVERAGE + 1;
+                for (slot, w) in avgs[..count].iter_mut().zip(valid.windows(RATE_AVERAGE)) {
+                    *slot = w.iter().sum::<f32>() / RATE_AVERAGE as f32;
+                }
+                avgs[..count].sort_by(f32::total_cmp);
+                avgs[count / 2]
             }
-            avgs.sort_by(f32::total_cmp);
-            avgs[avgs.len() / 2]
         } else {
             best(&self.recv_kbps)
         };
@@ -367,12 +401,16 @@ impl AbrController {
         let app_limited = best(&self.sent_kbps) < best(&self.offered_kbps) * 0.55;
 
         // A sharp queue surge can build before the standing queue registers it.
+        // Scale threshold and cooldown with RTT on subsequent cuts so one 200 ms WAN burst only cuts once.
+        let surge_threshold = (35.0_f32).max(self.current_rtt_ms() * 0.25);
+        let surge_cooldown = Duration::from_millis((self.current_rtt_ms() + 80.0).clamp(80.0, 450.0) as u64);
+        let surge_ready = !self.has_cut || now.saturating_duration_since(self.last_cut_at) >= surge_cooldown;
         if latest_queue_ms > self.queue_limit_ms * 3.0
-            && latest_queue_ms > 35.0
+            && latest_queue_ms > surge_threshold
             && latest_queue_ms > prev_queue_ms * 1.35
             && !draining
             && !app_limited
-            && now.saturating_duration_since(self.last_cut_at) >= Duration::from_millis(80)
+            && surge_ready
         {
             self.state = CongestionState::Overusing;
             self.ceiling_kbps = Some(delivered);
@@ -392,7 +430,10 @@ impl AbrController {
             + Duration::from_micros(settle_rtt_us);
         let may_cut = now.saturating_duration_since(self.last_cut_at) >= settle;
 
-        let loss_cut_threshold = if remote { 0.04 } else { 0.12 };
+        let loss_cut_threshold = if remote { 0.08 } else { 0.12 };
+        if self.loss_fast.min(self.loss_slow) <= loss_cut_threshold {
+            self.futile_loss_cuts = 0;
+        }
         if congested {
             self.state = CongestionState::Overusing;
             if may_cut {
@@ -405,14 +446,16 @@ impl AbrController {
                 }
                 self.futile_cuts += 1;
                 self.last_cut_queue_ms = standing;
-                let max_queue_limit = if remote { 35.0 } else { 60.0 };
+                let max_queue_limit = if remote { 65.0 } else { 60.0 };
                 let max_retain = if remote { 0.85 } else { 0.97 };
                 let next = if self.futile_cuts > 5 {
                     self.queue_limit_ms = (standing * 2.2).min(max_queue_limit);
                     self.futile_cuts = 0;
+                    self.queued_since = None;
+                    self.last_cut_queue_ms = f32::MAX;
                     self.ceiling_kbps = None;
                     if remote {
-                        (delivered * SETTLE).min(self.wire_kbps * 0.85)
+                        self.kbps_before_cuts.max(self.wire_kbps)
                     } else {
                         self.kbps_before_cuts * 0.9
                     }
@@ -426,11 +469,15 @@ impl AbrController {
             }
         } else if self.loss_fast.min(self.loss_slow) > loss_cut_threshold
             && !app_limited
+            && (!remote || self.futile_loss_cuts < 2)
             // Not the echo of an overflow the queue signal already answered.
             && now.saturating_duration_since(self.last_cut_at) > Duration::from_millis(700)
         {
             self.state = CongestionState::Overusing;
             self.ceiling_kbps = Some(delivered);
+            if remote {
+                self.futile_loss_cuts = self.futile_loss_cuts.saturating_add(1);
+            }
             self.cut_to(self.wire_kbps * (1.0 - 0.5 * self.loss_fast).max(0.6), now, standing, delivered);
         } else if standing > self.queue_limit_ms * 0.5 || (app_limited && self.wire_kbps >= self.initial_kbps) {
             self.state = CongestionState::Hold;
@@ -453,6 +500,7 @@ impl AbrController {
         );
         self.wire_kbps = next.clamp(self.min_kbps, self.max_kbps);
         self.last_cut_at = now;
+        self.has_cut = true;
     }
 
     /// Fraction per second. Fast while far below the last ceiling, gentle around it, then fast again once
@@ -485,8 +533,14 @@ impl AbrController {
         let stalled_ms = (silent_ms - grace_ms).max(0.0);
         let backlog = self.queue_ms[QUEUE_WINDOWS - 1] + stalled_ms;
         // A queue we have decided to live with must not throttle us either.
-        let tolerated = self.queue_limit_ms - QUEUE_BASE_MS + 4.0;
-        (1.0 - (backlog - tolerated).max(0.0) / DRAIN_MS).clamp(0.2, 1.0)
+        let base = self.remote_queue_base_ms();
+        let tolerated = (self.queue_limit_ms - base).max(0.0) + if self.link_class() == LinkClass::RemoteWan { 10.0 } else { 4.0 };
+        let drain_ms = if self.link_class() == LinkClass::RemoteWan {
+            (DRAIN_MS + self.current_rtt_ms() * 0.25).min(110.0)
+        } else {
+            DRAIN_MS
+        };
+        (1.0 - (backlog - tolerated).max(0.0) / drain_ms).clamp(0.2, 1.0)
     }
 
     pub fn decision(&self, now: Instant) -> AbrDecision {
@@ -504,7 +558,11 @@ impl AbrController {
 
         let wire = self.wire_kbps * self.drain_factor(now);
         // Parity depends on shards per frame, which depends on what parity leaves over: two steps converge.
-        let shard = MAX_SHARD_PAYLOAD as f32;
+        let shard = if link_class == LinkClass::RemoteWan {
+            REMOTE_SHARD_PAYLOAD
+        } else {
+            MAX_SHARD_PAYLOAD
+        } as f32;
         let header = shard / (shard + VIDEO_SHARD_OVERHEAD as f32);
         let total_shards = wire * header * 125.0 / self.fps / shard;
         let mut data = total_shards;
@@ -857,7 +915,8 @@ mod tests {
             assert!(abr.unacked.is_empty());
             assert_eq!(abr.waiting_since, None);
             assert_eq!(abr.queue_ms, [0.0; QUEUE_WINDOWS]);
-            assert_eq!(abr.queue_limit_ms, QUEUE_BASE_MS);
+            let expected_base = if class == LinkClass::RemoteWan { 14.0 } else { QUEUE_BASE_MS };
+            assert_eq!(abr.queue_limit_ms, expected_base);
             assert_eq!(abr.queued_since, None);
             assert_eq!(abr.futile_cuts, 0);
             assert_eq!(abr.last_cut_queue_ms, f32::MAX);
@@ -947,5 +1006,90 @@ mod tests {
         abr.set_remote_peer(false);
         assert_eq!(abr.link_class(), LinkClass::WifiLan);
         assert!((abr.decision(now).protect_loss - 0.002).abs() < 1e-6);
+    }
+
+    #[test]
+    fn remote_wan_avoids_zero_padding_collapse_and_scales_surge_cooldown() {
+        let mut abr = AbrController::new(20_000, 2_500, 40_000, 60);
+        let t0 = abr.last_feedback_at;
+        abr.set_remote_peer(true);
+        abr.seed_initial_rtt_us(200_000, t0);
+        // First feedback reports 20 Mbps and a sudden 80 ms queue spike: should cut once,
+        // NOT collapse using zero-padded median (would be ~4 Mbps before fix).
+        let now1 = t0 + Duration::from_millis(20);
+        abr.on_frame_sent(1, 50_000, now1);
+        abr.on_feedback(
+            &FeedbackPayload {
+                latest_packet_seq: 1,
+                rtt_us: 200_000,
+                recv_bitrate_kbps: 20_000,
+                queue_min_us: Some(80_000),
+                ..Default::default()
+            },
+            now1,
+        );
+        let after_first = abr.wire_kbps();
+        assert!(after_first >= 12_000, "zero-padded median crushed rate to {after_first}");
+        // A second spike 100 ms later must wait for the RTT-scaled surge cooldown (280 ms).
+        let now2 = now1 + Duration::from_millis(100);
+        abr.on_frame_sent(2, 50_000, now2);
+        abr.on_feedback(
+            &FeedbackPayload {
+                latest_packet_seq: 2,
+                rtt_us: 200_000,
+                recv_bitrate_kbps: 14_000,
+                queue_min_us: Some(120_000),
+                ..Default::default()
+            },
+            now2,
+        );
+        assert_eq!(abr.wire_kbps(), after_first, "must not cut twice within one 200 ms RTT");
+    }
+
+    #[test]
+    fn remote_wan_random_loss_and_futile_cuts_do_not_collapse() {
+        let mut abr = AbrController::new(20_000, 2_500, 40_000, 60);
+        let mut now = abr.last_feedback_at;
+        abr.set_remote_peer(true);
+        abr.seed_initial_rtt_us(150_000, now);
+        // 5% non-congestive random loss on WAN must not trigger loss cuts.
+        for seq in 1..=200u32 {
+            now += Duration::from_millis(20);
+            abr.on_frame_sent(seq, 50_000, now);
+            abr.on_feedback(
+                &FeedbackPayload {
+                    latest_packet_seq: seq,
+                    rtt_us: 150_000,
+                    recv_bitrate_kbps: 19_000,
+                    loss_permille: 50,
+                    queue_min_us: Some(2_000),
+                    ..Default::default()
+                },
+                now,
+            );
+        }
+        assert!(abr.wire_kbps() >= 18_000, "5% random WAN loss collapsed rate to {}", abr.wire_kbps());
+
+        // Persistent 30 ms external queue across many settle windows must hold/recover, not spiral to floor.
+        let mut abr2 = AbrController::new(20_000, 2_500, 40_000, 60);
+        let mut t = abr2.last_feedback_at;
+        abr2.set_remote_peer(true);
+        abr2.seed_initial_rtt_us(150_000, t);
+        for seq in 1..=300u32 {
+            t += Duration::from_millis(20);
+            let kbps = abr2.wire_kbps();
+            abr2.on_frame_sent(seq, (kbps as f32 * 0.020 * 125.0) as usize, t);
+            abr2.on_feedback(
+                &FeedbackPayload {
+                    latest_packet_seq: seq,
+                    rtt_us: 150_000,
+                    recv_bitrate_kbps: kbps,
+                    queue_min_us: Some(30_000),
+                    ..Default::default()
+                },
+                t,
+            );
+        }
+        assert!(abr2.wire_kbps() > 5_000, "futile cuts collapsed RemoteWan to {}", abr2.wire_kbps());
     }
 }

@@ -120,6 +120,40 @@ pub(crate) fn is_tailscale_iface(name: &str) -> bool {
     name.to_ascii_lowercase().contains("tailscale")
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn is_vpn_iface(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    if is_tailscale_iface(&low) || is_zerotier_iface(&low) {
+        return false;
+    }
+    low.starts_with("wg")
+        || low.contains("mullvad")
+        || low.starts_with("tun")
+        || low.starts_with("tap")
+        || low.starts_with("nordlynx")
+        || low.starts_with("proton")
+        || low.starts_with("ppp")
+        || low.starts_with("utun")
+        || low.starts_with("ipsec")
+        || low.contains("wireguard")
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_virtual_non_lan_iface(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    is_tailscale_iface(&low)
+        || is_zerotier_iface(&low)
+        || is_vpn_iface(&low)
+        || low.starts_with("docker")
+        || low.starts_with("br-")
+        || low.starts_with("veth")
+        || low.starts_with("virbr")
+        || low.starts_with("podman")
+        || low.starts_with("cni")
+        || low.starts_with("flannel")
+        || low.starts_with("kube")
+}
+
 #[derive(Default)]
 struct ZeroTierSubnets {
     v4: Vec<(u32, u32)>,
@@ -430,20 +464,11 @@ fn detect_default_gateway() -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn is_overlay_iface(name: &str) -> bool {
-    is_zerotier_iface(name) || is_tailscale_iface(name)
-}
-
-#[cfg(target_os = "linux")]
 fn fallback_lan_ipv4(addrs: &[InterfaceAddr]) -> Option<Ipv4Addr> {
     addrs.iter().find_map(|addr| {
-        let name = &addr.name;
         if let IpAddr::V4(v4) = addr.ip
             && v4.is_private()
-            && !is_overlay_iface(name)
-            && !name.starts_with("docker")
-            && !name.starts_with("br-")
-            && !name.starts_with("veth")
+            && !is_virtual_non_lan_iface(&addr.name)
         {
             return Some(v4);
         }
@@ -460,7 +485,10 @@ fn detect_lan_ipv4(
             return false;
         }
         #[cfg(target_os = "linux")]
-        if addrs.iter().any(|addr| addr.ip == IpAddr::V4(ip) && is_overlay_iface(&addr.name)) {
+        if addrs
+            .iter()
+            .any(|addr| addr.ip == IpAddr::V4(ip) && is_virtual_non_lan_iface(&addr.name))
+        {
             return false;
         }
         true
@@ -481,7 +509,7 @@ fn detect_lan_ipv4(
             let txt = String::from_utf8_lossy(&out.stdout);
             let mut fields = txt.split_whitespace();
             let dev = fields.clone().skip_while(|&field| field != "dev").nth(1);
-            if dev.is_none_or(|name| !is_overlay_iface(name))
+            if dev.is_none_or(|name| !is_virtual_non_lan_iface(name))
                 && fields.any(|field| field == "src")
                 && let Some(ip) = fields.next().and_then(|field| field.parse().ok())
                 && is_lan_candidate(ip)
@@ -489,57 +517,61 @@ fn detect_lan_ipv4(
                 return Some(ip);
             }
         }
-        // An overlay exit node can own the default route. Find a LAN interface directly.
+        // An overlay or VPN exit node can own the default route. Find a LAN interface directly.
         fallback_lan_ipv4(addrs)
     }
     #[cfg(not(target_os = "linux"))]
     None
 }
 
+#[cfg(target_os = "linux")]
+fn classify_global_ipv6s(addrs: &[InterfaceAddr]) -> Vec<Ipv6Addr> {
+    let mut out_ips = Vec::new();
+    for addr in addrs {
+        if is_virtual_non_lan_iface(&addr.name) {
+            continue;
+        }
+        if let IpAddr::V6(ip) = addr.ip
+            && is_global_v6(ip)
+            && !out_ips.contains(&ip)
+        {
+            out_ips.push(ip);
+        }
+    }
+    out_ips
+}
+
+#[cfg(target_os = "linux")]
+fn detect_global_ipv6s(addrs: &[InterfaceAddr]) -> Vec<Ipv6Addr> {
+    let mut out_ips = Vec::new();
+    // Prefer the primary outgoing global IPv6 when it lives on a non-VPN/non-overlay interface.
+    if let Ok(sock) = std::net::UdpSocket::bind("[::]:0")
+        && sock.connect("[2606:4700:4700::1111]:80").is_ok()
+        && let Ok(SocketAddr::V6(v6)) = sock.local_addr()
+        && is_global_v6(*v6.ip())
+        && !addrs
+            .iter()
+            .any(|a| a.ip == IpAddr::V6(*v6.ip()) && is_virtual_non_lan_iface(&a.name))
+    {
+        out_ips.push(*v6.ip());
+    }
+    for ip in classify_global_ipv6s(addrs) {
+        if !out_ips.contains(&ip) {
+            out_ips.push(ip);
+        }
+    }
+    out_ips
+}
+
+#[cfg(not(target_os = "linux"))]
 fn detect_global_ipv6s() -> Vec<Ipv6Addr> {
     let mut out_ips = Vec::new();
-    // Cross-platform primary outgoing IPv6 via UDP connect trick
     if let Ok(sock) = std::net::UdpSocket::bind("[::]:0")
         && sock.connect("[2606:4700:4700::1111]:80").is_ok()
         && let Ok(SocketAddr::V6(v6)) = sock.local_addr()
         && is_global_v6(*v6.ip())
     {
         out_ips.push(*v6.ip());
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(out) = clean_cmd("ip")
-            .args([
-                "-6",
-                "addr",
-                "show",
-                "scope",
-                "global",
-                "-deprecated",
-                "-tentative",
-            ])
-            .output()
-        {
-            let txt = String::from_utf8_lossy(&out.stdout);
-            for line in txt.lines() {
-                let line = line.trim();
-                if line.contains("deprecated")
-                    || line.contains("tentative")
-                    || line.contains("dadfailed")
-                {
-                    continue;
-                }
-                if let Some(rest) = line.strip_prefix("inet6 ")
-                    && let Some(cidr) = rest.split_whitespace().next()
-                    && let Some(ip_str) = cidr.split('/').next()
-                    && let Ok(ip) = ip_str.parse::<Ipv6Addr>()
-                    && is_global_v6(ip)
-                    && !out_ips.contains(&ip)
-                {
-                    out_ips.push(ip);
-                }
-            }
-        }
     }
     out_ips
 }
@@ -652,20 +684,21 @@ struct LocalEndpoints {
 impl LocalEndpoints {
     fn detect() -> Self {
         #[cfg(target_os = "linux")]
-        let (zerotier, (ts_v4s, ts_v6s), lan_v4) = {
+        let (zerotier, (ts_v4s, ts_v6s), lan_v4, mut global_v6s) = {
             let addrs = interface_addrs_with_masks();
             let zerotier = classify_zerotier_addrs(&addrs);
             let lan_v4 = detect_lan_ipv4(&zerotier.v4, &addrs);
-            (zerotier, classify_tailscale_addrs(&addrs), lan_v4)
+            let global_v6s = detect_global_ipv6s(&addrs);
+            (zerotier, classify_tailscale_addrs(&addrs), lan_v4, global_v6s)
         };
         #[cfg(not(target_os = "linux"))]
-        let (zerotier, (ts_v4s, ts_v6s), lan_v4) = {
+        let (zerotier, (ts_v4s, ts_v6s), lan_v4, mut global_v6s) = {
             let zerotier = detect_zerotier_addrs();
             let lan_v4 = detect_lan_ipv4(&zerotier.v4);
-            (zerotier, detect_tailscale_addrs(), lan_v4)
+            let global_v6s = detect_global_ipv6s();
+            (zerotier, detect_tailscale_addrs(), lan_v4, global_v6s)
         };
 
-        let mut global_v6s = detect_global_ipv6s();
         global_v6s.retain(|ip| !zerotier.v6.contains(ip));
         Self { lan_v4, global_v6s, ts_v4s, ts_v6s, zerotier }
     }
@@ -762,13 +795,27 @@ mod tests {
             iface("zt0", "10.0.0.10"),
             iface("Ethernet ZeroTier One", "192.168.99.1"),
             iface("Tailscale", "10.1.0.10"),
+            iface("wg0-mullvad", "10.64.12.34"),
+            iface("wg0-mullvad", "2001:db8:aaaa::1"),
+            iface("tun0", "10.8.0.2"),
             iface("docker0", "172.17.0.1"),
             iface("br-abcd", "172.18.0.1"),
             iface("veth0", "172.19.0.1"),
+            iface("virbr0", "192.168.122.1"),
         ];
         assert_eq!(fallback_lan_ipv4(&addrs), None);
+        assert!(classify_global_ipv6s(&addrs).is_empty());
         addrs.push(iface("wlan0", "192.168.5.13"));
+        addrs.push(iface("wlan0", "2403:581b:8899::45dd"));
         assert_eq!(fallback_lan_ipv4(&addrs), Some(Ipv4Addr::new(192, 168, 5, 13)));
+        assert_eq!(
+            classify_global_ipv6s(&addrs),
+            vec!["2403:581b:8899::45dd".parse::<Ipv6Addr>().unwrap()]
+        );
+        assert!(is_vpn_iface("wg0-mullvad"));
+        assert!(is_vpn_iface("tun0"));
+        assert!(!is_vpn_iface("tailscale0"));
+        assert!(!is_vpn_iface("zt0"));
     }
 
     #[test]

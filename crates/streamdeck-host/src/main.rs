@@ -3067,17 +3067,18 @@ async fn run_host() -> Result<()> {
                         continue;
                     }
                     s.last_activity = Instant::now();
-                    // Requests in the first moments are just the client waiting for its first frame.
-                    if s.started_at.elapsed() >= Duration::from_millis(1500) {
+                    let rtt_ms = s.last_rtt_us as f32 / 1000.0;
+                    let triggered = s.encoder.lock().unwrap().request_keyframe_with_rtt(rtt_ms);
+                    // Only count ABR recovery when a keyframe was actually triggered past startup.
+                    if triggered && s.started_at.elapsed() >= Duration::from_millis(1500) {
                         s.abr.lock().unwrap().on_keyframe_request();
                     }
-                    s.encoder.lock().unwrap().request_keyframe();
                 }
             }
 
             PacketType::Nack => {
                 // Only to the client's own address: a request is a few bytes, the shards it asks for up to hundreds
-                // of times as many.
+                // of times as many. Cap and pace chunks so a single NACK never dumps a 71 KB burst onto a WAN queue.
                 if let Some(ref mut s) = session
                     && s.accepts_peer(pkt_sid, peer, now)
                     && let Ok((frame_id, missing_shards)) = decode_nack(body)
@@ -3085,18 +3086,29 @@ async fn run_host() -> Result<()> {
                     s.last_activity = Instant::now();
                     let dst = peer;
                     // Only the handles under the lock: the video thread inserts into it after every batch.
-                    let shards: Vec<Arc<Vec<u8>>> = {
+                    let mut shards: Vec<Arc<Vec<u8>>> = {
                         let cache = s.retransmit_cache.lock().unwrap();
-                        missing_shards.into_iter().filter_map(|idx| cache.get(frame_id, idx)).collect()
+                        missing_shards
+                            .into_iter()
+                            .filter_map(|idx| cache.get(frame_id, idx))
+                            .take(48)
+                            .collect()
                     };
                     let resent = shards.len();
                     if resent > 0 {
-                        let to_send: Vec<&[u8]> = shards.iter().map(|p| &p[..]).collect();
-                        let bytes = send_udp_batch(&socket, dst, &to_send);
+                        let mut bytes = 0usize;
+                        for (i, chunk) in shards.chunks(16).enumerate() {
+                            if i > 0 {
+                                std::thread::sleep(Duration::from_micros(250));
+                            }
+                            let to_send: Vec<&[u8]> = chunk.iter().map(|p| &p[..]).collect();
+                            bytes += send_udp_batch(&socket, dst, &to_send);
+                        }
                         if bytes > 0 {
                             s.abr.lock().unwrap().on_retransmit(bytes);
                         }
                     }
+                    shards.clear();
                     log::debug!("NACK frame={frame_id}: retransmitted {resent} shards");
                 }
             }

@@ -30,11 +30,18 @@ pub struct Evidence {
     pub request_lands_us: u32,
     /// Assume a copy is lost after this long even if nothing newer arrives (the host may have paused).
     pub patience: Duration,
+    /// Extra host-side disorder allowance scaled to WAN jitter (`4 ms` floor on LAN).
+    pub resend_slack_us: u32,
 }
 
 impl Evidence {
     pub fn ask(&self) -> Ask {
-        Ask { resent_by_us: self.request_lands_us.wrapping_add(RESEND_SLACK_US), at: self.now }
+        let slack = if self.resend_slack_us == 0 {
+            RESEND_SLACK_US
+        } else {
+            self.resend_slack_us
+        };
+        Ask { resent_by_us: self.request_lands_us.wrapping_add(slack), at: self.now }
     }
 
     pub fn is_overdue(&self, ask: &Ask) -> bool {
@@ -155,6 +162,7 @@ mod tests {
             newest_send_us,
             request_lands_us: newest_send_us.wrapping_add(10_000),
             patience: Duration::from_millis(80),
+            resend_slack_us: RESEND_SLACK_US,
         }
     }
 
