@@ -18,6 +18,7 @@ const WIFI_PACE_MBPS: u64 = 200;
 ///   that they still take at most 4.8 ms (6.5 ms for keyframes).
 pub struct FramePacer {
     frame_interval: Duration,
+    next_frame_at: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -31,6 +32,7 @@ impl FramePacer {
         let fps = fps.max(30) as u64;
         Self {
             frame_interval: Duration::from_micros(1_000_000 / fps),
+            next_frame_at: None,
         }
     }
 
@@ -137,6 +139,53 @@ impl FramePacer {
         }
     }
 
+    /// Pace WAN frames and large Wi-Fi bursts, reserving a start slot for the next frame.
+    pub fn plan_frame_paced(
+        &mut self,
+        shard_count: usize,
+        link: LinkClass,
+        is_keyframe: bool,
+        wire_kbps: u32,
+        now: Instant,
+    ) -> (Instant, BatchPlan) {
+        let start = self
+            .next_frame_at
+            .take()
+            .map_or(now, |slot| slot.max(now))
+            .min(now + self.frame_interval);
+        let interval_us = self.frame_interval.as_micros() as u64;
+        let (batch_size, shard_payload, pace_kbps, budget_us) = match link {
+            LinkClass::RemoteWan if shard_count > 4 => {
+                let batch_size = if is_keyframe { 4 } else { 5 };
+                let pace_kbps = (u64::from(wire_kbps) * 3 / 2).clamp(15_000, 120_000);
+                let budget_us = if is_keyframe {
+                    (interval_us * 5 / 2).min(28_000)
+                } else {
+                    (interval_us * 55 / 100).min(8_000)
+                };
+                (batch_size, REMOTE_SHARD_PAYLOAD, pace_kbps, budget_us)
+            }
+            LinkClass::WifiLan if shard_count > 60 => {
+                let batch_size = if is_keyframe { 4 } else { 6 };
+                let pace_kbps = (u64::from(wire_kbps) * 2).max(120_000);
+                let budget_us = if is_keyframe { 8_500 } else { 6_000 };
+                (batch_size, MAX_SHARD_PAYLOAD, pace_kbps, budget_us)
+            }
+            _ => return (start, self.plan_frame_at_rate(shard_count, link, is_keyframe, wire_kbps)),
+        };
+
+        let batch_gaps = shard_count.div_ceil(batch_size).saturating_sub(1);
+        let batch_bits = (batch_size * (shard_payload + VIDEO_SHARD_OVERHEAD) * 8) as u64;
+        let rate_spacing_us = batch_bits * 1_000 / pace_kbps;
+        let spacing_us = rate_spacing_us.min(budget_us.checked_div(batch_gaps as u64).unwrap_or(0));
+        let batch_spacing = Duration::from_micros(spacing_us);
+        let spread = batch_spacing * batch_gaps as u32;
+        if spread > Duration::ZERO {
+            self.next_frame_at = Some(start + spread + batch_spacing);
+        }
+        (start, BatchPlan { batch_size, batch_spacing })
+    }
+
     /// Zero-spin hrtimer sleep (cuts host CPU usage from 20% down to <1%!).
     pub fn sleep_until(target: Instant) {
         let now = Instant::now();
@@ -188,5 +237,61 @@ mod tests {
         let large = spread(60, 90, LinkClass::RemoteWan, true);
         assert!(large >= Duration::from_micros(5_000), "large remote keyframe was not paced: {large:?}");
         assert!(large <= Duration::from_micros(10_000), "large remote keyframe exceeded budget: {large:?}");
+    }
+
+    #[test]
+    fn paced_wan_keyframe_spreads_batches_and_caps_the_next_start() {
+        let now = Instant::now();
+        let mut pacer = FramePacer::new(90);
+        let (start, plan) = pacer.plan_frame_paced(100, LinkClass::RemoteWan, true, 12_000, now);
+        assert_eq!(start, now);
+        assert_eq!(plan.batch_size, 4);
+        assert_eq!(plan.batch_spacing, Duration::from_micros(1_157));
+        let spread = plan.batch_spacing * 24;
+        let legacy = pacer.plan_frame_at_rate(100, LinkClass::RemoteWan, true, 12_000);
+        assert_eq!(legacy.batch_spacing * 24, Duration::from_micros(8_880));
+        assert_eq!(spread, Duration::from_micros(27_768));
+        assert_eq!(pacer.next_frame_at, Some(now + spread + plan.batch_spacing));
+
+        let next = now + Duration::from_micros(11_111);
+        let (start, plan) = pacer.plan_frame_paced(5, LinkClass::RemoteWan, false, 12_000, next);
+        assert_eq!(start, next + Duration::from_micros(11_111));
+        assert_eq!(plan.batch_size, 5);
+        assert_eq!(plan.batch_spacing, Duration::ZERO);
+        assert_eq!(pacer.next_frame_at, None);
+    }
+
+    #[test]
+    fn paced_wifi_preserves_ordinary_spacing_without_reserving_a_slot() {
+        let now = Instant::now();
+        let mut pacer = FramePacer::new(90);
+        for shards in [30, 60] {
+            let legacy = pacer.plan_frame_at_rate(shards, LinkClass::WifiLan, false, 12_000);
+            let (start, plan) = pacer.plan_frame_paced(shards, LinkClass::WifiLan, false, 12_000, now);
+            assert_eq!(start, now);
+            assert_eq!(plan.batch_size, legacy.batch_size);
+            assert_eq!(plan.batch_spacing, legacy.batch_spacing);
+            assert_eq!(pacer.next_frame_at, None);
+        }
+        let (_, plan) = pacer.plan_frame_paced(30, LinkClass::WifiLan, false, 12_000, now);
+        assert_eq!(plan.batch_spacing * 5, Duration::from_micros(1_170));
+    }
+
+    #[test]
+    fn paced_large_wifi_burst_uses_the_rate_and_spread_limits() {
+        let now = Instant::now();
+        for (is_keyframe, batch_size, spacing_us) in [(true, 4, 283), (false, 6, 300)] {
+            let mut pacer = FramePacer::new(90);
+            let (start, plan) = pacer.plan_frame_paced(121, LinkClass::WifiLan, is_keyframe, 12_000, now);
+            assert_eq!(start, now);
+            assert_eq!(plan.batch_size, batch_size);
+            assert_eq!(plan.batch_spacing, Duration::from_micros(spacing_us));
+            let reserved = now + plan.batch_spacing * 121_usize.div_ceil(batch_size) as u32;
+            let (next, _) = pacer.plan_frame_paced(12, LinkClass::WifiLan, false, 12_000, now);
+            assert_eq!(next, reserved);
+            assert_eq!(pacer.next_frame_at, None);
+        }
+        let (_, plan) = FramePacer::new(90).plan_frame_paced(64, LinkClass::WifiLan, true, 90_000, now);
+        assert_eq!(plan.batch_spacing, Duration::from_micros(208));
     }
 }

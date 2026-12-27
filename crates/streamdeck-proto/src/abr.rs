@@ -182,6 +182,41 @@ impl AbrController {
         self.wire_kbps as u32
     }
 
+    /// Initialize link classification and the flight window from a pre-stream RTT probe.
+    pub fn seed_initial_rtt_us(&mut self, rtt_us: u32, now: Instant) {
+        let clamped = rtt_us.clamp(500, 500_000);
+        self.min_rtt_us = self.min_rtt_win.observe(clamped, now);
+        self.smoothed_rtt_us = clamped;
+    }
+
+    /// Clear measurements from the old route while keeping the negotiated bitrate limits.
+    pub fn on_route_change(&mut self, now: Instant, initial_rtt_us: Option<u32>) {
+        self.min_rtt_win = MinWindow::new(now);
+        self.min_rtt_us = u32::MAX;
+        self.smoothed_rtt_us = u32::MAX;
+        self.queue_ms = [0.0; QUEUE_WINDOWS];
+        self.queue_limit_ms = QUEUE_BASE_MS;
+        self.queued_since = None;
+        self.futile_cuts = 0;
+        self.last_cut_queue_ms = f32::MAX;
+        self.kbps_before_cuts = self.wire_kbps;
+        self.recv_kbps = [0.0; RATE_WINDOWS];
+        self.sent_kbps = [0.0; RATE_WINDOWS];
+        self.offered_kbps = [0.0; RATE_WINDOWS];
+        self.sent_bytes = 0;
+        self.unacked.clear();
+        self.waiting_since = None;
+        self.loss_fast = 0.0;
+        self.loss_slow = 0.0;
+        self.last_feedback_at = now;
+        self.last_cut_at = now;
+        self.ceiling_kbps = None;
+        self.state = CongestionState::Normal;
+        if let Some(rtt_us) = initial_rtt_us {
+            self.seed_initial_rtt_us(rtt_us, now);
+        }
+    }
+
     /// Current RTT estimate in ms (smoothed current RTT when known, otherwise 20 ms default).
     fn current_rtt_ms(&self) -> f32 {
         if self.smoothed_rtt_us == u32::MAX {
@@ -284,8 +319,10 @@ impl AbrController {
         };
         self.loss_slow += (loss - self.loss_slow) * (dt / tau).min(1.0);
 
+        let prev_queue_ms = self.queue_ms[QUEUE_WINDOWS - 2];
+        let latest_queue_ms = self.queue_ms[QUEUE_WINDOWS - 1];
         let standing = self.queue_ms.iter().copied().fold(f32::MAX, f32::min);
-        let draining = self.queue_ms[QUEUE_WINDOWS - 1] < self.queue_ms[0] * 0.75;
+        let draining = latest_queue_ms < self.queue_ms[0] * 0.75;
         let queued_for = if standing < self.queue_limit_ms * 0.5 {
             self.queued_since = None;
             self.futile_cuts = 0;
@@ -317,6 +354,26 @@ impl AbrController {
         };
         // The game simply is not producing enough to say anything about the link.
         let app_limited = best(&self.sent_kbps) < best(&self.offered_kbps) * 0.55;
+
+        // A sharp queue surge can build before the standing queue registers it.
+        if latest_queue_ms > self.queue_limit_ms * 3.0
+            && latest_queue_ms > 35.0
+            && latest_queue_ms > prev_queue_ms * 1.35
+            && !draining
+            && !app_limited
+            && now.saturating_duration_since(self.last_cut_at) >= Duration::from_millis(80)
+        {
+            self.state = CongestionState::Overusing;
+            self.ceiling_kbps = Some(delivered);
+            let upper_kbps = (self.wire_kbps * 0.7).max(self.min_kbps);
+            self.cut_to(
+                (delivered * SETTLE).clamp(self.min_kbps, upper_kbps),
+                now,
+                standing.max(latest_queue_ms),
+                delivered,
+            );
+            return self.decision(now);
+        }
 
         // Let the previous cut reach the client before judging it.
         let settle_rtt_us = if self.smoothed_rtt_us == u32::MAX { 0 } else { self.smoothed_rtt_us as u64 };
@@ -588,6 +645,56 @@ mod tests {
     }
 
     #[test]
+    fn queue_surge_cuts_before_the_standing_queue_settles() {
+        let mut abr = AbrController::new(24_000, 2_500, 24_000, 90);
+        let t0 = abr.last_feedback_at;
+        let mut feedback = |ms, queue_min_us, recv_bitrate_kbps| {
+            let now = t0 + Duration::from_millis(ms);
+            abr.on_frame_sent(ms as u32, 60_000, now);
+            let decision = abr.on_feedback(
+                &FeedbackPayload {
+                    latest_packet_seq: ms as u32,
+                    rtt_us: 140_000,
+                    recv_bitrate_kbps,
+                    queue_min_us: Some(queue_min_us),
+                    ..Default::default()
+                },
+                now,
+            );
+            (decision.state, abr.wire_kbps(), abr.last_cut_at)
+        };
+        for ms in [20, 40, 60] {
+            let (state, kbps, cut_at) = feedback(ms, 1_000, 24_000);
+            assert_ne!(state, CongestionState::Overusing);
+            assert_eq!((kbps, cut_at), (24_000, t0));
+        }
+        let (state, kbps, cut_at) = feedback(80, 50_000, 12_000);
+        assert_eq!(state, CongestionState::Overusing);
+        assert_eq!(cut_at, t0 + Duration::from_millis(80));
+        assert!(kbps <= 16_800, "surge left the budget at {kbps} kbps");
+        assert_eq!(feedback(100, 80_000, 12_000).2, cut_at);
+    }
+
+    #[test]
+    fn queue_surge_keeps_the_bitrate_floor() {
+        let mut abr = AbrController::new(2_500, 2_500, 2_500, 90);
+        let t0 = abr.last_feedback_at;
+        for seq in 1..=4 {
+            let now = t0 + Duration::from_millis(u64::from(seq) * 20);
+            abr.on_frame_sent(seq, 6_250, now);
+            let fb = FeedbackPayload {
+                latest_packet_seq: seq,
+                recv_bitrate_kbps: 2_500,
+                queue_min_us: Some(if seq == 4 { 50_000 } else { 0 }),
+                ..Default::default()
+            };
+            abr.on_feedback(&fb, now);
+        }
+        assert_eq!(abr.state, CongestionState::Overusing);
+        assert_eq!(abr.wire_kbps(), 2_500);
+    }
+
+    #[test]
     fn quiet_scene_keeps_its_budget_for_the_next_busy_one() {
         let mut sim = Sim::new();
         sim.run(8, CLEAN);
@@ -685,6 +792,81 @@ mod tests {
         }
         assert!(!abr.may_encode(now));
         assert!(abr.may_encode(now + Duration::from_millis(260)));
+    }
+
+    #[test]
+    fn seed_initial_rtt_sets_the_first_frame_flight_window() {
+        let mut abr = AbrController::new(24_000, 2_500, 120_000, 90);
+        let now = abr.last_feedback_at;
+        abr.seed_initial_rtt_us(140_000, now);
+        assert_eq!(abr.link_class(), LinkClass::RemoteWan);
+        assert_eq!(abr.current_rtt_ms(), 140.0);
+
+        let frame_bytes = 24_000 / 8 * 11;
+        for seq in 1..=20 {
+            let at = now + Duration::from_millis(u64::from(seq) * 11);
+            assert!(abr.may_encode(at), "paused at frame {seq}");
+            abr.on_frame_sent(seq, frame_bytes, at);
+        }
+        let stalled = now + Duration::from_millis(231);
+        assert!(!abr.may_encode(stalled));
+        abr.on_feedback(&FeedbackPayload { latest_packet_seq: 2, ..Default::default() }, stalled);
+        assert!(abr.may_encode(stalled));
+    }
+
+    #[test]
+    fn route_change_reclassifies_and_clears_path_history() {
+        let mut abr = AbrController::new(24_000, 2_500, 120_000, 90);
+        let mut now = abr.last_feedback_at;
+        abr.seed_initial_rtt_us(1_000, now);
+        for (rtt_us, class) in [(140_000, LinkClass::RemoteWan), (1_000, LinkClass::Wired)] {
+            abr.queue_ms = [60.0; QUEUE_WINDOWS];
+            abr.queue_limit_ms = 35.0;
+            abr.queued_since = Some(now);
+            abr.futile_cuts = 3;
+            abr.last_cut_queue_ms = 30.0;
+            abr.recv_kbps = [4_000.0; RATE_WINDOWS];
+            abr.sent_kbps = [8_000.0; RATE_WINDOWS];
+            abr.offered_kbps = [10_000.0; RATE_WINDOWS];
+            abr.loss_fast = 0.12;
+            abr.loss_slow = 0.06;
+            abr.ceiling_kbps = Some(10_000.0);
+            abr.state = CongestionState::Overusing;
+            for seq in 1..=4 {
+                abr.on_frame_sent(seq, 200_000, now);
+            }
+            assert!(!abr.may_encode(now));
+
+            now += Duration::from_millis(20);
+            abr.on_route_change(now, Some(rtt_us));
+            assert_eq!(abr.link_class(), class);
+            assert_eq!(abr.min_rtt_us, rtt_us);
+            assert_eq!(abr.smoothed_rtt_us, rtt_us);
+            assert!(abr.may_encode(now));
+            assert!(abr.unacked.is_empty());
+            assert_eq!(abr.waiting_since, None);
+            assert_eq!(abr.queue_ms, [0.0; QUEUE_WINDOWS]);
+            assert_eq!(abr.queue_limit_ms, QUEUE_BASE_MS);
+            assert_eq!(abr.queued_since, None);
+            assert_eq!(abr.futile_cuts, 0);
+            assert_eq!(abr.last_cut_queue_ms, f32::MAX);
+            assert_eq!(abr.recv_kbps, [0.0; RATE_WINDOWS]);
+            assert_eq!(abr.sent_kbps, [0.0; RATE_WINDOWS]);
+            assert_eq!(abr.offered_kbps, [0.0; RATE_WINDOWS]);
+            assert_eq!(abr.sent_bytes, 0);
+            assert_eq!((abr.loss_fast, abr.loss_slow), (0.0, 0.0));
+            assert_eq!(abr.ceiling_kbps, None);
+            assert_eq!(abr.state, CongestionState::Normal);
+            assert_eq!(abr.wire_kbps(), 24_000);
+        }
+
+        abr.on_route_change(now, None);
+        assert_eq!(abr.min_rtt_us, u32::MAX);
+        assert_eq!(abr.smoothed_rtt_us, u32::MAX);
+        abr.seed_initial_rtt_us(u32::MAX, now);
+        assert_eq!((abr.min_rtt_us, abr.smoothed_rtt_us), (500_000, 500_000));
+        abr.on_route_change(now, Some(0));
+        assert_eq!((abr.min_rtt_us, abr.smoothed_rtt_us), (500, 500));
     }
 
     /// A stall leaves a 500 ms queue reading behind. Once the client has everything and nothing new is sent, the
