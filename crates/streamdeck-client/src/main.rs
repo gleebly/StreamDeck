@@ -346,6 +346,28 @@ struct Session {
     video_dec: Arc<decoder::VideoDecoder>,
 }
 
+#[derive(Debug)]
+enum OpenSessionError {
+    Decoder(anyhow::Error),
+    Handshake(anyhow::Error),
+}
+
+impl std::fmt::Display for OpenSessionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Decoder(e) | Self::Handshake(e) => std::fmt::Display::fmt(e, f),
+        }
+    }
+}
+
+impl std::error::Error for OpenSessionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Decoder(e) | Self::Handshake(e) => Some(e.as_ref()),
+        }
+    }
+}
+
 /// Builds the decoder first (it takes ~200 ms), then shakes hands: the host starts streaming the moment it
 /// answers, and anything not read right away looks like a congested link to the rate controller.
 fn open_session(
@@ -356,7 +378,7 @@ fn open_session(
     output: decoder::FrameOutput,
     probe_rtt: Duration,
     cancel: &AtomicBool,
-) -> Result<Session> {
+) -> std::result::Result<Session, OpenSessionError> {
     let stats = Arc::new(Mutex::new(net::TelemetryStats {
         connected: true,
         endpoint: peer.to_string(),
@@ -364,9 +386,26 @@ fn open_session(
         ..Default::default()
     }));
     let mailbox = decoder::FrameMailbox::new();
-    let start_decoder =
-        |codec| decoder::VideoDecoder::start(codec, output, Arc::clone(&mailbox), Arc::clone(&stats));
-    let mut video_dec = start_decoder(profile.codec)?;
+    let start_decoder_with_fallback = |codec| {
+        match decoder::VideoDecoder::start(codec, output, Arc::clone(&mailbox), Arc::clone(&stats)) {
+            Ok(dec) => Ok(dec),
+            Err(err) if output != decoder::FrameOutput::Nv12 => {
+                log::warn!(
+                    "Video decoder failed with {output:?} output ({err:#}); retrying with {:?}",
+                    decoder::FrameOutput::Nv12
+                );
+                decoder::VideoDecoder::start(
+                    codec,
+                    decoder::FrameOutput::Nv12,
+                    Arc::clone(&mailbox),
+                    Arc::clone(&stats),
+                )
+                .map_err(OpenSessionError::Decoder)
+            }
+            Err(err) => Err(OpenSessionError::Decoder(err)),
+        }
+    };
+    let mut video_dec = start_decoder_with_fallback(profile.codec)?;
     let hs = net::handshake_cancellable(
         socket,
         peer,
@@ -378,15 +417,16 @@ fn open_session(
         profile.max_bitrate_kbps,
         Some(probe_rtt.as_micros().min(u32::MAX as u128) as u32),
         cancel,
-    )?;
+    )
+    .map_err(OpenSessionError::Handshake)?;
     let welcome = hs.welcome;
     if video_dec.codec() != welcome.codec {
         drop(video_dec);
-        video_dec = start_decoder(welcome.codec)?;
+        video_dec = start_decoder_with_fallback(welcome.codec)?;
     }
     if cancel.load(Ordering::Relaxed) {
         let _ = socket.send_to(&streamdeck_proto::packet::encode_disconnect(welcome.session_id), peer);
-        anyhow::bail!("Session opening cancelled");
+        return Err(OpenSessionError::Handshake(anyhow::anyhow!("Session opening cancelled")));
     }
     video_dec.expect_size(welcome.width as u32, welcome.height as u32);
     stats.lock().unwrap().codec = welcome.codec.name().to_string();
@@ -1029,7 +1069,19 @@ fn main() -> Result<()> {
                 active_peer = Some((peer, probe_rtt));
                 continue;
             }
-            SplashWork::Done(Err(e)) => {
+            SplashWork::Done(Err(OpenSessionError::Decoder(e))) => {
+                log::error!("Video decoder failed: {e:#}");
+                let summary: String = e.to_string().lines().next().unwrap_or("Could not start video decoder").chars().take(90).collect();
+                let detail = format!("{summary}{switch_hint}");
+                sdl_app.show_status_splash("Video decoder failed", &detail, Color::RGB(255, 105, 97));
+                match wait_on_splash(&mut sdl_app, can_switch) {
+                    SplashChoice::Quit => return Ok(()),
+                    SplashChoice::SwitchHost => switch_host = true,
+                    SplashChoice::Wait => {}
+                }
+                continue;
+            }
+            SplashWork::Done(Err(OpenSessionError::Handshake(e))) => {
                 log::error!("Handshake failed: {e}");
                 let detail = if target.host.is_some() {
                     format!("Your PC did not accept this device · retrying…{switch_hint}")
