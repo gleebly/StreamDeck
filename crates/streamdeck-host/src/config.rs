@@ -13,6 +13,7 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -72,13 +73,34 @@ impl Default for HostConfig {
     }
 }
 
-/// `$XDG_CONFIG_HOME/streamdeck/host.conf`, else `$HOME/.config/streamdeck/host.conf`.
+/// The per-user host settings file.
 pub fn default_path() -> Option<PathBuf> {
     let non_empty = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
-    non_empty("XDG_CONFIG_HOME")
+    #[cfg(target_os = "windows")]
+    let base = non_empty("APPDATA")
         .map(PathBuf::from)
-        .or_else(|| non_empty("HOME").map(|home| Path::new(&home).join(".config")))
-        .map(|dir| dir.join("streamdeck").join("host.conf"))
+        .or_else(|| non_empty("USERPROFILE").map(|home| Path::new(&home).join(".config")));
+    #[cfg(not(target_os = "windows"))]
+    let base = non_empty("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| non_empty("HOME").map(|home| Path::new(&home).join(".config")));
+    base.map(|dir| dir.join("streamdeck").join("host.conf"))
+}
+
+pub(crate) fn system_host_name() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        let name: String = std::env::var("COMPUTERNAME")
+            .unwrap_or_default()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_HOST_NAME_CHARS)
+            .collect();
+        let name = name.trim();
+        if name.is_empty() { "This PC".into() } else { name.into() }
+    }
+    #[cfg(not(target_os = "windows"))]
+    crate::steam::read_hostname()
 }
 
 fn parse_bool(value: &str) -> Option<bool> {
@@ -216,7 +238,7 @@ impl HostConfig {
 
     /// The host name set here, else the system's.
     pub fn effective_host_name(&self) -> String {
-        self.host_name.clone().unwrap_or_else(crate::steam::read_hostname)
+        self.host_name.clone().unwrap_or_else(system_host_name)
     }
 
     /// These settings with `patch` applied, or why not: every field is checked before any is taken, so a patch with
@@ -281,11 +303,30 @@ impl HostConfig {
     pub fn save(&self) -> Result<()> {
         let Some(file) = &self.file else { return Ok(()) };
         let tmp = file.with_extension("conf.tmp");
-        let result = file
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&tmp, self.to_text()))
-            .and_then(|()| std::fs::rename(&tmp, file));
+        let result = (|| -> std::io::Result<()> {
+            if let Some(parent) = file.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let mut output = options.open(&tmp)?;
+            #[cfg(unix)]
+            output.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+            output.write_all(self.to_text().as_bytes())?;
+            output.sync_all()?;
+            drop(output);
+
+            match std::fs::rename(&tmp, file) {
+                #[cfg(target_os = "windows")]
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    std::fs::remove_file(file)?;
+                    std::fs::rename(&tmp, file)
+                }
+                result => result,
+            }
+        })();
         if let Err(e) = result {
             let _ = std::fs::remove_file(&tmp);
             return Err(e).with_context(|| format!("saving host settings to {}", file.display()));

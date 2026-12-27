@@ -6,7 +6,8 @@
 //! reads it off the screen cannot pair from elsewhere, nor use up its tries); it lives five minutes and takes five
 //! tries; each address gets five wrong tries an hour and all addresses together fifty, after which pairing stops for
 //! the rest of the hour; at most three codes wait at once; and one address gets at most one notification every thirty
-//! seconds. Only local addresses (`web::is_local_peer`: LAN, link-local, loopback, Tailscale) may discover or pair.
+//! seconds. Only local addresses (`network::is_local_peer`: LAN, link-local, loopback, and overlay networks) may
+//! discover or pair.
 //!
 //! A wrong guess costs one try and leaks nothing: the code only enters a key derivation together with the X25519
 //! secret, and the client proves it with a keyed hash the host checks in constant time.
@@ -14,7 +15,9 @@
 //! Codes and keys never reach the log. A code is shown as a desktop notification (and the terminal, when there is
 //! one), and listed on the local control socket for the desktop app.
 
+use crate::ct_eq;
 use crate::devices::{DeviceKind, DeviceStore, HostIdentity};
+use crate::network::is_local_peer;
 use streamdeck_proto::packet::{
     DISCOVER_FLAG_PAIRING_AVAILABLE, DISCOVER_FLAG_STREAMING, DISCOVER_FLAG_WEB_ENABLED, DiscoverReply,
     MAX_DISCOVER_ENDPOINTS, MAX_DISCOVER_HOST_NAME, PacketType, PairChallenge, PairChallengeStatus, PairDeviceKind,
@@ -56,10 +59,6 @@ const RESULTS_KEPT: usize = 4;
 fn wipe(bytes: &mut [u8]) {
     bytes.iter_mut().for_each(|b| *b = 0);
     std::hint::black_box(bytes);
-}
-
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && std::hint::black_box(a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y))) == 0
 }
 
 impl From<PairDeviceKind> for DeviceKind {
@@ -484,10 +483,12 @@ impl std::fmt::Debug for Notice {
 }
 
 /// `text` safe to put in a notification body, which some daemons read as markup.
+#[cfg(any(target_os = "linux", test))]
 fn escape_markup(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl Notice {
     /// The notification's summary and body.
     pub fn text(&self) -> (&'static str, String) {
@@ -578,7 +579,7 @@ impl LanPairing {
                 return None;
             }
         };
-        if !host.discoverable || !crate::web::is_local_peer(peer.ip()) || !self.limiter.allow(peer.ip(), now) {
+        if !host.discoverable || !is_local_peer(peer.ip()) || !self.limiter.allow(peer.ip(), now) {
             return None;
         }
         let mut flags = DISCOVER_FLAG_PAIRING_AVAILABLE;
@@ -633,7 +634,7 @@ impl LanPairing {
             log::debug!("Pairing request from {peer} dropped (rate limit)");
             return LanAnswer::default();
         }
-        if !crate::web::is_local_peer(peer.ip()) {
+        if !is_local_peer(peer.ip()) {
             log::debug!("Refused a pairing request from {peer}: not on the local network");
             let reply = Self::challenge(
                 host,
@@ -718,7 +719,7 @@ impl LanPairing {
             }
         };
         let ip = peer.ip().to_canonical();
-        if !crate::web::is_local_peer(ip) {
+        if !is_local_peer(ip) {
             if !self.limiter.allow(ip, now) {
                 return LanAnswer::default();
             }

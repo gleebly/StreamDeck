@@ -2,6 +2,7 @@
 //!
 //! `$XDG_RUNTIME_DIR/streamdeck-host.sock` (else `/tmp/streamdeck-host-<uid>.sock`), mode 0600, and only
 //! connections from this user are answered. One line in, one line out:
+//! On Windows, `host-control.json` supplies the loopback TCP port and an `auth <token> ` prefix for each request.
 //!
 //! ```text
 //! status | web on|off|toggle | virtual on|off|toggle
@@ -19,16 +20,22 @@
 //! json {"op":"remove_device","kind":"browser","id":"<id or hash>"}
 //! json {"op":"disconnect_session","target":"deck"|"browser"|"all"}
 //! json {"op":"cancel_pairing","kind":"browser","peer_ip":"192.168.5.30"}
+//! json {"op":"shutdown"}
 //! ```
 //!
 //! The socket is read on a thread of its own; the main loop picks commands up without waiting and answers each.
 
 use crate::config::ConfigPatch;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
+#[cfg(unix)]
+use anyhow::bail;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(unix)]
+use std::os::unix::{
+    fs::{FileTypeExt, PermissionsExt},
+    net::{UnixListener, UnixStream},
+};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -106,6 +113,7 @@ pub enum JsonControlReq {
     RemoveDevice { kind: DeviceKindParam, id: String },
     DisconnectSession { target: DisconnectTarget },
     CancelPairing { kind: DeviceKindParam, peer_ip: String },
+    Shutdown {},
 }
 
 /// A JSON request and where its one-line answer goes.
@@ -149,12 +157,14 @@ pub fn parse_command(line: &str) -> Result<ControlCommand, &'static str> {
     }
 }
 
+#[cfg(unix)]
 fn current_uid() -> u32 {
     // SAFETY: getuid(2) takes no arguments, touches no memory of ours and cannot fail.
     unsafe { libc::getuid() }
 }
 
 /// `$XDG_RUNTIME_DIR/streamdeck-host.sock`, else `/tmp/streamdeck-host-<uid>.sock`.
+#[cfg(unix)]
 pub fn default_socket_path() -> PathBuf {
     match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir).join("streamdeck-host.sock"),
@@ -162,7 +172,17 @@ pub fn default_socket_path() -> PathBuf {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub fn default_socket_path() -> PathBuf {
+    let non_empty = |key| std::env::var_os(key).filter(|value| !value.is_empty()).map(PathBuf::from);
+    match non_empty("LOCALAPPDATA") {
+        Some(dir) => dir.join("streamdeck").join("host-control.json"),
+        None => non_empty("TEMP").unwrap_or_else(std::env::temp_dir).join("streamdeck-host-control.json"),
+    }
+}
+
 /// The user on the other end of a connection, from the kernel (SO_PEERCRED), not from anything it sent.
+#[cfg(unix)]
 fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
     use std::os::fd::AsRawFd;
     let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
@@ -196,12 +216,13 @@ impl ControlServer {
     /// The caller must already hold the host's single-instance lock (the UDP port), so that a socket found at
     /// `path` cannot belong to a running host.
     /// Without JSON requests. The host itself uses `start_with_json`.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn start(path: PathBuf, commands: SyncSender<ControlRequest>) -> Result<Self> {
         Self::start_with_json(path, commands, None)
     }
 
     /// `start`, with `json ` requests going to `json`; without it they are refused.
+    #[cfg(unix)]
     pub fn start_with_json(
         path: PathBuf,
         commands: SyncSender<ControlRequest>,
@@ -239,6 +260,15 @@ impl ControlServer {
         Ok(Self { path, stop, thread: Some(thread) })
     }
 
+    #[cfg(target_os = "windows")]
+    pub fn start_with_json(
+        path: PathBuf,
+        commands: SyncSender<ControlRequest>,
+        json: Option<SyncSender<JsonControlRequest>>,
+    ) -> Result<Self> {
+        loopback::start(path, commands, json)
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -260,6 +290,7 @@ impl Drop for ControlServer {
     }
 }
 
+#[cfg(unix)]
 fn accept_loop(
     listener: &UnixListener,
     commands: &SyncSender<ControlRequest>,
@@ -285,6 +316,7 @@ fn accept_loop(
 
 /// Reads one line, has the main loop answer it, and writes the answer back. Clients are taken one at a time, each
 /// within a few seconds, so a stuck one holds up the others only briefly.
+#[cfg(unix)]
 fn serve_client(
     stream: UnixStream,
     commands: &SyncSender<ControlRequest>,
@@ -299,7 +331,34 @@ fn serve_client(
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
-    let reply = match read_line(&stream) {
+    let reply = dispatch(read_line(&stream), commands, json);
+    let mut writer = &stream;
+    writer.write_all(reply.as_bytes())?;
+    writer.write_all(b"\n")?;
+    // Linux resets a Unix stream closed with bytes still unread, and the client then loses the answer (a line too
+    // long, say). Whatever has already arrived, up to a bound, is discarded first; nothing is waited for.
+    stream.set_nonblocking(true)?;
+    drain(&stream);
+    Ok(())
+}
+
+fn drain(mut stream: impl Read) {
+    let mut rest = [0u8; 4096];
+    let mut drained = 0;
+    while drained < MAX_DRAIN {
+        match stream.read(&mut rest) {
+            Ok(n) if n > 0 => drained += n,
+            _ => break,
+        }
+    }
+}
+
+fn dispatch(
+    line: Result<Line, (&'static str, bool)>,
+    commands: &SyncSender<ControlRequest>,
+    json: Option<&SyncSender<JsonControlRequest>>,
+) -> String {
+    match line {
         Ok(Line::Text(line)) => match parse_command(&line) {
             Ok(command) => ask_main_loop(command, commands, |why| format!("err {why}")),
             Err(why) => format!("err {why}"),
@@ -311,22 +370,7 @@ fn serve_client(
         },
         Err((why, true)) => json_err(why),
         Err((why, false)) => format!("err {why}"),
-    };
-    let mut writer = &stream;
-    writer.write_all(reply.as_bytes())?;
-    writer.write_all(b"\n")?;
-    // Linux resets a Unix stream closed with bytes still unread, and the client then loses the answer (a line too
-    // long, say). Whatever has already arrived, up to a bound, is discarded first; nothing is waited for.
-    stream.set_nonblocking(true)?;
-    let mut rest = [0u8; 4096];
-    let mut drained = 0;
-    while drained < MAX_DRAIN {
-        match (&stream).read(&mut rest) {
-            Ok(n) if n > 0 => drained += n,
-            _ => break,
-        }
     }
-    Ok(())
 }
 
 /// The longest line `start` may be the beginning of: a JSON one while it still reads like `json `.
@@ -337,7 +381,7 @@ fn line_cap(start: &[u8]) -> usize {
 /// One line without its line ending: a command of at most `MAX_LINE` bytes, or `json ` and a request of at most
 /// `MAX_JSON_LINE` bytes in all. Reading stops as soon as the line is too long for what it is. An error says whether
 /// the line was a JSON one, so that the answer can be too.
-fn read_line(stream: &UnixStream) -> Result<Line, (&'static str, bool)> {
+fn read_line(stream: impl Read) -> Result<Line, (&'static str, bool)> {
     let mut buf = Vec::with_capacity(64);
     let mut reader = BufReader::new(stream.take(MAX_JSON_LINE as u64 + 1));
     loop {
@@ -383,6 +427,191 @@ fn read_line(stream: &UnixStream) -> Result<Line, (&'static str, bool)> {
         Some(body) => Line::Json(body.to_string()),
         None => Line::Text(text),
     })
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) mod loopback {
+    use super::*;
+    use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+
+    const AUTH_PREFIX: &[u8] = b"auth ";
+    const TOKEN_LEN: usize = 64;
+    const HEADER_LEN: usize = AUTH_PREFIX.len() + TOKEN_LEN + 1;
+
+    #[derive(Serialize, Deserialize)]
+    struct Metadata {
+        port: u16,
+        token: String,
+        pid: u32,
+    }
+
+    pub(super) fn start(
+        path: PathBuf,
+        commands: SyncSender<ControlRequest>,
+        json: Option<SyncSender<JsonControlRequest>>,
+    ) -> Result<ControlServer> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).context("binding the loopback control socket")?;
+        listener.set_nonblocking(true).context("making the loopback control socket non-blocking")?;
+        let bytes: [u8; TOKEN_LEN / 2] = rand::random();
+        let token: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        let metadata = Metadata { port: listener.local_addr()?.port(), token, pid: std::process::id() };
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stop);
+        crate::devices::write_private_atomic(&path, &serde_json::to_vec(&metadata)?)?;
+        let mut server = ControlServer { path, stop, thread: None };
+        server.thread = Some(std::thread::Builder::new()
+            .name("ds-ctl".into())
+            .spawn(move || accept_loop(&listener, &commands, json.as_ref(), &stopping, metadata.token.as_bytes()))
+            .context("starting the loopback control socket thread")?);
+        Ok(server)
+    }
+
+    fn accept_loop(
+        listener: &TcpListener,
+        commands: &SyncSender<ControlRequest>,
+        json: Option<&SyncSender<JsonControlRequest>>,
+        stop: &AtomicBool,
+        token: &[u8],
+    ) {
+        while !stop.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    if let Err(e) = serve_client(stream, commands, json, token) {
+                        log::debug!("Control socket: {e:#}");
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => std::thread::sleep(POLL),
+                Err(e) => {
+                    log::warn!("Control socket: accept failed: {e}");
+                    std::thread::sleep(POLL);
+                }
+            }
+        }
+    }
+
+    fn serve_client(
+        stream: TcpStream,
+        commands: &SyncSender<ControlRequest>,
+        json: Option<&SyncSender<JsonControlRequest>>,
+        token: &[u8],
+    ) -> Result<()> {
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(IO_TIMEOUT))?;
+        stream.set_write_timeout(Some(IO_TIMEOUT))?;
+
+        let mut reader = BufReader::new(&stream);
+        let mut header = Vec::with_capacity(HEADER_LEN);
+        let received = (&mut reader).take(HEADER_LEN as u64).read_until(b'\n', &mut header);
+        let reply = if received.is_ok()
+            && let Some(candidate) = header.strip_prefix(AUTH_PREFIX).and_then(|line| line.strip_suffix(b" "))
+            && crate::ct_eq(candidate, token)
+        {
+            dispatch(read_line(reader), commands, json)
+        } else {
+            // Find the command prefix even if the token had the wrong length. Only the reply format depends on it.
+            if header.starts_with(AUTH_PREFIX) && !header.ends_with(b"\n") {
+                let _ = (&mut reader).take(MAX_LINE as u64).read_until(b'\n', &mut header);
+            }
+            let request = header.strip_prefix(AUTH_PREFIX)
+                .and_then(|line| line.iter().position(|&byte| byte == b' ').map(|space| &line[space + 1..]))
+                .unwrap_or(&header);
+            if request.starts_with(JSON_PREFIX) {
+                r#"{"ok":false,"error":"unauthorized"}"#.into()
+            } else {
+                "err unauthorized".into()
+            }
+        };
+        let mut writer = &stream;
+        writer.write_all(reply.as_bytes())?;
+        writer.write_all(b"\n")?;
+        stream.shutdown(Shutdown::Write)?;
+        stream.set_nonblocking(true)?;
+        drain(&stream);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn send(port: u16, request: &str) -> String {
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            assert_eq!(stream.peer_addr().unwrap().ip(), Ipv4Addr::LOCALHOST);
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).unwrap();
+            reply
+        }
+
+        #[test]
+        fn publishes_metadata_dispatches_authenticated_requests_and_removes_metadata() {
+            let dir = std::env::temp_dir().join(format!("streamdeck-loopback-{}", rand::random::<u64>()));
+            let path = dir.join("host-control.json");
+            let (tx, rx) = mpsc::sync_channel::<ControlRequest>(QUEUE);
+            let (json_tx, json_rx) = mpsc::sync_channel::<JsonControlRequest>(QUEUE);
+            let server = start(path.clone(), tx, Some(json_tx)).unwrap();
+            let meta: Metadata = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(server.path(), path);
+            assert!(!path.with_extension("json.tmp").exists());
+            assert_ne!(meta.port, 0);
+            assert_eq!(meta.pid, std::process::id());
+            assert_eq!(meta.token.len(), TOKEN_LEN);
+            assert!(meta.token.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+
+            let text_loop = std::thread::spawn(move || {
+                while let Ok((command, reply)) = rx.recv() {
+                    assert_eq!(command, ControlCommand::Status);
+                    reply.send("ok web=off virtual=on".into()).unwrap();
+                }
+            });
+            let json_loop = std::thread::spawn(move || {
+                let mut seen = Vec::new();
+                while let Ok((request, reply)) = json_rx.recv() {
+                    let data = match request {
+                        JsonControlReq::GetState {} => serde_json::json!({"state": "ready"}),
+                        JsonControlReq::Shutdown {} => serde_json::json!({"stopping": true}),
+                        other => panic!("unexpected request {other:?}"),
+                    };
+                    reply.send(json_ok(data)).unwrap();
+                    seen.push(request);
+                }
+                seen
+            });
+            let auth = |command: &str| send(meta.port, &format!("auth {} {command}\n", meta.token));
+            let state = r#"json {"op":"get_state"}"#;
+            let ready = format!("{}\n", json_ok(serde_json::json!({"state": "ready"})));
+            assert_eq!(auth(state), ready);
+            assert_eq!(auth(r#"json {"op":"shutdown"}"#), format!("{}\n", json_ok(serde_json::json!({"stopping": true}))));
+            assert_eq!(auth("status"), "ok web=off virtual=on\n");
+
+            let unauthorized = "{\"ok\":false,\"error\":\"unauthorized\"}\n";
+            let wrong = format!("{}{}", if meta.token.starts_with('0') { "1" } else { "0" }, &meta.token[1..]);
+            for request in [
+                format!("{state}\n"),
+                format!("auth {wrong} {state}\n"),
+                format!("auth {} {state}\n", &meta.token[..TOKEN_LEN - 1]),
+                format!("auth {}0 {state}\n", meta.token),
+                format!("auth {}\t {state}\n", meta.token),
+            ] {
+                assert_eq!(send(meta.port, &request), unauthorized);
+            }
+            assert_eq!(send(meta.port, "status\n"), "err unauthorized\n");
+
+            let text_at_cap = format!("status{}", " ".repeat(MAX_LINE - "status".len()));
+            assert_eq!(auth(&text_at_cap), "ok web=off virtual=on\n");
+            assert_eq!(auth(&format!("{text_at_cap} ")), "err line too long\n");
+            let json_at_cap = format!("{state}{}", " ".repeat(MAX_JSON_LINE - state.len()));
+            assert_eq!(auth(&json_at_cap), ready);
+            assert_eq!(auth(&format!("{json_at_cap} ")), format!("{}\n", json_err("line too long")));
+
+            drop(server);
+            assert!(!path.exists());
+            text_loop.join().unwrap();
+            assert_eq!(json_loop.join().unwrap(), [JsonControlReq::GetState {}, JsonControlReq::Shutdown {}, JsonControlReq::GetState {}]);
+            std::fs::remove_dir(&dir).unwrap();
+        }
+    }
 }
 
 /// Hands `request` to the main loop and waits for its answer; `err` words a failure the way the line expects.
@@ -454,10 +683,12 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn temp_socket(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("streamdeck-ctl-{name}-{}.sock", std::process::id()))
     }
 
+    #[cfg(unix)]
     fn send(path: &Path, request: &[u8]) -> String {
         let mut conn = UnixStream::connect(path).unwrap();
         conn.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -470,6 +701,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn answers_over_a_live_socket() {
         let path = temp_socket("live");
         // A stale socket from a host that died is replaced.
@@ -508,6 +740,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn tells_the_client_when_the_host_is_gone() {
         let path = temp_socket("gone");
         let (tx, rx) = mpsc::sync_channel::<ControlRequest>(QUEUE);
@@ -518,6 +751,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn leaves_a_file_that_is_not_a_socket_alone() {
         let path = temp_socket("file");
         std::fs::write(&path, "keep me").unwrap();
@@ -533,6 +767,7 @@ mod tests {
         let parse = |s: &str| serde_json::from_str::<JsonControlReq>(s);
         assert_eq!(parse(r#"{"op":"get_state"}"#).unwrap(), GetState {});
         assert_eq!(parse(r#"{"op":"list_devices"}"#).unwrap(), ListDevices {});
+        assert_eq!(parse(r#"{"op":"shutdown"}"#).unwrap(), Shutdown {});
         assert_eq!(
             parse(r#"{"op":"update_config","patch":{"web_port":48000,"monitor":"DP-2"}}"#).unwrap(),
             UpdateConfig {
@@ -564,6 +799,7 @@ mod tests {
             r#"{"op":"reboot"}"#,
             r#"{"op":"GetState"}"#,
             r#"{"op":"get_state","extra":1}"#,
+            r#"{"op":"shutdown","extra":1}"#,
             r#"{"op":"list_devices","kind":"native"}"#,
             r#"{"op":"remove_device","kind":"usb","id":"cd"}"#,
             r#"{"op":"remove_device","kind":"native"}"#,
@@ -585,6 +821,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn answers_json_requests_over_a_live_socket() {
         let path = temp_socket("json");
         let (tx, rx) = mpsc::sync_channel::<ControlRequest>(QUEUE);
@@ -641,6 +878,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn json_requests_are_refused_without_a_json_channel() {
         let path = temp_socket("nojson");
         let (tx, _rx) = mpsc::sync_channel::<ControlRequest>(QUEUE);
