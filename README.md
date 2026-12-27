@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/gleebly/StreamDeck/main/assets/streamdeck.svg" alt="StreamDeck logo" width="76" height="76">
+  <img src="assets/streamdeck.svg" alt="StreamDeck logo" width="76" height="76">
 </p>
 
 <h1 align="center">StreamDeck</h1>
