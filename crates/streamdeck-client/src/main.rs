@@ -671,7 +671,37 @@ fn main() -> Result<()> {
                     None => "Connecting to your PC…".to_string(),
                 };
                 sdl_app.show_status_splash("StreamDeck", &connecting, Color::RGB(56, 189, 248));
-                match net::race_endpoints_discovering(&socket, &target.candidates) {
+                let mut race_result = net::race_endpoints_discovering(&socket, &target.candidates);
+                // If none of a paired PC's saved addresses answered (for instance, off home Wi-Fi before its
+                // Tailscale IP was saved or after an address change), look it up directly on Tailscale by host_id.
+                if let Err(ref e) = race_result
+                    && e.downcast_ref::<net::OtherBuild>().is_none()
+                    && let Some(saved) = target.host.as_ref()
+                    && let Some(found) =
+                        net::discover_tailscale_host(&saved.host_id, args.port, Duration::from_millis(1200))
+                {
+                    log::info!(
+                        "Discovered paired PC '{}' over Tailscale at {} ({:.2} ms)",
+                        found.host_name,
+                        found.addr,
+                        found.rtt.as_secs_f64() * 1000.0
+                    );
+                    let mut seen = vec![found.addr];
+                    seen.extend(found.endpoints.iter().copied());
+                    let host_id = saved.host_id.clone();
+                    if let Err(me) = store.merge_endpoints(&host_id, &seen) {
+                        log::warn!("Could not save Tailscale addresses for {host_id}: {me:#}");
+                    }
+                    if let Some(updated) = store.get(&host_id) {
+                        target.candidates = updated.endpoint_addrs();
+                        target.host = Some(updated.clone());
+                    } else if !target.candidates.contains(&found.addr) {
+                        target.candidates.push(found.addr);
+                    }
+                    race_result = net::race_endpoints_discovering(&socket, &target.candidates)
+                        .or_else(|_| Ok((found.addr, found.rtt, found.endpoints)));
+                }
+                match race_result {
                     Ok((peer, rtt, advertised)) => {
                         // A paired PC's saved endpoints follow its address changes.
                         if let Some(host_id) = target.host.as_ref().map(|h| h.host_id.clone()) {
@@ -686,6 +716,15 @@ fn main() -> Result<()> {
                             if let Some(updated) = store.get(&host_id) {
                                 target.candidates = updated.endpoint_addrs();
                                 target.host = Some(updated.clone());
+                            }
+                        } else {
+                            // CLI --host mode: keep live-advertised endpoints (including Tailscale) in memory
+                            // so mid-stream failover and reconnect can swap to them too.
+                            for ep in advertised {
+                                let canonical = SocketAddr::new(ep.ip().to_canonical(), ep.port());
+                                if target.candidates.len() < 16 && !target.candidates.contains(&canonical) {
+                                    target.candidates.push(canonical);
+                                }
                             }
                         }
                         (peer, rtt)

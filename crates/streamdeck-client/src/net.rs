@@ -630,8 +630,11 @@ pub fn race_endpoints_discovering(
     let is_lan = |lbl: &str| matches!(lbl, "LAN" | "LAN-V6");
     let mut sent_wave1 = false;
     let mut sent_wave2 = false;
+    let mut sent_wave3 = false;
     let mut discovered_extra_at: Option<Instant> = None;
-    let mut deadline = Instant::now() + Duration::from_millis(600);
+    // Allow up to 1.2s while no path has replied yet so cold Tailscale WireGuard/DERP handshakes can complete
+    // on the first try; once any path replies we bound the remaining wait to keep healthy connects fast.
+    let mut deadline = start + Duration::from_millis(1200);
     let mut buf = [0u8; 512];
     let mut other_build: Option<u8> = None;
 
@@ -651,13 +654,23 @@ pub fn race_endpoints_discovering(
         if !sent_wave2 && start.elapsed() >= Duration::from_millis(260) {
             if !have_lan {
                 let ping2 = encode_ping(0, start.elapsed().as_micros() as u64);
+                let any_reply = best.is_some();
                 for &c in &probed {
-                    if classify_path(c) != "TAILSCALE" {
+                    // Only skip Tailscale when a path has already answered; if nothing has answered yet,
+                    // re-ping Tailscale too so a cold WireGuard handshake gets another probe once it is up.
+                    if !any_reply || classify_path(c) != "TAILSCALE" {
                         let _ = socket.send_to(&ping2, c);
                     }
                 }
             }
             sent_wave2 = true;
+        }
+        if !sent_wave3 && best.is_none() && start.elapsed() >= Duration::from_millis(550) {
+            let ping3 = encode_ping(0, start.elapsed().as_micros() as u64);
+            for &c in &probed {
+                let _ = socket.send_to(&ping3, c);
+            }
+            sent_wave3 = true;
         }
 
         let Ok((n, peer)) = socket.recv_from(&mut buf) else {
@@ -715,17 +728,22 @@ pub fn race_endpoints_discovering(
 
             let newly_added = add_discovered_endpoints(&mut probed, extra_eps, allow_loopback);
             advertised.extend(newly_added.iter().copied());
+            let reply_now = Instant::now();
             if !newly_added.is_empty() {
-                discovered_extra_at = Some(Instant::now());
+                discovered_extra_at = Some(reply_now);
                 let ping_disc = encode_ping(0, start.elapsed().as_micros() as u64);
                 for ep in newly_added {
                     log::info!("Probing live-discovered host endpoint {ep}...");
                     let _ = socket.send_to(&ping_disc, ep);
                 }
-                let ext_deadline = Instant::now() + Duration::from_millis(220);
-                if ext_deadline > deadline {
-                    deadline = ext_deadline;
-                }
+                let ext_deadline = reply_now + Duration::from_millis(220);
+                // Keep the original 600ms cap for warm replies, or 220ms after discovering new endpoints.
+                let warm_cap = (start + Duration::from_millis(600)).max(ext_deadline);
+                deadline = deadline.min(warm_cap).max(ext_deadline);
+            } else {
+                // Once we have a reply and no new endpoints were discovered, don't sit for the full cold budget.
+                let warm_cap = (start + Duration::from_millis(600)).min(reply_now + Duration::from_millis(220));
+                deadline = deadline.min(warm_cap);
             }
 
             if is_lan(label) && rtt < Duration::from_millis(5) {
@@ -2471,9 +2489,94 @@ fn local_ipv4_broadcasts() -> Vec<std::net::Ipv4Addr> {
     Vec::new()
 }
 
-/// Asks every StreamDeck PC on the local IPv4 networks to say who it is: a `DiscoverReq` with a fresh random nonce
-/// to the limited broadcast address, each local subnet's broadcast address and this machine itself, collecting
-/// answers for `timeout`. One entry per PC, fastest first. Fails soft: no network gives an empty list.
+/// Most online Tailscale peers probed during discovery so large tailnets stay bounded.
+const MAX_TAILSCALE_DISCOVER_PEERS: usize = 32;
+
+/// Parses `tailscale status --json` and returns `(ip, port)` endpoints of online peers (IPv4 first, then IPv6).
+fn parse_tailscale_status_peers(json: &str, port: u16) -> Vec<SocketAddr> {
+    #[derive(serde::Deserialize)]
+    struct TsStatus {
+        #[serde(rename = "BackendState", default)]
+        backend_state: String,
+        #[serde(rename = "Peer", default)]
+        peer: Option<std::collections::HashMap<String, TsPeer>>,
+    }
+    #[derive(serde::Deserialize)]
+    struct TsPeer {
+        #[serde(rename = "Online", default)]
+        online: bool,
+        #[serde(rename = "TailscaleIPs", default)]
+        tailscale_ips: Vec<String>,
+    }
+
+    let Ok(status) = serde_json::from_str::<TsStatus>(json) else {
+        return Vec::new();
+    };
+    if status.backend_state != "Running" {
+        return Vec::new();
+    }
+    let Some(peers) = status.peer else {
+        return Vec::new();
+    };
+    let mut v4s = Vec::new();
+    let mut v6s = Vec::new();
+    for p in peers.into_values().filter(|p| p.online).take(MAX_TAILSCALE_DISCOVER_PEERS) {
+        for raw in p.tailscale_ips {
+            let Ok(ip) = raw.trim().parse::<IpAddr>() else { continue };
+            let addr = SocketAddr::new(ip, port);
+            match ip {
+                IpAddr::V4(_) if !v4s.contains(&addr) => v4s.push(addr),
+                IpAddr::V6(_) if !v6s.contains(&addr) => v6s.push(addr),
+                _ => {}
+            }
+        }
+    }
+    v4s.extend(v6s);
+    v4s
+}
+
+/// Candidate `tailscale` executable paths, including common SteamOS/Decky locations outside default Gaming Mode `PATH`.
+fn tailscale_cli_candidates() -> Vec<std::path::PathBuf> {
+    let mut bins = vec![std::path::PathBuf::from("tailscale")];
+    #[cfg(target_os = "linux")]
+    {
+        for p in ["/usr/bin/tailscale", "/usr/local/bin/tailscale", "/opt/tailscale/tailscale"] {
+            bins.push(std::path::PathBuf::from(p));
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            let home = std::path::PathBuf::from(home);
+            bins.push(home.join(".local/bin/tailscale"));
+            bins.push(home.join("tailscale/tailscale"));
+            bins.push(home.join("homebrew/plugins/tailscale-control/bin/tailscale"));
+        }
+    }
+    bins
+}
+
+/// Online peers' Tailscale addresses on `port` from the local Tailscale daemon (`tailscale status --json`).
+/// Returns empty cleanly if Tailscale is not installed or not running.
+pub fn tailscale_peer_addrs(port: u16) -> Vec<SocketAddr> {
+    for bin in tailscale_cli_candidates() {
+        if bin.is_absolute() && !bin.is_file() {
+            continue;
+        }
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.args(["status", "--json"])
+            .env_remove("LD_LIBRARY_PATH")
+            .env_remove("LD_PRELOAD");
+        if let Ok(out) = cmd.output()
+            && out.status.success()
+        {
+            return parse_tailscale_status_peers(&String::from_utf8_lossy(&out.stdout), port);
+        }
+    }
+    Vec::new()
+}
+
+/// Asks every StreamDeck PC on the local IPv4 networks (and any online Tailscale peers) to say who it is:
+/// a `DiscoverReq` with a fresh random nonce to the limited broadcast address, each local subnet's broadcast
+/// address, online Tailscale peers, and this machine itself, collecting answers for `timeout`. One entry per PC,
+/// fastest first. Fails soft: no network gives an empty list.
 pub fn discover_lan_hosts(port: u16, timeout: Duration) -> Vec<DiscoveredHost> {
     let nonce: [u8; 16] = match streamdeck_proto::pairing::random_bytes() {
         Ok(n) => n,
@@ -2498,6 +2601,11 @@ pub fn discover_lan_hosts(port: u16, timeout: Duration) -> Vec<DiscoveredHost> {
     let mut targets = vec![SocketAddr::from(([255, 255, 255, 255], port))];
     targets.extend(local_ipv4_broadcasts().into_iter().map(|b| SocketAddr::from((b, port))));
     targets.push(SocketAddr::from(([127, 0, 0, 1], port)));
+    for ts_ep in tailscale_peer_addrs(port) {
+        if ts_ep.is_ipv4() && !targets.contains(&ts_ep) {
+            targets.push(ts_ep);
+        }
+    }
     let req = encode_discover_req(&nonce);
     let send_all = || {
         for t in &targets {
@@ -2509,6 +2617,62 @@ pub fn discover_lan_hosts(port: u16, timeout: Duration) -> Vec<DiscoveredHost> {
     let start = Instant::now();
     send_all();
     collect_discover_replies(&sock, &nonce, start, start + timeout, send_all, |_| true)
+}
+
+/// Probes online Tailscale peers for a specific paired PC (`host_id_hex`). Used when none of a paired PC's
+/// saved endpoints respond (for example, when leaving home Wi-Fi before the PC's Tailscale IP was saved).
+pub fn discover_tailscale_host(host_id_hex: &str, port: u16, timeout: Duration) -> Option<DiscoveredHost> {
+    let peers = tailscale_peer_addrs(port);
+    if peers.is_empty() {
+        return None;
+    }
+    let nonce: [u8; 16] = streamdeck_proto::pairing::random_bytes().ok()?;
+    let sock = create_dual_stack_client_socket()
+        .inspect_err(|e| log::warn!("No socket for Tailscale discovery: {e}"))
+        .ok()?;
+    let targets: Vec<SocketAddr> = peers.into_iter().map(to_v6_mapped).collect();
+    let req = encode_discover_req(&nonce);
+    let send_all = || {
+        for &t in &targets {
+            let _ = sock.send_to(&req, t);
+        }
+    };
+    let start = Instant::now();
+    let deadline = start + timeout;
+    send_all();
+    let mut wave1 = false;
+    let mut wave2 = false;
+    let mut buf = [0u8; 1500];
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        if !wave1 && start.elapsed() >= timeout / 3 {
+            send_all();
+            wave1 = true;
+        }
+        if !wave2 && start.elapsed() >= (timeout * 2) / 3 {
+            send_all();
+            wave2 = true;
+        }
+        let wait = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(30))
+            .max(Duration::from_millis(1));
+        if sock.set_read_timeout(Some(wait)).is_err() {
+            return None;
+        }
+        let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
+        if !targets.contains(&to_v6_mapped(from)) {
+            continue;
+        }
+        if let Some(found) = parse_discover_reply(&buf[..n], from, &nonce, start.elapsed())
+            && found.host_id_hex.eq_ignore_ascii_case(host_id_hex)
+        {
+            return Some(found);
+        }
+    }
 }
 
 /// Asks the one address `addr` (a typed-in IP, a Tailscale address, IPv4 or IPv6) whether a StreamDeck PC is there,
@@ -3477,6 +3641,56 @@ mod tests {
         });
         assert_eq!(to_v6_mapped(picked), to_v6_mapped(host_addr));
         assert!(rtt >= Duration::from_millis(4), "a reply from the future counted as zero RTT: rtt={rtt:?}");
+    }
+
+    #[test]
+    fn race_endpoints_waits_for_slow_cold_start_reply() {
+        // Simulate a cold Tailscale WireGuard handshake dropping the first two pings and answering wave 3.
+        let host = UdpSocket::bind("[::1]:0").unwrap();
+        host.set_read_timeout(Some(Duration::from_millis(1000))).unwrap();
+        let host_addr = host.local_addr().unwrap();
+        let client = create_dual_stack_client_socket().unwrap();
+        let responder = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let mut seen = 0u32;
+            while let Ok((n, from)) = host.recv_from(&mut buf) {
+                if let Ok((PacketType::Ping, 0, body)) = parse_header(&buf[..n])
+                    && let Ok(ts) = decode_ping_pong(body)
+                {
+                    seen += 1;
+                    if seen >= 3 {
+                        let _ = host.send_to(&encode_pong_with_endpoints(0, ts, &[]), from);
+                        break;
+                    }
+                }
+            }
+            seen
+        });
+        let (picked, _rtt) = race_endpoints(&client, &[host_addr]).unwrap();
+        let seen = responder.join().unwrap();
+        assert_eq!(to_v6_mapped(picked), to_v6_mapped(host_addr));
+        assert!(seen >= 3, "expected at least 3 probe waves before answering, got {seen}");
+    }
+
+    #[test]
+    fn parses_online_tailscale_peers_ipv4_first() {
+        let json = r#"{
+            "BackendState": "Running",
+            "Peer": {
+                "a": { "Online": true, "TailscaleIPs": ["100.84.178.10", "fd7a:115c:a1e0::4d30:b20b"] },
+                "b": { "Online": false, "TailscaleIPs": ["100.81.60.43", "fd7a:115c:a1e0::b30:3c2c"] }
+            }
+        }"#;
+        let peers = parse_tailscale_status_peers(json, 47998);
+        assert_eq!(
+            peers,
+            vec![
+                "100.84.178.10:47998".parse::<SocketAddr>().unwrap(),
+                "[fd7a:115c:a1e0::4d30:b20b]:47998".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+        assert!(parse_tailscale_status_peers(r#"{"BackendState":"Stopped","Peer":{}}"#, 47998).is_empty());
+        assert!(parse_tailscale_status_peers(r#"{"BackendState":"Running","Peer":null}"#, 47998).is_empty());
     }
 
     fn jpeg_of(width: u32, height: u32) -> Vec<u8> {

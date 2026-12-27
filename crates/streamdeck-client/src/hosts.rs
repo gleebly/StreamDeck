@@ -118,6 +118,82 @@ impl SavedHost {
         changed
     }
 
+    /// Merges freshly discovered/advertised endpoints. Unlike `add_endpoints`, when the list is already at
+    /// `MAX_ENDPOINTS` it evicts an older stale entry (preferring the most-crowded path class, such as rotated
+    /// IPv6 addresses) rather than dropping a newly discovered Tailscale or LAN address.
+    fn merge_live_endpoints(&mut self, eps: impl IntoIterator<Item = SocketAddr>) -> bool {
+        let mut incoming: Vec<String> = Vec::new();
+        for ep in eps.into_iter().map(canonical).filter(|e| usable_endpoint(*e)) {
+            let text = ep.to_string();
+            if !incoming.contains(&text) {
+                incoming.push(text);
+            }
+        }
+        let mut changed = false;
+        for text in &incoming {
+            if self.endpoints.contains(text) {
+                continue;
+            }
+            if self.endpoints.len() >= MAX_ENDPOINTS {
+                let Some(victim) = self.eviction_index(&incoming, text) else {
+                    break;
+                };
+                self.endpoints.remove(victim);
+            }
+            self.endpoints.push(text.clone());
+            changed = true;
+        }
+        changed
+    }
+
+    /// Picks which existing endpoint to drop when the list is full, protecting sole entries of other path
+    /// classes (so a flood of rotated IPv6 addresses cannot evict the sole LAN or Tailscale endpoint).
+    fn eviction_index(&self, keep: &[String], incoming: &str) -> Option<usize> {
+        let bucket = |s: &str| -> u8 {
+            match s.parse::<SocketAddr>().ok().map(|a| crate::net::classify_path(a)) {
+                Some("LAN" | "LAN-V6") => 0,
+                Some("TAILSCALE") => 1,
+                _ => 2,
+            }
+        };
+        let mut counts = [0usize; 3];
+        for ep in &self.endpoints {
+            counts[bucket(ep) as usize] += 1;
+        }
+        let incoming_bucket = bucket(incoming);
+        // 1. Prefer a non-incoming entry from any crowded class (count > 1) or from the incoming class itself.
+        if let Some((idx, _)) = self
+            .endpoints
+            .iter()
+            .enumerate()
+            .filter(|(_, ep)| !keep.contains(ep))
+            .filter(|(_, ep)| {
+                let b = bucket(ep);
+                counts[b as usize] > 1 || b == incoming_bucket
+            })
+            .max_by_key(|&(idx, ep)| {
+                let b = bucket(ep);
+                (counts[b as usize], b == incoming_bucket, std::cmp::Reverse(idx))
+            })
+        {
+            return Some(idx);
+        }
+        // 2. Otherwise evict the oldest entry from the most-crowded class (count > 1) without touching a
+        //    sole entry of another class, or fall back to any non-incoming entry.
+        self.endpoints
+            .iter()
+            .enumerate()
+            .filter(|(_, ep)| {
+                let b = bucket(ep);
+                counts[b as usize] > 1 || !keep.contains(ep)
+            })
+            .max_by_key(|&(idx, ep)| {
+                let b = bucket(ep);
+                (counts[b as usize] > 1, counts[b as usize], b == incoming_bucket, std::cmp::Reverse(idx))
+            })
+            .map(|(idx, _)| idx)
+    }
+
     /// Why this entry cannot be used, if it cannot.
     fn invalid_reason(&self) -> Option<&'static str> {
         let bad = |s: &str| s.is_empty() || s.len() > MAX_FIELD || s.chars().any(char::is_control);
@@ -301,7 +377,12 @@ impl HostStore {
 
     /// Adds endpoints found for `host_id` (by discovery, or a `Pong`). Whether anything changed.
     pub fn merge_endpoints(&mut self, host_id: &str, discovered: &[SocketAddr]) -> Result<bool> {
-        self.mutate(|hosts| hosts.iter_mut().find(|h| h.host_id == host_id).is_some_and(|h| h.add_endpoints(discovered.iter().copied())))
+        self.mutate(|hosts| {
+            hosts
+                .iter_mut()
+                .find(|h| h.host_id == host_id)
+                .is_some_and(|h| h.merge_live_endpoints(discovered.iter().copied()))
+        })
     }
 
     /// Notes that `host_id` was just connected to.
@@ -579,6 +660,28 @@ mod tests {
         assert_eq!(store.get("a1").unwrap().endpoints.len(), MAX_ENDPOINTS);
         // Saved: a reload sees the same.
         assert_eq!(HostStore::load_from(&dir.file()).unwrap().get("a1").unwrap().endpoints.len(), MAX_ENDPOINTS);
+    }
+
+    #[test]
+    fn full_endpoint_list_evicts_crowded_stale_entries_for_tailscale() {
+        let dir = TempDir::new("evict-ts");
+        let mut store = HostStore::load_from(&dir.file()).unwrap();
+        store.upsert_from_bundle(&bundle("a1", "k"), addr("192.168.5.13:47998"), 10).unwrap();
+        // Fill remaining slots with rotated global IPv6 addresses.
+        let rotated: Vec<SocketAddr> = (2..=15)
+            .map(|i| format!("[2403:581b:8899::{i}]:47998").parse().unwrap())
+            .collect();
+        store.merge_endpoints("a1", &rotated).unwrap();
+        assert_eq!(store.get("a1").unwrap().endpoints.len(), MAX_ENDPOINTS);
+        // Now the host advertises its Tailscale IPv4 & IPv6 — both must be saved while keeping LAN intact.
+        let ts_v4 = addr("100.84.178.10:47998");
+        let ts_v6 = addr("[fd7a:115c:a1e0::4d30:b20b]:47998");
+        assert!(store.merge_endpoints("a1", &[ts_v4, ts_v6]).unwrap());
+        let eps = &store.get("a1").unwrap().endpoints;
+        assert_eq!(eps.len(), MAX_ENDPOINTS);
+        assert!(eps.contains(&"192.168.5.13:47998".to_string()), "LAN kept: {eps:?}");
+        assert!(eps.contains(&"100.84.178.10:47998".to_string()), "Tailscale v4 saved: {eps:?}");
+        assert!(eps.contains(&"[fd7a:115c:a1e0::4d30:b20b]:47998".to_string()), "Tailscale v6 saved: {eps:?}");
     }
 
     #[test]
