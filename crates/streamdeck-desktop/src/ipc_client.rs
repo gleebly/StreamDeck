@@ -238,6 +238,7 @@ pub struct AppSnapshot {
     pub devices: DeviceList,
     pub devices_error: Option<String>,
     pub service: ServiceStatus,
+    pub zerotier_endpoints: Vec<String>,
     pub web_urls: Vec<String>,
     /// The QR code of `web_urls[0]`.
     pub qr_svg: Option<String>,
@@ -468,6 +469,14 @@ impl Backend {
             .unwrap_or(state.config.web_port);
         let web_urls = net::web_urls(&addrs, port);
         let qr_svg = web_urls.first().and_then(|url| qr::svg_for(url).ok());
+        let zerotier_endpoints = addrs
+            .zerotier_v4
+            .iter()
+            .copied()
+            .map(std::net::IpAddr::from)
+            .chain(addrs.zerotier_v6.iter().copied().map(std::net::IpAddr::from))
+            .map(|ip| std::net::SocketAddr::from((ip, state.udp_port)).to_string())
+            .collect();
         let input = DiagInput {
             host_online,
             host_version: state.version.clone(),
@@ -485,6 +494,7 @@ impl Backend {
             devices,
             devices_error,
             service,
+            zerotier_endpoints,
             web_urls,
             qr_svg,
             diagnostics_summary,
@@ -766,9 +776,15 @@ mod tests {
 
         let addrs = LocalAddrs {
             lan_v4: Some("10.0.0.7".parse().unwrap()),
+            zerotier_v4: vec!["10.51.2.48".parse().unwrap()],
+            zerotier_v6: vec!["fc12:3456::1".parse().unwrap()],
             ..LocalAddrs::default()
         };
         let snap = backend.snapshot_with(addrs, ServiceStatus::default());
+        assert_eq!(
+            snap.zerotier_endpoints,
+            ["10.51.2.48:47998", "[fc12:3456::1]:47998"]
+        );
         assert!(!snap.host_online);
         assert_eq!(snap.host_error, None);
         assert_eq!(
@@ -778,8 +794,14 @@ mod tests {
             ),
             ("Den", 48100)
         );
-        assert_eq!(snap.state.runtime.endpoints, ["10.0.0.7:47998"]);
-        assert_eq!(snap.web_urls, ["https://10.0.0.7:48100"]);
+        assert_eq!(
+            snap.state.runtime.endpoints,
+            ["10.0.0.7:47998", "10.51.2.48:47998"]
+        );
+        assert_eq!(
+            snap.web_urls,
+            ["https://10.0.0.7:48100", "https://10.51.2.48:48100"]
+        );
         assert!(snap.qr_svg.is_some());
         assert_eq!(snap.devices.native.len(), 2);
         assert_eq!(snap.devices.browser[0].name, "Living room TV");

@@ -166,10 +166,24 @@
   }
 
   function endpointKind(addr) {
+    if (/^\[fd7a:115c:a1e0:/i.test(addr)) return 'Tailscale IPv6';
     if (addr.startsWith('[')) return 'IPv6';
     const m = /^100\.(\d+)\./.exec(addr);
     if (m && Number(m[1]) >= 64 && Number(m[1]) <= 127) return 'Tailscale';
     return 'Home network';
+  }
+
+  function connectionEndpoints(snapshot) {
+    const zeroTier = new Set(snapshot.zerotier_endpoints || []);
+    const advertised = (snapshot.state.runtime || {}).endpoints || [];
+    return Array.from(new Set([...advertised, ...zeroTier]))
+      .filter((addr) => typeof addr === 'string')
+      .map((addr) => [
+        addr,
+        zeroTier.has(addr)
+          ? (addr.startsWith('[') ? 'ZeroTier IPv6' : 'ZeroTier')
+          : endpointKind(addr),
+      ]);
   }
 
   // ---------- Talking to the app ----------
@@ -510,8 +524,8 @@
 
   function endpointItems(endpoints, prefix) {
     if (!endpoints.length) return [h('li', { class: 'help', text: 'No network address found. Is this PC connected?' })];
-    return endpoints.map((addr) => h('li', { class: 'endpoint' },
-      h('span', { class: 'tag' + (endpointKind(addr) === 'Home network' ? ' tag-ok' : ''), text: endpointKind(addr) }),
+    return endpoints.map(([addr, kind]) => h('li', { class: 'endpoint' },
+      h('span', { class: 'tag' + (kind === 'Home network' ? ' tag-ok' : ''), text: kind }),
       h('code', { text: addr }),
       copyButton(addr, 'address ' + addr, prefix + addr)));
   }
@@ -538,9 +552,8 @@
 
   function renderQuickConnect(s) {
     const st = s.state;
-    const rt = st.runtime || {};
     setText('qc-name', st.effective_host_name || '—');
-    const endpoints = (rt.endpoints || []).filter((e) => typeof e === 'string');
+    const endpoints = connectionEndpoints(s);
     rebuild($('qc-endpoints'), JSON.stringify(endpoints), () => endpointItems(endpoints, 'qc-copy-'));
     const url = (s.web_urls || [])[0] || '';
     setText('qc-url', url || 'No address found');
@@ -759,9 +772,8 @@
   function renderSync() {
     if (!ui.snap) return;
     const s = ui.snap;
-    const rt = s.state.runtime || {};
     setText('sync-host-name', s.state.effective_host_name || 'this PC');
-    const endpoints = (rt.endpoints || []).filter((e) => typeof e === 'string');
+    const endpoints = connectionEndpoints(s);
     rebuild($('sync-deck-addrs'), JSON.stringify(endpoints), () => endpointItems(endpoints, 'sync-copy-'));
     const url = (s.web_urls || [])[0] || '';
     setText('sync-url', url || 'No address found');
