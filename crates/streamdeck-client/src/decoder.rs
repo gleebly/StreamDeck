@@ -205,7 +205,41 @@ fn direct_ten_bit_chain(chain: &str, output: FrameOutput) -> Option<&str> {
     if output == FrameOutput::Nv12 {
         return None;
     }
-    chain.strip_suffix(" ! vapostproc qos=false").or_else(|| chain.strip_suffix(" ! d3d11convert"))
+    chain
+        .strip_suffix(" ! vapostproc qos=false")
+        .or_else(|| chain.strip_suffix(" ! d3d11convert ! d3d11download"))
+        .or_else(|| chain.strip_suffix(" ! d3d11convert"))
+}
+
+fn output_stage(
+    decode_chain: &str,
+    direct: bool,
+    dmabuf: bool,
+    native_nv12: bool,
+    has_d3d11download: bool,
+    has_videoconvert: bool,
+) -> &'static str {
+    let needs_d3d11_download =
+        decode_chain.contains("d3d11") && !decode_chain.ends_with("d3d11download") && has_d3d11download;
+    if dmabuf {
+        "video/x-raw(memory:DMABuf),format=DMA_DRM"
+    } else if direct {
+        if needs_d3d11_download {
+            "d3d11download ! video/x-raw,format=P010_10LE"
+        } else {
+            "video/x-raw,format=P010_10LE"
+        }
+    } else if native_nv12 {
+        if needs_d3d11_download {
+            "d3d11download ! video/x-raw,format=NV12"
+        } else {
+            "video/x-raw,format=NV12"
+        }
+    } else if has_videoconvert {
+        "videoconvert ! video/x-raw,format=NV12"
+    } else {
+        "video/x-raw,format=NV12"
+    }
 }
 
 pub struct VideoDecoder {
@@ -248,7 +282,21 @@ fn supports_hevc_main10_va() -> bool {
 }
 
 fn supports_hevc_main10_d3d11() -> bool {
-    has_element("d3d11h265dec") && has_element("d3d11convert")
+    if !has_element("d3d11convert") || !has_element("d3d11download") {
+        return false;
+    }
+    let Some(factory) = gst::ElementFactory::find("d3d11h265dec") else {
+        return false;
+    };
+    for tpl in factory.static_pad_templates() {
+        if tpl.direction() == gst::PadDirection::Sink {
+            let caps_str = tpl.caps().to_string();
+            if caps_str.contains("main-10") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn find_decoder_chain(codec: VideoCodec) -> Option<(&'static str, &'static str, bool)> {
@@ -258,9 +306,9 @@ fn find_decoder_chain(codec: VideoCodec) -> Option<(&'static str, &'static str, 
             let caps = "video/x-h265,stream-format=byte-stream,alignment=au";
             if supports_hevc_main10_d3d11() {
                 return Some(if has_element("h265parse") {
-                    (caps, "h265parse ! d3d11h265dec ! d3d11convert", true)
+                    (caps, "h265parse ! d3d11h265dec ! d3d11convert ! d3d11download", true)
                 } else {
-                    (caps, "d3d11h265dec ! d3d11convert", true)
+                    (caps, "d3d11h265dec ! d3d11convert ! d3d11download", true)
                 });
             }
             if !supports_hevc_main10_va() {
@@ -430,17 +478,14 @@ impl VideoDecoder {
         let dmabuf = output == FrameOutput::DmaBuf
             && (decode_chain.contains("vah26") || decode_chain.contains("vaav1"));
         let decode_chain = direct.unwrap_or(decode_chain);
-        let post = if dmabuf {
-            "video/x-raw(memory:DMABuf),format=DMA_DRM"
-        } else if direct.is_some() {
-            "video/x-raw,format=P010_10LE"
-        } else if native_nv12 {
-            "video/x-raw,format=NV12"
-        } else if has_element("videoconvert") {
-            "videoconvert ! video/x-raw,format=NV12"
-        } else {
-            "video/x-raw,format=NV12"
-        };
+        let post = output_stage(
+            decode_chain,
+            direct.is_some(),
+            dmabuf,
+            native_nv12,
+            has_element("d3d11download"),
+            has_element("videoconvert"),
+        );
 
         // `do-timestamp=false` preserves our exact per-frame monotonic nanosecond PTS for exact decode_ms!
         // `enable-last-sample=false async=false` keeps GstBaseSink from holding an extra DMABuf surface reference.
@@ -781,10 +826,16 @@ mod tests {
     fn ten_bit_skips_the_conversion_after_the_decoder() {
         let va = "h265parse ! vah265dec discard-corrupted-frames=true ! vapostproc qos=false";
         let d3d11 = "h265parse ! d3d11h265dec ! d3d11convert";
+        let d3d11_dl = "h265parse ! d3d11h265dec ! d3d11convert ! d3d11download";
         for output in [FrameOutput::TenBit, FrameOutput::DmaBuf] {
             assert_eq!(direct_ten_bit_chain(va, output), Some("h265parse ! vah265dec discard-corrupted-frames=true"));
             assert_eq!(direct_ten_bit_chain(d3d11, output), Some("h265parse ! d3d11h265dec"));
+            assert_eq!(direct_ten_bit_chain(d3d11_dl, output), Some("h265parse ! d3d11h265dec"));
             assert_eq!(direct_ten_bit_chain("d3d11h265dec ! d3d11convert", output), Some("d3d11h265dec"));
+            assert_eq!(
+                direct_ten_bit_chain("d3d11h265dec ! d3d11convert ! d3d11download", output),
+                Some("d3d11h265dec")
+            );
             // Nothing to skip: 8-bit chains and software decoders stay as they are.
             assert_eq!(direct_ten_bit_chain("h265parse ! vah265dec discard-corrupted-frames=true", output), None);
             assert_eq!(direct_ten_bit_chain("av1parse ! dav1ddec", output), None);
@@ -793,6 +844,60 @@ mod tests {
         // An NV12 renderer needs the conversion.
         assert_eq!(direct_ten_bit_chain(va, FrameOutput::Nv12), None);
         assert_eq!(direct_ten_bit_chain(d3d11, FrameOutput::Nv12), None);
+        assert_eq!(direct_ten_bit_chain(d3d11_dl, FrameOutput::Nv12), None);
+    }
+
+    #[test]
+    fn d3d11_chains_download_to_system_memory_without_duplication() {
+        // Hevc10 NV12 already ends with d3d11download — do not duplicate it.
+        assert_eq!(
+            output_stage(
+                "h265parse ! d3d11h265dec ! d3d11convert ! d3d11download",
+                false,
+                false,
+                true,
+                true,
+                true
+            ),
+            "video/x-raw,format=NV12"
+        );
+        // Hevc10 TenBit strips " ! d3d11convert ! d3d11download", so output_stage adds d3d11download once.
+        let ten_bit = direct_ten_bit_chain("h265parse ! d3d11h265dec ! d3d11convert ! d3d11download", FrameOutput::TenBit);
+        assert_eq!(ten_bit, Some("h265parse ! d3d11h265dec"));
+        assert_eq!(
+            output_stage(ten_bit.unwrap(), true, false, true, true, true),
+            "d3d11download ! video/x-raw,format=P010_10LE"
+        );
+        // 8-bit D3D11 decoders targeting system-memory NV12 get d3d11download appended once.
+        for chain in [
+            "h265parse ! d3d11h265dec",
+            "h264parse ! d3d11h264dec",
+            "av1parse ! d3d11av1dec",
+        ] {
+            assert_eq!(
+                output_stage(chain, false, false, true, true, true),
+                "d3d11download ! video/x-raw,format=NV12"
+            );
+            assert_eq!(
+                output_stage(chain, false, false, true, false, true),
+                "video/x-raw,format=NV12"
+            );
+        }
+        // Linux VA-API paths stay unchanged.
+        let va = "h265parse ! vah265dec discard-corrupted-frames=true ! vapostproc qos=false";
+        let va_direct = direct_ten_bit_chain(va, FrameOutput::DmaBuf).unwrap();
+        assert_eq!(
+            output_stage(va_direct, true, true, true, true, true),
+            "video/x-raw(memory:DMABuf),format=DMA_DRM"
+        );
+        assert_eq!(
+            output_stage(va_direct, true, false, true, true, true),
+            "video/x-raw,format=P010_10LE"
+        );
+        assert_eq!(
+            output_stage(va, false, false, true, true, true),
+            "video/x-raw,format=NV12"
+        );
     }
 
     /// Needs a GPU: `SDL_VIDEODRIVER=offscreen cargo test -p streamdeck-client -- --ignored --test-threads=1`
