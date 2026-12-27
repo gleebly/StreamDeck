@@ -397,6 +397,11 @@ impl VideoEncoder {
                         .map_or(0, |b| b.peek_memory(0).as_ptr() as usize);
                     let is_repeat =
                         previous.swap(memory, Ordering::Relaxed) == memory && memory != 0 && repeats_share_memory;
+                    // Unwanted keepalive repeats are not backpressure drops: drop them quietly before touching
+                    // `held_back` or `note_held_back`.
+                    if is_repeat && !gate_probe.lock().unwrap().wants_repeat(now) {
+                        return gst::PadProbeReturn::Drop;
+                    }
                     // While the link is backed up, skip the frame here rather than after conversion: no GPU work,
                     // and nothing enters `entered_gpu` that the encoder will never pop.
                     if tx_probe.is_backed_up() || !abr_probe.lock().unwrap().may_encode(now) {

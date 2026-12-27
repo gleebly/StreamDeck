@@ -98,10 +98,23 @@ pub struct SdlApp {
 
 impl SdlApp {
     pub fn init(width: u32, height: u32, fullscreen: bool) -> Result<Self> {
-        #[cfg(target_os = "linux")]
-        if std::env::var_os("SDL_RENDER_DRIVER").is_none() {
-            sdl2::hint::set("SDL_RENDER_DRIVER", "opengl");
-        }
+        #[cfg(target_os = "windows")]
+        sdl2::hint::set("SDL_HINT_WINDOWS_DPI_AWARENESS", "permonitorv2");
+        let defaulted_opengl = {
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            {
+                if std::env::var_os("SDL_RENDER_DRIVER").is_none() {
+                    sdl2::hint::set("SDL_RENDER_DRIVER", "opengl");
+                    true
+                } else {
+                    false
+                }
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            {
+                false
+            }
+        };
         sdl2::hint::set("SDL_RENDER_VSYNC", "0");
         sdl2::hint::set("SDL_RENDER_SCALE_QUALITY", "best");
         sdl2::hint::set("SDL_RENDER_BATCHING", "1");
@@ -123,7 +136,7 @@ impl SdlApp {
 
         let open_canvas = || -> Result<Canvas<Window>> {
             let mut win_builder = video.window("StreamDeck", width, height);
-            win_builder.position_centered().resizable();
+            win_builder.position_centered().resizable().allow_highdpi();
             if fullscreen {
                 win_builder.fullscreen_desktop();
             }
@@ -133,17 +146,47 @@ impl SdlApp {
             })
         };
         // On X11 (Gaming Mode) SDL prefers GLX, which cannot show the decoder's surfaces without copying.
-        const FORCE_EGL: &str = "SDL_VIDEO_X11_FORCE_EGL";
-        sdl2::hint::set(FORCE_EGL, "1");
-        let canvas = match open_canvas() {
-            Ok(canvas) => canvas,
-            Err(e) => {
-                log::warn!("{e:#}; retrying without EGL");
-                sdl2::hint::set(FORCE_EGL, "0");
-                open_canvas()?
+        #[cfg(target_os = "linux")]
+        let canvas = {
+            const FORCE_EGL: &str = "SDL_VIDEO_X11_FORCE_EGL";
+            sdl2::hint::set(FORCE_EGL, "1");
+            match open_canvas() {
+                Ok(canvas) => canvas,
+                Err(e) => {
+                    log::warn!("{e:#}; retrying without EGL");
+                    sdl2::hint::set(FORCE_EGL, "0");
+                    open_canvas()?
+                }
             }
         };
-        log::info!("SDL2 renderer active: {} on {}", canvas.info().name, video.current_video_driver());
+        #[cfg(target_os = "windows")]
+        let canvas = match open_canvas() {
+            Ok(canvas) => canvas,
+            Err(e) if defaulted_opengl => {
+                log::warn!("{e:#}; retrying with default SDL renderer");
+                sdl2::hint::set("SDL_RENDER_DRIVER", "");
+                open_canvas()?
+            }
+            Err(e) => return Err(e),
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        let canvas = {
+            let _ = defaulted_opengl;
+            open_canvas()?
+        };
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        let _ = defaulted_opengl;
+        let (lw, lh) = canvas.window().size();
+        let (ow, oh) = canvas.output_size().unwrap_or((lw, lh));
+        log::info!(
+            "SDL2 renderer active: {} on {} (window {}x{}, drawable {}x{})",
+            canvas.info().name,
+            video.current_video_driver(),
+            lw,
+            lh,
+            ow,
+            oh
+        );
 
         let gl_video = GlVideo::new(&canvas)
             .inspect_err(|e| log::warn!("Using basic 8-bit SDL video output: {e:#}"))

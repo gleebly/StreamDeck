@@ -634,12 +634,132 @@ unsafe extern "system" {
     fn timeBeginPeriod(u_period: u32) -> u32;
 }
 
+const MAX_CLIENT_LOG_BYTES: u64 = 2 * 1024 * 1024;
+
+struct ClientLogger {
+    level: log::LevelFilter,
+    file: Option<Mutex<std::io::BufWriter<std::fs::File>>>,
+}
+
+fn parse_log_level() -> log::LevelFilter {
+    let raw = std::env::var("RUST_LOG").unwrap_or_default();
+    let mut best = None;
+    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let lvl_str = part.split_once('=').map_or(part, |(_, v)| v).trim();
+        let parsed = match lvl_str.to_ascii_lowercase().as_str() {
+            "off" => Some(log::LevelFilter::Off),
+            "error" => Some(log::LevelFilter::Error),
+            "warn" => Some(log::LevelFilter::Warn),
+            "info" => Some(log::LevelFilter::Info),
+            "debug" => Some(log::LevelFilter::Debug),
+            "trace" => Some(log::LevelFilter::Trace),
+            _ => None,
+        };
+        if let Some(p) = parsed {
+            best = Some(best.map_or(p, |cur: log::LevelFilter| cur.max(p)));
+        }
+    }
+    best.unwrap_or(log::LevelFilter::Info)
+}
+
+fn format_utc_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    // Howard Hinnant civil_from_days
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = y + i64::from(mo <= 2);
+    format!("{yr:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
+}
+
+fn open_client_log() -> Option<(std::path::PathBuf, std::io::BufWriter<std::fs::File>)> {
+    let dir = settings::config_dir()?;
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("client.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_CLIENT_LOG_BYTES) {
+        let old = dir.join("client.log.old");
+        let _ = std::fs::remove_file(&old);
+        let _ = std::fs::rename(&path, &old);
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .ok()?;
+    Some((path, std::io::BufWriter::new(file)))
+}
+
+impl log::Log for ClientLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= self.level
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        use std::io::Write;
+        let line = format!(
+            "[{} {:<5} {}] {}\n",
+            format_utc_now(),
+            record.level(),
+            record.target(),
+            record.args()
+        );
+        let _ = std::io::stderr().write_all(line.as_bytes());
+        if let Some(file) = &self.file
+            && let Ok(mut w) = file.lock()
+        {
+            let _ = w.write_all(line.as_bytes());
+            let _ = w.flush();
+        }
+    }
+
+    fn flush(&self) {
+        use std::io::Write;
+        let _ = std::io::stderr().flush();
+        if let Some(file) = &self.file
+            && let Ok(mut w) = file.lock()
+        {
+            let _ = w.flush();
+        }
+    }
+}
+
+fn init_client_logger() -> Option<std::path::PathBuf> {
+    let level = parse_log_level();
+    let opened = open_client_log();
+    let (path, writer) = match opened {
+        Some((p, w)) => (Some(p), Some(Mutex::new(w))),
+        None => (None, None),
+    };
+    let logger = ClientLogger { level, file: writer };
+    if log::set_boxed_logger(Box::new(logger)).is_ok() {
+        log::set_max_level(level);
+    }
+    path
+}
+
 fn main() -> Result<()> {
     #[cfg(target_os = "windows")]
     unsafe {
         timeBeginPeriod(1);
     }
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let log_path = init_client_logger();
+    if let Some(path) = log_path {
+        log::info!("Client log file: {}", path.display());
+    }
     gstreamer::init().context("Failed to initialize GStreamer")?;
 
     let args = Args::parse();
@@ -930,7 +1050,11 @@ fn main() -> Result<()> {
                         let message = match failed {
                             SplashWork::Done(Err(e)) => {
                                 log::warn!("Could not fetch Steam library ({e}); showing Desktop fallback");
-                                "Could not load the Steam library · press X to retry"
+                                if can_switch {
+                                    "Could not load the Steam library · press X to retry or P / View to switch or re-pair PC"
+                                } else {
+                                    "Could not load the Steam library · press X to retry"
+                                }
                             }
                             _ => {
                                 socket = Arc::new(net::create_dual_stack_client_socket()?);
@@ -1084,7 +1208,7 @@ fn main() -> Result<()> {
             SplashWork::Done(Err(OpenSessionError::Handshake(e))) => {
                 log::error!("Handshake failed: {e}");
                 let detail = if target.host.is_some() {
-                    format!("Your PC did not accept this device · retrying…{switch_hint}")
+                    format!("This device may need re-pairing — press P / Y / View to pair again · retrying…{switch_hint}")
                 } else {
                     "Check the pairing key / PC · retrying…".to_string()
                 };

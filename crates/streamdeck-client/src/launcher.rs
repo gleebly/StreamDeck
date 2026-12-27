@@ -68,6 +68,8 @@ const QUALITY_PRESETS: &[(u16, u16, u16, &str)] = &[
     (1280, 800, 90, "800p · 90 Hz"),
     (1280, 800, 60, "800p · 60 Hz"),
     (1920, 1080, 60, "1080p · 60 Hz"),
+    (1920, 1080, 120, "1080p · 120 Hz"),
+    (2560, 1440, 60, "1440p · 60 Hz"),
 ];
 
 /// The bitrate caps the settings drawer steps through, in Mbps.
@@ -2261,7 +2263,7 @@ mod tests {
         assert_eq!(p.value(DrawerRow::Quality, &host), "800p · 90 Hz");
         p.activate(DrawerRow::Quality, -1);
         p.activate(DrawerRow::Quality, -1);
-        assert_eq!(p.value(DrawerRow::Quality, &host), "1080p · 60 Hz", "left wraps to the last preset");
+        assert_eq!(p.value(DrawerRow::Quality, &host), "1440p · 60 Hz", "left wraps to the last preset");
 
         p.activate(DrawerRow::Codec, 1);
         assert_eq!(p.profile.codec, VideoCodec::Hevc);
