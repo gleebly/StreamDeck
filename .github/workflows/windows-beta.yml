@@ -1,0 +1,138 @@
+name: Windows Beta
+
+on:
+  push:
+    branches:
+      - windows-beta
+  pull_request:
+    branches:
+      - windows-beta
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  GST_VERSION: "1.24.11"
+  SDL2_VERSION: "2.32.4"
+
+jobs:
+  windows-beta:
+    name: Build & Package Windows x64 Beta
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust MSVC toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\.cargo\registry\index
+            ~\.cargo\registry\cache
+            ~\.cargo\git\db
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Run fast unit tests (no GStreamer required)
+        run: cargo test --locked -p streamdeck-proto -p streamdeck-desktop
+
+      - name: Build streamdeck-desktop.exe (Companion App)
+        run: cargo build --locked --release -p streamdeck-desktop
+
+      - name: Smoke test streamdeck-desktop.exe --check-backend
+        run: .\target\release\streamdeck-desktop.exe --check-backend
+
+      - name: Cache Windows GStreamer & SDL2 SDK
+        id: sdk-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\streamdeck-win-sdk
+          key: win-sdk-gst-${{ env.GST_VERSION }}-sdl2-${{ env.SDL2_VERSION }}
+
+      - name: Install GStreamer MSVC x64 & SDL2 SDK
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        run: |
+          $sdkBase = "C:\streamdeck-win-sdk"
+          $tmpDir = Join-Path $env:RUNNER_TEMP "sdk-dl"
+          New-Item -ItemType Directory -Force -Path $sdkBase, "$sdkBase\sdl2", "$sdkBase\gst", $tmpDir | Out-Null
+
+          $sdlZip = Join-Path $tmpDir "SDL2-devel-$($env:SDL2_VERSION)-VC.zip"
+          $sdlUrl = "https://github.com/libsdl-org/SDL/releases/download/release-$($env:SDL2_VERSION)/SDL2-devel-$($env:SDL2_VERSION)-VC.zip"
+          Invoke-WebRequest -Uri $sdlUrl -OutFile $sdlZip
+          Expand-Archive -Path $sdlZip -DestinationPath "$sdkBase\sdl2" -Force
+
+          foreach ($pkg in @(
+            "gstreamer-1.0-msvc-x86_64-$($env:GST_VERSION).msi",
+            "gstreamer-1.0-devel-msvc-x86_64-$($env:GST_VERSION).msi"
+          )) {
+            $msiPath = Join-Path $tmpDir $pkg
+            $msiUrl = "https://gstreamer.freedesktop.org/data/pkg/windows/$($env:GST_VERSION)/msvc/$pkg"
+            Invoke-WebRequest -Uri $msiUrl -OutFile $msiPath
+            $proc = Start-Process -FilePath "msiexec.exe" -ArgumentList "/a `"$msiPath`" /qn TARGETDIR=`"$sdkBase\gst`"" -Wait -PassThru
+            if ($proc.ExitCode -ne 0) {
+              throw "msiexec failed for $pkg with exit code $($proc.ExitCode)"
+            }
+          }
+
+      - name: Configure GStreamer & SDL2 environment
+        run: |
+          $gstRoot = "C:\streamdeck-win-sdk\gst\PFiles64\gstreamer\1.0\msvc_x86_64"
+          $sdl2Root = "C:\streamdeck-win-sdk\sdl2\SDL2-$($env:SDL2_VERSION)"
+          if (-not (Test-Path "$gstRoot\lib\pkgconfig")) { throw "GStreamer pkgconfig missing at $gstRoot" }
+          if (-not (Test-Path "$sdl2Root\lib\x64\SDL2.lib")) { throw "SDL2.lib missing at $sdl2Root" }
+
+          "GST_ROOT=$gstRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SDL2_ROOT=$sdl2Root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PKG_CONFIG_PATH=$gstRoot\lib\pkgconfig" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "LIB=$sdl2Root\lib\x64;$env:LIB" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$gstRoot\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "$sdl2Root\lib\x64" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Build full workspace (release)
+        run: cargo build --locked --release --workspace
+
+      - name: Run full workspace tests
+        run: cargo test --locked --workspace
+
+      - name: Ensure Inno Setup 6 is available
+        run: |
+          $found = (Get-Command ISCC.exe -ErrorAction SilentlyContinue) -or
+                   (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") -or
+                   (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe")
+          if (-not $found) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Stage portable bundle & compile Inno Setup installer
+        run: .\scripts\build-windows.ps1 -GstRoot "$env:GST_ROOT" -Sdl2Root "$env:SDL2_ROOT" -BuildInstaller
+
+      - name: Verify build artifacts
+        run: |
+          Get-Item dist\StreamDeck-Setup-x64.exe, dist\streamdeck-windows-x64.zip | Format-Table Name, Length
+
+      - name: Upload StreamDeck-Setup-x64.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: StreamDeck-Setup-x64
+          path: dist/StreamDeck-Setup-x64.exe
+          if-no-files-found: error
+
+      - name: Upload streamdeck-windows-x64.zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: streamdeck-windows-x64
+          path: dist/streamdeck-windows-x64.zip
+          if-no-files-found: error

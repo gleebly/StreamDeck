@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cross-compile StreamDeck (Client + Host) for Windows x64 (MSVC) and build a
+# Cross-compile StreamDeck (Client + Host + Companion) for Windows x64 (MSVC) and build a
 # 100% self-contained, zero-install portable folder + zip in dist/streamdeck-windows-x64(.zip).
 set -euo pipefail
 
@@ -28,7 +28,7 @@ export PKG_CONFIG_PATH="$PC_DIR"
 export PKG_CONFIG_LIBDIR="$PC_DIR"
 export RUSTFLAGS="-L native=$SDL -L native=$GST/lib"
 
-echo "=== 1. Cross-compiling streamdeck-client.exe & streamdeck-host.exe (x86_64-pc-windows-msvc) ==="
+echo "=== 1. Cross-compiling streamdeck-client.exe, streamdeck-host.exe & streamdeck-desktop.exe (x86_64-pc-windows-msvc) ==="
 (cd "$ROOT_DIR" && cargo xwin build --release --target x86_64-pc-windows-msvc --workspace)
 
 echo "=== 2. Staging portable Windows x64 bundle in $OUT_DIR ==="
@@ -37,6 +37,9 @@ mkdir -p "$OUT_DIR/gst-plugins"
 
 cp "$ROOT_DIR/target/x86_64-pc-windows-msvc/release/streamdeck-client.exe" "$OUT_DIR/"
 cp "$ROOT_DIR/target/x86_64-pc-windows-msvc/release/streamdeck-host.exe" "$OUT_DIR/"
+cp "$ROOT_DIR/target/x86_64-pc-windows-msvc/release/streamdeck-desktop.exe" "$OUT_DIR/"
+cp "$ROOT_DIR/assets/streamdeck.ico" "$OUT_DIR/streamdeck.ico"
+cp "$ROOT_DIR/scripts/install-windows.ps1" "$OUT_DIR/install-windows.ps1"
 cp "$SDL/SDL2.dll" "$OUT_DIR/"
 cp "$GST/bin/opus-0.dll" "$OUT_DIR/"
 
@@ -130,7 +133,8 @@ WIN_SYSTEM_PREFIXES = (
     'netapi32', 'userenv', 'powrprof', 'dbghelp', 'psapi', 'uxtheme', 'shcore', 'propsys',
     'runtimeobject', 'opengl32', 'glu32', 'dinput', 'xinput', 'hid', 'winspool', 'msimg32',
     'ncrypt', 'wldap32', 'normaliz', 'mpr', 'usp10', 'msacm32', 'dsound', 'strmiids',
-    'quartz', 'amstrmid', 'wmcodecdspuuid', 'msdmo', 'd3dcompiler', 'nvcuda', 'cuda'
+    'quartz', 'amstrmid', 'wmcodecdspuuid', 'msdmo', 'd3dcompiler', 'nvcuda', 'cuda',
+    'uiautomationcore', 'urlmon', 'dcomp'
 )
 
 def is_system_dll(name_low):
@@ -178,12 +182,20 @@ LAN_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i==
 IPV6_IP="$(ip -6 addr show scope global -deprecated -tentative 2>/dev/null | awk '/inet6/ && $2 !~ /^f[cd][0-9a-f][0-9a-f]:/ {sub(/\/.*/, "", $2); print $2; exit}' || true)"
 TS_V4="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
 TS_V6="$(tailscale ip -6 2>/dev/null | head -n1 || true)"
+ZT_V4="$(ip -4 -o addr show scope global 2>/dev/null | awk '$2 ~ /^zt/ {sub(/\/.*/, "", $4); print $4}' || true)"
+ZT_V6="$(ip -6 -o addr show scope global 2>/dev/null | awk '$2 ~ /^zt/ && $4 !~ /^fe80:/ {sub(/\/.*/, "", $4); print $4}' || true)"
 
 HOST_ARGS=""
 [[ -n "$LAN_IP" ]] && HOST_ARGS+=" --host $LAN_IP"
 [[ -n "$IPV6_IP" ]] && HOST_ARGS+=" --host [$IPV6_IP]:47998"
 [[ -n "$TS_V4" ]] && HOST_ARGS+=" --host $TS_V4"
 [[ -n "$TS_V6" ]] && HOST_ARGS+=" --host [$TS_V6]:47998"
+for zt_ip in $ZT_V4; do
+  HOST_ARGS+=" --host $zt_ip"
+done
+for zt_v6 in $ZT_V6; do
+  HOST_ARGS+=" --host [$zt_v6]:47998"
+done
 
 cat > "$OUT_DIR/Start-StreamDeck-Client.bat" <<EOF
 @echo off
@@ -229,15 +241,22 @@ pause
 EOF
 
 cat > "$OUT_DIR/README-WINDOWS.txt" <<EOF
-StreamDeck — Portable Windows x64 Edition (Client + Host)
-=========================================================
+StreamDeck — Portable Windows x64 Edition (Companion + Client + Host)
+=====================================================================
 
-ZERO INSTALL REQUIRED! Unzip anywhere and double-click:
+ZERO INSTALL REQUIRED! Unzip anywhere and double-click, OR install shortcuts
+and autostart via PowerShell:
+  powershell -ExecutionPolicy Bypass -File .\install-windows.ps1
+
+0) COMPANION APP (streamdeck-desktop.exe):
+   - Double-click streamdeck-desktop.exe to view host settings, paired devices,
+     diagnostics, and Quick Connect addresses.
+   - Requires Microsoft Edge WebView2 Runtime (built into Windows 11).
 
 1) STREAM FROM YOUR LINUX PC TO WINDOWS (Client Mode):
    - Double-click: Start-StreamDeck-Client.bat (Fullscreen)
                 or Start-StreamDeck-Client-Windowed.bat (Windowed)
-   - Pre-configured with your PC's LAN, IPv6, Tailscale endpoints & PSK!
+   - Pre-configured with your PC's LAN, IPv6, Tailscale & ZeroTier endpoints + PSK!
    - Opens the Moonlight-style Steam Game Launcher (Desktop + Steam + Non-Steam games).
 
 2) STREAM FROM THIS WINDOWS PC TO STEAM DECK / WINDOWS (Host Mode):
@@ -246,7 +265,8 @@ ZERO INSTALL REQUIRED! Unzip anywhere and double-click:
      + WASAPI2 loopback audio + Steam library & non-Steam shortcuts!
    - Optional for virtual Xbox 360 controller when hosting from Windows:
      Install ViGEmBus and place ViGEmClient.dll beside streamdeck-host.exe.
-   - Allow UDP port 47998 in Windows Defender Firewall when prompted.
+   - Allow UDP port 47998 in Windows Defender Firewall when prompted (or pass -Firewall
+     to install-windows.ps1 in an elevated PowerShell).
 
 CONTROLS:
   Launcher   : Arrows / WASD / D-Pad / Stick = Browse | Enter / A / Click = Launch
@@ -270,8 +290,15 @@ for pat in ("*.bat", "*.txt"):
 PY
 
 echo "=== 5. Creating portable ZIP archive ==="
-(cd "$ROOT_DIR/dist" && 7z a -tzip -mx=5 "$ZIP_PATH" streamdeck-windows-x64 >/dev/null)
+if command -v 7z >/dev/null 2>&1; then
+  (cd "$ROOT_DIR/dist" && 7z a -tzip -mx=5 "$ZIP_PATH" streamdeck-windows-x64 >/dev/null)
+elif command -v zip >/dev/null 2>&1; then
+  (cd "$ROOT_DIR/dist" && zip -qr "$ZIP_PATH" streamdeck-windows-x64)
+else
+  echo "ERROR: Neither 7z nor zip is installed to create $ZIP_PATH" >&2
+  exit 1
+fi
 echo ""
 echo "DONE! Windows x64 portable bundle ready:"
 du -sh "$OUT_DIR" "$ZIP_PATH"
-ls -lh "$OUT_DIR/streamdeck-client.exe" "$OUT_DIR/streamdeck-host.exe"
+ls -lh "$OUT_DIR/streamdeck-client.exe" "$OUT_DIR/streamdeck-host.exe" "$OUT_DIR/streamdeck-desktop.exe"
