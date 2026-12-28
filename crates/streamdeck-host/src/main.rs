@@ -510,33 +510,80 @@ fn clear_pending_app_for_peer(pending: &mut Option<PendingAppLaunch>, peer_ip: s
     }
 }
 
-/// Serves launcher jobs on their own thread until every sender is gone. `host_name`: the name set in host.conf,
-/// which the catalog carries instead of the system's while it is set.
+#[derive(Default)]
+struct LauncherState {
+    jobs: VecDeque<LauncherJob>,
+    pending_app: Option<PendingAppLaunch>,
+    launching: Option<std::net::IpAddr>,
+}
+
+impl LauncherState {
+    fn next(&mut self) -> Option<LauncherJob> {
+        let index = self.jobs.iter().position(|j| matches!(j, LauncherJob::Launch { .. })).unwrap_or(0);
+        let job = self.jobs.remove(index)?;
+        if let LauncherJob::Launch { peer, .. } = &job {
+            self.launching = Some(peer.ip().to_canonical());
+        }
+        Some(job)
+    }
+}
+
+struct Launcher {
+    state: Arc<Mutex<LauncherState>>,
+    wake: mpsc::SyncSender<()>,
+}
+
+/// A desktop selection supersedes even a launch currently running on the worker.
+fn acknowledge_desktop(
+    socket: &UdpSocket,
+    state: &Mutex<LauncherState>,
+    peer: SocketAddr,
+    nonce: &[u8; 16],
+    key: &str,
+) {
+    {
+        let mut state = state.lock().unwrap();
+        let ip = peer.ip().to_canonical();
+        clear_pending_app_for_peer(&mut state.pending_app, ip);
+        if state.launching == Some(ip) {
+            state.launching = None;
+        }
+        state.jobs.retain(|job| !matches!(job, LauncherJob::Launch { peer, .. } if peer.ip().to_canonical() == ip));
+    }
+    let tag = handshake_tag(key, "LAUNCH_ACK", nonce, &0u32.to_le_bytes());
+    let ack = encode_launch_app_ack(0, true, nonce, &tag, "Desktop");
+    let _ = socket.send_to(&ack, peer);
+}
+
 fn spawn_launcher(
     mut steam_lib: steam::SteamLibrary,
     socket: Arc<UdpSocket>,
     host_name: Arc<Mutex<Option<String>>>,
-    pending_app: Arc<Mutex<Option<PendingAppLaunch>>>,
-) -> Result<(mpsc::SyncSender<LauncherJob>, std::thread::JoinHandle<()>)> {
-    let (tx, rx) = mpsc::sync_channel::<LauncherJob>(LAUNCHER_QUEUE);
+) -> Result<(Launcher, std::thread::JoinHandle<()>)> {
+    let (wake, rx) = mpsc::sync_channel(1);
+    let state = Arc::new(Mutex::new(LauncherState::default()));
+    let launcher = Launcher { state: Arc::clone(&state), wake };
     let handle = std::thread::Builder::new()
         .name("ds-launcher".into())
         .spawn(move || {
-            for job in rx {
-                let name = host_name.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                serve_launcher_job(&mut steam_lib, &socket, name.as_deref(), &pending_app, job);
+            for () in rx {
+                loop {
+                    let Some(job) = state.lock().unwrap().next() else { break };
+                    let name = host_name.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    serve_launcher_job(&mut steam_lib, &socket, name.as_deref(), &state, job);
+                }
             }
             log::debug!("Launcher thread exited");
         })
         .context("spawn launcher thread")?;
-    Ok((tx, handle))
+    Ok((launcher, handle))
 }
 
 fn serve_launcher_job(
     steam_lib: &mut steam::SteamLibrary,
     socket: &UdpSocket,
     host_name: Option<&str>,
-    pending_app: &Mutex<Option<PendingAppLaunch>>,
+    state: &Mutex<LauncherState>,
     job: LauncherJob,
 ) {
     match job {
@@ -591,14 +638,12 @@ fn serve_launcher_job(
         LauncherJob::Launch { peer, app_id, nonce, reply_key } => {
             let (ok, msg) = match steam_lib.launch_app(app_id, nonce) {
                 Ok(m) => {
-                    if app_id == 0 {
-                        clear_pending_app_for_peer(&mut pending_app.lock().unwrap(), peer.ip());
-                    } else if let Some(info) = steam_lib.app_launch_info(app_id) {
-                        *pending_app.lock().unwrap() = Some(PendingAppLaunch {
-                            peer_ip: peer.ip().to_canonical(),
-                            info,
-                            at: Instant::now(),
-                        });
+                    let mut state = state.lock().unwrap();
+                    if state.launching.take() == Some(peer.ip().to_canonical())
+                        && let Some(info) = steam_lib.app_launch_info(app_id)
+                    {
+                        state.pending_app =
+                            Some(PendingAppLaunch { peer_ip: peer.ip().to_canonical(), info, at: Instant::now() });
                     }
                     (true, m)
                 }
@@ -615,15 +660,23 @@ fn serve_launcher_job(
 }
 
 /// Hands an authenticated launcher request to the worker without waiting for it.
-fn queue_launcher_job(launcher: &mpsc::SyncSender<LauncherJob>, job: LauncherJob, peer: SocketAddr) {
-    match launcher.try_send(job) {
-        Ok(()) => {}
-        Err(mpsc::TrySendError::Full(_)) => {
+fn queue_launcher_job(launcher: &Launcher, job: LauncherJob, peer: SocketAddr) {
+    let mut state = launcher.state.lock().unwrap();
+    if state.jobs.len() == LAUNCHER_QUEUE {
+        if matches!(job, LauncherJob::Launch { .. })
+            && let Some(index) = state.jobs.iter().rposition(|j| matches!(j, LauncherJob::CoverArt { .. }))
+        {
+            state.jobs.remove(index);
+        } else {
             log::warn!("Launcher busy: dropped a request from {peer} ({LAUNCHER_QUEUE} waiting)");
+            return;
         }
-        Err(mpsc::TrySendError::Disconnected(_)) => {
-            log::error!("Launcher thread is gone: dropped a request from {peer}");
-        }
+    }
+    state.jobs.push_back(job);
+    drop(state);
+    // A full wake channel just means the worker already knows there is work to drain.
+    if let Err(mpsc::TrySendError::Disconnected(_)) = launcher.wake.try_send(()) {
+        log::error!("Launcher thread is gone: dropped a request from {peer}");
     }
 }
 
@@ -791,6 +844,47 @@ fn start_after_welcome<T>(
     start()
 }
 
+fn session_pong(sid: u32, ts: u64, game_fps: u8, flags: u8) -> Vec<u8> {
+    encode_pong_with_flags(sid, ts, u16::from(game_fps) * 10, flags)
+}
+
+#[cfg(target_os = "linux")]
+fn send_kick_disconnect(
+    socket: &UdpSocket,
+    peer: SocketAddr,
+    sid: u32,
+    authenticated: bool,
+    key: &str,
+    client_nonce: &[u8; 16],
+    server_nonce: &[u8; 16],
+) {
+    let packet = if authenticated {
+        encode_disconnect_auth(sid, key, client_nonce, server_nonce)
+    } else {
+        encode_disconnect(sid)
+    };
+    for _ in 0..2 {
+        let _ = socket.send_to(&packet, peer);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CapRequest {
+    Apply,
+    Duplicate,
+    Stale,
+}
+
+fn cap_request(last: Option<u32>, id: u32) -> CapRequest {
+    match last {
+        None => CapRequest::Apply,
+        Some(_) if id == 0 => CapRequest::Apply,
+        Some(prev) if prev == id => CapRequest::Duplicate,
+        Some(prev) if id.wrapping_sub(prev) >= 1 << 31 => CapRequest::Stale,
+        _ => CapRequest::Apply,
+    }
+}
+
 fn apply_bitrate_cap(
     abr: &mut AbrController,
     body: &[u8],
@@ -882,9 +976,17 @@ fn verify_ctrl_tag(
 struct ActiveSession {
     session_id: u32,
     /// The paired device the session is for; `None`: a client on the shared PSK.
+    #[cfg(target_os = "linux")]
     device_id: Option<String>,
     device_name: String,
+    #[cfg(target_os = "linux")]
     started_at_unix: u64,
+    #[cfg(target_os = "linux")]
+    app_name: Option<String>,
+    #[cfg(target_os = "linux")]
+    requested_size: (u16, u16),
+    last_bitrate_req_id: Option<u32>,
+    last_bitrate_ack: Vec<u8>,
     /// From the client's latest feedback.
     last_rtt_us: u32,
     last_loss_permille: u16,
@@ -911,7 +1013,7 @@ struct ActiveSession {
     codec: VideoCodec,
     retransmit_cache: Arc<Mutex<ShardRetransmitCache>>,
     audio: Option<audio::AudioEncoder>,
-    audio_tx: Option<mpsc::SyncSender<Vec<u8>>>,
+    audio_tx: Option<audio::AudioQueue>,
     last_audio_heal: Instant,
     /// Result of an audio restart running on its own thread, while one is.
     audio_heal_rx: Option<mpsc::Receiver<Result<audio::AudioEncoder>>>,
@@ -1335,6 +1437,25 @@ impl ActiveSession {
         self.isolated_app
             .as_ref()
             .is_some_and(app_isolation::IsolatedAppController::isolates_video)
+    }
+
+    fn set_isolated_monitor(&mut self, monitor: Option<String>) {
+        if self.isolated_audio_monitor.is_some() {
+            if let Some(tx) = &mut self.audio_tx {
+                tx.invalidate();
+            }
+            let old = (self.audio.take(), self.audio_heal_rx.take());
+            tokio::task::spawn_blocking(move || drop(old));
+        }
+        self.isolated_audio_monitor = monitor;
+        // The watchdog runs immediately after event dispatch and starts only the pinned monitor.
+        self.last_audio_heal = Instant::now() - Duration::from_secs(2);
+    }
+
+    fn retire(self) {
+        // Stop sending immediately. GStreamer shutdown, worker joins, and sink cleanup may block.
+        self.stop_flag.store(true, Ordering::Relaxed);
+        tokio::task::spawn_blocking(move || drop(self));
     }
 
     fn restart_video_on(&mut self, new_source: video::VideoSource, reason: &str) {
@@ -1831,6 +1952,11 @@ struct DeckSessionInfo {
     bitrate_kbps: u32,
     rtt_ms: f32,
     loss_pct: f32,
+    capture_mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    app_name: Option<String>,
+    window_attached: bool,
+    audio_isolated: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -1848,6 +1974,11 @@ impl ActiveSession {
             bitrate_kbps: self.abr.lock().unwrap_or_else(|e| e.into_inner()).decision(Instant::now()).target_bitrate_kbps,
             rtt_ms: self.last_rtt_us as f32 / 1000.0,
             loss_pct: f32::from(self.last_loss_permille) / 10.0,
+            capture_mode: if self.is_isolated_video() { "isolated_app" } else { "desktop" }.into(),
+            app_name: self.app_name.clone(),
+            window_attached: self.isolated_window_attached,
+            audio_isolated: self.isolated_audio_monitor.is_some()
+                && self.audio.as_ref().is_some_and(|a| !a.needs_restart()),
         }
     }
 }
@@ -2397,12 +2528,10 @@ async fn run_host() -> Result<()> {
         launcher_host_name.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or(initial_apps.host_name),
         initial_apps.apps.len().saturating_sub(1)
     );
-    let pending_app: Arc<Mutex<Option<PendingAppLaunch>>> = Arc::new(Mutex::new(None));
     let (launcher, launcher_thread) = spawn_launcher(
         steam_lib,
         Arc::clone(&socket),
         Arc::clone(&launcher_host_name),
-        Arc::clone(&pending_app),
     )?;
     let epoch = Instant::now();
     // Each packet wakes the loop; the checks below need far less often than that.
@@ -2411,6 +2540,7 @@ async fn run_host() -> Result<()> {
     let mut watchdog = Every::new(Duration::from_millis(200), epoch);
     let mut recv_buf = vec![0u8; 65536];
     let mut session: Option<ActiveSession> = None;
+    let mut hevc10_unavailable = false;
     let mut seen_hello_nonces = NonceHistory::default();
     let mut ping_limiter = PingRateLimiter::new(Instant::now());
     #[cfg(target_os = "linux")]
@@ -2488,7 +2618,16 @@ async fn run_host() -> Result<()> {
                     && let Some(ended) = session.take()
                 {
                     log::info!("Ended the session of {} from the control socket", ended.device_name);
-                    drop(ended);
+                    send_kick_disconnect(
+                        &socket,
+                        *ended.client_addr.lock().unwrap(),
+                        ended.session_id,
+                        ended.require_auth_ctrl,
+                        &ended.auth_key,
+                        &ended.client_nonce,
+                        &ended.server_nonce,
+                    );
+                    ended.retire();
                     if let Some(ref mut inp) = virtual_input {
                         inp.reset_all();
                     }
@@ -2567,6 +2706,13 @@ async fn run_host() -> Result<()> {
             }
             for ev in events {
                 match ev {
+                    app_isolation::IsolatedAppEvent::AudioReady(mon) => {
+                        s.set_isolated_monitor(Some(mon));
+                    }
+                    app_isolation::IsolatedAppEvent::AudioUnavailable => {
+                        log::warn!("Isolated app audio unavailable, muting until the sink recovers");
+                        s.set_isolated_monitor(None);
+                    }
                     app_isolation::IsolatedAppEvent::Attached {
                         node_id,
                         title,
@@ -2618,7 +2764,7 @@ async fn run_host() -> Result<()> {
                         s.restart_video_on(
                             video::VideoSource::WaitingApp {
                                 title: format!("{app_name} closed"),
-                                detail: "Hold LB+RB+A (or Esc) for Launcher, or wait if game restarts".into(),
+                                detail: "Hold LB+RB+A (or Ctrl+Shift+L) for Launcher, or wait if game restarts".into(),
                             },
                             "isolated window closed",
                         );
@@ -2635,6 +2781,10 @@ async fn run_host() -> Result<()> {
             let desktop_closed = !isolated && kwin_is_closed;
             if desktop_reopened {
                 s.session_video_source = video_source.clone();
+                #[cfg(target_os = "linux")]
+                if let Some(size) = kwin_guard.as_ref().and_then(|k| k.size) {
+                    (s.width, s.height) = fit_stream_size(s.requested_size, size);
+                }
             }
             if !desktop_closed
                 && (desktop_reopened || s.last_heal_attempt.elapsed() >= Duration::from_secs(2))
@@ -2713,11 +2863,10 @@ async fn run_host() -> Result<()> {
                 *s.client_addr.lock().unwrap(),
                 s.device_name
             );
-            s.stop();
             if let Some(ref mut inp) = virtual_input {
                 inp.reset_all();
             }
-            session = None;
+            session.take().unwrap().retire();
             #[cfg(target_os = "linux")]
             update_pointer_area(&mut virtual_input, &kwin_guard);
         }
@@ -2804,7 +2953,7 @@ async fn run_host() -> Result<()> {
                         s.last_activity = now;
                     }
                     let game_fps = s.encoder.lock().unwrap().game_fps();
-                    let pong = encode_pong_with_flags(pkt_sid, ts, game_fps.into(), flags);
+                    let pong = session_pong(pkt_sid, ts, game_fps, flags);
                     let _ = socket.send_to(&pong, peer);
                 }
             }
@@ -2853,8 +3002,11 @@ async fn run_host() -> Result<()> {
                         inp.reset_all();
                     }
                 }
-                let launched_app =
-                    take_pending_app_for_peer(&mut pending_app.lock().unwrap(), peer.ip(), Instant::now());
+                let launched_app = take_pending_app_for_peer(
+                    &mut launcher.state.lock().unwrap().pending_app,
+                    peer.ip(),
+                    Instant::now(),
+                );
 
                 // With every monitor off in Desktop mode, make the virtual display now so the encoder starts at its size.
                 #[cfg(target_os = "linux")]
@@ -2873,6 +3025,8 @@ async fn run_host() -> Result<()> {
                 let width = hello.width.clamp(640, 2560);
                 let height = hello.height.clamp(400, 1600);
                 #[cfg(target_os = "linux")]
+                let requested_size = (width, height);
+                #[cfg(target_os = "linux")]
                 let (width, height) = if launched_app.is_none() {
                     match kwin_guard.as_ref().and_then(|k| k.size) {
                         Some(source) => fit_stream_size((width, height), source),
@@ -2882,14 +3036,14 @@ async fn run_host() -> Result<()> {
                     (width, height)
                 };
                 let fps = hello.fps.clamp(30, 120);
-                let mut codec = hello.preferred_codec;
+                let mut codec = match hello.preferred_codec {
+                    VideoCodec::Hevc10 if hevc10_unavailable => VideoCodec::Hevc,
+                    requested => requested,
+                };
                 let max_br = hello.max_bitrate_kbps.min(run.max_bitrate).max(run.min_bitrate);
 
                 // If the client just launched a specific app/game, isolate its window and audio stream.
                 let mut isolated_app = None;
-                let mut isolated_window_attached = true;
-                let mut isolated_window_area: Option<([i32; 4], Option<[i32; 4]>)> = None;
-                let mut isolated_audio_monitor: Option<String> = None;
                 let mut isolated_audio_required = false;
                 let session_video_source = if let Some(ref app_info) = launched_app {
                     #[cfg(target_os = "linux")]
@@ -2900,41 +3054,12 @@ async fn run_host() -> Result<()> {
                     #[cfg(not(target_os = "linux"))]
                     let (isolate_video, isolate_audio) = (false, false);
                     isolated_audio_required = isolate_audio;
-                    let mut ctrl =
+                    let ctrl =
                         app_isolation::IsolatedAppController::start(app_info.clone(), isolate_video, isolate_audio);
-                    isolated_audio_monitor = ctrl.audio_monitor().map(str::to_owned);
-                    if isolate_audio && isolated_audio_monitor.is_none() {
-                        log::warn!(
-                            "Isolated audio sink unavailable for '{}' — muting stream audio rather than leaking desktop audio",
-                            app_info.name
-                        );
-                    }
                     let src = if ctrl.isolates_video() {
-                        if let Some((node_id, title, rect, desktop)) = ctrl.take_initial_window() {
-                            log::info!(
-                                "Starting isolated session directly on window '{title}' (PipeWire node_id={node_id}, rect={rect:?})"
-                            );
-                            isolated_window_attached = true;
-                            isolated_window_area = Some((rect, desktop));
-                            #[cfg(target_os = "linux")]
-                            {
-                                video::VideoSource::PipeWireNode(node_id)
-                            }
-                            #[cfg(not(target_os = "linux"))]
-                            {
-                                let _ = (node_id, title);
-                                video_source.clone()
-                            }
-                        } else {
-                            log::info!(
-                                "Starting isolated session for '{}' on waiting screen (desktop hidden)",
-                                app_info.name
-                            );
-                            isolated_window_attached = false;
-                            video::VideoSource::WaitingApp {
-                                title: format!("Launching {}", app_info.name),
-                                detail: "Waiting for game window — desktop is hidden".into(),
-                            }
+                        video::VideoSource::WaitingApp {
+                            title: format!("Launching {}", app_info.name),
+                            detail: "Waiting for game window — desktop is hidden".into(),
                         }
                     } else {
                         if !isolate_video {
@@ -2984,9 +3109,12 @@ async fn run_host() -> Result<()> {
                     frame_tx.clone(),
                     Arc::clone(&frame_id_counter),
                     Arc::clone(&abr),
-                ) {
+                )
+                .and_then(|enc| if codec == VideoCodec::Hevc10 { enc.check_main10_startup() } else { Ok(enc) })
+                {
                     Ok(enc) => Arc::new(Mutex::new(enc)),
                     Err(e) if codec == VideoCodec::Hevc10 => {
+                        hevc10_unavailable = true;
                         log::warn!("10-bit HEVC10 unavailable on host ({e}); falling back cleanly to 8-bit HEVC");
                         codec = VideoCodec::Hevc;
                         (frame_tx, frame_rx) = video::frame_channel();
@@ -3186,45 +3314,34 @@ async fn run_host() -> Result<()> {
                 let mut last_audio_heal = Instant::now();
                 if run.audio {
                     // A 2-frame cap keeps audio current if its sender stalls.
-                    let (audio_tx, audio_rx) = mpsc::sync_channel::<Vec<u8>>(2);
+                    let audio_tx = audio::AudioQueue::new(epoch);
+                    let audio_rx = audio_tx.clone();
                     let sock = Arc::clone(&socket);
                     let stop_c = Arc::clone(&stop_flag);
                     let peer_c = Arc::clone(&client_addr_shared);
-                    match std::thread::Builder::new()
-                        .name("ds-audio-tx".into())
-                        .spawn(move || {
-                            let mut seq = 1u32;
-                            let mut prev_opus: Option<Vec<u8>> = None;
-                            while !stop_c.load(Ordering::Relaxed) {
-                                let opus = match audio_rx
-                                    .recv_timeout(Duration::from_millis(50))
-                                {
-                                    Ok(d) => d,
-                                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                                        prev_opus = None;
-                                        continue;
-                                    }
-                                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                                };
-                                let ts = epoch.elapsed().as_micros() as u32;
-                                let pkt = encode_audio_frame_redundant(
-                                    session_id,
-                                    seq,
-                                    ts,
-                                    &opus,
-                                    prev_opus.as_deref(),
-                                );
-                                let dst = *peer_c.lock().unwrap();
-                                let _ = sock.send_to(&pkt, dst);
-                                prev_opus = Some(opus);
-                                seq = seq.wrapping_add(1);
-                            }
-                        }) {
+                    match std::thread::Builder::new().name("ds-audio-tx".into()).spawn(move || {
+                        let mut previous = None;
+                        while !stop_c.load(Ordering::Relaxed) {
+                            let Some(frame) = audio_rx.recv_timeout(Duration::from_millis(50)) else {
+                                previous = None;
+                                continue;
+                            };
+                            let pkt = encode_audio_frame_redundant(
+                                session_id,
+                                frame.seq,
+                                frame.sent_us,
+                                &frame.opus,
+                                frame.redundant(previous.as_ref()),
+                            );
+                            let dst = *peer_c.lock().unwrap();
+                            let _ = sock.send_to(&pkt, dst);
+                            previous = Some(frame);
+                        }
+                    }) {
                         Ok(thread) => {
                             audio_thread = Some(thread);
-                            if !isolated_audio_required || isolated_audio_monitor.is_some() {
+                            if !isolated_audio_required {
                                 let test_tone = matches!(args.source, SourceMode::Test);
-                                let pinned_mon = isolated_audio_monitor.clone();
                                 let result = heal_in_background(
                                     "ds-audio-init",
                                     &mut audio,
@@ -3234,17 +3351,7 @@ async fn run_host() -> Result<()> {
                                     audio::AudioEncoder::needs_restart,
                                     || {
                                         let audio_tx = audio_tx.clone();
-                                        move || {
-                                            #[cfg(target_os = "linux")]
-                                            if let Some(mon) = pinned_mon {
-                                                return audio::AudioEncoder::start_pinned_monitor(
-                                                    &mon, audio_tx,
-                                                );
-                                            }
-                                            #[cfg(not(target_os = "linux"))]
-                                            let _ = pinned_mon;
-                                            audio::AudioEncoder::start(test_tone, audio_tx)
-                                        }
+                                        move || audio::AudioEncoder::start(test_tone, audio_tx)
                                     },
                                 );
                                 if let HealStep::Failed(e) = result {
@@ -3268,25 +3375,23 @@ async fn run_host() -> Result<()> {
 
                 // Asked anew each time: monitors may have been moved around since the last session.
                 #[cfg(target_os = "linux")]
-                if let Some((rect, desktop)) = isolated_window_area {
-                    if let Some(ref mut inp) = virtual_input {
-                        inp.set_pointer_area(input::PointerArea::for_window(
-                            rect,
-                            desktop.unwrap_or(rect),
-                            (width, height),
-                        ));
-                    }
-                } else if launched_app.is_none() || !isolated_app.as_ref().is_some_and(app_isolation::IsolatedAppController::isolates_video) {
+                if !isolated_app.as_ref().is_some_and(app_isolation::IsolatedAppController::isolates_video) {
                     update_pointer_area(&mut virtual_input, &kwin_guard);
                 }
-                #[cfg(not(target_os = "linux"))]
-                let _ = isolated_window_area;
 
                 session = Some(ActiveSession {
                     session_id,
+                    #[cfg(target_os = "linux")]
                     device_id: auth.device_id,
                     device_name: auth.device_name,
+                    #[cfg(target_os = "linux")]
                     started_at_unix: now_unix(),
+                    #[cfg(target_os = "linux")]
+                    app_name: launched_app.map(|app| app.name),
+                    #[cfg(target_os = "linux")]
+                    requested_size,
+                    last_bitrate_req_id: None,
+                    last_bitrate_ack: Vec::new(),
                     last_rtt_us: probe_rtt_us.unwrap_or_default(),
                     last_loss_permille: 0,
                     client_nonce: hello.nonce,
@@ -3306,8 +3411,8 @@ async fn run_host() -> Result<()> {
                     encoder,
                     session_video_source,
                     isolated_app,
-                    isolated_window_attached,
-                    isolated_audio_monitor,
+                    isolated_window_attached: false,
+                    isolated_audio_monitor: None,
                     isolated_audio_required,
                     frame_tx,
                     frame_id_counter,
@@ -3335,8 +3440,9 @@ async fn run_host() -> Result<()> {
             }
 
             PacketType::Feedback => {
+                // Delayed feedback from the draining path must not train the new route's ABR.
                 if let Some(ref mut s) = session
-                    && s.accepts_peer(pkt_sid, peer, now)
+                    && s.sent_by(pkt_sid, peer)
                     && let Ok(fb) = decode_feedback(body)
                 {
                     s.last_activity = Instant::now();
@@ -3422,7 +3528,7 @@ async fn run_host() -> Result<()> {
             PacketType::SetBitrateCap => {
                 if let Some(ref mut s) = session
                     && s.accepts_peer(pkt_sid, peer, now)
-                    && let Ok((cap, req_id, tag)) = decode_set_bitrate_cap_auth(body)
+                    && let Ok((_, req_id, tag)) = decode_set_bitrate_cap_auth(body)
                 {
                     let payload = if body.len() == 4 {
                         &body[..4]
@@ -3433,26 +3539,30 @@ async fn run_host() -> Result<()> {
                         log::debug!("Ignored unauthenticated SetBitrateCap from {peer}");
                         continue;
                     }
+                    match cap_request(s.last_bitrate_req_id, req_id) {
+                        CapRequest::Stale => continue,
+                        CapRequest::Duplicate => {
+                            let _ = socket.send_to(&s.last_bitrate_ack, peer);
+                            continue;
+                        }
+                        CapRequest::Apply => {}
+                    }
                     let update = apply_bitrate_cap(
                         &mut s.abr.lock().unwrap(),
-                        &cap.to_le_bytes(),
+                        payload,
                         s.session_id,
                         run.min_bitrate,
                         run.max_bitrate,
                         now,
                     );
-                    if let Ok((clamped, _target, _)) = update {
-                        let target = s.abr.lock().unwrap().decision(now).target_bitrate_kbps;
-                        let ack = encode_bitrate_cap_ack(
-                            s.session_id,
-                            req_id,
-                            clamped,
-                            run.min_bitrate,
-                            run.max_bitrate,
-                        );
+                    if let Ok((clamped, target, ack)) = update {
                         s.last_activity = now;
                         s.encoder.lock().unwrap().force_update_rate(target);
                         let _ = socket.send_to(&ack, peer);
+                        if req_id != 0 {
+                            s.last_bitrate_req_id = Some(req_id);
+                            s.last_bitrate_ack = ack;
+                        }
                         log::info!("Client adjusted live bitrate cap -> {clamped} kbps");
                     }
                 }
@@ -3466,7 +3576,7 @@ async fn run_host() -> Result<()> {
                         continue;
                     };
                     device_seen(&mut device_store, &auth, peer);
-                    clear_pending_app_for_peer(&mut pending_app.lock().unwrap(), peer.ip());
+                    clear_pending_app_for_peer(&mut launcher.state.lock().unwrap().pending_app, peer.ip());
                     queue_launcher_job(&launcher, LauncherJob::AppList { peer, nonce }, peer);
                 }
             }
@@ -3491,7 +3601,8 @@ async fn run_host() -> Result<()> {
                     };
                     device_seen(&mut device_store, &auth, peer);
                     if app_id == 0 {
-                        clear_pending_app_for_peer(&mut pending_app.lock().unwrap(), peer.ip());
+                        acknowledge_desktop(&socket, &launcher.state, peer, &nonce, &auth.key);
+                        continue;
                     }
                     let job = LauncherJob::Launch { peer, app_id, nonce, reply_key: auth.key };
                     queue_launcher_job(&launcher, job, peer);
@@ -3606,7 +3717,7 @@ async fn run_host() -> Result<()> {
                         continue;
                     }
                     log::info!("Client {peer} disconnected cleanly");
-                    session = None;
+                    session.take().unwrap().retire();
                     if let Some(ref mut inp) = virtual_input {
                         inp.reset_all();
                     }
@@ -3936,9 +4047,7 @@ mod tests {
 
     #[test]
     fn authenticated_ping_moves_the_stream_and_marks_its_pong_active() {
-        use streamdeck_proto::packet::{
-            PONG_FLAG_ROUTE_ACTIVE, decode_pong_flags, encode_ping_migrate, encode_pong_with_flags,
-        };
+        use streamdeck_proto::packet::{PONG_FLAG_ROUTE_ACTIVE, decode_pong_flags, encode_ping_migrate};
         let now = Instant::now();
         let old = "127.0.0.1:40000".parse().unwrap();
         let next = "127.0.0.1:40001".parse().unwrap();
@@ -3952,10 +4061,11 @@ mod tests {
         assert_eq!(current, next);
         assert_eq!(previous, Some(old));
         assert_eq!(path.heard_at, moved_at);
-        let pong = encode_pong_with_flags(sid, ts, 60, flags);
+        let pong = super::session_pong(sid, ts, 60, flags);
         let (kind, reply_sid, reply_body) = parse_header(&pong).unwrap();
         assert_eq!((kind, reply_sid, ts), (PacketType::Pong, 7, 100));
         assert_eq!(decode_pong_flags(reply_body), PONG_FLAG_ROUTE_ACTIVE);
+        assert_eq!(&reply_body[8..10], &600u16.to_le_bytes());
 
         let stale = encode_ping_migrate(7, 99, "paired");
         let (_, _, body) = parse_header(&stale).unwrap();
@@ -4008,6 +4118,50 @@ mod tests {
         let (_, _, previous) = path.route_ping(now + ClientPath::QUIET, third, &mut current, sid, "paired", body).unwrap();
         assert_eq!(previous, Some(next));
         assert_eq!(current, third);
+    }
+
+    #[test]
+    fn feedback_only_counts_on_the_active_route_while_old_input_drains() {
+        let now = Instant::now();
+        let old = "127.0.0.1:40000".parse().unwrap();
+        let active = "127.0.0.1:40001".parse().unwrap();
+        let current = std::sync::Mutex::new(active);
+        assert!(is_draining_peer(Some((old, now)), old, now));
+        assert!(!from_session_client(7, &current, 7, old));
+        assert!(from_session_client(7, &current, 7, active));
+    }
+
+    #[test]
+    fn bitrate_cap_requests_use_serial_order_and_keep_legacy_zero() {
+        use super::{CapRequest::*, cap_request};
+        assert_eq!(cap_request(None, u32::MAX), Apply);
+        assert_eq!(cap_request(Some(42), 41), Stale);
+        assert_eq!(cap_request(Some(42), 42), Duplicate);
+        assert_eq!(cap_request(Some(42), 43), Apply);
+        assert_eq!(cap_request(Some(u32::MAX), 1), Apply);
+        assert_eq!(cap_request(Some(1), u32::MAX), Stale);
+        assert_eq!(cap_request(Some(1), 1 + (1 << 31)), Stale);
+        assert_eq!(cap_request(Some(42), 0), Apply);
+    }
+
+    #[test]
+    fn kick_notifies_twice_and_signs_for_capable_clients() {
+        use streamdeck_proto::packet::decode_disconnect_tag;
+        let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        for signed in [true, false] {
+            super::send_kick_disconnect(&host, client.local_addr().unwrap(), 7, signed, "paired", &[1; 16], &[2; 16]);
+            for _ in 0..2 {
+                let mut buf = [0; 128];
+                let n = client.recv(&mut buf).unwrap();
+                let (kind, sid, body) = parse_header(&buf[..n]).unwrap();
+                assert_eq!((kind, sid), (PacketType::Disconnect, 7));
+                let tag = decode_disconnect_tag(body).unwrap();
+                assert_eq!(tag.is_some(), signed);
+                assert!(super::verify_ctrl_tag("paired", sid, &[1; 16], &[2; 16], signed, "DISCONNECT", b"", tag));
+            }
+        }
     }
 
     #[test]
@@ -4192,7 +4346,7 @@ mod tests {
         let deck = UdpSocket::bind("127.0.0.1:0").unwrap();
         deck.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let (launcher, thread) =
-            spawn_launcher(crate::steam::SteamLibrary::new(), Arc::clone(&host), Arc::default(), Arc::default()).unwrap();
+            spawn_launcher(crate::steam::SteamLibrary::new(), Arc::clone(&host), Arc::default()).unwrap();
         let nonce = [7u8; 16];
         let peer = deck.local_addr().unwrap();
         queue_launcher_job(&launcher, LauncherJob::AppList { peer, nonce }, peer);
@@ -4412,6 +4566,10 @@ mod tests {
             bitrate_kbps: 24_000,
             rtt_ms: 3.5,
             loss_pct: 0.1,
+            capture_mode: "desktop".into(),
+            app_name: None,
+            window_attached: false,
+            audio_isolated: false,
         }
     }
 
@@ -4518,6 +4676,10 @@ mod tests {
         assert_eq!(runtime["virtual_fallback_active"], false);
         assert_eq!(runtime["deck_session"]["device_id"], id.as_str());
         assert_eq!(runtime["deck_session"]["device_name"], "Deck");
+        assert_eq!(runtime["deck_session"]["capture_mode"], "desktop");
+        assert!(runtime["deck_session"].get("app_name").is_none());
+        assert_eq!(runtime["deck_session"]["window_attached"], false);
+        assert_eq!(runtime["deck_session"]["audio_isolated"], false);
         assert_eq!(runtime["web_session"], serde_json::Value::Null);
         assert_eq!(runtime["pending_pairings"], serde_json::json!([]));
         let text = state.to_string();
@@ -4751,7 +4913,25 @@ mod tests {
     }
 
     #[test]
-    fn launch_acks_are_signed_with_the_requesting_devices_key() {
+    fn launch_takes_priority_even_when_the_cover_queue_is_full() {
+        let (wake, _rx) = std::sync::mpsc::sync_channel(1);
+        let launcher = super::Launcher { state: Arc::default(), wake };
+        let peer = "127.0.0.1:40000".parse().unwrap();
+        for _ in 0..super::LAUNCHER_QUEUE {
+            queue_launcher_job(&launcher, LauncherJob::CoverArt { peer, app_id: 1, want_chunk: 0 }, peer);
+        }
+        queue_launcher_job(
+            &launcher,
+            LauncherJob::Launch { peer, app_id: 42, nonce: [0; 16], reply_key: "key".into() },
+            peer,
+        );
+        let mut state = launcher.state.lock().unwrap();
+        assert_eq!(state.jobs.len(), super::LAUNCHER_QUEUE);
+        assert!(matches!(state.next(), Some(LauncherJob::Launch { app_id: 42, .. })));
+    }
+
+    #[test]
+    fn desktop_launch_acks_are_immediate_and_signed_with_the_requesting_devices_key() {
         use streamdeck_proto::crypto::verify_handshake_tag;
         use streamdeck_proto::packet::decode_launch_app_ack;
         let host = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
@@ -4759,12 +4939,28 @@ mod tests {
         deck.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let name = Arc::new(std::sync::Mutex::new(Some("Den PC".to_string())));
         let (launcher, thread) =
-            spawn_launcher(crate::steam::SteamLibrary::new(), Arc::clone(&host), Arc::clone(&name), Arc::default()).unwrap();
+            spawn_launcher(crate::steam::SteamLibrary::new(), Arc::clone(&host), Arc::clone(&name)).unwrap();
         let peer = deck.local_addr().unwrap();
         let key = "ab".repeat(32);
         // App 0 is the desktop: nothing is started.
         let nonce = [6u8; 16];
-        queue_launcher_job(&launcher, LauncherJob::Launch { peer, app_id: 0, nonce, reply_key: key.clone() }, peer);
+        // No worker exists for this state, and its queue is already full.
+        let mut state = super::LauncherState::default();
+        state.jobs.resize_with(super::LAUNCHER_QUEUE, || LauncherJob::CoverArt { peer, app_id: 7, want_chunk: 0 });
+        state.pending_app = Some(super::PendingAppLaunch {
+            peer_ip: peer.ip(),
+            at: Instant::now(),
+            info: crate::steam::AppLaunchInfo {
+                app_id: 7,
+                name: "Game".into(),
+                is_non_steam: false,
+                install_dir: None,
+                exe_hint: None,
+            },
+        });
+        let state = std::sync::Mutex::new(state);
+        super::acknowledge_desktop(&host, &state, peer, &nonce, &key);
+        assert!(state.lock().unwrap().pending_app.is_none());
         let mut buf = [0u8; 2048];
         let n = deck.recv(&mut buf).expect("the ack arrives");
         let (ptype, _, body) = parse_header(&buf[..n]).unwrap();

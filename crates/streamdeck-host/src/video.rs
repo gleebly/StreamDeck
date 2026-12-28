@@ -236,14 +236,14 @@ impl VideoEncoder {
             let use_d3d11_conv = has_element("d3d11convert") && has_element("d3d11scale");
             match source {
                 VideoSource::TestPattern => format!(
-                    "{src_desc} ! video/x-raw,width={width},height={height},framerate={fps}/1,format=NV12,colorimetry=bt709 ! \
+                    "{src_desc} ! video/x-raw,width={width},height={height},framerate={fps}/1,format={pixel_fmt},colorimetry=bt709 ! \
                      {enc_desc} ! \
                      appsink name=sink sync=false emit-signals=false max-buffers=1 drop=false"
                 ),
                 VideoSource::WaitingApp { .. } => format!(
                     "{src_desc} ! video/x-raw,width={width},height={height},framerate=30/1,format=BGRx ! \
                      {overlay_desc}videoconvert ! \
-                     video/x-raw,width={width},height={height},format=NV12,colorimetry=bt709 ! \
+                     video/x-raw,width={width},height={height},format={pixel_fmt},colorimetry=bt709 ! \
                      {rate_cap}{enc_desc} ! \
                      appsink name=sink sync=false emit-signals=false max-buffers=1 drop=false"
                 ),
@@ -319,7 +319,7 @@ impl VideoEncoder {
                         )
                     } else {
                         format!(
-                            "{src_desc} ! video/x-raw,width={width},height={height},framerate={fps}/1,format=NV12,colorimetry=bt709 ! \
+                            "{src_desc} ! video/x-raw,width={width},height={height},framerate={fps}/1,format={pixel_fmt},colorimetry=bt709 ! \
                              {raw_fps_fix}{enc_desc} ! \
                              appsink name=sink sync=false emit-signals=false max-buffers=1 drop=false"
                         )
@@ -338,7 +338,7 @@ impl VideoEncoder {
                         format!(
                             "{src_desc} ! video/x-raw,width={width},height={height},framerate=30/1,format=BGRx ! \
                              {overlay_desc}videoconvert ! \
-                             video/x-raw,width={width},height={height},format=NV12,colorimetry=bt709 ! \
+                             video/x-raw,width={width},height={height},format={pixel_fmt},colorimetry=bt709 ! \
                              {raw_fps_fix}{enc_desc} ! \
                              appsink name=sink sync=false emit-signals=false max-buffers=1 drop=false"
                         )
@@ -357,7 +357,7 @@ impl VideoEncoder {
                         format!(
                             "{src_desc} ! queue max-size-buffers=1 leaky=downstream ! \
                              videoscale add-borders=true ! videoconvert ! \
-                             video/x-raw,width={width},height={height},format=NV12,colorimetry=bt709 ! \
+                             video/x-raw,width={width},height={height},format={pixel_fmt},colorimetry=bt709 ! \
                              {rate_cap}{raw_fps_fix}{enc_desc} ! \
                              appsink name=sink sync=false emit-signals=false max-buffers=1 drop=false"
                         )
@@ -636,6 +636,23 @@ impl VideoEncoder {
             last_held_back_elapsed_ms,
             frames_encoded,
         })
+    }
+
+    /// Before negotiating Main10, give asynchronous format/driver errors a chance to surface.
+    /// A quiet capture alone is inconclusive (a static desktop might not deliver a frame).
+    pub fn check_main10_startup(self) -> Result<Self> {
+        let deadline = Instant::now() + Duration::from_millis(145);
+        while self.frames_encoded.load(Ordering::Relaxed) == 0 {
+            if self.pipeline_failed.load(Ordering::Relaxed) {
+                bail!("Main10 pipeline failed before producing its first frame");
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(2)));
+        }
+        Ok(self)
     }
 
     /// New pictures per second the capture delivers; 0 if this pipeline cannot tell.

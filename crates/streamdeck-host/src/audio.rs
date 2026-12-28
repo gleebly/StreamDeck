@@ -2,13 +2,74 @@ use anyhow::{Context, Result};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
-#[cfg(target_os = "linux")]
-use std::process::Command;
-use std::sync::Arc;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::SyncSender;
-#[cfg(target_os = "linux")]
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+pub struct CapturedAudio {
+    pub seq: u32,
+    pub sent_us: u32,
+    pub opus: Vec<u8>,
+}
+
+impl CapturedAudio {
+    pub fn redundant<'a>(&self, previous: Option<&'a Self>) -> Option<&'a [u8]> {
+        previous.filter(|prev| self.seq == prev.seq.wrapping_add(1)).map(|prev| prev.opus.as_slice())
+    }
+}
+
+struct AudioBuffer {
+    frames: VecDeque<CapturedAudio>,
+    next_seq: u32,
+    generation: u64,
+}
+
+/// One sequence and clock per session, shared across capture pipeline restarts.
+#[derive(Clone)]
+pub struct AudioQueue {
+    buffer: Arc<(Mutex<AudioBuffer>, Condvar)>,
+    epoch: Instant,
+    generation: u64,
+}
+
+impl AudioQueue {
+    pub fn new(epoch: Instant) -> Self {
+        let buffer = AudioBuffer { frames: VecDeque::with_capacity(2), next_seq: 1, generation: 0 };
+        Self { buffer: Arc::new((Mutex::new(buffer), Condvar::new())), epoch, generation: 0 }
+    }
+
+    fn capture(&self, opus: &[u8]) {
+        let sent_us = self.epoch.elapsed().as_micros() as u32;
+        let (lock, ready) = &*self.buffer;
+        let mut buffer = lock.lock().unwrap();
+        if self.generation != buffer.generation {
+            return;
+        }
+        let seq = buffer.next_seq;
+        buffer.next_seq = seq.wrapping_add(1);
+        if buffer.frames.len() == 2 {
+            buffer.frames.pop_front();
+        }
+        buffer.frames.push_back(CapturedAudio { seq, sent_us, opus: opus.to_vec() });
+        ready.notify_one();
+    }
+
+    /// Silence any previous monitor immediately, even if its encoder is still shutting down.
+    pub fn invalidate(&mut self) {
+        let mut buffer = self.buffer.0.lock().unwrap();
+        buffer.frames.clear();
+        buffer.generation += 1;
+        buffer.next_seq = buffer.next_seq.wrapping_add(1);
+        self.generation = buffer.generation;
+    }
+
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<CapturedAudio> {
+        let (lock, ready) = &*self.buffer;
+        let (mut buffer, _) = ready.wait_timeout_while(lock.lock().unwrap(), timeout, |b| b.frames.is_empty()).unwrap();
+        buffer.frames.pop_front()
+    }
+}
 
 pub struct AudioEncoder {
     pipeline: gst::Pipeline,
@@ -19,21 +80,7 @@ pub struct AudioEncoder {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn detect_default_monitor() -> Option<String> {
-    let out = Command::new("pactl")
-        .arg("get-default-sink")
-        .env_remove("LD_LIBRARY_PATH")
-        .env_remove("LD_PRELOAD")
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let sink = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if sink.is_empty() {
-        None
-    } else {
-        Some(format!("{sink}.monitor"))
-    }
+    crate::app_isolation::get_default_sink().map(|sink| format!("{sink}.monitor"))
 }
 
 /// Pulse's name for whichever sink is the default's monitor, resolved when the stream connects.
@@ -68,7 +115,7 @@ impl AudioEncoder {
     /// Captures host desktop audio (PulseAudio/PipeWire on Linux, WASAPI2 loopback on Windows) and
     /// encodes 10ms low-delay 160kbps Opus frames with in-band FEC (halves Wi-Fi audio packet rate
     /// and doubles RFC-2198 lossless burst protection to 10–20ms!).
-    pub fn start(test_tone: bool, audio_tx: SyncSender<Vec<u8>>) -> Result<Self> {
+    pub fn start(test_tone: bool, audio_tx: AudioQueue) -> Result<Self> {
         #[cfg(target_os = "linux")]
         if !test_tone {
             let mut last_err = None;
@@ -92,7 +139,7 @@ impl AudioEncoder {
 
     /// Captures strictly from `monitor` without following desktop default-sink changes.
     #[cfg(target_os = "linux")]
-    pub fn start_pinned_monitor(monitor: &str, audio_tx: SyncSender<Vec<u8>>) -> Result<Self> {
+    pub fn start_pinned_monitor(monitor: &str, audio_tx: AudioQueue) -> Result<Self> {
         if !monitor.ends_with(".monitor") {
             anyhow::bail!("Refusing to capture non-monitor audio device '{monitor}'");
         }
@@ -104,7 +151,7 @@ impl AudioEncoder {
         test_tone: bool,
         #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] device: Option<&str>,
         #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] watch_default_sink: bool,
-        audio_tx: SyncSender<Vec<u8>>,
+        audio_tx: AudioQueue,
     ) -> Result<Self> {
         #[cfg(target_os = "windows")]
         let src_desc = if test_tone {
@@ -163,7 +210,7 @@ impl AudioEncoder {
                     let sample = appsink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                     let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
                     let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
-                    let _ = audio_tx.try_send(map.as_slice().to_vec());
+                    audio_tx.capture(map.as_slice());
                     Ok(gst::FlowSuccess::Ok)
                 })
                 .build(),
@@ -267,6 +314,34 @@ impl Drop for AudioEncoder {
             let _ = handle.join();
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn audio_queue_drops_oldest_and_only_repeats_adjacent_frames() {
+    let mut queue = AudioQueue::new(Instant::now() - Duration::from_millis(100));
+    queue.capture(&[1]);
+    let first = queue.recv_timeout(Duration::ZERO).unwrap();
+    for n in 2..=4 {
+        queue.capture(&[n]);
+    }
+    let third = queue.recv_timeout(Duration::ZERO).unwrap();
+    assert_eq!((third.seq, third.opus.as_slice()), (3, &[3][..]));
+    assert!(third.sent_us >= 100_000);
+    assert_eq!(third.redundant(Some(&first)), None);
+    let fourth = queue.recv_timeout(Duration::ZERO).unwrap();
+    assert_eq!(fourth.redundant(Some(&third)), Some(&[3][..]));
+    let stale = queue.clone();
+    queue.capture(&[5]);
+    queue.invalidate();
+    stale.capture(&[6]);
+    assert!(queue.recv_timeout(Duration::ZERO).is_none());
+    queue.buffer.0.lock().unwrap().next_seq = u32::MAX;
+    queue.capture(&[7]);
+    queue.capture(&[8]);
+    let last = queue.recv_timeout(Duration::ZERO).unwrap();
+    let wrapped = queue.recv_timeout(Duration::ZERO).unwrap();
+    assert_eq!(wrapped.redundant(Some(&last)), Some(&[7][..]));
 }
 
 #[cfg(all(test, target_os = "linux"))]

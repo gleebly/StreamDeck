@@ -397,6 +397,7 @@ pub(crate) fn parse_proc_stat_ppid(stat: &str) -> Option<(char, u32)> {
 }
 
 /// Returns `roots` plus every descendant reachable through `children_by_ppid`.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn collect_descendants(
     roots: &HashSet<u32>,
     children_by_ppid: &HashMap<u32, Vec<u32>>,
@@ -416,6 +417,7 @@ pub(crate) fn collect_descendants(
 }
 
 /// Processes belonging to the Steam launcher itself rather than a launched game.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn is_steam_launcher_comm(comm: &str) -> bool {
     matches!(
         comm.trim().to_ascii_lowercase().as_str(),
@@ -431,6 +433,14 @@ pub(crate) fn is_generic_launcher_exe(exe_name: &str) -> bool {
         stem,
         "sh" | "bash"
             | "dash"
+            | "fish"
+            | "gamescope"
+            | "gamemoderun"
+            | "mangohud"
+            | "bwrap"
+            | "snap"
+            | "lutris"
+            | "heroic"
             | "zsh"
             | "env"
             | "flatpak"
@@ -451,152 +461,178 @@ pub(crate) fn is_generic_launcher_exe(exe_name: &str) -> bool {
             | "cmd"
             | "powershell"
             | "rundll32"
-    ) || stem.starts_with("python3.")
+    ) || stem.starts_with("python")
         || stem.starts_with("wine")
 }
 
-/// Returns `roots` plus all live descendant host PIDs on Linux.
-pub fn collect_pid_tree_for_roots(roots: &HashSet<u32>) -> HashSet<u32> {
-    if roots.is_empty() {
-        return HashSet::new();
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let Ok(proc_dir) = std::fs::read_dir("/proc") else {
-            return roots.clone();
-        };
-        let mut children_by_ppid: HashMap<u32, Vec<u32>> = HashMap::new();
-        for entry in proc_dir.flatten() {
-            let fname = entry.file_name();
-            let Some(s) = fname.to_str() else { continue };
-            if !s.bytes().all(|b| b.is_ascii_digit()) {
-                continue;
-            }
-            let Ok(pid) = s.parse::<u32>() else { continue };
-            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
-                continue;
-            };
-            let Some((state, ppid)) = parse_proc_stat_ppid(&stat) else {
-                continue;
-            };
-            if state == 'Z' {
-                continue;
-            }
-            children_by_ppid.entry(ppid).or_default().push(pid);
-        }
-        collect_descendants(roots, &children_by_ppid)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        roots.clone()
-    }
+fn normalized_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase()
 }
 
-/// Checks whether a normalized exe/cmdline string matches a game's `install_dir` or non-generic `exe_hint`.
-pub(crate) fn path_matches_app(proc_text: &str, app: &AppLaunchInfo) -> bool {
-    if proc_text.is_empty() {
+/// A launcher working directory can be shared by every program on the desktop.
+fn usable_install_dir(dir: &Path, exe: Option<&Path>) -> bool {
+    let dir = normalized_path(dir);
+    let path = match dir.as_bytes() {
+        [drive, b':', ..] if drive.is_ascii_alphabetic() => &dir[2..],
+        _ => dir.as_str(),
+    };
+    if !path.starts_with('/')
+        || path.contains("//")
+        || path.split('/').any(|c| matches!(c, "." | ".."))
+        || matches!(
+            path,
+            "/usr"
+                | "/usr/local"
+                | "/usr/share"
+                | "/usr/local/share"
+                | "/usr/lib"
+                | "/usr/lib64"
+                | "/lib"
+                | "/lib64"
+                | "/opt"
+                | "/home"
+                | "/root"
+                | "/var"
+                | "/var/tmp"
+                | "/etc"
+                | "/tmp"
+                | "/run"
+                | "/proc"
+                | "/dev"
+                | "/sys"
+                | "/srv"
+                | "/mnt"
+                | "/media"
+                | "/games"
+                | "/users"
+                | "/windows"
+                | "/windows/system32"
+                | "/windows/syswow64"
+                | "/program files"
+                | "/program files (x86)"
+                | "/programdata"
+        )
+        || ["/bin", "/sbin", "/.local/share", "/steamapps/common"].iter().any(|suffix| path.ends_with(suffix))
+        || ["/home/", "/users/"].iter().any(|prefix| path.strip_prefix(prefix).is_some_and(|p| !p.contains('/')))
+        || ["HOME", "USERPROFILE"]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some_and(|home| normalized_path(Path::new(&home)) == dir))
+    {
         return false;
     }
-    let hay = proc_text.replace('\\', "/").to_ascii_lowercase();
-    if let Some(dir) = app.install_dir.as_ref() {
-        let dir_str = dir.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
-        if dir_str.len() >= 6 && hay.contains(&dir_str) {
-            return true;
-        }
-    }
-    if let Some(exe) = app.exe_hint.as_ref()
-        && let Some(fname) = exe.file_name().and_then(|s| s.to_str())
-    {
-        let fname_lower = fname.to_ascii_lowercase();
-        if fname_lower.len() >= 4 && !is_generic_launcher_exe(&fname_lower) {
-            // Require path boundary or exact token match.
-            if hay == fname_lower
-                || hay.ends_with(&format!("/{fname_lower}"))
-                || hay.contains(&format!("/{fname_lower} "))
-                || hay.contains(&format!("/{fname_lower}\0"))
-                || hay.contains(&format!(" {fname_lower}"))
-            {
-                return true;
-            }
-        }
-    }
-    false
+    !exe.is_some_and(|exe| {
+        normalized_path(exe)
+            .rsplit_once('/')
+            .is_some_and(|(parent, name)| dir == parent && is_generic_launcher_exe(name))
+    })
 }
 
-/// Collects all host PIDs belonging to `app`, including descendants spawned by Proton/Wine/launchers,
-/// while strictly excluding Steam launcher processes (`steam`, `steamwebhelper`, etc.).
-pub fn collect_app_pids(info: &AppLaunchInfo) -> HashSet<u32> {
-    #[cfg(target_os = "linux")]
-    {
-        let Ok(proc_dir) = std::fs::read_dir("/proc") else {
-            return HashSet::new();
+fn shortcut_install_dir(start: Option<&Path>, exe: Option<&Path>) -> Option<PathBuf> {
+    start.into_iter().chain(exe.and_then(Path::parent)).find(|dir| usable_install_dir(dir, exe)).map(Path::to_owned)
+}
+
+#[cfg(any(target_os = "linux", test))]
+struct AppPathHints {
+    dir: Option<String>,
+    exe: Option<String>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl AppPathHints {
+    fn new(app: &AppLaunchInfo) -> Self {
+        let dir = app
+            .install_dir
+            .as_deref()
+            .filter(|dir| usable_install_dir(dir, app.exe_hint.as_deref()))
+            .map(normalized_path);
+        let exe = app.exe_hint.as_deref().map(normalized_path).filter(|exe| {
+            let name = exe.rsplit('/').next().unwrap_or_default();
+            name.len() >= 4 && !is_generic_launcher_exe(name)
+        });
+        Self { dir, exe }
+    }
+
+    fn matches(&self, proc_text: &str) -> bool {
+        let hay = proc_text.replace('\\', "/").to_ascii_lowercase();
+        // Real /proc arguments are NUL-separated. Spaces inside those paths are literal.
+        let nul_separated = hay.contains('\0');
+        let delimiter = |c: char| (!nul_separated && c.is_whitespace()) || matches!(c, '\0' | '"' | '\'');
+        let matches = |needle: &str, directory: bool| {
+            let bare = !needle.contains('/');
+            hay.match_indices(needle).any(|(idx, _)| {
+                let before = hay[..idx].chars().next_back();
+                let after = hay[idx + needle.len()..].chars().next();
+                before.is_none_or(|c| delimiter(c) || c == '=' || c == ':' || (bare && c == '/'))
+                    && after.is_none_or(|c| delimiter(c) || (directory && c == '/'))
+            })
         };
-        let mut roots: HashSet<u32> = HashSet::new();
-        let mut children_by_ppid: HashMap<u32, Vec<u32>> = HashMap::new();
-        let mut comms: HashMap<u32, String> = HashMap::new();
-        let has_path_hints = info.install_dir.is_some() || info.exe_hint.is_some();
+        self.dir.as_deref().is_some_and(|dir| matches(dir, true))
+            || self.exe.as_deref().is_some_and(|exe| matches(exe, false))
+    }
+}
 
-        for entry in proc_dir.flatten() {
-            let fname = entry.file_name();
-            let Some(s) = fname.to_str() else { continue };
-            if !s.bytes().all(|b| b.is_ascii_digit()) {
-                continue;
-            }
-            let Ok(pid) = s.parse::<u32>() else { continue };
-            let proc_path = entry.path();
-            let Ok(stat) = std::fs::read_to_string(proc_path.join("stat")) else {
-                continue;
-            };
-            let Some((state, ppid)) = parse_proc_stat_ppid(&stat) else {
-                continue;
-            };
-            if state == 'Z' {
-                continue;
-            }
-            children_by_ppid.entry(ppid).or_default().push(pid);
-            let comm = std::fs::read_to_string(proc_path.join("comm"))
-                .unwrap_or_default()
-                .trim()
-                .to_string();
-            let is_launcher = is_steam_launcher_comm(&comm);
-            comms.insert(pid, comm);
-            if is_launcher {
-                continue;
-            }
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn path_matches_app(proc_text: &str, app: &AppLaunchInfo) -> bool {
+    AppPathHints::new(app).matches(proc_text)
+}
 
-            if let Ok(env_bytes) = std::fs::read(proc_path.join("environ"))
-                && parse_steam_env_appid(&env_bytes) == Some(info.app_id)
-            {
-                roots.insert(pid);
-                continue;
-            }
+/// A single poll's live process tree, reused when a KWin PID supplies another audio root.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+pub struct AppProcesses {
+    pub pids: HashSet<u32>,
+    pub paths: HashMap<u32, String>,
+    children: HashMap<u32, Vec<u32>>,
+    launchers: HashSet<u32>,
+}
 
-            if has_path_hints {
-                let exe_match = std::fs::read_link(proc_path.join("exe"))
-                    .ok()
-                    .is_some_and(|p| path_matches_app(&p.to_string_lossy(), info));
-                let cmd_match = !exe_match
-                    && std::fs::read(proc_path.join("cmdline"))
-                        .ok()
-                        .is_some_and(|bytes| {
-                            let text = String::from_utf8_lossy(&bytes);
-                            path_matches_app(&text, info)
-                        });
-                if exe_match || cmd_match {
-                    roots.insert(pid);
-                }
+#[cfg(target_os = "linux")]
+impl AppProcesses {
+    pub fn include_window(&mut self, pid: u32) {
+        if pid > 0 && !self.launchers.contains(&pid) && !self.pids.contains(&pid) {
+            self.pids.extend(collect_descendants(&HashSet::from([pid]), &self.children));
+            self.pids.retain(|pid| !self.launchers.contains(pid));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn collect_app_pids(info: &AppLaunchInfo) -> AppProcesses {
+    let mut snapshot = AppProcesses::default();
+    let hints = AppPathHints::new(info);
+    let Ok(proc_dir) = std::fs::read_dir("/proc") else {
+        return snapshot;
+    };
+    for entry in proc_dir.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else { continue };
+        let proc_path = entry.path();
+        let Ok(stat) = std::fs::read_to_string(proc_path.join("stat")) else { continue };
+        let Some((state, ppid)) = parse_proc_stat_ppid(&stat) else { continue };
+        if state == 'Z' {
+            continue;
+        }
+        snapshot.children.entry(ppid).or_default().push(pid);
+        if std::fs::read_to_string(proc_path.join("comm")).is_ok_and(|comm| is_steam_launcher_comm(&comm)) {
+            snapshot.launchers.insert(pid);
+            continue;
+        }
+        if std::fs::read(proc_path.join("environ")).is_ok_and(|env| parse_steam_env_appid(&env) == Some(info.app_id)) {
+            snapshot.pids.insert(pid);
+            continue;
+        }
+        if hints.dir.is_some() || hints.exe.is_some() {
+            let exe = std::fs::read_link(proc_path.join("exe")).unwrap_or_default();
+            let cmd = std::fs::read(proc_path.join("cmdline")).unwrap_or_default();
+            let paths = format!("{}\0{}", exe.display(), String::from_utf8_lossy(&cmd));
+            if hints.matches(&paths) {
+                snapshot.pids.insert(pid);
+                snapshot.paths.insert(pid, paths);
             }
         }
-
-        let mut all = collect_descendants(&roots, &children_by_ppid);
-        all.retain(|pid| !comms.get(pid).is_some_and(|c| is_steam_launcher_comm(c)));
-        all
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = info;
-        HashSet::new()
-    }
+    snapshot.pids = collect_descendants(&snapshot.pids, &snapshot.children);
+    snapshot.pids.retain(|pid| !snapshot.launchers.contains(pid));
+    snapshot
 }
 
 /// Detects the currently running Steam game (or non-Steam Steam shortcut) AppID by inspecting
@@ -859,38 +895,36 @@ fn collect_non_steam_shortcuts(steam_roots: &[PathBuf]) -> HashMap<u32, NonSteam
     map
 }
 
-/// Searches Steam's custom grid artwork folders (`userdata/*/config/grid/`) for vertical posters
-/// (`<appid>p.png`, `<appid>p.jpg`) first, then landscape/hero fallbacks.
-fn find_custom_grid_art(steam_roots: &[PathBuf], app_id: u32) -> Option<PathBuf> {
-    let candidates = [
-        format!("{app_id}p.png"),
-        format!("{app_id}p.jpg"),
-        format!("{app_id}.png"),
-        format!("{app_id}.jpg"),
-        format!("{app_id}_hero.png"),
-        format!("{app_id}_hero.jpg"),
-    ];
-    for name in &candidates {
-        for root in steam_roots {
-            let userdata = root.join("userdata");
-            let Ok(rd) = std::fs::read_dir(&userdata) else {
-                continue;
-            };
-            for entry in rd.flatten() {
-                let p = entry.path().join("config/grid").join(name);
-                if p.is_file() {
-                    return Some(p);
+/// Index every account once, preferring posters over landscape and hero images.
+fn index_custom_grid_art(steam_roots: &[PathBuf]) -> HashMap<u32, PathBuf> {
+    let mut art = HashMap::new();
+    let suffixes = ["p.png", "p.jpg", ".png", ".jpg", "_hero.png", "_hero.jpg"];
+    for root in steam_roots {
+        let Ok(users) = std::fs::read_dir(root.join("userdata")) else { continue };
+        for user in users.flatten() {
+            let Ok(files) = std::fs::read_dir(user.path().join("config/grid")) else { continue };
+            for file in files.flatten() {
+                let name = file.file_name().to_string_lossy().to_ascii_lowercase();
+                let suffix = name.trim_start_matches(|c: char| c.is_ascii_digit());
+                let Some(rank) = suffixes.iter().position(|s| *s == suffix) else { continue };
+                let Ok(id) = name[..name.len() - suffix.len()].parse::<u32>() else { continue };
+                if art.get(&id).is_none_or(|(old, _)| rank < *old) && file.path().is_file() {
+                    art.insert(id, (rank, file.path()));
                 }
             }
         }
     }
-    None
+    art.into_iter().map(|(id, (_, path))| (id, path)).collect()
 }
 
-fn find_cover_art_file(steam_roots: &[PathBuf], app_id: u32, icon_fallback: Option<&Path>) -> Option<PathBuf> {
-    // 1. Custom Steam Grid art (works for non-Steam shortcuts like GTA VI AND custom SteamGridDB posters!)
-    if let Some(grid_art) = find_custom_grid_art(steam_roots, app_id) {
-        return Some(grid_art);
+fn find_cover_art_file(
+    steam_roots: &[PathBuf],
+    grid: &HashMap<u32, PathBuf>,
+    app_id: u32,
+    icon_fallback: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(path) = grid.get(&app_id) {
+        return Some(path.clone());
     }
 
     // 2. Standard Steam librarycache vertical capsule / cover art
@@ -979,12 +1013,19 @@ pub(crate) fn read_hostname() -> String {
     std::env::var("HOSTNAME").unwrap_or_else(|_| "PC".to_string())
 }
 
+#[derive(Clone, PartialEq)]
+struct CoverSource {
+    path: PathBuf,
+    modified: std::time::SystemTime,
+    size: u64,
+}
+
 /// Manages Steam library discovery, LastPlayed sorting, cover art thumbnail caching,
 /// and detached game launching on the host PC.
 pub struct SteamLibrary {
     steam_roots: Vec<PathBuf>,
     cover_paths: HashMap<u32, PathBuf>,
-    cover_jpeg_cache: HashMap<u32, (Option<PathBuf>, Option<Vec<u8>>)>,
+    cover_jpeg_cache: HashMap<u32, (CoverSource, Option<Vec<u8>>)>,
     app_names: HashMap<u32, String>,
     install_dirs: HashMap<u32, PathBuf>,
     exe_hints: HashMap<u32, PathBuf>,
@@ -1051,6 +1092,7 @@ impl SteamLibrary {
             }
         }
 
+        let grid = index_custom_grid_art(&self.steam_roots);
         self.cover_paths.clear();
         self.app_names.clear();
         self.install_dirs.clear();
@@ -1100,14 +1142,16 @@ impl SteamLibrary {
                     .unwrap_or(0);
                 let last_played = acf_lp.max(local_lp.get(&app_id).copied().unwrap_or(0));
 
-                let cover_path = find_cover_art_file(&self.steam_roots, app_id, None);
+                let cover_path = find_cover_art_file(&self.steam_roots, &grid, app_id, None);
                 let has_cover = cover_path.is_some();
                 if let Some(cp) = cover_path {
                     self.cover_paths.insert(app_id, cp);
                 }
                 if let Some(dir) = state.get_str_ci("installdir").map(str::trim).filter(|d| !d.is_empty()) {
-                    self.install_dirs
-                        .insert(app_id, lib.join("steamapps/common").join(dir));
+                    let path = lib.join("steamapps/common").join(dir);
+                    if usable_install_dir(&path, None) {
+                        self.install_dirs.insert(app_id, path);
+                    }
                 }
                 self.app_names.insert(app_id, name.clone());
 
@@ -1131,19 +1175,13 @@ impl SteamLibrary {
                 continue;
             }
             let last_played = sc.last_played.max(local_lp.get(&app_id).copied().unwrap_or(0));
-            let cover_path = find_cover_art_file(&self.steam_roots, app_id, sc.icon.as_deref());
+            let cover_path = find_cover_art_file(&self.steam_roots, &grid, app_id, sc.icon.as_deref());
             let has_cover = cover_path.is_some();
             if let Some(cp) = cover_path {
                 self.cover_paths.insert(app_id, cp);
             }
             self.non_steam_ids.insert(app_id);
-            if let Some(dir) = sc.start_dir.clone().or_else(|| {
-                sc.exe
-                    .as_deref()
-                    .and_then(Path::parent)
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .map(Path::to_path_buf)
-            }) {
+            if let Some(dir) = shortcut_install_dir(sc.start_dir.as_deref(), sc.exe.as_deref()) {
                 self.install_dirs.insert(app_id, dir);
             }
             if let Some(exe) = sc.exe.clone() {
@@ -1165,7 +1203,7 @@ impl SteamLibrary {
 
         let installed_ids: HashSet<u32> = games_map.keys().copied().collect();
         self.cover_jpeg_cache.retain(|aid, (cached_path, _)| {
-            installed_ids.contains(aid) && self.cover_paths.get(aid) == cached_path.as_ref()
+            installed_ids.contains(aid) && self.cover_paths.get(aid) == Some(&cached_path.path)
         });
         let running_app_id = detect_running_steam_app(&installed_ids);
 
@@ -1207,23 +1245,13 @@ impl SteamLibrary {
     /// Only for apps of the last scan: the id comes from the network, and an unknown one would cost a search of
     /// the disk and a place in the cache each time.
     pub fn get_cover_jpeg(&mut self, app_id: u32) -> Option<&[u8]> {
-        if self.cover_jpeg_cache.contains_key(&app_id) {
-            return self
-                .cover_jpeg_cache
-                .get(&app_id)
-                .and_then(|(_, v)| v.as_deref());
+        let path = self.cover_paths.get(&app_id)?;
+        let meta = path.metadata().ok()?;
+        let source = CoverSource { path: path.clone(), modified: meta.modified().ok()?, size: meta.len() };
+        if self.cover_jpeg_cache.get(&app_id).is_some_and(|(cached, _)| cached == &source) {
+            return self.cover_jpeg_cache.get(&app_id)?.1.as_deref();
         }
-        if !self.app_names.contains_key(&app_id) && !self.cover_paths.contains_key(&app_id) {
-            log::debug!("No cover for app_id={app_id}: not in the scanned library");
-            return None;
-        }
-        let path = self
-            .cover_paths
-            .get(&app_id)
-            .cloned()
-            .or_else(|| find_cover_art_file(&self.steam_roots, app_id, None));
-
-        let encoded = path.as_ref().and_then(|path| {
+        let encoded = (|| {
             let img = decode_cover_file(path)?;
             let resized =
                 img.resize_to_fill(COVER_W, COVER_H, image::imageops::FilterType::Triangle);
@@ -1241,13 +1269,14 @@ impl SteamLibrary {
                 path.file_name().unwrap_or_default()
             );
             Some(jpeg_bytes)
-        });
+        })();
+        self.cover_jpeg_cache.remove(&app_id);
         if self.cover_jpeg_cache.len() >= MAX_CACHED_COVERS
             && let Some(&evict) = self.cover_jpeg_cache.keys().next()
         {
             self.cover_jpeg_cache.remove(&evict);
         }
-        self.cover_jpeg_cache.insert(app_id, (path, encoded));
+        self.cover_jpeg_cache.insert(app_id, (source, encoded));
         self.cover_jpeg_cache
             .get(&app_id)
             .and_then(|(_, v)| v.as_deref())
@@ -1593,6 +1622,9 @@ mod tests {
         assert!(lib.get_cover_jpeg(u32::MAX).is_none());
         assert!(lib.cover_jpeg_cache.is_empty());
 
+        std::fs::write(grid.join("4242_hero.jpg"), b"landscape fallback").unwrap();
+        lib.cover_paths = index_custom_grid_art(&lib.steam_roots);
+        assert_eq!(lib.cover_paths[&4242], grid.join("4242p.png"));
         lib.app_names.insert(4242, "Known".into());
         lib.app_names.insert(4343, "Huge cover".into());
         let jpeg = lib.get_cover_jpeg(4242).expect("cover of a known app").to_vec();
@@ -1600,10 +1632,24 @@ mod tests {
         assert_eq!((thumb.width(), thumb.height()), (COVER_W, COVER_H));
         assert!(lib.get_cover_jpeg(4343).is_none(), "an oversized file was decoded");
 
+        image::RgbImage::from_pixel(48, 60, image::Rgb([0, 100, 200])).save(grid.join("4242p.png")).unwrap();
+        let updated = lib.get_cover_jpeg(4242).unwrap().to_vec();
+        assert_ne!(updated, jpeg);
+        // Change only the timestamp, with a failed decode cached under the old timestamp.
+        lib.cover_jpeg_cache.get_mut(&4242).unwrap().1 = None;
+        std::fs::File::options()
+            .write(true)
+            .open(grid.join("4242p.png"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+            .unwrap();
+        assert_eq!(lib.get_cover_jpeg(4242).unwrap(), updated);
+
         // A full cache makes room instead of growing.
+        let cached = lib.cover_jpeg_cache[&4242].0.clone();
         lib.cover_jpeg_cache.clear();
         for id in 0..MAX_CACHED_COVERS as u32 {
-            lib.cover_jpeg_cache.insert(100_000 + id, (None, None));
+            lib.cover_jpeg_cache.insert(100_000 + id, (cached.clone(), None));
         }
         assert!(lib.get_cover_jpeg(4242).is_some());
         assert_eq!(lib.cover_jpeg_cache.len(), MAX_CACHED_COVERS);
@@ -1638,6 +1684,50 @@ mod tests {
         assert!(is_steam_launcher_comm("steamwebhelper"));
         assert!(is_steam_launcher_comm("Steam"));
         assert!(!is_steam_launcher_comm("GTA5.exe"));
+    }
+
+    #[test]
+    fn shared_and_wrapper_directories_are_never_app_hints() {
+        for dir in [
+            "/",
+            "/usr",
+            "/usr/bin",
+            "/usr/local/bin",
+            "/bin",
+            "/sbin",
+            "/opt",
+            "/home",
+            "/home/gamer",
+            "/var",
+            "/etc",
+            "/tmp",
+            r"C:\",
+            r"C:\Windows",
+            r"C:\Program Files",
+            r"C:\Program Files (x86)",
+        ] {
+            assert!(shortcut_install_dir(Some(Path::new(dir)), None).is_none(), "{dir}");
+        }
+        for wrapper in ["flatpak", "wine", "proton", "bash", "sh", "env", "python2.7", "python3.12"] {
+            let path = PathBuf::from("/custom/wrappers").join(wrapper);
+            assert!(shortcut_install_dir(path.parent(), Some(&path)).is_none());
+            assert!(shortcut_install_dir(None, Some(&path)).is_none());
+        }
+        let mut app = AppLaunchInfo {
+            app_id: 1,
+            name: "Foo".into(),
+            is_non_steam: true,
+            install_dir: Some("/usr/bin".into()),
+            exe_hint: Some("/usr/bin/flatpak".into()),
+        };
+        assert!(!path_matches_app("/usr/bin/other", &app));
+        app.install_dir = Some("/games/Foo".into());
+        assert!(path_matches_app("wine\0/games/Foo/main.exe\0", &app));
+        assert!(!path_matches_app("/games/Foo2/main.exe", &app));
+        assert!(!path_matches_app("/else/games/Foo/main.exe", &app));
+        app.exe_hint = Some("/games/Foo/main.exe".into());
+        assert!(!path_matches_app("/games/Foo2/main.exe", &app));
+        assert!(!path_matches_app("wine\0/games/Foo Bar/main.exe\0", &app));
     }
 
     #[test]
