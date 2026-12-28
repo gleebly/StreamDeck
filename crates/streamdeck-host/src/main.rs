@@ -847,7 +847,6 @@ fn session_pong(sid: u32, ts: u64, game_fps: u8, flags: u8) -> Vec<u8> {
     encode_pong_with_flags(sid, ts, u16::from(game_fps) * 10, flags)
 }
 
-#[cfg(target_os = "linux")]
 fn send_kick_disconnect(
     socket: &UdpSocket,
     peer: SocketAddr,
@@ -975,12 +974,9 @@ fn verify_ctrl_tag(
 struct ActiveSession {
     session_id: u32,
     /// The paired device the session is for; `None`: a client on the shared PSK.
-    #[cfg(target_os = "linux")]
     device_id: Option<String>,
     device_name: String,
-    #[cfg(target_os = "linux")]
     started_at_unix: u64,
-    #[cfg(target_os = "linux")]
     app_name: Option<String>,
     #[cfg(target_os = "linux")]
     requested_size: (u16, u16),
@@ -3467,12 +3463,9 @@ async fn run_host() -> Result<()> {
 
                 session = Some(ActiveSession {
                     session_id,
-                    #[cfg(target_os = "linux")]
                     device_id: auth.device_id,
                     device_name: auth.device_name,
-                    #[cfg(target_os = "linux")]
                     started_at_unix: now_unix(),
-                    #[cfg(target_os = "linux")]
                     app_name: launched_app.map(|app| app.name),
                     #[cfg(target_os = "linux")]
                     requested_size,
