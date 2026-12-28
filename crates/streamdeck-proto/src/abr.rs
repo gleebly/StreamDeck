@@ -94,7 +94,7 @@ pub struct AbrController {
     min_kbps: f32,
     max_kbps: f32,
     initial_kbps: f32,
-    fps: f32,
+    fps: u64,
     /// Sustained budget for everything on the wire: video, parity and headers.
     wire_kbps: f32,
     /// Delivery rate seen the last time the link was saturated.
@@ -149,7 +149,7 @@ impl AbrController {
             min_kbps: min,
             max_kbps: max,
             initial_kbps: initial,
-            fps: fps.max(24) as f32,
+            fps: u64::from(fps.max(24)),
             wire_kbps: initial,
             ceiling_kbps: None,
             queue_ms: [0.0; QUEUE_WINDOWS],
@@ -543,6 +543,27 @@ impl AbrController {
         (1.0 - (backlog - tolerated).max(0.0) / drain_ms).clamp(0.2, 1.0)
     }
 
+    /// Largest whole-kbps target whose average P-frame fits, including equal-size FEC padding.
+    /// Adding a data shard can *reduce* wire bytes by shrinking every parity shard, so search
+    /// shard counts from largest to smallest and solve each fixed layout directly.
+    fn encoder_budget(&self, wire_kbps: u32, payload: usize, loss: f32) -> u32 {
+        let budget = u64::from(wire_kbps) * 125 / self.fps;
+        let payload = payload as u64;
+        // encode_frame_with_headroom_and_mtu accepts at most 4096 data shards.
+        let max_data = budget.div_ceil(payload).min(4096) as usize;
+        for data in (1..=max_data).rev() {
+            let total = data + parity_for(data, loss, false);
+            let per_shard = (budget / total as u64).saturating_sub(VIDEO_SHARD_OVERHEAD as u64);
+            let frame_bytes = per_shard.min(payload) * data as u64;
+            let kbps = frame_bytes * self.fps / 125;
+            // Rounding down must still leave enough bytes to require this many data shards.
+            if kbps * 125 > (data as u64 - 1) * payload * self.fps {
+                return kbps as u32;
+            }
+        }
+        0
+    }
+
     pub fn decision(&self, now: Instant) -> AbrDecision {
         let link_class = self.link_class();
         // Even a clean Wi-Fi link loses the odd packet; parity is cheaper than waiting for a retransmission.
@@ -557,22 +578,16 @@ impl AbrController {
         let protect_loss = if observed < 0.0005 { floor } else { observed.max(floor) }.min(0.25);
 
         let wire = self.wire_kbps * self.drain_factor(now);
-        // Parity depends on shards per frame, which depends on what parity leaves over: two steps converge.
-        let shard = if link_class == LinkClass::RemoteWan {
+        let payload = if link_class == LinkClass::RemoteWan {
             REMOTE_SHARD_PAYLOAD
         } else {
             MAX_SHARD_PAYLOAD
-        } as f32;
-        let header = shard / (shard + VIDEO_SHARD_OVERHEAD as f32);
-        let total_shards = wire * header * 125.0 / self.fps / shard;
-        let mut data = total_shards;
-        for _ in 0..3 {
-            let parity = parity_for(data.ceil() as usize, protect_loss, false) as f32;
-            data = total_shards * data / (data + parity);
-        }
-        let encoder = wire * header * data / total_shards;
+        };
+        // Keep the negotiated wire floor. When parity or queue drain makes even half that
+        // rate unaffordable for video, temporarily allow the encoder to fall to 400 kbps.
+        let encoder = self.encoder_budget(wire as u32, payload, protect_loss);
         AbrDecision {
-            target_bitrate_kbps: encoder.clamp(self.min_kbps * 0.5, self.max_kbps) as u32,
+            target_bitrate_kbps: encoder.max(400),
             protect_loss,
             state: self.state,
             link_class,
@@ -761,6 +776,48 @@ mod tests {
         }
         assert_eq!(abr.state, CongestionState::Overusing);
         assert_eq!(abr.wire_kbps(), 2_500);
+        assert_eq!(abr.decision(abr.last_feedback_at).target_bitrate_kbps, 400);
+    }
+
+    #[test]
+    fn severe_wan_loss_budgets_whole_shards_at_the_wire_floor() {
+        let mut fec = crate::fec::FecCodecCache::new();
+        for (wire, expected) in [(2_000, 477), (2_500, 787)] {
+            let mut abr = AbrController::new(wire, wire, wire, 90);
+            abr.set_remote_peer(true);
+            let now = abr.last_feedback_at + Duration::from_millis(120);
+            let decision = abr.on_feedback(
+                &FeedbackPayload {
+                    rtt_us: 80_000,
+                    recv_bitrate_kbps: wire,
+                    loss_permille: 250,
+                    queue_min_us: Some(0),
+                    ..Default::default()
+                },
+                now,
+            );
+            assert_eq!(abr.wire_kbps(), wire);
+            assert_eq!(decision.target_bitrate_kbps, expected);
+
+            // Verify the estimate against the sender's actual equal-size, padded shards.
+            let mut wire_bytes = |kbps: u32| {
+                let len = (kbps as usize * 125).div_ceil(90);
+                let parity = parity_for(len.div_ceil(REMOTE_SHARD_PAYLOAD), decision.protect_loss, false);
+                let (_, _, shards) = fec
+                    .encode_frame_with_headroom_and_mtu(
+                        &vec![0; len], parity, VIDEO_SHARD_OVERHEAD, REMOTE_SHARD_PAYLOAD,
+                    )
+                    .unwrap();
+                shards.iter().map(Vec::len).sum::<usize>()
+            };
+            let budget = wire as usize * 125 / 90;
+            assert!(wire_bytes(expected) <= budget);
+            assert!(wire_bytes(expected + 1) > budget);
+            assert!(wire_bytes(wire / 2) > budget);
+
+            abr.on_route_change(now, Some(6_000));
+            assert!(abr.decision(now).target_bitrate_kbps >= wire / 2);
+        }
     }
 
     #[test]
