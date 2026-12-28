@@ -632,10 +632,59 @@ fn run_headless_benchmark(
     Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum AppMode {
     Launcher,
-    Stream,
+    Stream(ActiveStreamTarget),
+}
+
+enum ActiveStreamTarget {
+    Desktop,
+    Game { app_id: u32, app_name: String, launch_nonce: [u8; 16] },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LaunchDecision {
+    Open,
+    BackToLauncher(Option<String>),
+    Quit,
+}
+
+impl ActiveStreamTarget {
+    fn selected(app_id: u32, app_name: String) -> Self {
+        if app_id == 0 {
+            Self::Desktop
+        } else {
+            Self::Game { app_id, app_name, launch_nonce: rand::random() }
+        }
+    }
+
+    /// A reconnect is another attempt at the same launch, even on a different route.
+    fn confirm_game(
+        &self,
+        launch: impl FnOnce(&str, u32, [u8; 16]) -> SplashWork<Result<String, net::LaunchError>>,
+    ) -> LaunchDecision {
+        let Self::Game { app_id, app_name, launch_nonce } = self else {
+            return LaunchDecision::Open;
+        };
+        match launch(app_name, *app_id, *launch_nonce) {
+            SplashWork::Done(Ok(ack)) => {
+                log::info!("Host launch ack: {ack}");
+                LaunchDecision::Open
+            }
+            SplashWork::Quit => LaunchDecision::Quit,
+            SplashWork::Cancelled | SplashWork::Done(Err(net::LaunchError::Cancelled)) => {
+                LaunchDecision::BackToLauncher(None)
+            }
+            SplashWork::Done(Err(error)) => {
+                log::warn!("Could not launch app_id={app_id}: {error}");
+                let notice = match error {
+                    net::LaunchError::TimedOut(_) => format!("Timed out waiting for PC to launch {app_name}"),
+                    _ => format!("Could not launch {app_name}: {error}"),
+                };
+                LaunchDecision::BackToLauncher(Some(notice))
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -855,8 +904,10 @@ fn main() -> Result<()> {
         // Also verify real UDP cover art fetch for the first game with cover art!
         if let Some(first_game) = list.apps.iter().find(|a| a.app_id != 0 && a.has_cover) {
             let stop = Arc::new(AtomicBool::new(false));
-            let rx = net::spawn_cover_fetcher(peer, psk.clone(), vec![first_game.app_id], Arc::clone(&stop));
-            match rx.recv_timeout(Duration::from_secs(2)) {
+            let covers = net::spawn_cover_fetcher(
+                peer, psk.clone(), None, vec![first_game.app_id], Vec::new(), Arc::clone(&stop),
+            );
+            match covers.decoded.recv_timeout(Duration::from_secs(2)) {
                 Ok(cov) => {
                     println!(
                         "Verified cover art transfer: app_id={} ({}x{} RGB24, {} bytes)",
@@ -929,7 +980,7 @@ fn main() -> Result<()> {
     let mut profile = target.host.as_ref().map_or(base_profile, |h| profile_for(h, base_profile, base_profile.max_bitrate_kbps));
 
     let mut mode = if args.direct {
-        AppMode::Stream
+        AppMode::Stream(ActiveStreamTarget::Desktop)
     } else {
         AppMode::Launcher
     };
@@ -1076,9 +1127,8 @@ fn main() -> Result<()> {
             probe_rtt.as_secs_f64() * 1000.0
         );
 
-        let mut launch_unconfirmed = false;
         // 2. Moonlight-style Steam Game Launcher mode
-        if mode == AppMode::Launcher {
+        if matches!(mode, AppMode::Launcher) {
             let mut library_notice = pending_library_notice.take();
             let catalog = if let Some(cached) = launcher_catalog.take() {
                 cached
@@ -1135,6 +1185,7 @@ fn main() -> Result<()> {
                 peer,
                 probe_rtt,
                 &target.psk,
+                target.host.as_ref().map(|h| h.host_id.as_str()),
                 &catalog,
                 profile,
                 last_selected_app_id,
@@ -1170,43 +1221,7 @@ fn main() -> Result<()> {
                 } => {
                     last_selected_app_id = Some(app_id);
                     launcher_catalog = Some(catalog);
-                    if app_id != 0 {
-                        let launch_socket = Arc::clone(&socket);
-                        let psk = target.psk.clone();
-                        let launch = run_cancellable_splash(
-                            &mut sdl_app,
-                            &format!("Launching {app_name}"),
-                            &format!("Starting {} stream over {path_label}…", profile.short_label()),
-                            Color::RGB(72, 232, 152),
-                            true,
-                            &mut next_req_id,
-                            move |cancel| net::launch_remote_app_cancellable(&launch_socket, peer, &psk, app_id, &cancel),
-                        );
-                        use net::LaunchError;
-                        match launch {
-                            SplashWork::Done(Ok(msg)) => log::info!("Host launch ack: {msg}"),
-                            SplashWork::Done(Err(LaunchError::TimedOut(msg))) => {
-                                log::warn!("Host launch warning for app_id={app_id}: {msg}");
-                                launch_unconfirmed = true;
-                            }
-                            SplashWork::Done(Err(LaunchError::Rejected(reason))) => {
-                                pending_library_notice = Some(format!("Could not launch {app_name}: {reason}"));
-                                active_peer = Some((peer, probe_rtt));
-                                continue;
-                            }
-                            SplashWork::Done(Err(LaunchError::Transport(e))) => {
-                                log::warn!("Could not reach PC to launch app_id={app_id}: {e}");
-                                pending_library_notice = Some(format!("Could not reach PC to launch {app_name}"));
-                                active_peer = Some((peer, probe_rtt));
-                                continue;
-                            }
-                            SplashWork::Done(Err(LaunchError::Cancelled)) | SplashWork::Cancelled => {
-                                active_peer = Some((peer, probe_rtt));
-                                continue;
-                            }
-                            SplashWork::Quit => return Ok(()),
-                        }
-                    } else {
+                    if app_id == 0 {
                         // Explicitly tell the host to clear any pending isolated app launch before Desktop connects.
                         let launch_socket = Arc::clone(&socket);
                         let psk = target.psk.clone();
@@ -1232,8 +1247,36 @@ fn main() -> Result<()> {
                             }
                         }
                     }
-                    mode = AppMode::Stream;
+                    mode = AppMode::Stream(ActiveStreamTarget::selected(app_id, app_name));
                 }
+            }
+        }
+
+        // All fresh handshakes, including automatic retries and decoder fallback, pass this gate.
+        let AppMode::Stream(stream) = &mode else { continue };
+        let launch = stream.confirm_game(|app_name, app_id, nonce| {
+            let launch_socket = Arc::clone(&socket);
+            let psk = target.psk.clone();
+            run_cancellable_splash(
+                &mut sdl_app,
+                &format!("Launching {app_name}"),
+                &format!("Starting {} stream over {path_label}…", profile.short_label()),
+                Color::RGB(72, 232, 152),
+                true,
+                &mut next_req_id,
+                move |cancel| net::launch_remote_app_with_nonce_cancellable(
+                    &launch_socket, peer, &psk, app_id, nonce, &cancel,
+                ),
+            )
+        });
+        match launch {
+            LaunchDecision::Open => {}
+            LaunchDecision::Quit => return Ok(()),
+            LaunchDecision::BackToLauncher(notice) => {
+                pending_library_notice = notice;
+                mode = AppMode::Launcher;
+                active_peer = Some((peer, probe_rtt));
+                continue;
             }
         }
 
@@ -1241,14 +1284,9 @@ fn main() -> Result<()> {
         let session_socket = Arc::clone(&socket);
         let output = sdl_app.frame_output;
         let psk = target.psk.clone();
-        let opening_title = if launch_unconfirmed {
-            "Launch not confirmed — connecting to PC…"
-        } else {
-            "Opening stream"
-        };
         let opening = run_cancellable_splash(
             &mut sdl_app,
-            opening_title,
+            "Opening stream",
             &format!("Starting {} stream over {path_label}…", profile.short_label()),
             Color::RGB(72, 232, 152),
             true,
@@ -1377,21 +1415,55 @@ fn main() -> Result<()> {
                 log::info!("StreamDeck exited cleanly.");
                 return Ok(());
             }
+            ui::UiExitReason::HostDisconnected => {
+                // The PC may be shutting down. Reuse the library and last route without a new probe.
+                pending_library_notice = Some("Disconnected by host PC".into());
+                active_peer = Some((*peer_shared.lock().unwrap(), probe_rtt));
+                mode = AppMode::Launcher;
+            }
             ui::UiExitReason::ReturnToLauncher => {
                 log::info!("Returning to Steam Game Launcher...");
                 launcher_catalog = None;
                 mode = AppMode::Launcher;
                 active_peer = None;
             }
-            ui::UiExitReason::ReconnectNeeded => {
-                log::info!("Reconnecting automatically (sleep/wake or Wi-Fi switch)...");
+            ui::UiExitReason::ReconnectRequested | ui::UiExitReason::ReconnectNeeded => {
+                log::info!("Reconnecting ({exit_reason:?})...");
                 sdl_app.show_status_splash(
                     "Reconnecting",
                     "Finding the fastest path to your PC…",
                     Color::RGB(251, 191, 36),
                 );
-                std::thread::sleep(Duration::from_millis(400));
+                if exit_reason == ui::UiExitReason::ReconnectNeeded {
+                    std::thread::sleep(Duration::from_millis(400));
+                }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn game_reconnect_reuses_launch_nonce_and_requires_ack_each_time() {
+        let target = ActiveStreamTarget::selected(724, "Test game".into());
+        let mut attempts = Vec::new();
+        for _ in 0..2 {
+            let result = target.confirm_game(|_, id, nonce| {
+                attempts.push((id, nonce));
+                SplashWork::Done(Ok("started".into()))
+            });
+            assert_eq!(result, LaunchDecision::Open);
+        }
+        assert_eq!(attempts[0].0, 724);
+        assert_eq!(attempts[0], attempts[1]);
+        let timeout = target.confirm_game(|_, _, _| SplashWork::Done(Err(net::LaunchError::TimedOut("timeout".into()))));
+        assert_eq!(timeout, LaunchDecision::BackToLauncher(Some("Timed out waiting for PC to launch Test game".into())));
+        assert_eq!(target.confirm_game(|_, _, _| SplashWork::Cancelled), LaunchDecision::BackToLauncher(None));
+        assert_eq!(target.confirm_game(|_, _, _| SplashWork::Quit), LaunchDecision::Quit);
+        let desktop = ActiveStreamTarget::selected(0, "Desktop".into());
+        assert_eq!(desktop.confirm_game(|_, _, _| panic!("stale game launch")), LaunchDecision::Open);
     }
 }

@@ -1,4 +1,4 @@
-use crate::recovery::{Ask, Evidence, LinkClock, shards_to_request_with_tail};
+use crate::recovery::{Ask, Evidence, LinkClock, nack_limit, shards_to_request_with_tail};
 use anyhow::{Context, Result, bail};
 use streamdeck_proto::{
     DEFAULT_PORT, PROTOCOL_VERSION,
@@ -9,7 +9,7 @@ use streamdeck_proto::{
     wifi::WifiLink,
 };
 use socket2::{Domain, Protocol, Socket, Type};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, ToSocketAddrs, UdpSocket};
 #[cfg(target_os = "linux")]
 use std::net::SocketAddrV4;
@@ -27,6 +27,7 @@ pub type BitrateCapAck = (u32, u32, u32, u32);
 #[derive(Debug, Clone, Default)]
 pub struct TelemetryStats {
     pub connected: bool,
+    pub host_disconnected: bool,
     pub endpoint: String,
     pub path_label: String,
     pub codec: String,
@@ -36,8 +37,9 @@ pub struct TelemetryStats {
     pub bitrate_mbps: f32,
     pub rtt_ms: f32,
     pub decode_ms: f32,
-    /// Upload, scaling and present of one frame.
+    /// Upload and drawing, excluding the wait for presentation.
     pub render_ms: f32,
+    pub present_ms: f32,
     pub jitter_ms: f32,
     pub loss_pct: f32,
     pub fec_recovered_total: u64,
@@ -46,12 +48,27 @@ pub struct TelemetryStats {
     pub decoded_frames: u64,
     pub frames_dropped: u64,
     pub decoder_error: Option<String>,
+    pub decoder_eos: bool,
+    /// First complete encoded frame delivered since the decoder last produced a picture.
+    pub awaiting_decode_since: Option<Instant>,
+    pub last_encoded_at: Option<Instant>,
     pub bitrate_cap_ack: Option<BitrateCapAck>,
     pub wifi: Option<WifiLink>,
     /// How long nothing at all has arrived from the host.
     pub silent_ms: u32,
     /// Since the last line of the quality log.
     pub interval: IntervalStats,
+}
+
+impl TelemetryStats {
+    pub fn record_encoded(&mut self, at: Instant) {
+        // Don't charge a network outage to the decoder when frames begin flowing again.
+        if self.last_encoded_at.is_some_and(|last| at.saturating_duration_since(last) > Duration::from_millis(1500)) {
+            self.awaiting_decode_since = None;
+        }
+        self.awaiting_decode_since.get_or_insert(at);
+        self.last_encoded_at = Some(at);
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -795,49 +812,21 @@ pub fn race_endpoints_discovering_cancellable(
 
     let mut best: Option<(SocketAddr, Duration)> = None;
     let is_lan = |lbl: &str| matches!(lbl, "LAN" | "LAN-V6");
-    let mut sent_wave1 = false;
-    let mut sent_wave2 = false;
-    let mut sent_wave3 = false;
-    let mut discovered_extra_at: Option<Instant> = None;
-    // Allow up to 1.2s while no path has replied yet so cold overlay paths can connect
-    // on the first try; once any path replies we bound the remaining wait to keep healthy connects fast.
+    let mut retries = [120, 260, 550].into_iter().map(Duration::from_millis).peekable();
+    // Only a fast LAN answer shortens the cold-path discovery budget.
     let mut deadline = start + Duration::from_millis(1200);
     let mut buf = [0u8; 512];
     let mut other_build: Option<u8> = None;
 
     while Instant::now() < deadline {
         check_cancelled(cancel)?;
-        let have_lan = best.is_some_and(|(bp, _)| is_lan(classify_path(bp)));
-        if !sent_wave1 && start.elapsed() >= Duration::from_millis(120) {
-            // Always retry if we don't have a direct LAN reply yet (prevents getting stuck on an overlay
-            // when a single initial LAN ping/ARP packet drops over next-room Wi-Fi!)
-            if !have_lan || best.is_none_or(|(_, r)| r > Duration::from_millis(12)) {
-                let ping1 = encode_ping(0, start.elapsed().as_micros() as u64);
-                for &c in &probed {
-                    let _ = socket.send_to(&ping1, c);
-                }
+        if retries.next_if(|&at| start.elapsed() >= at).is_some() {
+            // A cold overlay can need multiple pings, and an initial LAN reply may include
+            // address resolution time. Let both improve until the settling deadline.
+            let ping = encode_ping(0, start.elapsed().as_micros() as u64);
+            for &candidate in &probed {
+                let _ = socket.send_to(&ping, candidate);
             }
-            sent_wave1 = true;
-        }
-        if !sent_wave2 && start.elapsed() >= Duration::from_millis(260) {
-            if !have_lan {
-                let ping2 = encode_ping(0, start.elapsed().as_micros() as u64);
-                let any_reply = best.is_some();
-                for &c in &probed {
-                    // Give a cold overlay another chance while no path has answered.
-                    if !any_reply || !is_overlay_path(classify_path(c)) {
-                        let _ = socket.send_to(&ping2, c);
-                    }
-                }
-            }
-            sent_wave2 = true;
-        }
-        if !sent_wave3 && best.is_none() && start.elapsed() >= Duration::from_millis(550) {
-            let ping3 = encode_ping(0, start.elapsed().as_micros() as u64);
-            for &c in &probed {
-                let _ = socket.send_to(&ping3, c);
-            }
-            sent_wave3 = true;
         }
 
         let Ok((n, peer)) = socket.recv_from(&mut buf) else {
@@ -897,34 +886,14 @@ pub fn race_endpoints_discovering_cancellable(
             advertised.extend(newly_added.iter().copied());
             let reply_now = Instant::now();
             if !newly_added.is_empty() {
-                discovered_extra_at = Some(reply_now);
                 let ping_disc = encode_ping(0, start.elapsed().as_micros() as u64);
                 for ep in newly_added {
                     log::info!("Probing live-discovered host endpoint {ep}...");
                     let _ = socket.send_to(&ping_disc, ep);
                 }
-                let ext_deadline = reply_now + Duration::from_millis(220);
-                // Keep the original 600ms cap for warm replies, or 220ms after discovering new endpoints.
-                let warm_cap = (start + Duration::from_millis(600)).max(ext_deadline);
-                deadline = deadline.min(warm_cap).max(ext_deadline);
-            } else {
-                // Once we have a reply and no new endpoints were discovered, don't sit for the full cold budget.
-                let warm_cap = (start + Duration::from_millis(600)).min(reply_now + Duration::from_millis(220));
-                deadline = deadline.min(warm_cap);
             }
-
-            if is_lan(label) && rtt < Duration::from_millis(5) {
-                break;
-            }
-            let has_lan_candidate = probed.iter().any(|&c| is_lan(classify_path(c)));
-            let lan_grace_over =
-                discovered_extra_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(45));
-            if discovered_extra_at.is_some()
-                && label == "DIRECT-V6"
-                && rtt < Duration::from_millis(25)
-                && (!has_lan_candidate || lan_grace_over)
-            {
-                break;
+            if is_lan(label) && rtt < Duration::from_millis(20) {
+                deadline = deadline.min(reply_now + Duration::from_millis(60));
             }
         }
     }
@@ -1246,6 +1215,21 @@ fn valid_video_shard(body: &[u8]) -> Option<(VideoShardHeader, &[u8])> {
     }
     // Every shard of a frame is the same size, so its slab can be laid out from the first packet.
     (payload.len() == frame_len.div_ceil(k)).then_some((hdr, payload))
+}
+
+fn valid_disconnect(
+    body: &[u8],
+    session_id: u32,
+    key: &str,
+    nonces: Option<&([u8; 16], [u8; 16])>,
+) -> bool {
+    match (nonces, decode_disconnect_tag(body)) {
+        (Some((client, server)), Ok(Some(tag))) => streamdeck_proto::crypto::verify_session_control_tag(
+            key, "DISCONNECT", session_id, client, server, b"", &tag,
+        ),
+        (None, Ok(None)) => true,
+        _ => false,
+    }
 }
 
 /// High-priority UDP receive loop with:
@@ -1618,7 +1602,7 @@ fn run_recv_loop_with_path(
                             for id in (next_frame..newest).filter(|id| !inflight.contains_key(id)).take(3) {
                                 if asked_frames.get(&id).is_none_or(|ask| seen.is_overdue(ask)) {
                                     asked_frames.insert(id, seen.ask());
-                                    requests.push((id, (0..MAX_NACK_SHARDS as u16).collect()));
+                                    requests.push((id, (0..nack_limit() as u16).collect()));
                                 }
                             }
                         }
@@ -1758,6 +1742,17 @@ fn run_recv_loop_with_path(
                     if pkt_sid != session_id {
                         continue;
                     }
+                    // Reject invalid control packets before they can refresh any liveness timers.
+                    if ptype == PacketType::Disconnect {
+                        if from_mapped == target && valid_disconnect(body, session_id, &auth_key, session_nonces.as_ref()) {
+                            let mut st = stats.lock().unwrap();
+                            st.host_disconnected = true;
+                            st.connected = false;
+                            return;
+                        }
+                        continue;
+                    }
+                    let previous_target = target;
                     let mut migrated = false;
                     if pending_migration.as_ref().is_some_and(|pm| from_mapped == pm.candidate) {
                         let pm = pending_migration.as_ref().unwrap();
@@ -1817,6 +1812,19 @@ fn run_recv_loop_with_path(
                         elevated_rtt_since = None;
                         *peer_shared.lock().unwrap() = target;
                         let _ = socket.send_to(&make_keyframe_req(last_delivered_frame), target);
+                    }
+                    if target != previous_target {
+                        // Both live upgrades and silent-path failovers start a fresh feedback window.
+                        loss_tracker = LossTracker::new();
+                        last_fb_at = rx_now;
+                        window_bytes = 0;
+                        window_fec_recovered = 0;
+                        window_queue_max_us = 0;
+                        ewma_hud_loss_pct = 0.0;
+                        ewma_bitrate_mbps = 0.0;
+                        ewma_jitter_us = 1_500.0;
+                        prev_frame_send_us = None;
+                        prev_frame_recv_us = None;
                     }
                     // The session id travels in the clear: anything not from the host's address (or one of its
                     // own that the stream failed over to, or the previous address draining during a live swap)
@@ -1906,8 +1914,10 @@ fn run_recv_loop_with_path(
                                 continue;
                             }
                             last_video_at = pkt_now;
-                            window_bytes += n as u64;
-                            loss_tracker.record(hdr.packet_seq);
+                            if !from_draining_prev {
+                                window_bytes += n as u64;
+                                loss_tracker.record(hdr.packet_seq);
+                            }
                             let is_fresh_seq = !has_seq
                                 || (hdr.packet_seq.wrapping_sub(highest_seq) as i32) > 0;
                             if is_fresh_seq {
@@ -1957,11 +1967,10 @@ fn run_recv_loop_with_path(
                             let entry =
                                 inflight.entry(hdr.frame_id).or_insert_with(|| {
                                     let mut asked = vec![None; k + p];
-                                    // If this frame was previously NACKed as a whole frame (shards 0..64),
-                                    // copy that Ask into those slots and clear `asked_frames` so shards >= 64
-                                    // can be requested without waiting an extra RTT!
+                                    // Mark only the prefix requested by a whole-frame NACK. The remaining
+                                    // shards can be requested immediately, without waiting an extra RTT.
                                     if let Some(whole_ask) = asked_frames.remove(&hdr.frame_id) {
-                                        for slot in asked.iter_mut().take(MAX_NACK_SHARDS.min(k + p)) {
+                                        for slot in asked.iter_mut().take(nack_limit().min(k + p)) {
                                             *slot = Some(whole_ask);
                                         }
                                     }
@@ -2124,6 +2133,7 @@ fn run_recv_loop_with_path(
                                                     st.interval.gaps_over_50ms += u32::from(gap_ms > 50.0);
                                                 }
                                                 st.frames_received += 1;
+                                                st.record_encoded(last_delivery_at);
                                             }
                                             on_video_frame(
                                                 frame_bytes,
@@ -2300,6 +2310,17 @@ pub fn launch_remote_app_cancellable(
     app_id: u32,
     cancel: &AtomicBool,
 ) -> std::result::Result<String, LaunchError> {
+    launch_remote_app_with_nonce_cancellable(socket, peer, psk, app_id, rand::random(), cancel)
+}
+
+pub fn launch_remote_app_with_nonce_cancellable(
+    socket: &UdpSocket,
+    peer: SocketAddr,
+    psk: &str,
+    app_id: u32,
+    nonce: [u8; 16],
+    cancel: &AtomicBool,
+) -> std::result::Result<String, LaunchError> {
     let check_cancel = || {
         if cancel.load(Ordering::Relaxed) { Err(LaunchError::Cancelled) } else { Ok(()) }
     };
@@ -2307,7 +2328,6 @@ pub fn launch_remote_app_cancellable(
     check_cancel()?;
     let _timeout = ProbeTimeout::new(socket).map_err(transport)?;
     let target = to_v6_mapped(peer);
-    let nonce: [u8; 16] = rand::random();
     let tag = handshake_tag(psk, "LAUNCH", &nonce, &app_id.to_le_bytes());
     let req = encode_launch_app(app_id, &nonce, &tag);
     let mut buf = [0u8; 1024];
@@ -2356,24 +2376,21 @@ pub struct DecodedCover {
     pub rgb: Vec<u8>,
 }
 
-fn cover_cache_path(app_id: u32) -> std::path::PathBuf {
+fn cover_cache_path(host_id: Option<&str>, app_id: u32) -> std::path::PathBuf {
+    let namespace: String = host_id.unwrap_or_default().chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(64)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let namespace = if namespace.is_empty() { "default" } else { &namespace };
     #[cfg(target_os = "windows")]
-    let base = std::env::var("LOCALAPPDATA")
+    let base = std::path::PathBuf::from(std::env::var("LOCALAPPDATA")
         .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_else(|_| ".".into());
-    #[cfg(target_os = "windows")]
-    return std::path::PathBuf::from(base)
-        .join("streamdeck")
-        .join("covers")
-        .join(format!("{app_id}.jpg"));
-
+        .unwrap_or_else(|_| ".".into())).join("streamdeck/covers");
     #[cfg(not(target_os = "windows"))]
-    {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-        std::path::PathBuf::from(home)
-            .join(".cache/streamdeck/covers")
-            .join(format!("{app_id}.jpg"))
-    }
+    let base = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
+        .join(".cache/streamdeck/covers");
+    base.join(format!("{namespace}_{app_id}.jpg"))
 }
 
 /// Decodes a cover the host sent, or one cached from an earlier session. The header states the size and comes off
@@ -2402,139 +2419,200 @@ fn decode_jpeg_to_rgb(app_id: u32, jpeg: &[u8]) -> Option<DecodedCover> {
     })
 }
 
-/// Spawns a lightweight background thread that loads cached covers from disk immediately and
-/// fetches any missing Steam cover JPEGs from the host over UDP with chunk-level retransmit.
+#[derive(Default)]
+struct CoverQueue {
+    priority: Vec<u32>,
+    cached: VecDeque<u32>,
+    missing: VecDeque<u32>,
+}
+
+impl CoverQueue {
+    fn reorder(&mut self) {
+        for queue in [&mut self.cached, &mut self.missing] {
+            queue.make_contiguous().sort_by_key(|id| {
+                self.priority.iter().position(|p| p == id).unwrap_or(usize::MAX)
+            });
+        }
+    }
+
+    fn next(&mut self, prefer_cache: bool) -> Option<u32> {
+        if prefer_cache {
+            self.cached.pop_front().or_else(|| self.missing.pop_front())
+        } else {
+            self.missing.pop_front().or_else(|| self.cached.pop_front())
+        }
+    }
+}
+
+pub struct CoverFetcher {
+    pub decoded: std::sync::mpsc::Receiver<DecodedCover>,
+    queue: Arc<Mutex<CoverQueue>>,
+}
+
+impl CoverFetcher {
+    pub fn prioritize(&self, priority: Vec<u32>) {
+        let mut queue = self.queue.lock().unwrap();
+        if queue.priority != priority {
+            queue.priority = priority;
+            queue.reorder();
+        }
+    }
+}
+
+/// One worker favors disk hits while two start missing covers immediately. All three can fetch
+/// independently, each with its own UDP socket so replies and chunk retries cannot cross.
 pub fn spawn_cover_fetcher(
     peer: SocketAddr,
     psk: String,
+    host_id: Option<&str>,
     app_ids: Vec<u32>,
+    priority: Vec<u32>,
     stop_flag: Arc<AtomicBool>,
-) -> std::sync::mpsc::Receiver<DecodedCover> {
-    let (tx, rx) = std::sync::mpsc::channel::<DecodedCover>();
+) -> CoverFetcher {
+    let (tx, decoded) = std::sync::mpsc::sync_channel(32);
     let target = to_v6_mapped(peer);
-
-    std::thread::Builder::new()
-        .name("ds-cover-rx".into())
-        .spawn(move || {
-            let mut missing = Vec::new();
-            for aid in app_ids {
-                if stop_flag.load(Ordering::Relaxed) {
-                    return;
-                }
-                if aid == 0 {
-                    continue;
-                }
-                let cache_p = cover_cache_path(aid);
-                if let Ok(bytes) = std::fs::read(&cache_p)
-                    && let Some(decoded) = decode_jpeg_to_rgb(aid, &bytes)
-                {
-                    let _ = tx.send(decoded);
-                    continue;
-                }
-                missing.push(aid);
-            }
-
-            if missing.is_empty() {
+    let queue = Arc::new(Mutex::new(CoverQueue { priority, ..Default::default() }));
+    let fetcher = CoverFetcher { decoded, queue: Arc::clone(&queue) };
+    let host_id = host_id.map(str::to_owned);
+    std::thread::Builder::new().name("ds-cover-cache".into()).spawn(move || {
+        if let Some(parent) = cover_cache_path(host_id.as_deref(), 0).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        // Check metadata off the UI thread and outside the queue lock. Decode lazily.
+        let mut cached = VecDeque::new();
+        let mut missing = VecDeque::new();
+        for id in app_ids.into_iter().filter(|&id| id != 0) {
+            if stop_flag.load(Ordering::Relaxed) {
                 return;
             }
-            let Ok(sock) = create_dual_stack_client_socket() else {
-                return;
-            };
-            let _ = sock.set_read_timeout(Some(Duration::from_millis(25)));
-            if let Some(parent) = cover_cache_path(0).parent() {
-                let _ = std::fs::create_dir_all(parent);
+            if cover_cache_path(host_id.as_deref(), id).is_file() {
+                cached.push_back(id);
+            } else {
+                missing.push_back(id);
             }
-
-            let mut buf = [0u8; 2048];
-            for aid in missing {
-                if stop_flag.load(Ordering::Relaxed) {
-                    break;
+        }
+        let workers = (cached.len() + missing.len()).min(3);
+        {
+            let mut work = queue.lock().unwrap();
+            work.cached = cached;
+            work.missing = missing;
+            work.reorder();
+        }
+        for worker in 0..workers {
+            let queue = Arc::clone(&queue);
+            let stop_flag = Arc::clone(&stop_flag);
+            let host_id = host_id.clone();
+            let psk = psk.clone();
+            let tx = tx.clone();
+            std::thread::Builder::new().name(format!("ds-cover-{worker}")).spawn(move || {
+                let socket = create_dual_stack_client_socket().ok();
+                if let Some(sock) = &socket {
+                    let _ = sock.set_read_timeout(Some(Duration::from_millis(25)));
                 }
-                let nonce: [u8; 16] = rand::random();
-                let tag = handshake_tag(&psk, "COVERART", &nonce, &aid.to_le_bytes());
+                while !stop_flag.load(Ordering::Relaxed) {
+                    let Some(aid) = queue.lock().unwrap().next(worker == 0) else { break };
+                    let path = cover_cache_path(host_id.as_deref(), aid);
+                    let cover = std::fs::read(&path).ok().and_then(|bytes| decode_jpeg_to_rgb(aid, &bytes))
+                        .or_else(|| {
+                            let jpeg = fetch_cover(socket.as_ref()?, target, &psk, aid, &stop_flag)?;
+                            let cover = decode_jpeg_to_rgb(aid, &jpeg)?;
+                            let _ = std::fs::write(&path, jpeg);
+                            Some(cover)
+                        });
+                    if let Some(cover) = cover && tx.send(cover).is_err() {
+                        break;
+                    }
+                }
+            }).ok();
+        }
+    }).ok();
+    fetcher
+}
 
-                let mut chunks: Vec<Option<Vec<u8>>> = Vec::new();
-                let mut total_expected: Option<usize> = None;
-                let mut total_len: usize = 0;
-                let mut no_cover = false;
+fn fetch_cover(
+    sock: &UdpSocket,
+    target: SocketAddr,
+    psk: &str,
+    aid: u32,
+    stop_flag: &AtomicBool,
+) -> Option<Vec<u8>> {
+    let mut buf = [0u8; 2048];
+    let nonce: [u8; 16] = rand::random();
+    let tag = handshake_tag(psk, "COVERART", &nonce, &aid.to_le_bytes());
 
-                let req_all = encode_cover_art_req(aid, COVER_WANT_ALL, &nonce, &tag);
+    let mut chunks: Vec<Option<Vec<u8>>> = Vec::new();
+    let mut total_expected: Option<usize> = None;
+    let mut total_len: usize = 0;
+
+    let req_all = encode_cover_art_req(aid, COVER_WANT_ALL, &nonce, &tag);
+    let _ = sock.send_to(&req_all, target);
+
+    let overall_deadline = Instant::now() + Duration::from_millis(900);
+    let mut last_req_at = Instant::now();
+
+    while Instant::now() < overall_deadline && !stop_flag.load(Ordering::Relaxed) {
+        if let Ok((n, from)) = sock.recv_from(&mut buf)
+            && to_v6_mapped(from) == target
+            && let Ok((PacketType::CoverArtChunk, _, body)) = parse_header(&buf[..n])
+            && let Ok((rx_aid, idx, total, tlen, data)) = decode_cover_art_chunk(body)
+            && rx_aid == aid
+        {
+            if total == 0 {
+                return None;
+            }
+            let total = total as usize;
+            let idx = idx as usize;
+            let max_cover_bytes = total
+                .saturating_mul(LAUNCHER_CHUNK_SIZE)
+                .min(2 * 1024 * 1024);
+            if idx >= total
+                || total > 256
+                || tlen == 0
+                || (tlen as usize) > max_cover_bytes
+                || data.len() > LAUNCHER_CHUNK_SIZE
+            {
+                continue;
+            }
+            if total_expected.is_none() {
+                total_expected = Some(total);
+                total_len = tlen as usize;
+                chunks = vec![None; total];
+            }
+            if chunks.len() == total && chunks[idx].is_none() {
+                chunks[idx] = Some(data.to_vec());
+            }
+            if !chunks.is_empty() && chunks.iter().all(|c| c.is_some()) {
+                break;
+            }
+        }
+        // Selectively re-request any missing chunks after 120ms even if stray packets arrive.
+        if last_req_at.elapsed() >= Duration::from_millis(120) {
+            last_req_at = Instant::now();
+            if total_expected.is_none() {
                 let _ = sock.send_to(&req_all, target);
-
-                let overall_deadline = Instant::now() + Duration::from_millis(900);
-                let mut last_req_at = Instant::now();
-
-                while Instant::now() < overall_deadline && !stop_flag.load(Ordering::Relaxed) {
-                    if let Ok((n, from)) = sock.recv_from(&mut buf)
-                        && to_v6_mapped(from) == target
-                        && let Ok((PacketType::CoverArtChunk, _, body)) = parse_header(&buf[..n])
-                        && let Ok((rx_aid, idx, total, tlen, data)) = decode_cover_art_chunk(body)
-                        && rx_aid == aid
-                    {
-                        if total == 0 {
-                            no_cover = true;
-                            break;
-                        }
-                        let total = total as usize;
-                        let idx = idx as usize;
-                        let max_cover_bytes = total
-                            .saturating_mul(LAUNCHER_CHUNK_SIZE)
-                            .min(2 * 1024 * 1024);
-                        if idx >= total
-                            || total > 256
-                            || tlen == 0
-                            || (tlen as usize) > max_cover_bytes
-                            || data.len() > LAUNCHER_CHUNK_SIZE
-                        {
-                            continue;
-                        }
-                        if total_expected.is_none() {
-                            total_expected = Some(total);
-                            total_len = tlen as usize;
-                            chunks = vec![None; total];
-                        }
-                        if chunks.len() == total && chunks[idx].is_none() {
-                            chunks[idx] = Some(data.to_vec());
-                        }
-                        if !chunks.is_empty() && chunks.iter().all(|c| c.is_some()) {
-                            break;
-                        }
-                    }
-                    // Selectively re-request any missing chunks after 120ms even if stray packets arrive.
-                    if last_req_at.elapsed() >= Duration::from_millis(120) {
-                        last_req_at = Instant::now();
-                        if total_expected.is_none() {
-                            let _ = sock.send_to(&req_all, target);
-                        } else {
-                            for (i, slot) in chunks.iter().enumerate() {
-                                if slot.is_none() {
-                                    let r = encode_cover_art_req(aid, i as u16, &nonce, &tag);
-                                    let _ = sock.send_to(&r, target);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if !no_cover && !chunks.is_empty() && chunks.iter().all(|c| c.is_some()) {
-                    let cap = total_len.min(chunks.len() * LAUNCHER_CHUNK_SIZE);
-                    let mut jpeg = Vec::with_capacity(cap);
-                    for c in chunks.into_iter().flatten() {
-                        jpeg.extend_from_slice(&c);
-                    }
-                    if total_len > 0 && jpeg.len() > total_len {
-                        jpeg.truncate(total_len);
-                    }
-                    if let Some(decoded) = decode_jpeg_to_rgb(aid, &jpeg) {
-                        let _ = std::fs::write(cover_cache_path(aid), &jpeg);
-                        let _ = tx.send(decoded);
+            } else {
+                for (i, slot) in chunks.iter().enumerate() {
+                    if slot.is_none() {
+                        let r = encode_cover_art_req(aid, i as u16, &nonce, &tag);
+                        let _ = sock.send_to(&r, target);
                     }
                 }
             }
-        })
-        .ok();
+        }
+    }
 
-    rx
+    if !chunks.is_empty() && chunks.iter().all(|c| c.is_some()) {
+        let cap = total_len.min(chunks.len() * LAUNCHER_CHUNK_SIZE);
+        let mut jpeg = Vec::with_capacity(cap);
+        for c in chunks.into_iter().flatten() {
+            jpeg.extend_from_slice(&c);
+        }
+        if total_len > 0 && jpeg.len() > total_len {
+            jpeg.truncate(total_len);
+        }
+        return Some(jpeg);
+    }
+    None
 }
 
 /// What the settings link tells the launcher.
@@ -2831,7 +2909,7 @@ fn parse_discover_reply(buf: &[u8], from: SocketAddr, nonce: &[u8; 16], rtt: Dur
 }
 
 /// Adds `found` to `hosts`, one entry per host id: the fastest reply's address wins, endpoints are merged.
-fn merge_discovered(hosts: &mut Vec<DiscoveredHost>, found: DiscoveredHost) {
+pub(crate) fn merge_discovered(hosts: &mut Vec<DiscoveredHost>, found: DiscoveredHost) {
     if let Some(known) = hosts.iter_mut().find(|h| h.host_id == found.host_id) {
         let mut eps = std::mem::take(&mut known.endpoints);
         for ep in found.endpoints.iter().chain(std::iter::once(&found.addr)) {
@@ -2862,6 +2940,7 @@ fn collect_discover_replies(
     deadline: Instant,
     mut resend: impl FnMut(),
     accept: impl Fn(SocketAddr) -> bool,
+    mut on_found: impl FnMut(&DiscoveredHost),
 ) -> Vec<DiscoveredHost> {
     let mut hosts: Vec<DiscoveredHost> = Vec::new();
     let resend_at = start + deadline.saturating_duration_since(start) / 2;
@@ -2885,7 +2964,11 @@ fn collect_discover_replies(
             continue;
         }
         if let Some(found) = parse_discover_reply(&buf[..n], from, nonce, start.elapsed()) {
+            let before = hosts.len();
             merge_discovered(&mut hosts, found);
+            if hosts.len() > before {
+                on_found(&hosts[before]);
+            }
         }
     }
     hosts.sort_by_key(|h| h.rtt);
@@ -3034,6 +3117,7 @@ fn parse_tailscale_status_peers(json: &str, port: u16) -> Vec<SocketAddr> {
 
 /// Candidate `tailscale` executable paths, including common SteamOS/Decky locations outside default Gaming Mode `PATH`.
 fn tailscale_cli_candidates() -> Vec<std::path::PathBuf> {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut bins = vec![std::path::PathBuf::from("tailscale")];
     #[cfg(target_os = "linux")]
     {
@@ -3101,11 +3185,12 @@ fn overlay_cli_output(cmd: &mut std::process::Command, cancel: &AtomicBool) -> O
     None
 }
 
-/// Asks every StreamDeck PC on the local IPv4 networks (and any online Tailscale peers) to say who it is:
-/// a `DiscoverReq` with a fresh random nonce to the limited broadcast address, each local subnet's broadcast
-/// address, online Tailscale peers, and this machine itself, collecting answers for `timeout`. One entry per PC,
-/// fastest first. Fails soft: no network gives an empty list.
-pub fn discover_lan_hosts(port: u16, timeout: Duration) -> Vec<DiscoveredHost> {
+/// Broadcast immediately, independently of saved endpoints and any overlay CLI lookup.
+pub fn discover_lan_hosts(
+    port: u16,
+    timeout: Duration,
+    on_found: impl FnMut(&DiscoveredHost),
+) -> Vec<DiscoveredHost> {
     let nonce: [u8; 16] = match streamdeck_proto::pairing::random_bytes() {
         Ok(n) => n,
         Err(e) => {
@@ -3130,11 +3215,6 @@ pub fn discover_lan_hosts(port: u16, timeout: Duration) -> Vec<DiscoveredHost> {
     targets.extend(local_ipv4_broadcasts().into_iter().map(|b| SocketAddr::from((b, port))));
     targets.extend(local_zerotier_broadcasts().into_iter().map(|b| SocketAddr::from((b, port))));
     targets.push(SocketAddr::from(([127, 0, 0, 1], port)));
-    for ts_ep in tailscale_peer_addrs(port) {
-        if ts_ep.is_ipv4() && !targets.contains(&ts_ep) {
-            targets.push(ts_ep);
-        }
-    }
     let req = encode_discover_req(&nonce);
     let send_all = || {
         for t in &targets {
@@ -3145,7 +3225,7 @@ pub fn discover_lan_hosts(port: u16, timeout: Duration) -> Vec<DiscoveredHost> {
     };
     let start = Instant::now();
     send_all();
-    collect_discover_replies(&sock, &nonce, start, start + timeout, send_all, |_| true)
+    collect_discover_replies(&sock, &nonce, start, start + timeout, send_all, |_| true, on_found)
 }
 
 fn local_zerotier_broadcasts() -> Vec<Ipv4Addr> {
@@ -3242,7 +3322,11 @@ pub fn discover_remote_host_cancellable(
 
 /// Probes a saved host's known endpoints (LAN, Tailscale, ZeroTier, IPv6) with `DiscoverReq` so
 /// saved PC cards can show live online/RTT badges even when broadcast discovery misses them.
-pub fn probe_saved_hosts(endpoints: &[SocketAddr], timeout: Duration) -> Vec<DiscoveredHost> {
+pub fn probe_saved_hosts(
+    endpoints: &[SocketAddr],
+    timeout: Duration,
+    on_found: impl FnMut(&DiscoveredHost),
+) -> Vec<DiscoveredHost> {
     if endpoints.is_empty() {
         return Vec::new();
     }
@@ -3252,7 +3336,7 @@ pub fn probe_saved_hosts(endpoints: &[SocketAddr], timeout: Duration) -> Vec<Dis
     let Ok(sock) = create_dual_stack_client_socket() else {
         return Vec::new();
     };
-    let targets: Vec<SocketAddr> = endpoints.iter().take(24).map(|&a| to_v6_mapped(a)).collect();
+    let targets: Vec<SocketAddr> = endpoints.iter().copied().map(to_v6_mapped).collect();
     let req = encode_discover_req(&nonce);
     let send_all = || {
         for &t in &targets {
@@ -3263,7 +3347,7 @@ pub fn probe_saved_hosts(endpoints: &[SocketAddr], timeout: Duration) -> Vec<Dis
     send_all();
     collect_discover_replies(&sock, &nonce, start, start + timeout, send_all, |from| {
         targets.contains(&to_v6_mapped(from))
-    })
+    }, on_found)
 }
 
 /// Fallback `Ping(0)` check for manual address entry so the UI can distinguish a host that is alive
@@ -3306,7 +3390,7 @@ pub fn probe_direct_host(addr: SocketAddr, timeout: Duration) -> Option<Discover
         }
         let deadline = start + timeout * (attempt + 1) / 3;
         let found =
-            collect_discover_replies(&sock, &nonce, start, deadline, || {}, |from| to_v6_mapped(from) == target);
+            collect_discover_replies(&sock, &nonce, start, deadline, || {}, |from| to_v6_mapped(from) == target, |_| {});
         if let Some(first) = found.into_iter().next() {
             return Some(first);
         }
@@ -3651,6 +3735,77 @@ mod tests {
             launch_remote_app_cancellable(&socket, peer, "test-psk", 724, &cancel),
             Err(LaunchError::TimedOut(_))
         ));
+    }
+
+    #[test]
+    fn cover_cache_uses_sanitized_stable_host_identity() {
+        let path = cover_cache_path(Some("../AB-cd/1234"), 724);
+        assert!(path.ends_with("abcd1234_724.jpg"));
+        assert_eq!(path, cover_cache_path(Some("abcd1234"), 724));
+        assert_ne!(path, cover_cache_path(Some("abcd1235"), 724));
+        assert!(cover_cache_path(None, 724).ends_with("default_724.jpg"));
+        assert_eq!(cover_cache_path(Some("../"), 724), cover_cache_path(None, 724));
+    }
+
+    #[test]
+    fn cover_queue_prioritizes_visible_games_on_both_paths() {
+        let mut queue = CoverQueue {
+            priority: vec![4, 3],
+            cached: [1, 3].into(),
+            missing: [2, 4].into(),
+        };
+        queue.reorder();
+        assert_eq!(queue.next(false), Some(4));
+        assert_eq!(queue.next(true), Some(3));
+        assert_eq!(queue.next(false), Some(2));
+        assert_eq!(queue.next(false), Some(1));
+        assert_eq!(queue.next(true), None);
+    }
+
+    #[test]
+    fn only_authenticated_disconnect_from_active_peer_ends_receive_loop() {
+        let host = UdpSocket::bind("[::1]:0").unwrap();
+        let stranger = UdpSocket::bind("[::1]:0").unwrap();
+        let client = UdpSocket::bind("[::1]:0").unwrap();
+        client.set_read_timeout(Some(Duration::from_millis(2))).unwrap();
+        let addr = client.local_addr().unwrap();
+        let stats = Arc::new(Mutex::new(TelemetryStats { connected: true, ..Default::default() }));
+        let (tx, audio) = std::sync::mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = run_recv_loop_auth(
+            Arc::new(client), shared_peer(host.local_addr().unwrap()), vec![],
+            42, "key".into(), [1; 16], [2; 16], VideoCodec::Hevc, |_, _| {},
+            move |seq, _, _, _| tx.send(seq).unwrap(), |_, _, _| {}, stats.clone(), stop.clone(),
+        );
+        let valid = encode_disconnect_auth(42, "key", &[1; 16], &[2; 16]);
+        stranger.send_to(&valid, addr).unwrap();
+        host.send_to(&encode_disconnect(42), addr).unwrap();
+        host.send_to(&encode_disconnect_auth(42, "key", &[1; 16], &[3; 16]), addr).unwrap();
+        host.send_to(&encode_disconnect_auth(43, "key", &[1; 16], &[2; 16]), addr).unwrap();
+        host.send_to(&encode_audio_frame(42, 7, 0, &[1]), addr).unwrap();
+        assert_eq!(audio.recv_timeout(Duration::from_secs(1)), Ok(7));
+        host.send_to(&valid, addr).unwrap();
+        let ended = audio.recv_timeout(Duration::from_secs(1));
+        stop.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
+        assert_eq!(ended, Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+        let st = stats.lock().unwrap();
+        assert!(st.host_disconnected && !st.connected);
+    }
+
+    #[test]
+    fn host_disconnect_requires_active_session_mac() {
+        let nonces = ([1; 16], [2; 16]);
+        let packet = encode_disconnect_auth(42, "key", &nonces.0, &nonces.1);
+        let (_, _, tag) = parse_header(&packet).unwrap();
+        assert!(valid_disconnect(tag, 42, "key", Some(&nonces)));
+        assert!(!valid_disconnect(tag, 43, "key", Some(&nonces)));
+        assert!(!valid_disconnect(tag, 42, "wrong", Some(&nonces)));
+        assert!(!valid_disconnect(tag, 42, "key", Some(&([3; 16], nonces.1))));
+        assert!(!valid_disconnect(tag, 42, "key", Some(&(nonces.0, [3; 16]))));
+        assert!(!valid_disconnect(&[], 42, "key", Some(&nonces)));
+        assert!(!valid_disconnect(&tag[..15], 42, "key", Some(&nonces)));
+        assert!(valid_disconnect(&[], 42, "key", None));
     }
 
     struct MigrationHost {
@@ -4847,7 +5002,9 @@ mod tests {
                 discover_reply(nonce, [7; 16], "Den PC", vec![]),
             ]
         });
-        let found = discover_lan_hosts(addr.port(), Duration::from_millis(400));
+        let mut published = Vec::new();
+        let found = discover_lan_hosts(addr.port(), Duration::from_millis(400), |host| published.push(host.host_id));
+        assert_eq!(published.iter().filter(|&&id| id == [7; 16]).count(), 1);
         pc.join().unwrap();
         let ours: Vec<_> = found.iter().filter(|h| h.host_id == [7; 16]).collect();
         assert_eq!(ours.len(), 1, "{found:?}");

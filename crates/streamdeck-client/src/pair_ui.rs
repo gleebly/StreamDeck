@@ -295,17 +295,37 @@ impl PairUiState {
         }
     }
 
-    /// The scan finished: split what answered into paired PCs that are online and PCs to pair with.
+    /// Publish replies while the other probes run. Keep the previous rows until the scan ends,
+    /// so they don't disappear and reappear every time the picker refreshes.
+    fn on_discovered(&mut self, host: DiscoveredHost) {
+        if self.saved.iter().any(|s| s.host_id.eq_ignore_ascii_case(&host.host_id_hex)) {
+            if let Some((_, addr, rtt)) = self.online.iter_mut().find(|(id, _, _)| *id == host.host_id_hex) {
+                if host.rtt < *rtt {
+                    *addr = host.addr;
+                    *rtt = host.rtt;
+                }
+            } else {
+                self.online.push((host.host_id_hex, host.addr, host.rtt));
+            }
+        } else {
+            net::merge_discovered(&mut self.found, host);
+        }
+    }
+
+    /// The scan finished. Remove old PCs that didn't answer, retaining focus by host identity.
     pub fn on_scan(&mut self, hosts: Vec<DiscoveredHost>) {
         self.scanning = false;
+        let focused = match self.focus {
+            BrowseFocus::Found(i) => self.found.get(i).map(|h| h.host_id),
+            _ => None,
+        };
         self.online.clear();
         self.found.clear();
-        for h in hosts {
-            if self.saved.iter().any(|s| s.host_id.eq_ignore_ascii_case(&h.host_id_hex)) {
-                self.online.push((h.host_id_hex.clone(), h.addr, h.rtt));
-            } else {
-                self.found.push(h);
-            }
+        for host in hosts {
+            self.on_discovered(host);
+        }
+        if let Some(i) = focused.and_then(|id| self.found.iter().position(|h| h.host_id == id)) {
+            self.focus = BrowseFocus::Found(i);
         }
         self.clamp_focus();
     }
@@ -983,7 +1003,8 @@ pub enum HostPickOutcome {
 }
 
 enum WorkerMsg {
-    Scan(Vec<DiscoveredHost>),
+    Found(DiscoveredHost),
+    ScanDone(Vec<DiscoveredHost>),
     Probe(u64, Result<DiscoveredHost, String>),
     Init(u64, Result<PairInitOutcome, String>),
     Confirm(u64, Box<PendingClientPair>, Result<PairConfirmOutcome, String>),
@@ -1376,6 +1397,8 @@ pub fn run_host_picker(app: &mut SdlApp, store: &mut HostStore, can_return: bool
     let port = net::default_port();
     let mut pending: Option<Box<PendingClientPair>> = None;
     let mut last_scan: Option<Instant> = None;
+    let mut scans_pending = 0;
+    let mut scan_hosts = Vec::new();
     let mut scroll = 0i32;
     let mut hovered: Option<Target> = None;
     let mut pointer: Option<(i32, i32)> = None;
@@ -1405,9 +1428,18 @@ pub fn run_host_picker(app: &mut SdlApp, store: &mut HostStore, can_return: bool
         while let Ok(msg) = rx.try_recv() {
             dirty = true;
             match msg {
-                WorkerMsg::Scan(hosts) => {
-                    last_scan = Some(Instant::now());
-                    state.on_scan(hosts);
+                WorkerMsg::Found(host) => state.on_discovered(host),
+                WorkerMsg::ScanDone(hosts) => {
+                    // Include any extra endpoints seen after the first reply from each PC.
+                    for host in hosts {
+                        net::merge_discovered(&mut scan_hosts, host);
+                    }
+                    scans_pending -= 1;
+                    if scans_pending == 0 {
+                        last_scan = Some(Instant::now());
+                        scan_hosts.sort_by_key(|host| host.rtt);
+                        state.on_scan(std::mem::take(&mut scan_hosts));
+                    }
                 }
                 WorkerMsg::Probe(seq, result) => commands.extend(state.on_probe(seq, result)),
                 WorkerMsg::Init(seq, result) => {
@@ -1603,23 +1635,27 @@ pub fn run_host_picker(app: &mut SdlApp, store: &mut HostStore, can_return: bool
                         .saved
                         .iter()
                         .flat_map(SavedHost::endpoint_addrs)
+                        .take(24)
                         .collect();
-                    spawn_worker(
-                        &tx,
-                        "ds-discover",
-                        move || {
-                            let mut hosts = net::discover_lan_hosts(port, SCAN_FOR);
-                            let saved_online = net::probe_saved_hosts(&saved_eps, Duration::from_millis(700));
-                            for h in saved_online {
-                                if !hosts.iter().any(|k| k.host_id_hex.eq_ignore_ascii_case(&h.host_id_hex)) {
-                                    hosts.push(h);
-                                }
-                            }
-                            hosts.sort_by_key(|h| h.rtt);
-                            WorkerMsg::Scan(hosts)
-                        },
-                        WorkerMsg::Scan(Vec::new()),
-                    );
+                    let publish = {
+                        let tx = tx.clone();
+                        move |host: &DiscoveredHost| {
+                            let _ = tx.send(WorkerMsg::Found(host.clone()));
+                        }
+                    };
+                    scans_pending = 3;
+                    let lan = publish.clone();
+                    spawn_worker(&tx, "ds-discover", move || {
+                        WorkerMsg::ScanDone(net::discover_lan_hosts(port, SCAN_FOR, lan))
+                    }, WorkerMsg::ScanDone(Vec::new()));
+                    let saved = publish.clone();
+                    spawn_worker(&tx, "ds-saved", move || {
+                        WorkerMsg::ScanDone(net::probe_saved_hosts(&saved_eps, Duration::from_millis(700), saved))
+                    }, WorkerMsg::ScanDone(Vec::new()));
+                    spawn_worker(&tx, "ds-tailscale", move || {
+                        let peers = net::tailscale_peer_addrs(port);
+                        WorkerMsg::ScanDone(net::probe_saved_hosts(&peers, SCAN_FOR, publish))
+                    }, WorkerMsg::ScanDone(Vec::new()));
                 }
                 PickCommand::Probe { seq, text } => spawn_worker(
                     &tx,
@@ -1822,6 +1858,27 @@ mod tests {
                 _ => None,
             })
             .expect("a PairInit")
+    }
+
+    #[test]
+    fn partial_scan_shows_replies_without_ending_scan_or_duplicating_hosts() {
+        let mut state = PairUiState::new(vec![saved(&"aa".repeat(16), "Den PC")], false);
+        state.start_scan();
+        let slow = found(0xAA, "Den PC");
+        let mut fast = slow.clone();
+        fast.rtt = Duration::from_millis(1);
+        state.on_discovered(slow);
+        state.on_discovered(fast.clone());
+        state.on_discovered(found(2, "Office"));
+        state.on_discovered(found(2, "Office"));
+        assert_eq!(state.online, [(fast.host_id_hex.clone(), fast.addr, fast.rtt)]);
+        assert_eq!(state.found.len(), 1);
+        assert!(state.scanning);
+        assert_eq!(state.start_scan(), None);
+        state.focus = BrowseFocus::Found(0);
+        state.on_scan(vec![fast, found(3, "Laptop"), found(2, "Office")]);
+        assert_eq!(state.focus, BrowseFocus::Found(1));
+        assert!(!state.scanning);
     }
 
     #[test]
