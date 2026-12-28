@@ -599,6 +599,7 @@ impl VideoDecoder {
                     });
                     if let Ok(mut st) = stats_cb.lock() {
                         st.decoded_frames += 1;
+                        st.awaiting_decode_since = None;
                         if let Some(ms) = dec_ms
                             && ms > 0.0
                             && ms < 80.0
@@ -685,7 +686,10 @@ impl VideoDecoder {
                             gst::MessageView::Warning(w) => {
                                 log::warn!("GStreamer decoder warning: {}", w.error());
                             }
-                            gst::MessageView::Eos(_) => break,
+                            gst::MessageView::Eos(_) => {
+                                stats_bus.lock().unwrap().decoder_eos = true;
+                                break;
+                            }
                             _ => {}
                         }
                     }

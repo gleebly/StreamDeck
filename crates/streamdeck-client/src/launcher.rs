@@ -1264,6 +1264,7 @@ pub fn run_launcher(
     peer: SocketAddr,
     probe_rtt: Duration,
     psk: &str,
+    host_id: Option<&str>,
     catalog: &LauncherAppList,
     profile: StreamProfile,
     initial_selected_app_id: Option<u32>,
@@ -1280,15 +1281,6 @@ pub fn run_launcher(
         theme::ACCENT_AMBER
     };
 
-    // Start background cover-art loader (disk cache hits appear instantly; misses stream over UDP!)
-    let cover_stop = Arc::new(AtomicBool::new(false));
-    let cover_ids: Vec<u32> = catalog
-        .apps
-        .iter()
-        .filter(|a| a.app_id != 0 && a.has_cover)
-        .map(|a| a.app_id)
-        .collect();
-    let cover_rx = net::spawn_cover_fetcher(peer, psk.to_string(), cover_ids, Arc::clone(&cover_stop));
     // The host's settings, read at once on a thread of their own; unknown until the host answers (an older one never does).
     let settings_link = net::spawn_settings_link(peer, psk.to_string());
     let mut host = HostSettings::default();
@@ -1319,6 +1311,20 @@ pub fn run_launcher(
     };
     let mut scroll_y: f32 = init_scroll;
     let mut target_scroll_y: f32 = init_scroll;
+
+    // Start background cover-art loader (disk cache hits appear instantly; misses stream over UDP!)
+    let cover_stop = Arc::new(AtomicBool::new(false));
+    let cover_ids: Vec<u32> = catalog
+        .apps
+        .iter()
+        .filter(|a| a.app_id != 0 && a.has_cover)
+        .map(|a| a.app_id)
+        .collect();
+    let covers = net::spawn_cover_fetcher(
+        peer, psk.to_string(), host_id, cover_ids,
+        cover_priority(&catalog.apps, &view, selected, &last_layout, scroll_y),
+        Arc::clone(&cover_stop),
+    );
 
     // Build list of hardware-supported codecs on this device so the drawer only cycles working codecs!
     let mut supported_codecs: Vec<VideoCodec> = Vec::new();
@@ -1388,7 +1394,7 @@ pub fn run_launcher(
     let outcome = loop {
         // Upload any newly decoded cover art textures (non-blocking, up to 3 per frame for silky 60+ fps!)
         for _ in 0..3 {
-            match cover_rx.try_recv() {
+            match covers.decoded.try_recv() {
                 Ok(cov) => {
                     if let Some(tex) = upload_cover_texture(&texture_creator, &cov) {
                         cover_textures.insert(cov.app_id, tex);
@@ -1988,6 +1994,10 @@ pub fn run_launcher(
             needs_redraw = true;
         }
 
+        if needs_redraw {
+            covers.prioritize(cover_priority(&catalog.apps, &view, selected, &layout, scroll_y));
+        }
+
         // Hover follows the pointer and also the content scrolling under a still pointer.
         let doffset = drawer_offset(&dlayout, drawer.anim);
         let (new_card, new_action, new_scrollbar_hot, new_drawer) = match (last_pointer, drag) {
@@ -2320,6 +2330,25 @@ pub fn run_launcher(
     Ok(LauncherExit { outcome, profile: prefs.profile, keep: prefs.keep })
 }
 
+fn cover_priority(
+    apps: &[LauncherApp],
+    view: &[usize],
+    selected: usize,
+    layout: &GridLayout,
+    scroll_y: f32,
+) -> Vec<u32> {
+    let stride = layout.card_h + layout.gap_y;
+    let offset = scroll_y.round() as i32 - layout.origin_y;
+    let first = ((layout.viewport_top + offset).max(0) / stride) as usize * layout.cols;
+    let end = ((layout.viewport_bottom + offset).max(0) / stride + 1) as usize * layout.cols;
+    std::iter::once(selected)
+        .chain((first..end.min(view.len())).filter(|&idx| idx != selected))
+        .filter_map(|idx| apps.get(*view.get(idx)?))
+        .filter(|item| item.has_cover && item.app_id != 0)
+        .map(|item| item.app_id)
+        .collect()
+}
+
 fn card_rect(idx: usize, layout: &GridLayout, scroll_y: f32) -> Rect {
     let row = (idx / layout.cols) as i32;
     let col = (idx % layout.cols) as i32;
@@ -2497,6 +2526,22 @@ mod tests {
 
     fn app(app_id: u32, name: &str, last_played: u64, is_running: bool) -> LauncherApp {
         LauncherApp { app_id, name: name.into(), last_played, has_cover: false, is_running }
+    }
+
+    #[test]
+    fn cover_priority_follows_selection_and_scrolled_filtered_view() {
+        let apps: Vec<_> = (0..100).map(|id| LauncherApp {
+            has_cover: true, ..app(id, "Game", 0, false)
+        }).collect();
+        let layout = compute_grid_layout(1280, 800);
+        let view: Vec<_> = (0..apps.len()).rev().collect();
+        let scroll = (layout.card_h + layout.gap_y) as f32 * 5.0;
+        let ids = cover_priority(&apps, &view, 27, &layout, scroll);
+        assert_eq!(ids[0], 72);
+        assert!(ids.contains(&74));
+        assert!(!ids.contains(&99));
+        assert_eq!(ids.iter().filter(|&&id| id == 72).count(), 1);
+        assert!(cover_priority(&apps, &[], 0, &layout, 0.0).is_empty());
     }
 
     #[test]

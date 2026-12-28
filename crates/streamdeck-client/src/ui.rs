@@ -31,6 +31,8 @@ use std::time::{Duration, Instant};
 pub enum UiExitReason {
     UserQuit,
     ReconnectNeeded,
+    ReconnectRequested,
+    HostDisconnected,
     ReturnToLauncher,
 }
 
@@ -92,6 +94,7 @@ pub struct SdlApp {
     /// What to ask the decoder for; lowered for good if the renderer turns out not to cope.
     pub frame_output: FrameOutput,
     pub settings: Settings,
+    audio_muted: Arc<AtomicBool>,
     pub sdl: sdl2::Sdl,
     pub canvas: Canvas<Window>,
     pub event_pump: sdl2::EventPump,
@@ -231,6 +234,7 @@ impl SdlApp {
             frame_output,
             gl_video,
             settings: Settings::load(),
+            audio_muted: Arc::default(),
         })
     }
 
@@ -379,6 +383,7 @@ const GAMEPAD_SHORTCUTS: &[(&str, &str, bool)] = &[
     ("LB+RB + Up/Down", "Bitrate cap", false),
     ("LB+RB + B", "Frame pacing", false),
     ("LB+RB + Y", "Refresh keyframe", false),
+    ("LB+RB + L3", "Mute audio", false),
     ("LB+RB + R3", "Mouse abs/rel", false),
     ("Hold LB+RB + A", "Launcher", true),
     ("Hold LB+RB + X", "Reconnect", false),
@@ -525,7 +530,8 @@ fn leave_hold_label(reason: UiExitReason) -> (&'static str, Color) {
     match reason {
         UiExitReason::UserQuit => ("KEEP HOLDING TO QUIT", Color::RGB(255, 105, 97)),
         UiExitReason::ReturnToLauncher => ("KEEP HOLDING FOR LAUNCHER", Color::RGB(90, 195, 255)),
-        UiExitReason::ReconnectNeeded => ("KEEP HOLDING TO RECONNECT", Color::RGB(255, 195, 75)),
+        UiExitReason::HostDisconnected | UiExitReason::ReconnectNeeded => unreachable!("not a shortcut"),
+        UiExitReason::ReconnectRequested => ("KEEP HOLDING TO RECONNECT", Color::RGB(255, 195, 75)),
     }
 }
 
@@ -590,6 +596,18 @@ impl HudMode {
 unsafe extern "C" {
     fn SDL_RenderSetVSync(renderer: *mut sdl2::sys::SDL_Renderer, vsync: libc::c_int) -> libc::c_int;
     fn SDL_SetTextureScaleMode(texture: *mut sdl2::sys::SDL_Texture, scale_mode: libc::c_int) -> libc::c_int;
+}
+
+fn set_vsync(canvas: &Canvas<Window>, mode: PacingMode) {
+    let interval = i32::from(mode == PacingMode::Vsync);
+    if unsafe { SDL_RenderSetVSync(canvas.raw(), interval) } != 0 {
+        log::warn!("SDL could not set renderer VSync to {interval}: {}", sdl2::get_error());
+        if canvas.info().name.starts_with("opengl")
+            && let Err(e) = canvas.window().subsystem().gl_set_swap_interval(interval)
+        {
+            log::warn!("Could not set OpenGL swap interval to {interval}: {e}");
+        }
+    }
 }
 
 const SDL_SCALE_MODE_BEST: libc::c_int = 2;
@@ -660,29 +678,25 @@ impl<'a> VideoTexture<'a> {
     }
 
     /// Uploads a frame, falling back to IYUV if NV12 upload ever errors. 10-bit frames lose their low bits here.
-    fn upload(&mut self, creator: &'a TextureCreator<WindowContext>, frame: &DecodedFrame) -> Result<()> {
-        frame
-            .with_planes(|p| {
-                if p.ten_bit {
-                    if !p.y_stride.is_multiple_of(2) || !p.uv_stride.is_multiple_of(2) {
-                        anyhow::bail!("Odd 10-bit strides {}/{}", p.y_stride, p.uv_stride);
-                    }
-                    let high = |plane: &[u8]| {
-                        plane
-                            .iter()
-                            .skip(1)
-                            .step_by(2)
-                            .copied()
-                            .collect::<Vec<u8>>()
-                    };
-                    let (y, uv) = (high(p.y), high(p.uv));
-                    let (y_stride, uv_stride) = (p.y_stride / 2, p.uv_stride / 2);
-                    self.upload_nv12(creator, &Planes { ten_bit: false, y: &y, y_stride, uv: &uv, uv_stride, ..*p })
-                } else {
-                    self.upload_nv12(creator, p)
-                }
-            })
-            .ok_or_else(|| anyhow!("failed to map decoded video planes"))?
+    fn upload(&mut self, creator: &'a TextureCreator<WindowContext>, p: &Planes) -> Result<()> {
+        if p.ten_bit {
+            if !p.y_stride.is_multiple_of(2) || !p.uv_stride.is_multiple_of(2) {
+                anyhow::bail!("Odd 10-bit strides {}/{}", p.y_stride, p.uv_stride);
+            }
+            let high = |plane: &[u8]| {
+                plane
+                    .iter()
+                    .skip(1)
+                    .step_by(2)
+                    .copied()
+                    .collect::<Vec<u8>>()
+            };
+            let (y, uv) = (high(p.y), high(p.uv));
+            let (y_stride, uv_stride) = (p.y_stride / 2, p.uv_stride / 2);
+            self.upload_nv12(creator, &Planes { ten_bit: false, y: &y, y_stride, uv: &uv, uv_stride, ..*p })
+        } else {
+            self.upload_nv12(creator, p)
+        }
     }
 
     fn upload_nv12(&mut self, creator: &'a TextureCreator<WindowContext>, p: &Planes) -> Result<()> {
@@ -787,10 +801,22 @@ impl<'a> VideoTexture<'a> {
     }
 }
 
+#[derive(Default)]
+struct PlaneMapFailures(u8);
+
+impl PlaneMapFailures {
+    fn record(&mut self, mapped: bool) -> bool {
+        self.0 = if mapped { 0 } else { self.0.saturating_add(1) };
+        self.0 >= 5
+    }
+}
+
 /// Where decoded frames go: the OpenGL renderer, or SDL's textures if that is unavailable or ever fails.
 struct VideoOutput<'a> {
     creator: &'a TextureCreator<WindowContext>,
     fallback: Option<VideoTexture<'a>>,
+    map_failures: PlaneMapFailures,
+    #[cfg(target_os = "linux")]
     /// Surfaces the GPU may still be reading; the decoder reuses them once they are dropped.
     in_use: [Option<DecodedFrame>; 2],
 }
@@ -814,16 +840,23 @@ impl<'a> VideoOutput<'a> {
                 return Ok(false);
             }
             self.in_use = [Some(frame), self.in_use[0].take()];
+            self.map_failures.record(true);
             return Ok(true);
         }
+        let result = frame.with_planes(|planes| self.upload(app, planes, frame.width, frame.height));
+        if self.map_failures.record(result.is_some()) {
+            log::error!("Five consecutive video plane mapping failures, reopening decoder");
+            app.frame_output = next_frame_output_on_decoder_error(app.frame_output);
+            return Ok(false);
+        }
+        result.unwrap_or(Ok(true))
+    }
+
+    fn upload(&mut self, app: &mut SdlApp, planes: &Planes, width: u32, height: u32) -> Result<bool> {
         if let Some(gl) = &mut app.gl_video {
-            match frame.with_planes(|p| gl.upload(&app.canvas, p)) {
-                Some(Ok(())) => return Ok(true),
-                None => {
-                    log::warn!("Failed to map video frame planes; skipping frame");
-                    return Ok(true);
-                }
-                Some(Err(e)) => {
+            match gl.upload(&app.canvas, planes) {
+                Ok(()) => return Ok(true),
+                Err(e) => {
                     // SDL's textures would convert every 10-bit picture on the CPU: have the decoder make NV12.
                     let reconnect = app.frame_output != FrameOutput::Nv12;
                     log::error!("OpenGL video failed ({e:#}); switching to SDL video output");
@@ -836,9 +869,9 @@ impl<'a> VideoOutput<'a> {
             }
         }
         if self.fallback.is_none() {
-            self.fallback = Some(VideoTexture::create(self.creator, frame.width, frame.height)?);
+            self.fallback = Some(VideoTexture::create(self.creator, width, height)?);
         }
-        self.fallback.as_mut().map_or(Ok(()), |t| t.upload(self.creator, &frame))?;
+        self.fallback.as_mut().map_or(Ok(()), |t| t.upload(self.creator, planes))?;
         Ok(true)
     }
 
@@ -1131,6 +1164,20 @@ fn switch_mouse_mode(app: &SdlApp, pointer: &mut Pointer, mode: MouseMode, has_f
     }
 }
 
+fn mute_chord_pressed(raw: u32, suppressed: u32) -> bool {
+    let chord = buttons::LB | buttons::RB | buttons::LSTICK;
+    raw & chord == chord && suppressed & buttons::LSTICK == 0
+}
+
+fn toggle_mute(muted: &AtomicBool, audio: &Option<AudioState>) -> (String, Instant, Duration) {
+    let next = !muted.fetch_xor(true, Ordering::Relaxed);
+    if let Some(AudioState::Open(output)) = audio {
+        output.set_muted(next);
+    }
+    let label = if next { "AUDIO MUTED" } else { "AUDIO UNMUTED" };
+    (label.into(), Instant::now(), Duration::from_secs(2))
+}
+
 /// The newest rumble from the host, (low, high, duration ms), until the UI takes it. A newer one replaces it, so a
 /// stop is never lost to a full queue.
 pub type RumbleSlot = Arc<Mutex<Option<(u16, u16, u16)>>>;
@@ -1155,11 +1202,9 @@ pub fn run_ui_session(
     }
     let mut pacing_mode =
         app.settings.pacing.as_deref().and_then(PacingMode::from_tag).unwrap_or(PacingMode::AdaptiveSmooth);
-    unsafe {
-        let _ = SDL_RenderSetVSync(app.canvas.raw(), i32::from(pacing_mode == PacingMode::Vsync));
-    }
+    set_vsync(&app.canvas, pacing_mode);
 
-    let audio_muted = Arc::new(AtomicBool::new(false));
+    let audio_muted = Arc::clone(&app.audio_muted);
     let mut audio = enable_audio.then(|| match open_audio(app, audio_rx, &stats, &audio_muted) {
         Ok(output) => AudioState::Open(output),
         Err(e) => {
@@ -1172,7 +1217,13 @@ pub fn run_ui_session(
     let mut last_path_label = String::new();
 
     let texture_creator = app.canvas.texture_creator();
-    let mut video_out = VideoOutput { creator: &texture_creator, fallback: None, in_use: [None, None] };
+    let mut video_out = VideoOutput {
+        creator: &texture_creator,
+        fallback: None,
+        map_failures: PlaneMapFailures::default(),
+        #[cfg(target_os = "linux")]
+        in_use: [None, None],
+    };
     // Text of the waiting card and the Shortcuts Overlay, rasterized once and reused every frame.
     let mut fonts = FontCache::new(&texture_creator);
 
@@ -1233,14 +1284,19 @@ pub fn run_ui_session(
     let mut last_timing_log = Instant::now();
     let mut events: Vec<Event> = Vec::with_capacity(16);
     let mut last_resync: Option<Instant> = None;
+    let mut stall_request = None;
 
     let result: Result<UiExitReason> = (|| loop {
-        let (connected, wifi, decoder_failed, bitrate_cap_ack, cur_rtt_ms, cur_path_label) = {
+        let (connected, wifi, decoder_failed, action, bitrate_cap_ack, cur_rtt_ms, cur_path_label) = {
             let mut st = stats.lock().unwrap();
+            if st.host_disconnected {
+                return Ok(UiExitReason::HostDisconnected);
+            }
             (
                 st.connected,
                 st.wifi,
                 st.decoder_error.is_some(),
+                decoder_action(&st, Instant::now(), &mut stall_request),
                 st.bitrate_cap_ack.take(),
                 st.rtt_ms,
                 st.path_label.clone(),
@@ -1259,6 +1315,19 @@ pub fn run_ui_session(
         }
         if !connected || (decoder_failed && check_decoder_recovery(&stats, &mut app.frame_output, &input_sender)) {
             return Ok(UiExitReason::ReconnectNeeded);
+        }
+        match action {
+            DecoderAction::RequestKeyframe => {
+                input_sender.send_keyframe_req();
+                last_resync = stall_request;
+            }
+            DecoderAction::Reconnect => {
+                log::warn!("Decoder stopped producing pictures, reopening stream");
+                app.frame_output = next_frame_output_on_decoder_error(app.frame_output);
+                input_sender.send_disconnect();
+                return Ok(UiExitReason::ReconnectNeeded);
+            }
+            DecoderAction::Wait => {}
         }
         let is_wifi_rtt = wifi.is_some();
         match wifi.filter(WifiLink::is_weak) {
@@ -1302,7 +1371,7 @@ pub fn run_ui_session(
 
         // Frames after one the decoder dropped lack their references until the next keyframe.
         let resync_gap = Duration::from_millis((cur_rtt_ms * 2.5 + 180.0).clamp(250.0, 900.0) as u64);
-        if mailbox.needs_keyframe() && last_resync.is_none_or(|t| t.elapsed() >= resync_gap) {
+        if stall_request.is_none() && mailbox.needs_keyframe() && last_resync.is_none_or(|t| t.elapsed() >= resync_gap) {
             input_sender.send_keyframe_req();
             last_resync = Some(Instant::now());
         }
@@ -1365,16 +1434,7 @@ pub fn run_ui_session(
                         continue;
                     }
                     if sc == Scancode::A && ctrl_shift {
-                        let next_muted = !audio_muted.load(Ordering::Relaxed);
-                        audio_muted.store(next_muted, Ordering::Relaxed);
-                        if let Some(AudioState::Open(output)) = &audio {
-                            output.set_muted(next_muted);
-                        }
-                        toast = Some((
-                            if next_muted { "AUDIO MUTED" } else { "AUDIO UNMUTED" }.to_string(),
-                            Instant::now(),
-                            Duration::from_secs(2),
-                        ));
+                        toast = Some(toggle_mute(&audio_muted, &audio));
                         force_redraw = true;
                         continue;
                     }
@@ -1414,12 +1474,7 @@ pub fn run_ui_session(
                         }
                         app.settings.pacing = Some(pacing_mode.hud_tag().to_string());
                         app.settings.save();
-                        unsafe {
-                            let _ = SDL_RenderSetVSync(
-                                app.canvas.raw(),
-                                i32::from(pacing_mode == PacingMode::Vsync),
-                            );
-                        }
+                        set_vsync(&app.canvas, pacing_mode);
                         toast = Some((pacing_mode.toast_label().to_string(), now, Duration::from_secs(2)));
                         force_redraw = true;
                         continue;
@@ -1432,7 +1487,7 @@ pub fn run_ui_session(
                     }
                     if sc == Scancode::R && ctrl_shift {
                         input_sender.send_disconnect();
-                        return Ok(UiExitReason::ReconnectNeeded);
+                        return Ok(UiExitReason::ReconnectRequested);
                     }
                     if sc == Scancode::Q && ctrl_shift {
                         input_sender.send_disconnect();
@@ -1635,7 +1690,7 @@ pub fn run_ui_session(
             } else if has_launcher && held(buttons::A) {
                 Some((UiExitReason::ReturnToLauncher, "GO TO THE LAUNCHER"))
             } else if held(buttons::X) {
-                Some((UiExitReason::ReconnectNeeded, "RECONNECT"))
+                Some((UiExitReason::ReconnectRequested, "RECONNECT"))
             } else {
                 None
             };
@@ -1662,7 +1717,8 @@ pub fn run_ui_session(
                 suppress_mask |= match reason {
                     UiExitReason::UserQuit => buttons::START | buttons::BACK,
                     UiExitReason::ReturnToLauncher => buttons::A,
-                    UiExitReason::ReconnectNeeded => buttons::X,
+                    UiExitReason::ReconnectRequested => buttons::X,
+                    UiExitReason::HostDisconnected | UiExitReason::ReconnectNeeded => unreachable!("not a shortcut"),
                 };
             }
 
@@ -1753,12 +1809,7 @@ pub fn run_ui_session(
                     }
                     app.settings.pacing = Some(pacing_mode.hud_tag().to_string());
                     app.settings.save();
-                    unsafe {
-                        let _ = SDL_RenderSetVSync(
-                            app.canvas.raw(),
-                            i32::from(pacing_mode == PacingMode::Vsync),
-                        );
-                    }
+                    set_vsync(&app.canvas, pacing_mode);
                     toast = Some((
                         pacing_mode.toast_label().to_string(),
                         Instant::now(),
@@ -1782,6 +1833,12 @@ pub fn run_ui_session(
                 }
             } else {
                 help_chord_armed = true;
+            }
+
+            if mute_chord_pressed(gp.buttons, suppressed_until_release) {
+                suppress_mask |= buttons::LSTICK;
+                toast = Some(toggle_mute(&audio_muted, &audio));
+                force_redraw = true;
             }
 
             // 9. Mouse Mode (Absolute <-> Relative for mouse-look games): LB + RB + R3
@@ -1911,12 +1968,13 @@ pub fn run_ui_session(
                     if hud_mode == HudMode::Detailed {
                         let cap_mbps = BITRATE_PRESETS_KBPS[preset_idx] / 1000;
                         let mode_lbl = pacing_mode.hud_tag();
-                        let est_ms = st.rtt_ms * 0.5 + st.decode_ms + st.render_ms;
+                        let est_ms = st.rtt_ms * 0.5 + st.decode_ms + st.render_ms + st.present_ms;
                         let detail_line = format!(
-                            "EST ~{:.1}MS | DEC {:.1}MS | DRAW {:.1}MS | JIT {:.1}MS | FEC {} NACK {} | CAP {}M | {}",
+                            "EST~{:.1}MS | DEC {:.1}MS | DRAW {:.1}MS | PRES {:.1}MS | JIT {:.1}MS | FEC {} NACK {} | CAP {}M | {}",
                             est_ms,
                             st.decode_ms,
                             st.render_ms,
+                            st.present_ms,
                             st.jitter_ms,
                             st.fec_recovered_total,
                             st.nack_sent_total,
@@ -2003,34 +2061,41 @@ pub fn run_ui_session(
                 draw_progress_pill(&mut app.canvas, at, scale, pill_max_w, &fitted, progress, accent);
             }
 
-            // Under VSync, present() mostly waits for the next refresh; that is no drawing time.
-            let drawn_before_present = present_started.elapsed();
+            let drawn = present_started.elapsed();
+            // Flush late input on both sides of the potentially blocking VSync wait.
+            let mut flush_input = |app: &mut SdlApp| {
+                if pointer.has_news() && last_mouse_sent.elapsed() >= mouse_min_gap {
+                    input_sender.send_input(pointer.message(0, held.mouse_buttons), false);
+                    last_mouse_sent = Instant::now();
+                }
+                app.event_pump.pump_events();
+                if has_focus && let Some(mut gp) = read_merged_controllers(&app.controllers) {
+                    let lb_rb = buttons::LB | buttons::RB;
+                    suppressed_until_release &= gp.buttons;
+                    gp.buttons &= !suppressed_until_release;
+                    let buttons_changed = gp.buttons != last_gp.buttons;
+                    let analog_due = analog_moved(&gp, &last_gp) && last_gp_sent.elapsed() >= analog_min_gap;
+                    if (gp.buttons & lb_rb) != lb_rb && (buttons_changed || analog_due) {
+                        input_sender.send_input(InputEvent::Gamepad(gp), buttons_changed);
+                        neutral_gp_retries = 0;
+                        last_gp = gp;
+                        last_gp_sent = Instant::now();
+                    }
+                }
+            };
+            flush_input(app);
+            let swap_started = Instant::now();
             app.canvas.present();
-            let drawn = if pacing_mode == PacingMode::Vsync { drawn_before_present } else { present_started.elapsed() };
+            let present_ms = swap_started.elapsed().as_secs_f32() * 1000.0;
+            flush_input(app);
             if let Some(upload) = upload_time {
                 let ms = (upload + drawn).as_secs_f32() * 1000.0;
                 let mut st = stats.lock().unwrap();
+                st.present_ms = if st.present_ms == 0.0 { present_ms } else { 0.9 * st.present_ms + 0.1 * present_ms };
                 st.render_ms = if st.render_ms == 0.0 { ms } else { 0.9 * st.render_ms + 0.1 * ms };
                 if last_timing_log.elapsed() >= Duration::from_secs(5) {
                     last_timing_log = Instant::now();
                     log::debug!("decode {:.2} ms, upload+draw {:.2} ms, {:.1} fps", st.decode_ms, st.render_ms, st.fps);
-                }
-            }
-
-            // Post-present immediate controller flush: captures presses and stick moves that landed during
-            // GPU upload/present!
-            app.event_pump.pump_events();
-            if has_focus && let Some(mut gp) = read_merged_controllers(&app.controllers) {
-                let lb_rb = buttons::LB | buttons::RB;
-                suppressed_until_release &= gp.buttons;
-                gp.buttons &= !suppressed_until_release;
-                let buttons_changed = gp.buttons != last_gp.buttons;
-                let analog_due = analog_moved(&gp, &last_gp) && last_gp_sent.elapsed() >= analog_min_gap;
-                if (gp.buttons & lb_rb) != lb_rb && (buttons_changed || analog_due) {
-                    input_sender.send_input(InputEvent::Gamepad(gp), buttons_changed);
-                    neutral_gp_retries = 0;
-                    last_gp = gp;
-                    last_gp_sent = Instant::now();
                 }
             }
         }
@@ -2055,6 +2120,34 @@ fn analog_moved(gp: &GamepadState, last: &GamepadState) -> bool {
         || gp.ry.abs_diff(last.ry) > 32
         || gp.lt.abs_diff(last.lt) > 1
         || gp.rt.abs_diff(last.rt) > 1
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DecoderAction {
+    Wait,
+    RequestKeyframe,
+    Reconnect,
+}
+
+/// Only complete frames passed to the decoder count. A quiet network has its own watchdog.
+fn decoder_action(st: &TelemetryStats, now: Instant, requested_at: &mut Option<Instant>) -> DecoderAction {
+    let stalled = st.awaiting_decode_since.zip(st.last_encoded_at).is_some_and(|(first, last)| {
+        last.saturating_duration_since(first) > Duration::from_millis(2500)
+    });
+    if !st.decoder_eos && !stalled {
+        *requested_at = None;
+        return DecoderAction::Wait;
+    }
+    match *requested_at {
+        None => {
+            *requested_at = Some(now);
+            DecoderAction::RequestKeyframe
+        }
+        Some(sent) if st.decoder_eos || now.saturating_duration_since(sent) >= Duration::from_millis(500) => {
+            DecoderAction::Reconnect
+        }
+        Some(_) => DecoderAction::Wait,
+    }
 }
 
 /// What to ask the decoder for after it failed: one step simpler each time, and NV12 again once nothing simpler is
@@ -2177,6 +2270,58 @@ fn fit_aspect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoder_stall_requests_once_then_recovers_unless_output_resumes() {
+        let now = Instant::now();
+        let later = now + Duration::from_millis(2501);
+        let mut st = TelemetryStats::default();
+        let mut request = None;
+        st.record_encoded(now - Duration::from_secs(3));
+        st.record_encoded(now);
+        assert_eq!(decoder_action(&st, later, &mut request), DecoderAction::Wait);
+        st.record_encoded(now + Duration::from_millis(1300));
+        st.record_encoded(later);
+        assert_eq!(decoder_action(&st, later, &mut request), DecoderAction::RequestKeyframe);
+        assert_eq!(decoder_action(&st, later, &mut request), DecoderAction::Wait);
+        let deadline = later + Duration::from_millis(500);
+        assert_eq!(decoder_action(&st, deadline, &mut request), DecoderAction::Reconnect);
+        st.awaiting_decode_since = None;
+        assert_eq!(decoder_action(&st, deadline, &mut request), DecoderAction::Wait);
+        assert!(request.is_none());
+        st.decoder_eos = true;
+        assert_eq!(decoder_action(&st, deadline, &mut request), DecoderAction::RequestKeyframe);
+        assert_eq!(decoder_action(&st, deadline, &mut request), DecoderAction::Reconnect);
+    }
+
+    #[test]
+    fn plane_mapping_reconnects_only_on_five_consecutive_failures() {
+        let mut failures = PlaneMapFailures::default();
+        for _ in 0..4 {
+            assert!(!failures.record(false));
+        }
+        assert!(!failures.record(true));
+        for _ in 0..4 {
+            assert!(!failures.record(false));
+        }
+        assert!(failures.record(false));
+    }
+
+    #[test]
+    fn mute_chord_toggles_once_per_left_stick_press() {
+        let muted = AtomicBool::new(false);
+        let chord = buttons::LB | buttons::RB | buttons::LSTICK;
+        assert!(!mute_chord_pressed(buttons::LB | buttons::LSTICK, 0));
+        assert!(!mute_chord_pressed(buttons::LB | buttons::RB | buttons::RSTICK, 0));
+        assert!(mute_chord_pressed(chord, 0));
+        toggle_mute(&muted, &None);
+        assert!(muted.load(Ordering::Relaxed));
+        assert!(!mute_chord_pressed(chord, buttons::LSTICK));
+        assert!(mute_chord_pressed(chord, 0));
+        toggle_mute(&muted, &None);
+        assert!(!muted.load(Ordering::Relaxed));
+        assert!(GAMEPAD_SHORTCUTS.iter().any(|entry| entry.0 == "LB+RB + L3"));
+    }
 
     #[test]
     fn decoder_failure_sends_disconnect_and_falls_back_even_with_wifi_redundancy() {
@@ -2463,7 +2608,7 @@ mod tests {
     fn each_leave_hold_has_its_own_label_and_color() {
         let quit = leave_hold_label(UiExitReason::UserQuit);
         let launcher = leave_hold_label(UiExitReason::ReturnToLauncher);
-        let reconnect = leave_hold_label(UiExitReason::ReconnectNeeded);
+        let reconnect = leave_hold_label(UiExitReason::ReconnectRequested);
         assert_eq!((quit.0, launcher.0, reconnect.0), ("KEEP HOLDING TO QUIT", "KEEP HOLDING FOR LAUNCHER", "KEEP HOLDING TO RECONNECT"));
         assert!(quit.1 != launcher.1 && launcher.1 != reconnect.1 && quit.1 != reconnect.1);
     }

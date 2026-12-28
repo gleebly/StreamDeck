@@ -8,6 +8,11 @@ use streamdeck_proto::fec::compute_stripes;
 use streamdeck_proto::packet::MAX_NACK_SHARDS;
 use std::time::{Duration, Instant};
 
+/// A host retransmits at most 48 shards from one NACK, even on older protocol builds.
+pub fn nack_limit() -> usize {
+    MAX_NACK_SHARDS.min(48)
+}
+
 /// The host resends from another thread than it streams from, so allow some disorder.
 const RESEND_SLACK_US: u32 = 4_000;
 
@@ -142,7 +147,7 @@ pub fn shards_to_request_with_tail(
             wanted.extend(lost.into_iter().take(needed + 1 + needed / 8));
         }
     }
-    wanted.truncate(MAX_NACK_SHARDS);
+    wanted.truncate(nack_limit());
     for &i in &wanted {
         asked[i] = Some(seen.ask());
     }
@@ -170,6 +175,15 @@ mod tests {
     fn frame(present: &[usize]) -> (Vec<bool>, Vec<Option<Ask>>) {
         let shards = (0..12).map(|i| present.contains(&i)).collect();
         (shards, vec![None; 12])
+    }
+
+    #[test]
+    fn only_requested_shards_are_marked_outstanding() {
+        let mut asked = vec![None; 110];
+        let wanted = shards_to_request(&evidence(110, 0), 100, 10, BASE, &[false; 110], &mut asked);
+        assert_eq!(wanted, (0..48).collect::<Vec<_>>());
+        assert!(asked[..48].iter().all(Option::is_some));
+        assert!(asked[48..].iter().all(Option::is_none));
     }
 
     #[test]
