@@ -6,7 +6,7 @@ use std::process::Command;
 use std::sync::mpsc;
 #[cfg(target_os = "linux")]
 use std::sync::{
-    Arc,
+    Arc, Mutex, MutexGuard,
     atomic::{AtomicBool, Ordering},
 };
 #[cfg(target_os = "linux")]
@@ -43,9 +43,9 @@ pub struct KwinWindow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct WindowRank {
     pub tier: u8,
+    pub non_minimized: bool,
     pub fullscreen: bool,
     pub non_transient: bool,
-    pub non_minimized: bool,
     pub area: i64,
 }
 
@@ -53,6 +53,8 @@ pub struct WindowRank {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub enum IsolatedAppEvent {
+    AudioReady(String),
+    AudioUnavailable,
     Attached {
         node_id: u32,
         title: String,
@@ -199,8 +201,8 @@ pub fn window_match_rank(
     })
 }
 
-/// Picks the strongest matching window for `app` (preferring exact class/PID match, fullscreen,
-/// non-transient, non-minimized, largest area).
+/// Picks the strongest matching window for `app` (preferring exact class/PID match, visible,
+/// fullscreen, non-transient, largest area).
 #[cfg(any(target_os = "linux", test))]
 pub fn pick_best_window<'a>(
     windows: &'a [KwinWindow],
@@ -266,11 +268,8 @@ fn json_is_true(v: Option<&serde_json::Value>) -> bool {
 /// Parses `pw-dump` output into playback audio stream nodes resolved to real host PIDs via
 /// `PipeWire:Interface:Client`'s `pipewire.sec.pid`.
 #[cfg(any(target_os = "linux", test))]
-pub fn parse_pw_dump_audio_nodes(json: &str) -> Vec<PwAudioNode> {
-    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(json)
-    else {
-        return Vec::new();
-    };
+pub fn parse_pw_dump_audio_nodes(json: &str) -> anyhow::Result<Vec<PwAudioNode>> {
+    let items: Vec<serde_json::Value> = serde_json::from_str(json)?;
 
     // Pass 1: map PipeWire client IDs to real kernel SO_PEERCRED PIDs.
     let mut client_pids: HashMap<u64, u32> = HashMap::new();
@@ -326,24 +325,17 @@ pub fn parse_pw_dump_audio_nodes(json: &str) -> Vec<PwAudioNode> {
             app_name,
         });
     }
-    out
+    Ok(out)
 }
 
 /// Parses `pactl -f json list sink-inputs`.
 #[cfg(any(target_os = "linux", test))]
-pub fn parse_pactl_sink_inputs(json: &str) -> Vec<PactlSinkInput> {
-    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(json)
-    else {
-        return Vec::new();
-    };
+pub fn parse_pactl_sink_inputs(json: &str) -> anyhow::Result<Vec<PactlSinkInput>> {
+    let items: Vec<serde_json::Value> = serde_json::from_str(json)?;
     let mut out = Vec::new();
     for item in items {
-        let Some(index) = json_u32(item.get("index")) else {
-            continue;
-        };
-        let Some(sink) = json_u32(item.get("sink")) else {
-            continue;
-        };
+        let index = json_u32(item.get("index")).ok_or_else(|| anyhow::anyhow!("missing sink-input index"))?;
+        let sink = json_u32(item.get("sink")).ok_or_else(|| anyhow::anyhow!("missing sink-input sink"))?;
         let props = item.get("properties").and_then(|v| v.as_object());
         let object_id = props.and_then(|p| json_u32(p.get("object.id")));
         let process_id = props.and_then(|p| json_pid(p.get("application.process.id")));
@@ -365,16 +357,13 @@ pub fn parse_pactl_sink_inputs(json: &str) -> Vec<PactlSinkInput> {
             is_virtual,
         });
     }
-    out
+    Ok(out)
 }
 
 /// Parses `pactl -f json list sinks` into `sink_index -> sink_name`.
 #[cfg(any(target_os = "linux", test))]
-pub fn parse_pactl_sinks(json: &str) -> HashMap<u32, String> {
-    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(json)
-    else {
-        return HashMap::new();
-    };
+pub fn parse_pactl_sinks(json: &str) -> anyhow::Result<HashMap<u32, String>> {
+    let items: Vec<serde_json::Value> = serde_json::from_str(json)?;
     let mut out = HashMap::new();
     for item in items {
         if let (Some(idx), Some(name)) = (
@@ -382,9 +371,11 @@ pub fn parse_pactl_sinks(json: &str) -> HashMap<u32, String> {
             item.get("name").and_then(|v| v.as_str()),
         ) {
             out.insert(idx, name.to_string());
+        } else {
+            anyhow::bail!("invalid pactl sink");
         }
     }
-    out
+    Ok(out)
 }
 
 /// Returns `(sink_input_index, resolved_pid, app_name)` for non-virtual playback streams belonging
@@ -437,102 +428,142 @@ fn argument_matches_app_sink(argument: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn run_cmd(prog: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
-    Command::new(prog)
+fn run_cmd(prog: &str, args: &[&str]) -> anyhow::Result<String> {
+    // Let coreutils enforce a deadline while output() drains both pipes (pw-dump can be large).
+    let out = Command::new("timeout")
+        .args(["--kill-after=0.2s", "1s", prog])
         .args(args)
         .env_remove("LD_LIBRARY_PATH")
         .env_remove("LD_PRELOAD")
-        .output()
+        .output()?;
+    anyhow::ensure!(
+        out.status.success(),
+        "{prog} {args:?} failed ({}): {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(String::from_utf8(out.stdout)?)
 }
 
 #[cfg(target_os = "linux")]
-fn get_default_sink() -> Option<String> {
-    let out = run_cmd("pactl", &["get-default-sink"]).ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!s.is_empty()).then_some(s)
+pub(crate) fn get_default_sink() -> Option<String> {
+    let name = run_cmd("pactl", &["get-default-sink"]).ok()?;
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 #[cfg(target_os = "linux")]
-fn list_pactl_sinks() -> HashMap<u32, String> {
-    run_cmd("pactl", &["-f", "json", "list", "sinks"])
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| parse_pactl_sinks(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or_default()
+fn list_pactl_sinks() -> anyhow::Result<HashMap<u32, String>> {
+    parse_pactl_sinks(&run_cmd("pactl", &["-f", "json", "list", "sinks"])?)
 }
 
 #[cfg(target_os = "linux")]
-fn list_pactl_sink_inputs() -> Vec<PactlSinkInput> {
-    run_cmd("pactl", &["-f", "json", "list", "sink-inputs"])
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| parse_pactl_sink_inputs(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or_default()
+fn list_pactl_sink_inputs() -> anyhow::Result<Vec<PactlSinkInput>> {
+    parse_pactl_sink_inputs(&run_cmd("pactl", &["-f", "json", "list", "sink-inputs"])?)
 }
 
 #[cfg(target_os = "linux")]
 fn move_sink_input(index: u32, sink_name: &str) -> bool {
-    let idx_str = index.to_string();
-    run_cmd("pactl", &["move-sink-input", &idx_str, sink_name])
-        .is_ok_and(|o| o.status.success())
+    run_cmd("pactl", &["move-sink-input", &index.to_string(), sink_name]).is_ok()
 }
 
-/// Restores any orphaned streams from `streamdeck_app_audio` and unloads any stale isolated null
-/// sink module left behind by an earlier crash.
+// Hold the lease through Drop. A reconnect must never unload another watcher's live module.
 #[cfg(target_os = "linux")]
-pub fn cleanup_stale_app_sinks() {
-    let Ok(out) = run_cmd("pactl", &["-f", "json", "list", "modules"]) else {
-        return;
-    };
-    if !out.status.success() {
-        return;
-    }
-    let Ok(serde_json::Value::Array(modules)) =
-        serde_json::from_slice::<serde_json::Value>(&out.stdout)
-    else {
-        return;
-    };
-    let stale_ids: Vec<u32> = modules
-        .iter()
-        .filter(|m| {
-            m.get("name").and_then(|v| v.as_str()) == Some("module-null-sink")
-                && m.get("argument")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(argument_matches_app_sink)
-        })
-        .filter_map(|m| json_u32(m.get("index")))
-        .collect();
-    if stale_ids.is_empty() {
-        return;
-    }
+static SINK_LOCK: Mutex<()> = Mutex::new(());
 
-    let sinks = list_pactl_sinks();
-    let app_sink_idx = sinks
-        .iter()
-        .find(|(_, name)| name.as_str() == APP_AUDIO_SINK_NAME)
-        .map(|(&idx, _)| idx);
-    let fallback_sink = get_default_sink()
-        .filter(|d| d != APP_AUDIO_SINK_NAME)
-        .or_else(|| {
-            sinks
-                .values()
-                .find(|name| name.as_str() != APP_AUDIO_SINK_NAME)
-                .cloned()
-        });
-    if let (Some(app_idx), Some(dest)) = (app_sink_idx, fallback_sink.as_deref()) {
-        for si in list_pactl_sink_inputs() {
-            if si.sink == app_idx {
-                let _ = move_sink_input(si.index, dest);
-            }
+#[cfg(target_os = "linux")]
+fn app_modules() -> anyhow::Result<Vec<u32>> {
+    // PipeWire's JSON module list can omit the index. The short format always starts
+    // with the numeric ID, followed by the module name and its arguments.
+    parse_app_modules(&run_cmd("pactl", &["list", "short", "modules"])?)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_app_modules(list: &str) -> anyhow::Result<Vec<u32>> {
+    let mut ids = Vec::new();
+    for line in list.lines().filter(|line| !line.trim().is_empty()) {
+        let mut fields = line.splitn(4, '\t');
+        // Other PipeWire modules can have multi-line arguments with no index on continuation lines.
+        let index = fields.next().unwrap_or_default();
+        if fields.next() == Some("module-null-sink") && fields.next().is_some_and(argument_matches_app_sink) {
+            ids.push(index.parse::<u32>()?);
         }
     }
-    for mod_id in stale_ids {
-        let id_str = mod_id.to_string();
-        let _ = run_cmd("pactl", &["unload-module", &id_str]);
-        log::info!("Cleaned up stale isolated audio sink module {mod_id}");
+    Ok(ids)
+}
+
+#[cfg(target_os = "linux")]
+fn restore_streams(original: &HashMap<u32, String>) -> anyhow::Result<()> {
+    let sinks = list_pactl_sinks()?;
+    let Some((&app_idx, _)) = sinks.iter().find(|(_, name)| name.as_str() == APP_AUDIO_SINK_NAME) else {
+        return Ok(());
+    };
+    let valid = |name: &String| name != APP_AUDIO_SINK_NAME && sinks.values().any(|n| n == name);
+    let fallback = get_default_sink().filter(valid).or_else(|| sinks.values().find(|n| valid(n)).cloned());
+    let mut moved = false;
+    for input in list_pactl_sink_inputs()?.iter().filter(|i| i.sink == app_idx) {
+        let dest = original
+            .get(&input.index)
+            .filter(|n| valid(n))
+            .or(fallback.as_ref())
+            .ok_or_else(|| anyhow::anyhow!("no output available for restoration"))?;
+        if move_sink_input(input.index, dest) {
+            log::info!("Moved isolated sink-input {} back to {dest}", input.index);
+        } else {
+            log::warn!("Failed to move isolated sink-input {} to {dest}", input.index);
+        }
+        moved = true;
+    }
+    if moved {
+        anyhow::ensure!(
+            !list_pactl_sink_inputs()?.iter().any(|i| i.sink == app_idx),
+            "streams remain on isolated sink"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn cleanup_module(id: u32, original: &HashMap<u32, String>) -> anyhow::Result<()> {
+    for attempt in 1..=3 {
+        match restore_streams(original) {
+            Ok(()) => break,
+            Err(e) => log::warn!("Isolated audio restoration attempt {attempt} failed: {e:#}"),
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    for attempt in 1..=3 {
+        // IDs may have been reused after a PipeWire restart. Verify the module before unloading.
+        match app_modules() {
+            Ok(ids) if !ids.contains(&id) => return Ok(()),
+            Ok(_) => match run_cmd("pactl", &["unload-module", &id.to_string()]) {
+                Ok(_) if app_modules().is_ok_and(|ids| !ids.contains(&id)) => {
+                    log::info!("Unloaded isolated audio module {id}");
+                    return Ok(());
+                }
+                Ok(_) => log::warn!("Could not verify unloading isolated audio module {id}"),
+                Err(e) => log::warn!("Unload of isolated audio module {id} failed: {e:#}"),
+            },
+            Err(e) => log::warn!("Query for isolated audio module {id} failed: {e:#}"),
+        }
+        std::thread::sleep(Duration::from_millis(80 * attempt));
+    }
+    anyhow::bail!("could not confirm removal of isolated audio module {id}")
+}
+
+#[cfg(target_os = "linux")]
+fn cleanup_stale_locked() -> anyhow::Result<()> {
+    for id in app_modules()? {
+        cleanup_module(id, &HashMap::new())?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub fn cleanup_stale_app_sinks() {
+    let _guard = SINK_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    if let Err(e) = cleanup_stale_locked() {
+        log::warn!("Could not clean up stale isolated audio: {e:#}");
     }
 }
 
@@ -540,16 +571,26 @@ pub fn cleanup_stale_app_sinks() {
 /// app's PipeWire playback streams onto it, restoring everything cleanly on drop.
 #[cfg(target_os = "linux")]
 pub struct AppAudioRouter {
+    _lease: MutexGuard<'static, ()>,
     module_id: u32,
+    last_checked: Instant,
+    streams: RoutedStreams,
+    last_target_pids: HashSet<u32>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct RoutedStreams {
     original_sinks: HashMap<u32, String>,
     checked_non_matching: HashSet<u32>,
-    last_target_pids: HashSet<u32>,
 }
 
 #[cfg(target_os = "linux")]
 impl AppAudioRouter {
     pub fn start() -> anyhow::Result<Self> {
-        cleanup_stale_app_sinks();
+        let lease =
+            SINK_LOCK.try_lock().map_err(|_| anyhow::anyhow!("previous isolated audio session still closing"))?;
+        cleanup_stale_locked()?;
         let prev_default = get_default_sink();
         let sink_arg = format!("sink_name={APP_AUDIO_SINK_NAME}");
         let out = run_cmd(
@@ -560,148 +601,93 @@ impl AppAudioRouter {
                 &sink_arg,
                 "sink_properties=device.description=StreamDeck_Game_Audio,priority.session=0",
             ],
-        )
-        .map_err(|e| anyhow::anyhow!("Failed to run pactl for isolated audio sink: {e}"))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            anyhow::bail!("pactl load-module module-null-sink failed: {}", err.trim());
-        }
-        let module_id = String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .parse::<u32>()
-            .map_err(|e| anyhow::anyhow!("Unexpected pactl module id output: {e}"))?;
+        )?;
+        let module_id =
+            out.trim().parse::<u32>().map_err(|e| anyhow::anyhow!("Unexpected pactl module id output: {e}"))?;
 
-        // Never let WirePlumber silently switch the host's default audio output to our null sink.
-        if let Some(ref prev) = prev_default
-            && prev != APP_AUDIO_SINK_NAME
-            && get_default_sink().as_deref() == Some(APP_AUDIO_SINK_NAME)
-        {
-            log::info!("Restoring host default audio sink to '{prev}' after creating isolated sink");
-            let _ = run_cmd("pactl", &["set-default-sink", prev]);
-        }
-
-        log::info!(
-            "Created isolated app audio sink '{APP_AUDIO_SINK_NAME}' (module_id={module_id})"
-        );
-        Ok(Self {
+        let router = Self {
+            _lease: lease,
             module_id,
-            original_sinks: HashMap::new(),
-            checked_non_matching: HashSet::new(),
+            last_checked: Instant::now(),
+            streams: RoutedStreams::default(),
             last_target_pids: HashSet::new(),
-        })
+        };
+        // Do not publish a monitor that may be receiving the entire desktop. On error the
+        // constructed router restores streams and unloads the module before we retry.
+        if get_default_sink().as_deref() == Some(APP_AUDIO_SINK_NAME) {
+            let prev = prev_default
+                .filter(|s| s != APP_AUDIO_SINK_NAME)
+                .ok_or_else(|| anyhow::anyhow!("no previous desktop audio sink"))?;
+            run_cmd("pactl", &["set-default-sink", &prev])?;
+            anyhow::ensure!(get_default_sink().as_ref() == Some(&prev), "could not restore desktop output");
+            log::info!("Restored host default audio sink to '{prev}'");
+        }
+        log::info!("Created isolated app audio sink '{APP_AUDIO_SINK_NAME}' (module_id={module_id})");
+        Ok(router)
     }
 
-    pub fn sync(&mut self, target_pids: &HashSet<u32>) {
-        // Re-evaluate previously unchecked/unmatched streams whenever a new game PID appears.
-        if target_pids.iter().any(|pid| !self.last_target_pids.contains(pid)) {
-            self.checked_non_matching.clear();
-        }
-        self.last_target_pids.clone_from(target_pids);
-
-        let sinks = list_pactl_sinks();
-        let Some((&app_sink_idx, _)) = sinks
-            .iter()
-            .find(|(_, name)| name.as_str() == APP_AUDIO_SINK_NAME)
-        else {
-            return;
+    // Only a successful query can tell us that a sink or a stream has disappeared.
+    fn sync(&mut self, target_pids: &HashSet<u32>) -> anyhow::Result<bool> {
+        let sinks = list_pactl_sinks()?;
+        let Some((&app_sink_idx, _)) = sinks.iter().find(|(_, name)| name.as_str() == APP_AUDIO_SINK_NAME) else {
+            return Ok(false);
         };
-        let sink_inputs = list_pactl_sink_inputs();
-        let live_indices: HashSet<u32> = sink_inputs.iter().map(|si| si.index).collect();
-        self.original_sinks.retain(|idx, _| live_indices.contains(idx));
-        self.checked_non_matching.retain(|idx| live_indices.contains(idx));
-
+        let default = get_default_sink().ok_or_else(|| anyhow::anyhow!("could not verify default sink"))?;
+        anyhow::ensure!(default != APP_AUDIO_SINK_NAME, "isolated sink became the default output");
+        let sink_inputs = self.streams.refresh_inputs(list_pactl_sink_inputs())?;
+        if self.last_checked.elapsed() >= Duration::from_secs(5) || self.last_target_pids != *target_pids {
+            self.streams.checked_non_matching.clear();
+            self.last_checked = Instant::now();
+            self.last_target_pids.clone_from(target_pids);
+        }
         if target_pids.is_empty() {
-            return;
+            return Ok(true);
         }
         let needs_pw_dump = sink_inputs.iter().any(|si| {
-            !si.is_virtual
-                && si.sink != app_sink_idx
-                && (!self.checked_non_matching.contains(&si.index)
-                    || si.process_id.is_some_and(|p| target_pids.contains(&p)))
+            !si.is_virtual && si.sink != app_sink_idx && !self.streams.checked_non_matching.contains(&si.index)
         });
         if !needs_pw_dump {
-            return;
+            return Ok(true);
         }
-
-        let pw_nodes = run_cmd("pw-dump", &[])
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| parse_pw_dump_audio_nodes(&String::from_utf8_lossy(&o.stdout)))
-            .unwrap_or_default();
-
+        // Never mark a stream as unmatched based on a failed or malformed dump.
+        let pw_nodes = parse_pw_dump_audio_nodes(&run_cmd("pw-dump", &[])?)?;
         let matched = match_app_audio_streams(&sink_inputs, &pw_nodes, Some(app_sink_idx), target_pids);
         let matched_indices: HashSet<u32> = matched.iter().map(|(idx, _, _)| *idx).collect();
-
         for (idx, pid, app_name) in matched {
-            if let Some(orig_name) = sink_inputs
-                .iter()
-                .find(|si| si.index == idx)
-                .and_then(|si| sinks.get(&si.sink))
-                .filter(|name| name.as_str() != APP_AUDIO_SINK_NAME)
+            if let Some(orig_name) = sink_inputs.iter().find(|si| si.index == idx).and_then(|si| sinks.get(&si.sink))
+                && move_sink_input(idx, APP_AUDIO_SINK_NAME)
             {
-                self.original_sinks
-                    .entry(idx)
-                    .or_insert_with(|| orig_name.clone());
-            }
-            if move_sink_input(idx, APP_AUDIO_SINK_NAME) {
-                log::info!(
-                    "Isolated audio stream '{app_name}' (sink-input {idx}, pid={pid}) -> {APP_AUDIO_SINK_NAME}"
-                );
-                self.checked_non_matching.remove(&idx);
+                self.streams.original_sinks.entry(idx).or_insert_with(|| orig_name.clone());
+                log::info!("Isolated audio stream '{app_name}' (sink-input {idx}, pid={pid}) -> {APP_AUDIO_SINK_NAME}");
+                self.streams.checked_non_matching.remove(&idx);
             }
         }
         for si in &sink_inputs {
             if !si.is_virtual && si.sink != app_sink_idx && !matched_indices.contains(&si.index) {
-                self.checked_non_matching.insert(si.index);
+                self.streams.checked_non_matching.insert(si.index);
             }
         }
+        Ok(true)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl RoutedStreams {
+    fn refresh_inputs(&mut self, query: anyhow::Result<Vec<PactlSinkInput>>) -> anyhow::Result<Vec<PactlSinkInput>> {
+        let sink_inputs = query?;
+        let live_indices: HashSet<u32> = sink_inputs.iter().map(|si| si.index).collect();
+        self.original_sinks.retain(|idx, _| live_indices.contains(idx));
+        self.checked_non_matching.retain(|idx| live_indices.contains(idx));
+        Ok(sink_inputs)
     }
 }
 
 #[cfg(target_os = "linux")]
 impl Drop for AppAudioRouter {
     fn drop(&mut self) {
-        let sinks = list_pactl_sinks();
-        let valid_sink_names: HashSet<&str> = sinks
-            .values()
-            .map(String::as_str)
-            .filter(|n| *n != APP_AUDIO_SINK_NAME)
-            .collect();
-        let app_sink_idx = sinks
-            .iter()
-            .find(|(_, name)| name.as_str() == APP_AUDIO_SINK_NAME)
-            .map(|(&idx, _)| idx);
-        let fallback_sink = get_default_sink()
-            .filter(|d| d != APP_AUDIO_SINK_NAME && valid_sink_names.contains(d.as_str()))
-            .or_else(|| valid_sink_names.iter().next().map(|s| (*s).to_string()));
-
-        if let Some(app_idx) = app_sink_idx {
-            for si in list_pactl_sink_inputs() {
-                if si.sink != app_idx {
-                    continue;
-                }
-                let restore_target = self
-                    .original_sinks
-                    .get(&si.index)
-                    .map(String::as_str)
-                    .filter(|name| valid_sink_names.contains(name))
-                    .or(fallback_sink.as_deref());
-                if let Some(dest) = restore_target {
-                    let _ = move_sink_input(si.index, dest);
-                    log::info!(
-                        "Restored audio stream '{}' (sink-input {}) -> {dest}",
-                        si.app_name,
-                        si.index
-                    );
-                }
-            }
+        if let Err(e) = cleanup_module(self.module_id, &self.streams.original_sinks) {
+            log::warn!("Isolated audio cleanup failed: {e:#}");
         }
-        let id_str = self.module_id.to_string();
-        let _ = run_cmd("pactl", &["unload-module", &id_str]);
-        log::info!(
-            "Unloaded isolated app audio sink '{APP_AUDIO_SINK_NAME}' (module_id={})",
-            self.module_id
-        );
     }
 }
 
@@ -815,38 +801,162 @@ pub fn list_kwin_windows() -> anyhow::Result<Vec<KwinWindow>> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_proc_paths_for_windows(windows: &[KwinWindow]) -> HashMap<u32, String> {
-    let mut out = HashMap::new();
-    for win in windows {
-        if win.pid == 0 || out.contains_key(&win.pid) || is_disqualified_window(win) {
-            continue;
-        }
-        let proc_dir = std::path::PathBuf::from("/proc").join(win.pid.to_string());
-        let exe = std::fs::read_link(proc_dir.join("exe"))
-            .ok()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let cmd = std::fs::read(proc_dir.join("cmdline"))
-            .ok()
-            .map(|b| String::from_utf8_lossy(&b).replace('\0', " "))
-            .unwrap_or_default();
-        if !exe.is_empty() || !cmd.is_empty() {
-            out.insert(win.pid, format!("{exe} {cmd}"));
-        }
-    }
-    out
+struct WindowCapture {
+    win: KwinWindow,
+    desktop: Option<[i32; 4]>,
+    capture: crate::kwin_capture::KwinCapture,
 }
 
 #[cfg(target_os = "linux")]
-type InitialWindow = (u32, String, [i32; 4], Option<[i32; 4]>);
+async fn raise_window(conn: &zbus::Connection, uuid: &str) -> anyhow::Result<()> {
+    tokio::time::timeout(
+        Duration::from_millis(400),
+        conn.call_method(
+            Some("org.kde.KWin"),
+            "/WindowsRunner",
+            Some("org.kde.krunner1"),
+            "Run",
+            &(format!("0_{uuid}"), ""),
+        ),
+    )
+    .await??;
+    Ok(())
+}
 
-/// Background watcher that keeps a launched game/app's KWin window capture and isolated PipeWire
-/// audio sink synchronized without blocking the host's UDP loop.
+#[cfg(target_os = "linux")]
+fn poll_window(
+    rt: &tokio::runtime::Runtime,
+    conn: &mut Option<zbus::Connection>,
+    active: &mut Option<WindowCapture>,
+    app: &AppLaunchInfo,
+    processes: &mut crate::steam::AppProcesses,
+    events: &mpsc::Sender<IsolatedAppEvent>,
+) {
+    use crate::kwin_capture::{CaptureTarget, desktop_bounds, open_kwin_screencast};
+    let closed_uuid =
+        if active.as_ref().is_some_and(|w| w.capture.is_closed()) { active.take().map(|w| w.win.uuid) } else { None };
+    if conn.is_none() {
+        *conn = rt
+            .block_on(async { tokio::time::timeout(Duration::from_millis(300), zbus::Connection::session()).await })
+            .ok()
+            .and_then(Result::ok);
+    }
+    let windows = conn.as_ref().and_then(|c| match rt.block_on(list_kwin_windows_async(c)) {
+        Ok(w) => Some(w),
+        Err(e) => {
+            log::debug!("KWin window query failed: {e:#}");
+            None
+        }
+    });
+    if let Some(windows) = windows {
+        let current = active.as_ref().and_then(|cur| windows.iter().find(|w| w.uuid == cur.win.uuid));
+        let current_rank = current.and_then(|w| window_match_rank(w, app, &processes.pids, &processes.paths));
+        let best = pick_best_window(&windows, app, &processes.pids, &processes.paths);
+        if let Some((win, rank)) = best
+            && closed_uuid.as_deref() != Some(&win.uuid)
+            && current.is_none_or(|w| w.uuid != win.uuid)
+            && current_rank.is_none_or(|r| rank > r)
+        {
+            let title = if win.caption.is_empty() { app.name.clone() } else { win.caption.clone() };
+            let target = CaptureTarget::Window { uuid: win.uuid.clone(), title: title.clone() };
+            match open_kwin_screencast(&target) {
+                Ok(capture) => {
+                    let node_id = capture.node_id;
+                    let desktop = desktop_bounds();
+                    *active = Some(WindowCapture { win: win.clone(), desktop, capture });
+                    let _ = events.send(IsolatedAppEvent::Attached { node_id, title, rect: win.rect, desktop });
+                    if rank.tier >= 2 {
+                        processes.include_window(win.pid);
+                    }
+                    if let Some(c) = conn.as_ref()
+                        && let Err(e) = rt.block_on(raise_window(c, &win.uuid))
+                    {
+                        log::debug!("Could not activate KWin window: {e:#}");
+                    }
+                    return;
+                }
+                Err(e) => log::warn!("Could not open KWin screencast for '{title}': {e:#}"),
+            }
+        }
+        if let Some(cur) = active
+            && let Some(updated) = windows.iter().find(|w| w.uuid == cur.win.uuid)
+        {
+            let desktop = desktop_bounds();
+            if updated.rect != cur.win.rect || desktop != cur.desktop {
+                let _ = events.send(IsolatedAppEvent::Moved { rect: updated.rect, desktop });
+                cur.desktop = desktop;
+            }
+            cur.win.clone_from(updated);
+            if window_match_rank(updated, app, &processes.pids, &processes.paths).is_some_and(|r| r.tier >= 2) {
+                processes.include_window(updated.pid);
+            }
+        }
+    } else {
+        *conn = None;
+    }
+    if closed_uuid.is_some() && active.is_none() {
+        let _ = events.send(IsolatedAppEvent::Closed { app_name: app.name.clone() });
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn watch_app(
+    app: AppLaunchInfo,
+    isolate_video: bool,
+    isolate_audio: bool,
+    events: mpsc::Sender<IsolatedAppEvent>,
+    stop: Arc<AtomicBool>,
+) {
+    if !isolate_video && !isolate_audio {
+        return;
+    }
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok();
+    let mut conn = None;
+    let mut active = None;
+    let mut router: Option<AppAudioRouter> = None;
+    let mut audio_ready = None;
+    let mut next_audio = Instant::now();
+    let mut retry = Duration::from_millis(500);
+    while !stop.load(Ordering::Relaxed) {
+        let cycle_start = Instant::now();
+        let mut processes = crate::steam::collect_app_pids(&app);
+        if isolate_video && let Some(ref rt) = rt {
+            poll_window(rt, &mut conn, &mut active, &app, &mut processes, &events);
+        }
+        if isolate_audio && Instant::now() >= next_audio && !stop.load(Ordering::Relaxed) {
+            let result = match &mut router {
+                Some(r) => r.sync(&processes.pids),
+                None => AppAudioRouter::start().and_then(|r| router.insert(r).sync(&processes.pids)),
+            };
+            let ready = matches!(result, Ok(true));
+            if audio_ready != Some(ready) {
+                audio_ready = Some(ready);
+                let _ = events.send(if ready {
+                    IsolatedAppEvent::AudioReady(APP_AUDIO_MONITOR_NAME.into())
+                } else {
+                    IsolatedAppEvent::AudioUnavailable
+                });
+            }
+            if ready {
+                retry = Duration::from_millis(500);
+            } else {
+                if let Err(e) = result {
+                    log::warn!("Isolated audio unavailable, retrying: {e:#}");
+                } else {
+                    router = None; // Confirmed missing, e.g. PipeWire restarted.
+                }
+                next_audio = Instant::now() + retry;
+                retry = (retry * 2).min(Duration::from_secs(8));
+            }
+        }
+        std::thread::park_timeout(Duration::from_millis(450).saturating_sub(cycle_start.elapsed()));
+    }
+}
+
+/// Every attachment, including a late first one, goes through the same persistent receiver.
 #[cfg(target_os = "linux")]
 pub struct IsolatedAppController {
     isolates_video: bool,
-    audio_monitor: Option<String>,
-    initial_window: Option<InitialWindow>,
     event_rx: mpsc::Receiver<IsolatedAppEvent>,
     stop_flag: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -855,281 +965,27 @@ pub struct IsolatedAppController {
 #[cfg(target_os = "linux")]
 impl IsolatedAppController {
     pub fn start(app: AppLaunchInfo, isolate_video: bool, isolate_audio: bool) -> Self {
-        let mut audio_router = if isolate_audio {
-            match AppAudioRouter::start() {
-                Ok(r) => Some(r),
-                Err(e) => {
-                    log::warn!("Could not start isolated app audio sink: {e:#}");
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        let audio_monitor = audio_router
-            .as_ref()
-            .map(|_| APP_AUDIO_MONITOR_NAME.to_string());
+        Self::spawn(isolate_video, move |tx, stop| watch_app(app, isolate_video, isolate_audio, tx, stop))
+    }
 
-        let (event_tx, event_rx) = mpsc::channel::<IsolatedAppEvent>();
-        let (init_tx, init_rx) = mpsc::sync_channel::<Option<InitialWindow>>(1);
+    fn spawn(
+        isolates_video: bool,
+        worker: impl FnOnce(mpsc::Sender<IsolatedAppEvent>, Arc<AtomicBool>) + Send + 'static,
+    ) -> Self {
+        let (event_tx, event_rx) = mpsc::channel();
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop_flag);
-        let has_bg_work = isolate_video || audio_router.is_some();
-
-        let handle = if has_bg_work {
-            let app_bg = app.clone();
-            match std::thread::Builder::new()
-                .name("ds-app-iso".into())
-                .spawn(move || {
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .ok();
-                    let mut conn: Option<zbus::Connection> = None;
-                    let mut active_capture: Option<(
-                        KwinWindow,
-                        WindowRank,
-                        crate::kwin_capture::KwinCapture,
-                    )> = None;
-                    let mut sent_initial = false;
-                    let poll_every = Duration::from_millis(450);
-
-                    while !stop_bg.load(Ordering::Relaxed) {
-                        let cycle_start = Instant::now();
-                        let game_pids = crate::steam::collect_app_pids(&app_bg);
-
-                        if isolate_video {
-                            // If KWin closed the attached window stream, clear it so we can attach a replacement or show WaitingApp.
-                            let closed = active_capture
-                                .as_ref()
-                                .is_some_and(|(_, _, cap)| cap.is_closed());
-                            let closed_uuid = if closed {
-                                active_capture.take().map(|(w, _, _)| w.uuid)
-                            } else {
-                                None
-                            };
-
-                            if let Some(ref rt) = rt {
-                                if conn.is_none() {
-                                    conn = rt
-                                        .block_on(async {
-                                            tokio::time::timeout(
-                                                Duration::from_millis(300),
-                                                zbus::Connection::session(),
-                                            )
-                                            .await
-                                        })
-                                        .ok()
-                                        .and_then(Result::ok);
-                                }
-                                let windows = match conn.as_ref() {
-                                    Some(c) => match rt.block_on(list_kwin_windows_async(c)) {
-                                        Ok(w) => Some(w),
-                                        Err(e) => {
-                                            log::debug!("KWin window query failed: {e:#}");
-                                            conn = None;
-                                            None
-                                        }
-                                    },
-                                    None => None,
-                                };
-                                if let Some(windows) = windows {
-                                    let proc_paths = if app_bg.install_dir.is_some()
-                                        || app_bg.exe_hint.is_some()
-                                    {
-                                        read_proc_paths_for_windows(&windows)
-                                    } else {
-                                        HashMap::new()
-                                    };
-                                    let best = pick_best_window(
-                                        &windows,
-                                        &app_bg,
-                                        &game_pids,
-                                        &proc_paths,
-                                    );
-                                    match (&mut active_capture, best) {
-                                        (None, Some((win, rank)))
-                                            if closed_uuid.as_deref() != Some(win.uuid.as_str()) =>
-                                        {
-                                            let title = if win.caption.is_empty() {
-                                                app_bg.name.clone()
-                                            } else {
-                                                win.caption.clone()
-                                            };
-                                            let target = crate::kwin_capture::CaptureTarget::Window {
-                                                uuid: win.uuid.clone(),
-                                                title: title.clone(),
-                                            };
-                                            match crate::kwin_capture::open_kwin_screencast(&target)
-                                            {
-                                                Ok(cap) => {
-                                                    let desktop =
-                                                        crate::kwin_capture::desktop_bounds();
-                                                    let node_id = cap.node_id;
-                                                    let rect = win.rect;
-                                                    active_capture =
-                                                        Some((win.clone(), rank, cap));
-                                                    if !sent_initial {
-                                                        sent_initial = true;
-                                                        let _ = init_tx.send(Some((
-                                                            node_id, title, rect, desktop,
-                                                        )));
-                                                    } else {
-                                                        let _ = event_tx.send(
-                                                            IsolatedAppEvent::Attached {
-                                                                node_id,
-                                                                title,
-                                                                rect,
-                                                                desktop,
-                                                            },
-                                                        );
-                                                    }
-                                                }
-                                                Err(e) => {
-                                                    log::warn!(
-                                                        "Could not open KWin window screencast for '{title}': {e:#}"
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        (Some((cur_win, cur_rank, cur_cap)), Some((win, rank)))
-                                            if win.uuid != cur_win.uuid && rank > *cur_rank =>
-                                        {
-                                            // Upgrade e.g. a small splash/launcher window to the main fullscreen game window.
-                                            let title = if win.caption.is_empty() {
-                                                app_bg.name.clone()
-                                            } else {
-                                                win.caption.clone()
-                                            };
-                                            let target = crate::kwin_capture::CaptureTarget::Window {
-                                                uuid: win.uuid.clone(),
-                                                title: title.clone(),
-                                            };
-                                            if let Ok(new_cap) =
-                                                crate::kwin_capture::open_kwin_screencast(&target)
-                                            {
-                                                let desktop =
-                                                    crate::kwin_capture::desktop_bounds();
-                                                let node_id = new_cap.node_id;
-                                                let rect = win.rect;
-                                                *cur_win = win.clone();
-                                                *cur_rank = rank;
-                                                *cur_cap = new_cap;
-                                                let _ = event_tx.send(
-                                                    IsolatedAppEvent::Attached {
-                                                        node_id,
-                                                        title,
-                                                        rect,
-                                                        desktop,
-                                                    },
-                                                );
-                                            }
-                                        }
-                                        (Some((cur_win, cur_rank, _)), _) => {
-                                            if let Some(updated) =
-                                                windows.iter().find(|w| w.uuid == cur_win.uuid)
-                                            {
-                                                let moved = updated.rect != cur_win.rect;
-                                                cur_win.clone_from(updated);
-                                                if let Some(r) = window_match_rank(
-                                                    updated,
-                                                    &app_bg,
-                                                    &game_pids,
-                                                    &proc_paths,
-                                                ) {
-                                                    *cur_rank = r;
-                                                }
-                                                if moved {
-                                                    let _ = event_tx.send(
-                                                        IsolatedAppEvent::Moved {
-                                                            rect: updated.rect,
-                                                            desktop: crate::kwin_capture::desktop_bounds(),
-                                                        },
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-
-                            if closed && active_capture.is_none() {
-                                let _ = event_tx.send(IsolatedAppEvent::Closed {
-                                    app_name: app_bg.name.clone(),
-                                });
-                            }
-                        }
-
-                        if !sent_initial {
-                            sent_initial = true;
-                            let _ = init_tx.send(None);
-                        }
-
-                        if let Some(ref mut router) = audio_router {
-                            let mut audio_pids = game_pids;
-                            if let Some((ref win, _, _)) = active_capture
-                                && win.pid > 0
-                            {
-                                let roots: HashSet<u32> = [win.pid].into_iter().collect();
-                                audio_pids.extend(crate::steam::collect_pid_tree_for_roots(&roots));
-                            }
-                            router.sync(&audio_pids);
-                        }
-
-                        // Sleep in short slices so Drop can join promptly on disconnect.
-                        while !stop_bg.load(Ordering::Relaxed)
-                            && cycle_start.elapsed() < poll_every
-                        {
-                            let left = poll_every.saturating_sub(cycle_start.elapsed());
-                            std::thread::sleep(left.min(Duration::from_millis(50)));
-                        }
-                    }
-
-                    // Drop capture first, then restore streams and unload streamdeck_app_audio.
-                    drop(active_capture);
-                    drop(audio_router);
-                }) {
-                Ok(h) => Some(h),
-                Err(e) => {
-                    log::warn!("Could not spawn isolated app watcher thread: {e}");
-                    None
-                }
-            }
-        } else {
-            drop(audio_router);
-            None
-        };
-
-        let initial_window = if isolate_video && handle.is_some() {
-            init_rx
-                .recv_timeout(Duration::from_millis(350))
-                .ok()
-                .flatten()
-        } else {
-            None
-        };
-
-        Self {
-            isolates_video: isolate_video && handle.is_some(),
-            audio_monitor,
-            initial_window,
-            event_rx,
-            stop_flag,
-            handle,
-        }
+        let stop = Arc::clone(&stop_flag);
+        let handle = std::thread::Builder::new()
+            .name("ds-app-iso".into())
+            .spawn(move || worker(event_tx, stop))
+            .map_err(|e| log::warn!("Could not spawn isolated app watcher: {e}"))
+            .ok();
+        // Keep the desktop hidden even if the worker could not be started.
+        Self { isolates_video, event_rx, stop_flag, handle }
     }
 
     pub fn isolates_video(&self) -> bool {
         self.isolates_video
-    }
-
-    pub fn audio_monitor(&self) -> Option<&str> {
-        self.audio_monitor.as_deref()
-    }
-
-    pub fn take_initial_window(&mut self) -> Option<InitialWindow> {
-        self.initial_window.take()
     }
 
     pub fn try_recv(&self) -> Option<IsolatedAppEvent> {
@@ -1142,7 +998,15 @@ impl Drop for IsolatedAppController {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            h.thread().unpark();
+            // Also cover negotiation failures before an ActiveSession exists.
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn_blocking(move || {
+                    let _ = h.join();
+                });
+            } else {
+                let _ = h.join();
+            }
         }
     }
 }
@@ -1167,14 +1031,6 @@ impl IsolatedAppController {
 
     pub fn isolates_video(&self) -> bool {
         false
-    }
-
-    pub fn audio_monitor(&self) -> Option<&str> {
-        None
-    }
-
-    pub fn take_initial_window(&mut self) -> Option<(u32, String, [i32; 4], Option<[i32; 4]>)> {
-        None
     }
 
     pub fn try_recv(&self) -> Option<IsolatedAppEvent> {
@@ -1246,6 +1102,9 @@ mod tests {
         assert_eq!(best.uuid, "{game}");
         assert_eq!(rank.tier, 4);
         assert!(rank.fullscreen);
+        let mut minimized = wins.clone();
+        minimized[5].minimized = true;
+        assert_eq!(pick_best_window(&minimized, &app, &pids, &proc_paths).unwrap().0.uuid, "{splash}");
 
         // Browser tab matching the game title must never be captured.
         let browser_only = [
@@ -1282,7 +1141,7 @@ mod tests {
             {"id": 41, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Stream/Output/Audio", "object.serial": 101, "client.id": 11, "application.name": "MyGame"}}},
             {"id": 42, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Stream/Output/Audio", "object.serial": 39, "node.virtual": "true", "node.name": "cc_game.out"}}}
         ]"#;
-        let nodes = parse_pw_dump_audio_nodes(pw_dump);
+        let nodes = parse_pw_dump_audio_nodes(pw_dump).unwrap();
         assert_eq!(nodes.len(), 3);
         assert_eq!(nodes[0].client_pid, Some(2810));
         assert_eq!(nodes[1].client_pid, Some(5555));
@@ -1294,7 +1153,7 @@ mod tests {
             {"index": 102, "sink": 99, "properties": {"object.id": "41", "application.name": "MyGame"}},
             {"index": 39, "sink": 52, "properties": {"object.id": "42", "node.virtual": "true", "node.name": "cc_game.out"}}
         ]"#;
-        let sis = parse_pactl_sink_inputs(pactl_si);
+        let sis = parse_pactl_sink_inputs(pactl_si).unwrap();
         let target: HashSet<u32> = [5555].into_iter().collect();
         let matched = match_app_audio_streams(&sis, &nodes, Some(99), &target);
         assert_eq!(matched, vec![(101, 5555, "MyGame".to_string())]);
@@ -1304,14 +1163,60 @@ mod tests {
     fn matches_only_exact_app_audio_sink_module_argument() {
         assert!(argument_matches_app_sink("sink_name=streamdeck_app_audio sink_properties=foo"));
         assert!(!argument_matches_app_sink("sink_name=streamdeck_app_audio_other"));
+        let modules = "536870916\tmodule-null-sink\tsink_name=streamdeck_app_audio sink_properties=foo\t\n\
+                       536870917\tmodule-null-sink\tsink_name=streamdeck_app_audio_other\t\n";
+        assert_eq!(parse_app_modules(modules).unwrap(), [536870916]);
+        assert!(parse_app_modules("invalid\tmodule-null-sink\tsink_name=streamdeck_app_audio").is_err());
+        assert!(parse_app_modules("1\tlibpipewire-module-rt\t{\n    nice.level = 0\n}\t").unwrap().is_empty());
     }
 
     #[test]
     fn parses_pactl_sinks_map() {
         let json = r#"[{"index": 52, "name": "hd560s_music"}, {"index": 99, "name": "streamdeck_app_audio"}]"#;
-        let sinks = parse_pactl_sinks(json);
+        let sinks = parse_pactl_sinks(json).unwrap();
         assert_eq!(sinks.get(&52).map(String::as_str), Some("hd560s_music"));
         assert_eq!(sinks.get(&99).map(String::as_str), Some("streamdeck_app_audio"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn late_first_attachment_survives_empty_initial_poll() {
+        let (go, wait) = mpsc::channel();
+        let ctrl = IsolatedAppController::spawn(true, move |events, _| {
+            wait.recv().unwrap();
+            events
+                .send(IsolatedAppEvent::Attached {
+                    node_id: 123,
+                    title: "Game".into(),
+                    rect: [0, 0, 640, 480],
+                    desktop: None,
+                })
+                .unwrap();
+        });
+        assert!(ctrl.try_recv().is_none());
+        go.send(()).unwrap();
+        assert!(matches!(
+            ctrl.event_rx.recv_timeout(Duration::from_secs(2)),
+            Ok(IsolatedAppEvent::Attached { node_id: 123, .. })
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn router_preserves_original_sinks_until_a_successful_query() {
+        let mut streams = RoutedStreams::default();
+        streams.original_sinks.insert(22, "speakers".into());
+        streams.checked_non_matching.insert(99);
+        for query in
+            [Err(anyhow::anyhow!("timeout")), parse_pactl_sink_inputs("broken"), parse_pactl_sink_inputs("[{}]")]
+        {
+            assert!(streams.refresh_inputs(query).is_err());
+            assert_eq!(streams.original_sinks[&22], "speakers");
+            assert!(streams.checked_non_matching.contains(&99));
+        }
+        streams.refresh_inputs(parse_pactl_sink_inputs("[]")).unwrap();
+        assert!(streams.original_sinks.is_empty());
+        assert!(streams.checked_non_matching.is_empty());
     }
 
     /// Live non-destructive check against this PC's KWin Wayland compositor and PipeWire server.
@@ -1360,6 +1265,7 @@ mod tests {
             fid,
             abr,
         )
+        .and_then(crate::video::VideoEncoder::check_main10_startup)
         .expect("VideoEncoder with vapostproc add-borders=true on window PipeWire node");
         venc.request_keyframe();
         let frame = frx
@@ -1376,25 +1282,26 @@ mod tests {
 
         let before_default = get_default_sink();
         println!("Default sink before: {before_default:?}");
-        let router = AppAudioRouter::start().expect("create isolated null sink");
+        let mut router = AppAudioRouter::start().expect("create isolated null sink");
+        assert!(router.sync(&HashSet::new()).expect("query isolated sink and streams"));
         let during_default = get_default_sink();
         assert_eq!(
             during_default, before_default,
             "default sink must stay unchanged while isolated sink exists"
         );
-        let sinks_during = list_pactl_sinks();
+        let sinks_during = list_pactl_sinks().unwrap();
         assert!(
             sinks_during.values().any(|n| n == APP_AUDIO_SINK_NAME),
             "expected streamdeck_app_audio sink to exist"
         );
-        let (atx, _arx) = mpsc::sync_channel(4);
+        let atx = crate::audio::AudioQueue::new(Instant::now());
         let aenc = crate::audio::AudioEncoder::start_pinned_monitor(APP_AUDIO_MONITOR_NAME, atx)
             .expect("AudioEncoder pinned to streamdeck_app_audio.monitor");
         std::thread::sleep(Duration::from_millis(250));
         assert!(!aenc.needs_restart(), "pinned isolated monitor must stay healthy");
         drop(aenc);
         drop(router);
-        let sinks_after = list_pactl_sinks();
+        let sinks_after = list_pactl_sinks().unwrap();
         assert!(
             !sinks_after.values().any(|n| n == APP_AUDIO_SINK_NAME),
             "expected streamdeck_app_audio sink to be unloaded on Drop"

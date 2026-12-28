@@ -94,6 +94,7 @@ fn is_lower_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+#[cfg(target_os = "linux")]
 fn now_unix() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -116,6 +117,7 @@ pub struct HostIdentity {
 impl HostIdentity {
     /// The id as the 16 bytes its hex stands for, as discovery and pairing packets carry it. The id is checked to be
     /// 32 lowercase hex characters when it is loaded or made; anything else would read as zeros.
+    #[cfg(target_os = "linux")]
     pub fn host_id_bytes(&self) -> [u8; 16] {
         let mut out = [0u8; 16];
         if is_lower_hex(&self.host_id, 32) {
@@ -332,6 +334,7 @@ impl DeviceStore {
 
     /// Pairs a new device and returns it with its key, which only it gets to see (native pairing hands it over, sealed
     /// under that exchange's keys; see `crate::pairing`).
+    #[cfg(target_os = "linux")]
     pub fn add_device(&mut self, name: &str, kind: DeviceKind, addr: Option<&str>) -> Result<(NativeDeviceInfo, String)> {
         let name = valid_name(name)?;
         if self.devices.len() >= MAX_NATIVE_DEVICES {
@@ -366,11 +369,13 @@ impl DeviceStore {
         self.devices.iter().map(NativeDeviceInfo::from).collect()
     }
 
+    #[cfg(target_os = "linux")]
     pub fn get(&self, id: &str) -> Option<NativeDeviceInfo> {
         self.devices.iter().find(|d| d.id == id).map(NativeDeviceInfo::from)
     }
 
     /// False when no device has `id`; an error for a bad name or a failed write (nothing changes then).
+    #[cfg(target_os = "linux")]
     pub fn rename_device(&mut self, id: &str, new_name: &str) -> Result<bool> {
         let name = valid_name(new_name)?;
         let Some(index) = self.devices.iter().position(|d| d.id == id) else { return Ok(false) };
@@ -381,6 +386,7 @@ impl DeviceStore {
     }
 
     /// False when no device has `id`. Its key stops working at once.
+    #[cfg(target_os = "linux")]
     pub fn remove_device(&mut self, id: &str) -> Result<bool> {
         let Some(index) = self.devices.iter().position(|d| d.id == id) else { return Ok(false) };
         let mut devices = self.devices.clone();
