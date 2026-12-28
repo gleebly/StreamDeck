@@ -96,6 +96,20 @@ pub fn measure_text(text: &str, px: u16, bold: bool) -> (i32, i32) {
     }
 }
 
+/// Vertical pixel offset that places uppercase glyphs (measured on `'H'`) on the optical center of `line_height`.
+/// Returns `0` when the embedded face is unavailable.
+pub fn visual_center_offset(px: u16, bold: bool) -> i32 {
+    let Some(font) = face(bold) else { return 0 };
+    let scale = PxScale::from(f32::from(clamp_px(px)));
+    let scaled = font.as_scaled(scale);
+    let h_line = line_height(font, px) as f32;
+    let glyph = scaled.glyph_id('H').with_scale_and_position(scale, point(0.0, scaled.ascent()));
+    let Some(outlined) = font.outline_glyph(glyph) else { return 0 };
+    let b = outlined.px_bounds();
+    let cap_center = (b.min.y + b.max.y) * 0.5;
+    ((h_line * 0.5) - cap_center).round() as i32
+}
+
 /// `text` as it fits in `max_w` pixels at `px`: whole if it fits, otherwise the longest prefix (cut between
 /// characters, never inside one) followed by `…`. Empty when not even `…` fits.
 pub fn truncate_text(text: &str, px: u16, bold: bool, max_w: i32) -> String {
@@ -232,7 +246,7 @@ impl<'a, T: 'a> FontCache<'a, T> {
 
     /// Draws `text` with its top-left corner at `(x, y)` on any canvas that `creator` made textures for. `false`
     /// when there was nothing to draw or no texture.
-    fn blit<R: RenderTarget<Context = T>>(
+    pub(crate) fn blit<R: RenderTarget<Context = T>>(
         &mut self,
         canvas: &mut Canvas<R>,
         (x, y): (i32, i32),
@@ -313,7 +327,9 @@ impl<'a> FontCache<'a, WindowContext> {
         let cut = truncate_text(text, px, bold, max_w);
         let (w, h) = measure_text(&cut, px, bold);
         let x = rect.x() + (max_w - w).max(0) / 2;
-        let y = rect.y() + (i32::try_from(rect.height()).unwrap_or(i32::MAX) - h) / 2;
+        let y = rect.y()
+            + (i32::try_from(rect.height()).unwrap_or(i32::MAX) - h) / 2
+            + visual_center_offset(px, bold);
         self.draw_text(canvas, x, y, &cut, px, bold, color);
     }
 }
