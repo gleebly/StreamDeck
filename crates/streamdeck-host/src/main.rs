@@ -3589,7 +3589,7 @@ async fn run_host() -> Result<()> {
                         missing_shards
                             .into_iter()
                             .filter_map(|idx| cache.get(frame_id, idx))
-                            .take(48)
+                            .take(EFFECTIVE_NACK_SHARDS)
                             .collect()
                     };
                     let resent = shards.len();

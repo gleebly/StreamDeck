@@ -5,12 +5,12 @@
 //! and a resent copy is lost once something sent after *that* has.
 
 use streamdeck_proto::fec::compute_stripes;
-use streamdeck_proto::packet::MAX_NACK_SHARDS;
+use streamdeck_proto::packet::EFFECTIVE_NACK_SHARDS;
 use std::time::{Duration, Instant};
 
-/// A host retransmits at most 48 shards from one NACK, even on older protocol builds.
+/// A host retransmits at most [`EFFECTIVE_NACK_SHARDS`] shards from one NACK.
 pub fn nack_limit() -> usize {
-    MAX_NACK_SHARDS.min(48)
+    EFFECTIVE_NACK_SHARDS
 }
 
 /// The host resends from another thread than it streams from, so allow some disorder.
