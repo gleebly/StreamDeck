@@ -531,8 +531,10 @@ pub fn decode_pong_endpoints(body: &[u8]) -> Result<(u64, Vec<std::net::SocketAd
     Ok((echo, eps))
 }
 
-/// Most shards one NACK can ask for; about a whole frame at typical bitrates.
+/// Protocol v2 wire limit, including NACKs sent by older peers.
 pub const MAX_NACK_SHARDS: usize = 64;
+/// Limit new repair requests to this many shards to bound retransmission bursts.
+pub const EFFECTIVE_NACK_SHARDS: usize = 48;
 
 /// Selective NACK requesting immediate retransmission of specific missing shards for `frame_id`.
 pub fn encode_nack(session_id: u32, frame_id: u32, missing_shards: &[u16]) -> Vec<u8> {
@@ -1912,10 +1914,13 @@ mod tests {
     }
 
     #[test]
-    fn nack_can_request_a_whole_frame() {
-        let wanted: Vec<u16> = (0..MAX_NACK_SHARDS as u16).collect();
-        let pkt = encode_nack(1, 9, &wanted);
-        assert_eq!(decode_nack(parse_header(&pkt).unwrap().2).unwrap(), (9, wanted));
+    fn nack_accepts_both_the_repair_limit_and_legacy_wire_limit() {
+        assert_eq!((EFFECTIVE_NACK_SHARDS, MAX_NACK_SHARDS), (48, 64));
+        for count in [EFFECTIVE_NACK_SHARDS, MAX_NACK_SHARDS] {
+            let wanted: Vec<u16> = (0..count as u16).collect();
+            let pkt = encode_nack(1, 9, &wanted);
+            assert_eq!(decode_nack(parse_header(&pkt).unwrap().2).unwrap(), (9, wanted));
+        }
     }
 
     #[test]

@@ -8,6 +8,11 @@ use std::time::{Duration, Instant};
 /// resends included. 400 Mbps and more gained little and lost up to three times the packets.
 const WIFI_PACE_MBPS: u64 = 200;
 
+/// At most one micro-batch may run ahead of the WAN serializer, even after a long idle.
+const WAN_BURST_SHARDS: usize = 4;
+/// Bound the wait inherited from earlier frames, without shortening the current frame's wire time.
+const MAX_WAN_DEBT: Duration = Duration::from_millis(100);
+
 /// Wi-Fi 6 A-MPDU-aware, zero-spin micro-batch packet pacer.
 ///
 /// Key physics insight for double-hop Wi-Fi (`PC Wi-Fi -> Router -> Steam Deck Wi-Fi`):
@@ -19,6 +24,7 @@ const WIFI_PACE_MBPS: u64 = 200;
 pub struct FramePacer {
     frame_interval: Duration,
     next_frame_at: Option<Instant>,
+    wan_rate_kbps: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -33,6 +39,7 @@ impl FramePacer {
         Self {
             frame_interval: Duration::from_micros(1_000_000 / fps),
             next_frame_at: None,
+            wan_rate_kbps: None,
         }
     }
 
@@ -139,7 +146,15 @@ impl FramePacer {
         }
     }
 
+    /// Time a new frame would wait at the last planned rate. Drains even while the sender is idle.
+    pub fn pacing_debt(&self, now: Instant) -> Duration {
+        let limit = if self.wan_rate_kbps.is_some() { MAX_WAN_DEBT } else { self.frame_interval };
+        self.next_frame_at.map_or(Duration::ZERO, |at| at.saturating_duration_since(now).min(limit))
+    }
+
     /// Pace WAN frames and large Wi-Fi bursts, reserving a start slot for the next frame.
+    /// Plan one frame at a time. The debt cap assumes the sender finishes dispatching each
+    /// frame before planning the next, even when a single frame takes longer than the cap.
     pub fn plan_frame_paced(
         &mut self,
         shard_count: usize,
@@ -148,34 +163,44 @@ impl FramePacer {
         wire_kbps: u32,
         now: Instant,
     ) -> (Instant, BatchPlan) {
-        let start = self
-            .next_frame_at
-            .take()
-            .map_or(now, |slot| slot.max(now))
-            .min(now + self.frame_interval);
-        let interval_us = self.frame_interval.as_micros() as u64;
-        let (batch_size, shard_payload, pace_kbps, budget_us) = match link {
-            LinkClass::RemoteWan if shard_count > 4 => {
-                let batch_size = if is_keyframe { 4 } else { 5 };
-                let pace_kbps = (u64::from(wire_kbps) * 3 / 2).clamp(15_000, 120_000);
-                let budget_us = if is_keyframe {
-                    (interval_us * 5 / 2).min(28_000)
-                } else {
-                    (interval_us * 55 / 100).min(8_000)
-                };
-                (batch_size, REMOTE_SHARD_PAYLOAD, pace_kbps, budget_us)
-            }
-            LinkClass::WifiLan if shard_count > 60 => {
-                let batch_size = if is_keyframe { 4 } else { 6 };
-                let pace_kbps = (u64::from(wire_kbps) * 2).max(120_000);
-                let budget_us = if is_keyframe { 8_500 } else { 6_000 };
-                (batch_size, MAX_SHARD_PAYLOAD, pace_kbps, budget_us)
-            }
-            _ => return (start, self.plan_frame_at_rate(shard_count, link, is_keyframe, wire_kbps)),
-        };
+        if link == LinkClass::RemoteWan {
+            let rate = wire_kbps.max(1);
+            // Convert outstanding wire time back to bits before applying a changed ABR rate.
+            // An idle link gets one immediate batch, never accumulated credit.
+            let debt = self.wan_rate_kbps.map_or(Duration::ZERO, |previous| {
+                let ns = (self.pacing_debt(now).as_nanos() * u128::from(previous)).div_ceil(u128::from(rate));
+                Duration::from_nanos(ns.min(MAX_WAN_DEBT.as_nanos()) as u64)
+            });
+            let start = now + debt;
+            let batch_size = shard_count.clamp(1, WAN_BURST_SHARDS);
+            // The API only supplies a shard count. Charge MTU-sized datagrams including headers,
+            // rounding up so a deadline or integer truncation can never accelerate a large frame.
+            let wire_time = |shards: usize| {
+                let bits = (shards * (REMOTE_SHARD_PAYLOAD + VIDEO_SHARD_OVERHEAD) * 8) as u64;
+                Duration::from_nanos((bits * 1_000_000).div_ceil(u64::from(rate)))
+            };
+            let gaps = shard_count.saturating_sub(1) / batch_size;
+            let batch_spacing = if gaps == 0 { Duration::ZERO } else { wire_time(batch_size) };
+            let last_batch = shard_count - gaps * batch_size;
+            self.next_frame_at = Some(start + batch_spacing * gaps as u32 + wire_time(last_batch));
+            self.wan_rate_kbps = Some(rate);
+            return (start, BatchPlan { batch_size, batch_spacing });
+        }
 
+        // A switch back to LAN must not inherit a slow uplink's outstanding reservation.
+        if self.wan_rate_kbps.take().is_some() {
+            self.next_frame_at = None;
+        }
+        let start = now + self.pacing_debt(now);
+        self.next_frame_at = None;
+        if link != LinkClass::WifiLan || shard_count <= 60 {
+            return (start, self.plan_frame_at_rate(shard_count, link, is_keyframe, wire_kbps));
+        }
+        let batch_size = if is_keyframe { 4 } else { 6 };
+        let pace_kbps = (u64::from(wire_kbps) * 2).max(120_000);
+        let budget_us: u64 = if is_keyframe { 8_500 } else { 6_000 };
         let batch_gaps = shard_count.div_ceil(batch_size).saturating_sub(1);
-        let batch_bits = (batch_size * (shard_payload + VIDEO_SHARD_OVERHEAD) * 8) as u64;
+        let batch_bits = (batch_size * (MAX_SHARD_PAYLOAD + VIDEO_SHARD_OVERHEAD) * 8) as u64;
         let rate_spacing_us = batch_bits * 1_000 / pace_kbps;
         let spacing_us = rate_spacing_us.min(budget_us.checked_div(batch_gaps as u64).unwrap_or(0));
         let batch_spacing = Duration::from_micros(spacing_us);
@@ -240,25 +265,70 @@ mod tests {
     }
 
     #[test]
-    fn paced_wan_keyframe_spreads_batches_and_caps_the_next_start() {
+    fn wan_keyframe_at_90_fps_uses_its_full_12_mbps_wire_time() {
         let now = Instant::now();
         let mut pacer = FramePacer::new(90);
-        let (start, plan) = pacer.plan_frame_paced(100, LinkClass::RemoteWan, true, 12_000, now);
+        let shards = 98_000_usize.div_ceil(REMOTE_SHARD_PAYLOAD);
+        let (start, plan) = pacer.plan_frame_paced(shards, LinkClass::RemoteWan, true, 12_000, now);
         assert_eq!(start, now);
         assert_eq!(plan.batch_size, 4);
-        assert_eq!(plan.batch_spacing, Duration::from_micros(1_157));
-        let spread = plan.batch_spacing * 24;
-        let legacy = pacer.plan_frame_at_rate(100, LinkClass::RemoteWan, true, 12_000);
-        assert_eq!(legacy.batch_spacing * 24, Duration::from_micros(8_880));
-        assert_eq!(spread, Duration::from_micros(27_768));
-        assert_eq!(pacer.next_frame_at, Some(now + spread + plan.batch_spacing));
-
+        let spread = plan.batch_spacing * (shards.div_ceil(plan.batch_size) - 1) as u32;
+        // 98 KB plus 100 headers takes 67.4 ms. Only the final batch may still be on the wire.
+        assert_eq!(spread, Duration::from_micros(64_704));
+        let wire_time = Duration::from_micros(67_400);
+        assert_eq!(pacer.pacing_debt(now), wire_time);
         let next = now + Duration::from_micros(11_111);
-        let (start, plan) = pacer.plan_frame_paced(5, LinkClass::RemoteWan, false, 12_000, next);
-        assert_eq!(start, next + Duration::from_micros(11_111));
-        assert_eq!(plan.batch_size, 5);
+        let (start, _) = pacer.plan_frame_paced(1, LinkClass::RemoteWan, false, 12_000, next);
+        assert_eq!(start, now + wire_time);
+        assert_eq!(pacer.pacing_debt(start), Duration::from_micros(674));
+    }
+
+    #[test]
+    fn wan_batch_spacing_never_rounds_down_or_shrinks_with_frame_size() {
+        let now = Instant::now();
+        for rate in [2_501, 11_999, 50_003] {
+            for shards in [8, 100, 1_001] {
+                let (_, plan) = FramePacer::new(90).plan_frame_paced(shards, LinkClass::RemoteWan, true, rate, now);
+                let bits = plan.batch_size * (REMOTE_SHARD_PAYLOAD + VIDEO_SHARD_OVERHEAD) * 8;
+                let needed = bits as u128 * 1_000_000;
+                let scheduled = plan.batch_spacing.as_nanos() * u128::from(rate);
+                assert!(scheduled >= needed && scheduled - needed < u128::from(rate));
+            }
+        }
+    }
+
+    #[test]
+    fn wan_debt_charges_partial_batches_and_drains_at_the_updated_rate() {
+        let now = Instant::now();
+        let mut pacer = FramePacer::new(90);
+        assert_eq!(pacer.pacing_debt(now), Duration::ZERO);
+        let (_, plan) = pacer.plan_frame_paced(5, LinkClass::RemoteWan, false, 12_000, now);
+        assert_eq!(plan.batch_spacing, Duration::from_micros(2_696));
+        let last = now + plan.batch_spacing;
+        assert_eq!(pacer.pacing_debt(last), Duration::from_micros(674));
+        let (next, plan) = pacer.plan_frame_paced(2, LinkClass::RemoteWan, false, 6_000, last);
+        assert_eq!(next, last + Duration::from_micros(1_348));
         assert_eq!(plan.batch_spacing, Duration::ZERO);
-        assert_eq!(pacer.next_frame_at, None);
+        assert_eq!(pacer.pacing_debt(next), Duration::from_micros(2_696));
+        let idle = next + Duration::from_secs(1);
+        assert_eq!(pacer.pacing_debt(idle), Duration::ZERO);
+        let (start, plan) = pacer.plan_frame_paced(100, LinkClass::RemoteWan, false, 6_000, idle);
+        assert_eq!(start, idle);
+        assert_eq!(plan.batch_spacing, Duration::from_micros(5_392));
+    }
+
+    #[test]
+    fn wan_backlog_is_bounded_and_does_not_delay_a_return_to_lan() {
+        let now = Instant::now();
+        for link in [LinkClass::WifiLan, LinkClass::Wired] {
+            let mut pacer = FramePacer::new(90);
+            let (_, plan) = pacer.plan_frame_paced(100, LinkClass::RemoteWan, true, 2_000, now);
+            assert!(plan.batch_spacing * 24 > MAX_WAN_DEBT);
+            assert_eq!(pacer.pacing_debt(now), MAX_WAN_DEBT);
+            let (start, _) = pacer.plan_frame_paced(4, link, false, 2_000, now);
+            assert_eq!(start, now);
+            assert_eq!(pacer.pacing_debt(now), Duration::ZERO);
+        }
     }
 
     #[test]
