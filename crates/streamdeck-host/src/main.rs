@@ -2571,6 +2571,7 @@ async fn run_host() -> Result<()> {
                     if let Some(ref mut inp) = virtual_input {
                         inp.reset_all();
                     }
+                    #[cfg(target_os = "linux")]
                     update_pointer_area(&mut virtual_input, &kwin_guard);
                 }
                 if effects.config_changed {
@@ -2672,10 +2673,13 @@ async fn run_host() -> Result<()> {
                         }
                         #[cfg(not(target_os = "linux"))]
                         let _ = (rect, desktop);
+                        #[cfg(target_os = "linux")]
                         s.restart_video_on(
                             video::VideoSource::PipeWireNode(node_id),
                             "isolated window attached",
                         );
+                        #[cfg(not(target_os = "linux"))]
+                        let _ = (node_id, title);
                     }
                     app_isolation::IsolatedAppEvent::Moved { rect, desktop } => {
                         #[cfg(target_os = "linux")]
@@ -2998,7 +3002,15 @@ async fn run_host() -> Result<()> {
                             );
                             isolated_window_attached = true;
                             isolated_window_area = Some((rect, desktop));
-                            video::VideoSource::PipeWireNode(node_id)
+                            #[cfg(target_os = "linux")]
+                            {
+                                video::VideoSource::PipeWireNode(node_id)
+                            }
+                            #[cfg(not(target_os = "linux"))]
+                            {
+                                let _ = (node_id, title);
+                                video_source.clone()
+                            }
                         } else {
                             log::info!(
                                 "Starting isolated session for '{}' on waiting screen (desktop hidden)",
