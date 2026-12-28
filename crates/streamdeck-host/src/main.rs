@@ -1,3 +1,4 @@
+mod app_isolation;
 mod audio;
 #[cfg(target_os = "linux")]
 mod config;
@@ -393,7 +394,7 @@ fn update_pointer_area(
                 desktop[2],
                 desktop[3]
             );
-            input::PointerArea { monitor, desktop }
+            input::PointerArea::full_frame(monitor, desktop)
         }
         None => {
             log::info!("Where the picture lies on the desktop is unknown: touches assume it is all of it");
@@ -475,12 +476,47 @@ enum LauncherJob {
 /// Room for a burst of cover requests from the launcher grid; beyond it requests are dropped and the client asks again.
 const LAUNCHER_QUEUE: usize = 32;
 
+/// Most recent game/app launched by a peer, consumed when its `Hello` opens the session.
+#[derive(Debug, Clone)]
+struct PendingAppLaunch {
+    peer_ip: std::net::IpAddr,
+    info: steam::AppLaunchInfo,
+    at: Instant,
+}
+
+const PENDING_APP_TTL: Duration = Duration::from_secs(90);
+
+fn take_pending_app_for_peer(
+    pending: &mut Option<PendingAppLaunch>,
+    peer_ip: std::net::IpAddr,
+    now: Instant,
+) -> Option<steam::AppLaunchInfo> {
+    let ip = peer_ip.to_canonical();
+    let entry = pending.as_ref()?;
+    if now.saturating_duration_since(entry.at) > PENDING_APP_TTL {
+        *pending = None;
+        return None;
+    }
+    if entry.peer_ip == ip {
+        return pending.take().map(|p| p.info);
+    }
+    None
+}
+
+fn clear_pending_app_for_peer(pending: &mut Option<PendingAppLaunch>, peer_ip: std::net::IpAddr) {
+    let ip = peer_ip.to_canonical();
+    if pending.as_ref().is_some_and(|p| p.peer_ip == ip) {
+        *pending = None;
+    }
+}
+
 /// Serves launcher jobs on their own thread until every sender is gone. `host_name`: the name set in host.conf,
 /// which the catalog carries instead of the system's while it is set.
 fn spawn_launcher(
     mut steam_lib: steam::SteamLibrary,
     socket: Arc<UdpSocket>,
     host_name: Arc<Mutex<Option<String>>>,
+    pending_app: Arc<Mutex<Option<PendingAppLaunch>>>,
 ) -> Result<(mpsc::SyncSender<LauncherJob>, std::thread::JoinHandle<()>)> {
     let (tx, rx) = mpsc::sync_channel::<LauncherJob>(LAUNCHER_QUEUE);
     let handle = std::thread::Builder::new()
@@ -488,7 +524,7 @@ fn spawn_launcher(
         .spawn(move || {
             for job in rx {
                 let name = host_name.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                serve_launcher_job(&mut steam_lib, &socket, name.as_deref(), job);
+                serve_launcher_job(&mut steam_lib, &socket, name.as_deref(), &pending_app, job);
             }
             log::debug!("Launcher thread exited");
         })
@@ -500,6 +536,7 @@ fn serve_launcher_job(
     steam_lib: &mut steam::SteamLibrary,
     socket: &UdpSocket,
     host_name: Option<&str>,
+    pending_app: &Mutex<Option<PendingAppLaunch>>,
     job: LauncherJob,
 ) {
     match job {
@@ -553,7 +590,18 @@ fn serve_launcher_job(
         }
         LauncherJob::Launch { peer, app_id, nonce, reply_key } => {
             let (ok, msg) = match steam_lib.launch_app(app_id, nonce) {
-                Ok(m) => (true, m),
+                Ok(m) => {
+                    if app_id == 0 {
+                        clear_pending_app_for_peer(&mut pending_app.lock().unwrap(), peer.ip());
+                    } else if let Some(info) = steam_lib.app_launch_info(app_id) {
+                        *pending_app.lock().unwrap() = Some(PendingAppLaunch {
+                            peer_ip: peer.ip().to_canonical(),
+                            info,
+                            at: Instant::now(),
+                        });
+                    }
+                    (true, m)
+                }
                 Err(e) => {
                     log::error!("Failed to launch app_id={app_id}: {e:?}");
                     (false, format!("Launch failed: {e}"))
@@ -850,6 +898,11 @@ struct ActiveSession {
     cipher: InputCipher,
     abr: Arc<Mutex<AbrController>>,
     encoder: Arc<Mutex<video::VideoEncoder>>,
+    session_video_source: video::VideoSource,
+    isolated_app: Option<app_isolation::IsolatedAppController>,
+    isolated_window_attached: bool,
+    isolated_audio_monitor: Option<String>,
+    isolated_audio_required: bool,
     frame_tx: video::FrameSender,
     frame_id_counter: Arc<std::sync::atomic::AtomicU32>,
     width: u16,
@@ -1277,6 +1330,52 @@ impl ActiveSession {
         self.sent_by(pkt_sid, peer)
             || (pkt_sid == self.session_id && is_draining_peer(self.prev_client_addr, peer, now))
     }
+
+    fn is_isolated_video(&self) -> bool {
+        self.isolated_app
+            .as_ref()
+            .is_some_and(app_isolation::IsolatedAppController::isolates_video)
+    }
+
+    fn restart_video_on(&mut self, new_source: video::VideoSource, reason: &str) {
+        self.session_video_source = new_source;
+        self.last_heal_attempt = Instant::now();
+        let cur_br = self
+            .abr
+            .lock()
+            .unwrap()
+            .decision(Instant::now())
+            .target_bitrate_kbps;
+        log::info!(
+            "Restarting video encoder for session {} ({reason}): {}x{}@{}Hz {} @ {} kbps",
+            self.session_id,
+            self.width,
+            self.height,
+            self.fps,
+            self.codec.name(),
+            cur_br
+        );
+        self.encoder.lock().unwrap().stop();
+        match video::VideoEncoder::start(
+            &self.session_video_source,
+            self.codec,
+            self.width,
+            self.height,
+            self.fps,
+            cur_br,
+            self.frame_tx.clone(),
+            Arc::clone(&self.frame_id_counter),
+            Arc::clone(&self.abr),
+        ) {
+            Ok(mut new_enc) => {
+                new_enc.request_keyframe();
+                *self.encoder.lock().unwrap() = new_enc;
+            }
+            Err(e) => {
+                log::error!("Video encoder restart failed ({reason}; will retry in 2s): {e:?}");
+            }
+        }
+    }
 }
 
 /// The session id travels in the clear, so it alone does not show who sent a packet: anyone who saw one could end
@@ -1299,6 +1398,8 @@ impl Drop for ActiveSession {
         if let Some(h) = self.audio_thread.take() {
             let _ = h.join();
         }
+        // Release window capture and restore/unload isolated audio sink after GStreamer pipelines stop.
+        self.isolated_app = None;
     }
 }
 
@@ -2114,6 +2215,10 @@ async fn run_host() -> Result<()> {
     // fails cleanly without rotating the active daemon's log file!
     let socket = Arc::new(bind_dual_stack_udp(args.port, args.local_only)?);
     log_file::init();
+    #[cfg(target_os = "linux")]
+    if !args.local_only {
+        app_isolation::cleanup_stale_app_sinks();
+    }
     gstreamer::init().context("Failed to initialize GStreamer")?;
     #[cfg(target_os = "linux")]
     if vram_guard::protect() {
@@ -2292,8 +2397,13 @@ async fn run_host() -> Result<()> {
         launcher_host_name.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or(initial_apps.host_name),
         initial_apps.apps.len().saturating_sub(1)
     );
-    let (launcher, launcher_thread) =
-        spawn_launcher(steam_lib, Arc::clone(&socket), Arc::clone(&launcher_host_name))?;
+    let pending_app: Arc<Mutex<Option<PendingAppLaunch>>> = Arc::new(Mutex::new(None));
+    let (launcher, launcher_thread) = spawn_launcher(
+        steam_lib,
+        Arc::clone(&socket),
+        Arc::clone(&launcher_host_name),
+        Arc::clone(&pending_app),
+    )?;
     let epoch = Instant::now();
     // Each packet wakes the loop; the checks below need far less often than that.
     // A game's force feedback upload waits for this poll in ioctl(EVIOCSFF), on the game's own thread.
@@ -2382,6 +2492,7 @@ async fn run_host() -> Result<()> {
                     if let Some(ref mut inp) = virtual_input {
                         inp.reset_all();
                     }
+                    update_pointer_area(&mut virtual_input, &kwin_guard);
                 }
                 if effects.config_changed {
                     run.follow(&host_config);
@@ -2403,11 +2514,15 @@ async fn run_host() -> Result<()> {
             let pinned = run.monitor.as_deref();
             if follow_outputs(&mut monitors_off, pinned, &host_config, streaming, &mut kwin_guard, &mut video_source) {
                 kwin_reopened = true;
-                // The new output may lie elsewhere on the desktop: touches follow it.
-                update_pointer_area(&mut virtual_input, &kwin_guard);
+                // Keep pointer mapping bound to the isolated game window while one is active.
+                if !session.as_ref().is_some_and(ActiveSession::is_isolated_video) {
+                    update_pointer_area(&mut virtual_input, &kwin_guard);
+                }
             }
             // Back on a monitor: the layout changes again once the virtual output has gone.
-            if monitors_off.layout_settled() {
+            if monitors_off.layout_settled()
+                && !session.as_ref().is_some_and(ActiveSession::is_isolated_video)
+            {
                 update_pointer_area(&mut virtual_input, &kwin_guard);
             }
         }
@@ -2441,47 +2556,89 @@ async fn run_host() -> Result<()> {
             }
         }
 
+        // Drain isolated app window attach / move / close events off the background watcher thread.
+        if watchdog_due && let Some(ref mut s) = session {
+            let mut events = Vec::new();
+            if let Some(ref ctrl) = s.isolated_app {
+                while let Some(ev) = ctrl.try_recv() {
+                    events.push(ev);
+                }
+            }
+            for ev in events {
+                match ev {
+                    app_isolation::IsolatedAppEvent::Attached {
+                        node_id,
+                        title,
+                        rect,
+                        desktop,
+                    } => {
+                        log::info!(
+                            "Isolated app window attached: '{title}' (PipeWire node_id={node_id}, rect={rect:?})"
+                        );
+                        s.isolated_window_attached = true;
+                        #[cfg(target_os = "linux")]
+                        if let Some(ref mut inp) = virtual_input {
+                            inp.set_pointer_area(input::PointerArea::for_window(
+                                rect,
+                                desktop.unwrap_or(rect),
+                                (s.width, s.height),
+                            ));
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        let _ = (rect, desktop);
+                        s.restart_video_on(
+                            video::VideoSource::PipeWireNode(node_id),
+                            "isolated window attached",
+                        );
+                    }
+                    app_isolation::IsolatedAppEvent::Moved { rect, desktop } => {
+                        #[cfg(target_os = "linux")]
+                        if let Some(ref mut inp) = virtual_input {
+                            inp.set_pointer_area(input::PointerArea::for_window(
+                                rect,
+                                desktop.unwrap_or(rect),
+                                (s.width, s.height),
+                            ));
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        let _ = (rect, desktop);
+                    }
+                    app_isolation::IsolatedAppEvent::Closed { app_name } => {
+                        log::info!(
+                            "Isolated app window closed for '{app_name}' — switching to waiting screen (desktop hidden)"
+                        );
+                        s.isolated_window_attached = false;
+                        if let Some(ref mut inp) = virtual_input {
+                            inp.reset_all();
+                        }
+                        s.restart_video_on(
+                            video::VideoSource::WaitingApp {
+                                title: format!("{app_name} closed"),
+                                detail: "Hold LB+RB+A (or Esc) for Launcher, or wait if game restarts".into(),
+                            },
+                            "isolated window closed",
+                        );
+                    }
+                }
+            }
+        }
+
         // Self-healing video pipeline watchdog: if KWin renegotiates a DRM modifier or PipeWire stalls
         // for >1.5s, restart ONLY the VideoEncoder seamlessly in <50ms (zero disconnect, zero audio drop!)
-        if watchdog_due
-            && let Some(ref mut s) = session
-            && !kwin_is_closed
-            && (kwin_reopened || s.last_heal_attempt.elapsed() >= Duration::from_secs(2))
-        {
-            let needs_heal = kwin_reopened || s.encoder.lock().unwrap().needs_restart();
-            if needs_heal {
-                s.last_heal_attempt = Instant::now();
-                let cur_br = s.abr.lock().unwrap().decision(Instant::now()).target_bitrate_kbps;
-                log::warn!(
-                    "Video pipeline stalled/errored for session {} — auto-restarting hardware encoder ({}x{}@{}Hz {} @ {} kbps)...",
-                    s.session_id,
-                    s.width,
-                    s.height,
-                    s.fps,
-                    s.codec.name(),
-                    cur_br
-                );
-                // Stop old pipeline first so its PipeWire consumer & VA-API context release cleanly!
-                s.encoder.lock().unwrap().stop();
-                match video::VideoEncoder::start(
-                    &video_source,
-                    s.codec,
-                    s.width,
-                    s.height,
-                    s.fps,
-                    cur_br,
-                    s.frame_tx.clone(),
-                    Arc::clone(&s.frame_id_counter),
-                    Arc::clone(&s.abr),
-                ) {
-                    Ok(mut new_enc) => {
-                        new_enc.request_keyframe();
-                        *s.encoder.lock().unwrap() = new_enc;
-                        log::info!("Hardware video encoder self-healed cleanly!");
-                    }
-                    Err(e) => {
-                        log::error!("Encoder self-heal failed (will retry in 2s): {e:?}");
-                    }
+        if watchdog_due && let Some(ref mut s) = session {
+            let isolated = s.is_isolated_video();
+            let desktop_reopened = !isolated && kwin_reopened;
+            let desktop_closed = !isolated && kwin_is_closed;
+            if desktop_reopened {
+                s.session_video_source = video_source.clone();
+            }
+            if !desktop_closed
+                && (desktop_reopened || s.last_heal_attempt.elapsed() >= Duration::from_secs(2))
+            {
+                let needs_heal = desktop_reopened || s.encoder.lock().unwrap().needs_restart();
+                if needs_heal {
+                    let src = s.session_video_source.clone();
+                    s.restart_video_on(src, "video pipeline self-heal");
                 }
             }
         }
@@ -2492,8 +2649,10 @@ async fn run_host() -> Result<()> {
         if watchdog_due
             && let Some(ref mut s) = session
             && let Some(ref audio_tx) = s.audio_tx
+            && (!s.isolated_audio_required || s.isolated_audio_monitor.is_some())
         {
             let test_tone = matches!(args.source, SourceMode::Test);
+            let pinned_mon = s.isolated_audio_monitor.clone();
             match heal_in_background(
                 "ds-audio-heal",
                 &mut s.audio,
@@ -2503,7 +2662,15 @@ async fn run_host() -> Result<()> {
                 audio::AudioEncoder::needs_restart,
                 || {
                     let audio_tx = audio_tx.clone();
-                    move || audio::AudioEncoder::start(test_tone, audio_tx)
+                    move || {
+                        #[cfg(target_os = "linux")]
+                        if let Some(mon) = pinned_mon {
+                            return audio::AudioEncoder::start_pinned_monitor(&mon, audio_tx);
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        let _ = pinned_mon;
+                        audio::AudioEncoder::start(test_tone, audio_tx)
+                    }
                 },
             ) {
                 HealStep::Idle => {}
@@ -2547,6 +2714,8 @@ async fn run_host() -> Result<()> {
                 inp.reset_all();
             }
             session = None;
+            #[cfg(target_os = "linux")]
+            update_pointer_area(&mut virtual_input, &kwin_guard);
         }
 
         let (n, peer) = match socket.recv_from(&mut recv_buf) {
@@ -2680,9 +2849,12 @@ async fn run_host() -> Result<()> {
                         inp.reset_all();
                     }
                 }
-                // With every monitor off, the virtual display is made now, so the encoder starts at its size.
+                let launched_app =
+                    take_pending_app_for_peer(&mut pending_app.lock().unwrap(), peer.ip(), Instant::now());
+
+                // With every monitor off in Desktop mode, make the virtual display now so the encoder starts at its size.
                 #[cfg(target_os = "linux")]
-                if kwin_source {
+                if launched_app.is_none() && kwin_source {
                     let pinned = run.monitor.as_deref();
                     follow_outputs(&mut monitors_off, pinned, &host_config, true, &mut kwin_guard, &mut video_source);
                     if kwin_guard.is_none() {
@@ -2697,13 +2869,75 @@ async fn run_host() -> Result<()> {
                 let width = hello.width.clamp(640, 2560);
                 let height = hello.height.clamp(400, 1600);
                 #[cfg(target_os = "linux")]
-                let (width, height) = match kwin_guard.as_ref().and_then(|k| k.size) {
-                    Some(source) => fit_stream_size((width, height), source),
-                    None => (width, height),
+                let (width, height) = if launched_app.is_none() {
+                    match kwin_guard.as_ref().and_then(|k| k.size) {
+                        Some(source) => fit_stream_size((width, height), source),
+                        None => (width, height),
+                    }
+                } else {
+                    (width, height)
                 };
                 let fps = hello.fps.clamp(30, 120);
                 let mut codec = hello.preferred_codec;
                 let max_br = hello.max_bitrate_kbps.min(run.max_bitrate).max(run.min_bitrate);
+
+                // If the client just launched a specific app/game, isolate its window and audio stream.
+                let mut isolated_app = None;
+                let mut isolated_window_attached = true;
+                let mut isolated_window_area: Option<([i32; 4], Option<[i32; 4]>)> = None;
+                let mut isolated_audio_monitor: Option<String> = None;
+                let mut isolated_audio_required = false;
+                let session_video_source = if let Some(ref app_info) = launched_app {
+                    #[cfg(target_os = "linux")]
+                    let (isolate_video, isolate_audio) = (
+                        kwin_source && !matches!(args.source, SourceMode::Test),
+                        run.audio && !matches!(args.source, SourceMode::Test),
+                    );
+                    #[cfg(not(target_os = "linux"))]
+                    let (isolate_video, isolate_audio) = (false, false);
+                    isolated_audio_required = isolate_audio;
+                    let mut ctrl =
+                        app_isolation::IsolatedAppController::start(app_info.clone(), isolate_video, isolate_audio);
+                    isolated_audio_monitor = ctrl.audio_monitor().map(str::to_owned);
+                    if isolate_audio && isolated_audio_monitor.is_none() {
+                        log::warn!(
+                            "Isolated audio sink unavailable for '{}' — muting stream audio rather than leaking desktop audio",
+                            app_info.name
+                        );
+                    }
+                    let src = if ctrl.isolates_video() {
+                        if let Some((node_id, title, rect, desktop)) = ctrl.take_initial_window() {
+                            log::info!(
+                                "Starting isolated session directly on window '{title}' (PipeWire node_id={node_id}, rect={rect:?})"
+                            );
+                            isolated_window_attached = true;
+                            isolated_window_area = Some((rect, desktop));
+                            video::VideoSource::PipeWireNode(node_id)
+                        } else {
+                            log::info!(
+                                "Starting isolated session for '{}' on waiting screen (desktop hidden)",
+                                app_info.name
+                            );
+                            isolated_window_attached = false;
+                            video::VideoSource::WaitingApp {
+                                title: format!("Launching {}", app_info.name),
+                                detail: "Waiting for game window — desktop is hidden".into(),
+                            }
+                        }
+                    } else {
+                        if !isolate_video {
+                            log::info!(
+                                "App window isolation requires KDE/KWin (--source auto/kwin); streaming current source for '{}'",
+                                app_info.name
+                            );
+                        }
+                        video_source.clone()
+                    };
+                    isolated_app = Some(ctrl);
+                    src
+                } else {
+                    video_source.clone()
+                };
                 // Start cleanly at <=24 Mbps on LAN (<=12 Mbps on Tailscale/remote) so frame 1's keyframe
                 // never floods a remote uplink or DERP relay into 200+ ms of startup bufferbloat.
                 let peer_is_lan = host_endpoints.is_local_peer(peer.ip());
@@ -2729,7 +2963,7 @@ async fn run_host() -> Result<()> {
                 }
                 let abr = Arc::new(Mutex::new(abr));
                 let encoder = match video::VideoEncoder::start(
-                    &video_source,
+                    &session_video_source,
                     codec,
                     width,
                     height,
@@ -2745,7 +2979,7 @@ async fn run_host() -> Result<()> {
                         codec = VideoCodec::Hevc;
                         (frame_tx, frame_rx) = video::frame_channel();
                         match video::VideoEncoder::start(
-                            &video_source,
+                            &session_video_source,
                             codec,
                             width,
                             height,
@@ -2976,21 +3210,34 @@ async fn run_host() -> Result<()> {
                         }) {
                         Ok(thread) => {
                             audio_thread = Some(thread);
-                            let test_tone = matches!(args.source, SourceMode::Test);
-                            let result = heal_in_background(
-                                "ds-audio-init",
-                                &mut audio,
-                                &mut audio_heal_rx,
-                                &mut last_audio_heal,
-                                Duration::ZERO,
-                                audio::AudioEncoder::needs_restart,
-                                || {
-                                    let audio_tx = audio_tx.clone();
-                                    move || audio::AudioEncoder::start(test_tone, audio_tx)
-                                },
-                            );
-                            if let HealStep::Failed(e) = result {
-                                log::warn!("Audio capture unavailable ({e:#}); retrying in the background");
+                            if !isolated_audio_required || isolated_audio_monitor.is_some() {
+                                let test_tone = matches!(args.source, SourceMode::Test);
+                                let pinned_mon = isolated_audio_monitor.clone();
+                                let result = heal_in_background(
+                                    "ds-audio-init",
+                                    &mut audio,
+                                    &mut audio_heal_rx,
+                                    &mut last_audio_heal,
+                                    Duration::ZERO,
+                                    audio::AudioEncoder::needs_restart,
+                                    || {
+                                        let audio_tx = audio_tx.clone();
+                                        move || {
+                                            #[cfg(target_os = "linux")]
+                                            if let Some(mon) = pinned_mon {
+                                                return audio::AudioEncoder::start_pinned_monitor(
+                                                    &mon, audio_tx,
+                                                );
+                                            }
+                                            #[cfg(not(target_os = "linux"))]
+                                            let _ = pinned_mon;
+                                            audio::AudioEncoder::start(test_tone, audio_tx)
+                                        }
+                                    },
+                                );
+                                if let HealStep::Failed(e) = result {
+                                    log::warn!("Audio capture unavailable ({e:#}); retrying in the background");
+                                }
                             }
                             audio_tx_opt = Some(audio_tx);
                         }
@@ -3009,7 +3256,19 @@ async fn run_host() -> Result<()> {
 
                 // Asked anew each time: monitors may have been moved around since the last session.
                 #[cfg(target_os = "linux")]
-                update_pointer_area(&mut virtual_input, &kwin_guard);
+                if let Some((rect, desktop)) = isolated_window_area {
+                    if let Some(ref mut inp) = virtual_input {
+                        inp.set_pointer_area(input::PointerArea::for_window(
+                            rect,
+                            desktop.unwrap_or(rect),
+                            (width, height),
+                        ));
+                    }
+                } else if launched_app.is_none() || !isolated_app.as_ref().is_some_and(app_isolation::IsolatedAppController::isolates_video) {
+                    update_pointer_area(&mut virtual_input, &kwin_guard);
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = isolated_window_area;
 
                 session = Some(ActiveSession {
                     session_id,
@@ -3033,6 +3292,11 @@ async fn run_host() -> Result<()> {
                     auth_key: auth.key,
                     abr,
                     encoder,
+                    session_video_source,
+                    isolated_app,
+                    isolated_window_attached,
+                    isolated_audio_monitor,
+                    isolated_audio_required,
                     frame_tx,
                     frame_id_counter,
                     width,
@@ -3190,6 +3454,7 @@ async fn run_host() -> Result<()> {
                         continue;
                     };
                     device_seen(&mut device_store, &auth, peer);
+                    clear_pending_app_for_peer(&mut pending_app.lock().unwrap(), peer.ip());
                     queue_launcher_job(&launcher, LauncherJob::AppList { peer, nonce }, peer);
                 }
             }
@@ -3213,6 +3478,9 @@ async fn run_host() -> Result<()> {
                         continue;
                     };
                     device_seen(&mut device_store, &auth, peer);
+                    if app_id == 0 {
+                        clear_pending_app_for_peer(&mut pending_app.lock().unwrap(), peer.ip());
+                    }
                     let job = LauncherJob::Launch { peer, app_id, nonce, reply_key: auth.key };
                     queue_launcher_job(&launcher, job, peer);
                 }
@@ -3296,6 +3564,10 @@ async fn run_host() -> Result<()> {
                     && let Some(ev) = open_input(&mut s.input_window, &s.cipher, s.session_id, seq, ct)
                 {
                     s.last_activity = now;
+                    // While an isolated app shows its waiting screen, ignore input so clicks never hit the hidden desktop.
+                    if s.is_isolated_video() && !s.isolated_window_attached {
+                        continue;
+                    }
                     if let Some(ev) = s.input_order.filter(ev, seq)
                         && let Some(ref mut inp) = virtual_input
                     {
@@ -3326,6 +3598,8 @@ async fn run_host() -> Result<()> {
                     if let Some(ref mut inp) = virtual_input {
                         inp.reset_all();
                     }
+                    #[cfg(target_os = "linux")]
+                    update_pointer_area(&mut virtual_input, &kwin_guard);
                 }
             }
 
@@ -3906,7 +4180,7 @@ mod tests {
         let deck = UdpSocket::bind("127.0.0.1:0").unwrap();
         deck.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let (launcher, thread) =
-            spawn_launcher(crate::steam::SteamLibrary::new(), Arc::clone(&host), Arc::default()).unwrap();
+            spawn_launcher(crate::steam::SteamLibrary::new(), Arc::clone(&host), Arc::default(), Arc::default()).unwrap();
         let nonce = [7u8; 16];
         let peer = deck.local_addr().unwrap();
         queue_launcher_job(&launcher, LauncherJob::AppList { peer, nonce }, peer);
@@ -4473,7 +4747,7 @@ mod tests {
         deck.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let name = Arc::new(std::sync::Mutex::new(Some("Den PC".to_string())));
         let (launcher, thread) =
-            spawn_launcher(crate::steam::SteamLibrary::new(), Arc::clone(&host), Arc::clone(&name)).unwrap();
+            spawn_launcher(crate::steam::SteamLibrary::new(), Arc::clone(&host), Arc::clone(&name), Arc::default()).unwrap();
         let peer = deck.local_addr().unwrap();
         let key = "ab".repeat(32);
         // App 0 is the desktop: nothing is started.
@@ -4774,5 +5048,47 @@ mod tests {
         assert!(!crate::verify_ctrl_tag("key", 9, &cn, &sn, true, "KEYFRAME", &payload, None));
         assert!(crate::verify_ctrl_tag("key", 9, &cn, &sn, false, "KEYFRAME", &payload, None));
         assert!(!crate::verify_ctrl_tag("key", 9, &cn, &sn, false, "KEYFRAME", &payload, Some(bad)));
+    }
+
+    #[test]
+    fn pending_app_launch_matches_canonical_ip_and_respects_ttl() {
+        use crate::{PENDING_APP_TTL, PendingAppLaunch, clear_pending_app_for_peer, take_pending_app_for_peer};
+        let now = Instant::now();
+        let make = |ip: &str, at: Instant| {
+            Some(PendingAppLaunch {
+                peer_ip: ip.parse::<std::net::IpAddr>().unwrap().to_canonical(),
+                info: crate::steam::AppLaunchInfo {
+                    app_id: 730,
+                    name: "CS2".into(),
+                    is_non_steam: false,
+                    install_dir: None,
+                    exe_hint: None,
+                },
+                at,
+            })
+        };
+
+        let mut p = make("192.168.4.36", now);
+        assert!(take_pending_app_for_peer(&mut p, "192.168.4.99".parse().unwrap(), now).is_none());
+        assert!(p.is_some(), "other peer must not consume pending launch");
+
+        let info = take_pending_app_for_peer(&mut p, "::ffff:192.168.4.36".parse().unwrap(), now);
+        assert_eq!(info.map(|i| i.app_id), Some(730));
+        assert!(p.is_none());
+
+        let mut expired = make("192.168.4.36", now);
+        assert!(
+            take_pending_app_for_peer(
+                &mut expired,
+                "192.168.4.36".parse().unwrap(),
+                now + PENDING_APP_TTL + Duration::from_secs(1)
+            )
+            .is_none()
+        );
+        assert!(expired.is_none());
+
+        let mut cleared = make("192.168.4.36", now);
+        clear_pending_app_for_peer(&mut cleared, "::ffff:192.168.4.36".parse().unwrap());
+        assert!(cleared.is_none());
     }
 }

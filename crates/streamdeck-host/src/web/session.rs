@@ -184,7 +184,7 @@ impl WebSession {
         let pointer_area = kwin
             .as_ref()
             .and_then(|k| kwin_capture::desktop_layout(&k.output_name))
-            .map(|(monitor, desktop)| PointerArea { monitor, desktop })
+            .map(|(monitor, desktop)| PointerArea::full_frame(monitor, desktop))
             .unwrap_or_default();
 
         let audio_monitor = params
@@ -434,6 +434,10 @@ fn build_pipeline(
         VideoSource::PipeWireNode(node) => format!("pipewiresrc path={node} do-timestamp=true keepalive-time=11"),
         VideoSource::TestPattern => format!(
             "videotestsrc is-live=true pattern=ball horizontal-speed=16 ! \
+             video/x-raw,width={width},height={height},framerate={fps}/1,format=BGRx"
+        ),
+        VideoSource::WaitingApp { .. } => format!(
+            "videotestsrc is-live=true pattern=solid-color foreground-color=0xFF0B0F17 ! \
              video/x-raw,width={width},height={height},framerate={fps}/1,format=BGRx"
         ),
         VideoSource::Custom(desc) => desc.clone(),

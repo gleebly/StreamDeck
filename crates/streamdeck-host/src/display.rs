@@ -1015,6 +1015,7 @@ mod tests {
                 CaptureTarget::Monitor { name, .. } => {
                     Fake { name: name.clone().unwrap_or("DP-2".into()), virt: false }
                 }
+                CaptureTarget::Window { title, .. } => Fake { name: title.clone(), virt: false },
             })
         }
     }

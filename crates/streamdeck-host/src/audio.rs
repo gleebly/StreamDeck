@@ -74,7 +74,7 @@ impl AudioEncoder {
             let mut last_err = None;
             for monitor in linux_monitor_candidates(detect_default_monitor()) {
                 log::info!("Capturing system audio from Pulse/PipeWire monitor: {monitor}");
-                match Self::start_with_device(false, Some(&monitor), audio_tx.clone()) {
+                match Self::start_with_device(false, Some(&monitor), true, audio_tx.clone()) {
                     Ok(enc) => return Ok(enc),
                     Err(e) => {
                         log::warn!("Audio monitor '{monitor}' failed: {e:#}");
@@ -87,12 +87,23 @@ impl AudioEncoder {
                 "No desktop audio monitor could be captured (the microphone is never used instead)",
             ));
         }
-        Self::start_with_device(test_tone, None, audio_tx)
+        Self::start_with_device(test_tone, None, true, audio_tx)
+    }
+
+    /// Captures strictly from `monitor` without following desktop default-sink changes.
+    #[cfg(target_os = "linux")]
+    pub fn start_pinned_monitor(monitor: &str, audio_tx: SyncSender<Vec<u8>>) -> Result<Self> {
+        if !monitor.ends_with(".monitor") {
+            anyhow::bail!("Refusing to capture non-monitor audio device '{monitor}'");
+        }
+        log::info!("Capturing isolated app audio from PipeWire monitor: {monitor}");
+        Self::start_with_device(false, Some(monitor), false, audio_tx)
     }
 
     fn start_with_device(
         test_tone: bool,
         device: Option<&str>,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] watch_default_sink: bool,
         audio_tx: SyncSender<Vec<u8>>,
     ) -> Result<Self> {
         #[cfg(target_os = "windows")]
@@ -117,7 +128,7 @@ impl AudioEncoder {
         // without any error, so the bus thread watches the default sink and asks for a restart when it moves.
         #[cfg(target_os = "linux")]
         let pinned_monitor = device
-            .filter(|d| !test_tone && *d != DEFAULT_MONITOR)
+            .filter(|d| watch_default_sink && !test_tone && *d != DEFAULT_MONITOR)
             .map(str::to_owned);
 
         let pipeline_str = format!(

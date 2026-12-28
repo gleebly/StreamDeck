@@ -1206,6 +1206,31 @@ fn main() -> Result<()> {
                             }
                             SplashWork::Quit => return Ok(()),
                         }
+                    } else {
+                        // Explicitly tell the host to clear any pending isolated app launch before Desktop connects.
+                        let launch_socket = Arc::clone(&socket);
+                        let psk = target.psk.clone();
+                        let launch = run_cancellable_splash(
+                            &mut sdl_app,
+                            "Opening Desktop",
+                            &format!("Starting {} stream over {path_label}…", profile.short_label()),
+                            Color::RGB(72, 232, 152),
+                            true,
+                            &mut next_req_id,
+                            move |cancel| net::launch_remote_app_cancellable(&launch_socket, peer, &psk, 0, &cancel),
+                        );
+                        use net::LaunchError;
+                        match launch {
+                            SplashWork::Done(Ok(msg)) => log::info!("Host desktop ack: {msg}"),
+                            SplashWork::Done(Err(LaunchError::Cancelled)) | SplashWork::Cancelled => {
+                                active_peer = Some((peer, probe_rtt));
+                                continue;
+                            }
+                            SplashWork::Quit => return Ok(()),
+                            SplashWork::Done(Err(e)) => {
+                                log::debug!("Desktop reset request did not complete ({e:?}); continuing to stream");
+                            }
+                        }
                     }
                     mode = AppMode::Stream;
                 }
