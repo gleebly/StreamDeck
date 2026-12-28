@@ -477,9 +477,19 @@
       icon(kind === 'deck' ? 'deck' : 'tv', 'stream-icon'),
       h('div', {},
         h('p', { class: 'stream-name', text: name }),
+        kind === 'deck' && h('p', { id: 'deck-isolation', class: 'stream-stats stream-name', role: 'status', hidden: true }),
         h('p', { class: 'stream-stats', 'data-stat': kind }),
         h('p', { class: 'stream-stats', text: 'From ' + peer + (started ? ' · since ' + new Date(started * 1000).toLocaleTimeString() : '') })),
       disconnect);
+  }
+
+  function isolationStatus(deck) {
+    if (deck.capture_mode !== 'isolated_app') return '';
+    if (deck.window_attached === false) return 'Waiting for game window';
+    if (deck.audio_isolated === false) return 'Audio muted (isolated sink unavailable)';
+    const app = deck.app_name || 'Game';
+    if (deck.window_attached === true && deck.audio_isolated === true) return 'Isolated: ' + app + ' · Audio isolated';
+    return 'App capture: ' + app;
   }
 
   function renderStreams(rt) {
@@ -500,6 +510,9 @@
     });
     const deckStats = document.querySelector('[data-stat="deck"]');
     if (deckStats && deck) {
+      const isolation = isolationStatus(deck);
+      setText('deck-isolation', isolation);
+      show('deck-isolation', Boolean(isolation));
       deckStats.textContent = deck.width + '×' + deck.height + ' · ' + deck.fps + ' fps · ' + String(deck.codec || '').toUpperCase() +
         ' · ' + fmtMbps(deck.bitrate_kbps) + ' · ' + Number(deck.rtt_ms || 0).toFixed(1) + ' ms round trip · ' +
         Number(deck.loss_pct || 0).toFixed(1) + '% loss';

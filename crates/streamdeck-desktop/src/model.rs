@@ -82,6 +82,14 @@ pub struct DeckSession {
     pub rtt_ms: f32,
     #[serde(default)]
     pub loss_pct: f32,
+    #[serde(default)]
+    pub capture_mode: Option<String>,
+    #[serde(default)]
+    pub app_name: Option<String>,
+    #[serde(default)]
+    pub window_attached: Option<bool>,
+    #[serde(default)]
+    pub audio_isolated: Option<bool>,
 }
 
 /// The browser's session (`ActiveWebSessionInfo` in the host), without the token hash.
@@ -274,6 +282,38 @@ mod tests {
             serde_json::from_str::<ConfigPatch>(r#"{"web_port":70000}"#).is_err(),
             "out of u16 range"
         );
+    }
+
+    #[test]
+    fn legacy_deck_session_has_no_isolation_status() {
+        let runtime: RuntimeView = serde_json::from_str(
+            r#"{"deck_session":{"device_name":"Deck","width":1280,"height":800}}"#,
+        )
+        .unwrap();
+        let deck = runtime.deck_session.unwrap();
+        assert_eq!(deck.device_name, "Deck");
+        assert_eq!(deck.capture_mode, None);
+        assert_eq!(deck.app_name, None);
+        assert_eq!(deck.window_attached, None);
+        assert_eq!(deck.audio_isolated, None);
+    }
+
+    #[test]
+    fn isolated_deck_session_preserves_explicit_audio_and_window_state() {
+        let runtime: RuntimeView = serde_json::from_value(serde_json::json!({
+            "deck_session": {
+                "capture_mode": "isolated_app",
+                "app_name": "Game <Demo>",
+                "window_attached": true,
+                "audio_isolated": false
+            }
+        }))
+        .unwrap();
+        let deck = runtime.deck_session.unwrap();
+        assert_eq!(deck.capture_mode.as_deref(), Some("isolated_app"));
+        assert_eq!(deck.app_name.as_deref(), Some("Game <Demo>"));
+        assert_eq!(deck.window_attached, Some(true));
+        assert_eq!(deck.audio_isolated, Some(false));
     }
 
     #[test]

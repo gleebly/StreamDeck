@@ -435,6 +435,90 @@ pub fn steam_check(home: &Path) -> Check {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn app_isolation_check(kwin: bool, pactl: bool, pw_dump: bool, overlay: bool) -> Check {
+    const ID: &str = "app_isolation";
+    const TITLE: &str = "Per-app video & audio isolation";
+    let mut missing = Vec::new();
+    let mut hints = Vec::new();
+    if !kwin {
+        missing.push("KWin D-Bus (org.kde.KWin)");
+        hints.push("Run the host in a KDE Plasma session and check that busctl is installed.");
+    }
+    if !pactl {
+        missing.push("pactl");
+        hints.push("Install the PulseAudio utilities and check that pactl info works.");
+    }
+    if !pw_dump {
+        missing.push("pw-dump");
+        hints.push("Install the PipeWire tools.");
+    }
+    // Only the waiting screen uses textoverlay. Capture still works without it.
+    let status = if missing.is_empty() {
+        CheckStatus::Info
+    } else {
+        CheckStatus::Warn
+    };
+    if !overlay {
+        missing.push("GStreamer textoverlay");
+        hints.push("Install GStreamer tools and the Pango plugin for waiting screen text.");
+    }
+    if missing.is_empty() {
+        Check::new(
+            ID,
+            TITLE,
+            CheckStatus::Pass,
+            "KWin D-Bus, pactl, pw-dump and GStreamer textoverlay are available.",
+        )
+    } else {
+        Check::new(
+            ID,
+            TITLE,
+            status,
+            format!("Unavailable: {}.", missing.join(", ")),
+        )
+        .hint(hints.join(" "))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_app_isolation() -> Check {
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    // Snapshots arrive every 1.5 seconds. Reuse recent probes across the poller and diagnostics.
+    static CACHE: Mutex<Option<(Instant, Check)>> = Mutex::new(None);
+    if let Some((when, check)) = &*CACHE.lock().unwrap_or_else(|e| e.into_inner())
+        && when.elapsed() < Duration::from_secs(15)
+    {
+        return check.clone();
+    }
+
+    let run = |program: &str, args: &[&str]| cmd::run(program, args, Duration::from_millis(500));
+    let kwin = run(
+        "busctl",
+        &[
+            "--user",
+            "call",
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameHasOwner",
+            "s",
+            "org.kde.KWin",
+        ],
+    )
+    .is_ok_and(|out| out.success && out.stdout.trim() == "b true");
+    let check = app_isolation_check(
+        kwin,
+        run("pactl", &["info"]).is_ok_and(|out| out.success),
+        run("pw-dump", &["--version"]).is_ok_and(|out| out.success),
+        run("gst-inspect-1.0", &["--exists", "textoverlay"]).is_ok_and(|out| out.success),
+    );
+    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), check.clone()));
+    check
+}
+
 #[cfg(unix)]
 fn render_nodes() -> Vec<String> {
     let mut nodes: Vec<String> = std::fs::read_dir("/dev/dri")
@@ -490,7 +574,7 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// The cheap checks (files only, no helper programs), for every refresh.
+/// Checks for every refresh, including the cached Linux isolation probe.
 #[cfg(unix)]
 pub fn quick_checks(input: &DiagInput) -> Vec<Check> {
     let (iface, wireless) = default_route_is_wireless();
@@ -503,6 +587,8 @@ pub fn quick_checks(input: &DiagInput) -> Vec<Check> {
     if let Some(vpn) = vpn_check(&input.addrs, iface.as_deref()) {
         checks.push(vpn);
     }
+    #[cfg(target_os = "linux")]
+    checks.push(probe_app_isolation());
     checks.push(steam_check(&home_dir()));
     checks
 }
@@ -976,6 +1062,36 @@ pub fn build_report(
 mod tests {
     use super::*;
     use crate::offline::tests::temp_dir;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn app_isolation_reports_ready_or_optional_waiting_text() {
+        let ready = app_isolation_check(true, true, true, true);
+        assert_eq!(ready.id, "app_isolation");
+        assert_eq!(ready.title, "Per-app video & audio isolation");
+        assert_eq!(ready.status, CheckStatus::Pass);
+        assert!(ready.hint.is_none());
+
+        let no_text = app_isolation_check(true, true, true, false);
+        assert_eq!(no_text.status, CheckStatus::Info);
+        assert_eq!(no_text.detail, "Unavailable: GStreamer textoverlay.");
+        assert!(no_text.hint.unwrap().contains("Pango"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn app_isolation_warns_about_missing_video_and_audio_tools() {
+        let check = app_isolation_check(false, false, false, true);
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert_eq!(
+            check.detail,
+            "Unavailable: KWin D-Bus (org.kde.KWin), pactl, pw-dump."
+        );
+        let hint = check.hint.unwrap();
+        for fix in ["KDE Plasma", "PulseAudio", "PipeWire"] {
+            assert!(hint.contains(fix), "{hint}");
+        }
+    }
 
     #[test]
     fn recognizes_connected_windows_wlan_interfaces() {
