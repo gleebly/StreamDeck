@@ -1019,7 +1019,7 @@ fn draw_button(
     let fill = if focused && primary.is_none() { Color::RGBA(56, 70, 98, 245) } else { fill };
     theme::fill_rounded_rect(canvas, rect, radius, fill);
     if primary.is_none() {
-        theme::draw_rounded_rect(canvas, rect, radius, theme::BORDER_SUBTLE);
+        theme::draw_rounded_rect(canvas, rect, radius, theme::BORDER_CONTROL);
     }
     fonts.draw_text_centered(canvas, rect, label, px, true, ink);
 }
@@ -1068,6 +1068,7 @@ fn draw_spinner(canvas: &mut Canvas<Window>, x: i32, y: i32, phase: f32) {
 fn draw_browse(
     canvas: &mut Canvas<Window>,
     fonts: &mut FontCache<'_>,
+    icons: &mut theme::IconCache<'_>,
     state: &PairUiState,
     w: i32,
     h: i32,
@@ -1095,7 +1096,7 @@ fn draw_browse(
         theme::draw_rounded_rect(canvas, card, 18, if card_focused { theme::with_alpha(theme::BORDER_FOCUS, 120) } else { theme::BORDER_SUBTLE });
         let icon_c = (card.x() + 44, card.y() + SAVED_CARD_H / 2);
         theme::fill_circle(canvas, icon_c.0, icon_c.1, 24, Color::RGBA(56, 189, 248, 38));
-        theme::draw_icon(canvas, Icon::Monitor, icon_c.0, icon_c.1, 28, theme::ACCENT_SKY);
+        theme::draw_icon(canvas, icons, Icon::Monitor, icon_c.0, icon_c.1, 24, theme::ACCENT_SKY);
         let text_x = card.x() + 82;
         let text_w = connect.x() - 14 - text_x;
         fonts.draw_text_truncated(canvas, text_x, card.y() + 16, &host.host_name, 20, true, text_w, theme::TEXT_PRIMARY);
@@ -1143,7 +1144,7 @@ fn draw_browse(
         theme::fill_rounded_rect(canvas, card, 18, if focused { theme::BG_ELEVATED } else { theme::BG_SURFACE });
         theme::draw_rounded_rect(canvas, card, 18, theme::BORDER_SUBTLE);
         let icon_c = (card.x() + 40, card.y() + FOUND_CARD_H / 2);
-        theme::draw_icon(canvas, Icon::Wifi, icon_c.0, icon_c.1, 28, theme::ACCENT_VIOLET);
+        theme::draw_icon(canvas, icons, Icon::Wifi, icon_c.0, icon_c.1, 24, theme::ACCENT_VIOLET);
         let pill_w = theme::pill_width("Pair", false) + 20;
         let pill = Rect::new(card.right() - 16 - pill_w, card.y() + (FOUND_CARD_H - 34) / 2, pill_w as u32, 34);
         let text_x = card.x() + 76;
@@ -1167,11 +1168,11 @@ fn draw_browse(
             theme::draw_focus_ring(canvas, r, 22);
         }
         theme::fill_rounded_rect(canvas, r, 22, if focused { Color::RGBA(56, 70, 98, 245) } else { Color::RGBA(28, 36, 52, 225) });
-        theme::draw_rounded_rect(canvas, r, 22, theme::BORDER_SUBTLE);
+        theme::draw_rounded_rect(canvas, r, 22, theme::BORDER_CONTROL);
         let label = if target == Target::ScanAgain && state.scanning { "Scanning…" } else { label };
         let lw = measure_text(label, 16, true).0 + 30;
         let lx = r.x() + (r.width() as i32 - lw) / 2;
-        theme::draw_icon(canvas, icon, lx + 10, r.y() + 22, 18, theme::TEXT_PRIMARY);
+        theme::draw_icon(canvas, icons, icon, lx + 10, r.y() + 22, 18, theme::TEXT_PRIMARY);
         let (_, th) = measure_text(label, 16, true);
         fonts.draw_text_truncated(canvas, lx + 30, r.y() + (44 - th) / 2, label, 16, true, r.width() as i32 - 40, theme::TEXT_PRIMARY);
     }
@@ -1218,7 +1219,17 @@ fn draw_manual(canvas: &mut Canvas<Window>, fonts: &mut FontCache<'_>, state: &P
     }
 }
 
-fn draw_pin(canvas: &mut Canvas<Window>, fonts: &mut FontCache<'_>, pin: &PinState, w: i32, h: i32, hovered: Option<Target>, phase: f32) {
+#[allow(clippy::too_many_arguments)]
+fn draw_pin(
+    canvas: &mut Canvas<Window>,
+    fonts: &mut FontCache<'_>,
+    icons: &mut theme::IconCache<'_>,
+    pin: &PinState,
+    w: i32,
+    h: i32,
+    hovered: Option<Target>,
+    phase: f32,
+) {
     let l = pin_layout(w, h);
     theme::draw_shadow(canvas, l.card, 24, 160);
     theme::fill_rounded_rect(canvas, l.card, 24, theme::BG_GLASS);
@@ -1228,7 +1239,7 @@ fn draw_pin(canvas: &mut Canvas<Window>, fonts: &mut FontCache<'_>, pin: &PinSta
     let title = format!("Sync with {}", pin.host_name);
     let title_w = measure_text(&title, 24, true).0.min(inner.width() as i32 - 30);
     let title_x = inner.x() + (inner.width() as i32 - title_w - 30) / 2;
-    theme::draw_icon(canvas, Icon::Lock, title_x + 10, l.title_y + 15, 20, theme::ACCENT_SKY);
+    theme::draw_icon(canvas, icons, Icon::Lock, title_x + 10, l.title_y + 15, 20, theme::ACCENT_SKY);
     fonts.draw_text_truncated(canvas, title_x + 30, l.title_y, &title, 24, true, inner.width() as i32 - 30, theme::TEXT_PRIMARY);
     fonts.draw_text_centered(
         canvas,
@@ -1242,16 +1253,20 @@ fn draw_pin(canvas: &mut Canvas<Window>, fonts: &mut FontCache<'_>, pin: &PinSta
     for (i, b) in l.boxes.iter().enumerate() {
         let is_active = pin.ready && !pin.busy && i == active && pin.digits.len() < PIN_LEN;
         if is_active {
-            theme::fill_rounded_rect(
+            theme::draw_rounded_stroke(
                 canvas,
-                Rect::new(b.x() - 4, b.y() - 4, b.width() + 8, b.height() + 8),
-                16,
-                theme::with_alpha(theme::ACCENT_SKY, 50),
+                Rect::new(b.x() - 3, b.y() - 3, b.width() + 6, b.height() + 6),
+                15,
+                4.0,
+                theme::with_alpha(theme::ACCENT_SKY, 42),
             );
         }
         theme::fill_rounded_rect(canvas, *b, 12, theme::BG_SURFACE);
-        let border = if is_active { theme::ACCENT_SKY } else { theme::BORDER_SUBTLE };
-        theme::draw_rounded_rect(canvas, *b, 12, border);
+        if is_active {
+            theme::draw_rounded_stroke(canvas, *b, 12, 2.0, theme::ACCENT_SKY);
+        } else {
+            theme::draw_rounded_rect(canvas, *b, 12, theme::BORDER_CONTROL);
+        }
         if let Some(d) = pin.digits.get(i..i + 1) {
             fonts.draw_text_centered(canvas, *b, d, (b.height() as f32 * 0.55) as u16, true, theme::TEXT_PRIMARY);
         }
@@ -1259,8 +1274,19 @@ fn draw_pin(canvas: &mut Canvas<Window>, fonts: &mut FontCache<'_>, pin: &PinSta
     for &(target, rect) in &l.keys {
         let Target::PinKey(k) = target else { continue };
         let label = PIN_KEYS[k];
-        let primary = (k == PIN_KEY_PAIR).then_some(if pin.digits.len() == PIN_LEN { theme::ACCENT_EMERALD } else { Color::RGB(40, 92, 74) });
-        draw_button(canvas, fonts, rect, label, if label.len() > 1 { 16 } else { 22 }, primary, pin.focus == k || hovered == Some(target));
+        let focused = pin.focus == k || hovered == Some(target);
+        if k == PIN_KEY_PAIR && pin.digits.len() < PIN_LEN {
+            let radius = (rect.height() as i32 / 2).min(14);
+            if focused {
+                theme::draw_focus_ring(canvas, rect, radius);
+            }
+            theme::fill_rounded_rect(canvas, rect, radius, Color::RGB(30, 38, 54));
+            theme::draw_rounded_rect(canvas, rect, radius, theme::BORDER_SUBTLE);
+            fonts.draw_text_centered(canvas, rect, label, 16, true, theme::TEXT_MUTED);
+        } else {
+            let primary = (k == PIN_KEY_PAIR).then_some(theme::ACCENT_EMERALD);
+            draw_button(canvas, fonts, rect, label, if label.len() > 1 { 16 } else { 22 }, primary, focused);
+        }
     }
     let (msg, tone) = &pin.status;
     if pin.busy {
@@ -1271,7 +1297,7 @@ fn draw_pin(canvas: &mut Canvas<Window>, fonts: &mut FontCache<'_>, pin: &PinSta
     } else if *tone == Tone::Success {
         let sw = measure_text(msg, 15, false).0.min(inner.width() as i32 - 50);
         let sx = inner.x() + (inner.width() as i32 - sw - 26) / 2;
-        theme::draw_icon(canvas, Icon::Check, sx + 9, l.status_y + 11, 18, tone_color(*tone));
+        theme::draw_icon(canvas, icons, Icon::Check, sx + 9, l.status_y + 11, 18, tone_color(*tone));
         fonts.draw_text_truncated(canvas, sx + 26, l.status_y, msg, 15, false, inner.width() as i32 - 50, tone_color(*tone));
     } else {
         fonts.draw_text_centered(canvas, Rect::new(inner.x(), l.status_y, inner.width(), 22), msg, 15, false, tone_color(*tone));
@@ -1280,13 +1306,16 @@ fn draw_pin(canvas: &mut Canvas<Window>, fonts: &mut FontCache<'_>, pin: &PinSta
     draw_button(canvas, fonts, l.cancel, "Cancel", 15, None, hovered == Some(Target::Cancel));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_picker(
     canvas: &mut Canvas<Window>,
     fonts: &mut FontCache<'_>,
+    icons: &mut theme::IconCache<'_>,
     state: &PairUiState,
     scroll: i32,
     hovered: Option<Target>,
     phase: f32,
+    gamepad_hints: bool,
 ) {
     let (w, h) = canvas.output_size().map(|(w, h)| (w as i32, h as i32)).unwrap_or((1280, 800));
     theme::fill_vertical_gradient(canvas, Rect::new(0, 0, w as u32, h as u32), Color::RGB(10, 15, 26), theme::BG_BASE);
@@ -1296,11 +1325,11 @@ fn draw_picker(
         View::Pin => "Pair this device",
     };
     match state.view {
-        View::Browse => draw_browse(canvas, fonts, state, w, h, scroll, hovered, phase),
+        View::Browse => draw_browse(canvas, fonts, icons, state, w, h, scroll, hovered, phase),
         View::Manual => draw_manual(canvas, fonts, state, w, h, hovered, phase),
         View::Pin => {
             if let Some(pin) = &state.pin {
-                draw_pin(canvas, fonts, pin, w, h, hovered, phase);
+                draw_pin(canvas, fonts, icons, pin, w, h, hovered, phase);
             }
         }
     }
@@ -1308,10 +1337,13 @@ fn draw_picker(
         draw_header(canvas, fonts, w, h, title);
     }
     let back = if state.can_return { "Back" } else { "Quit" };
-    let hints: Vec<(&str, &str)> = match state.view {
-        View::Browse => vec![("A", "Select"), ("X", "Scan Again"), ("Y", "Enter Address"), ("B", back)],
-        View::Manual => vec![("A", "Type"), ("X", "Delete"), ("RB", "Connect"), ("B", "Back")],
-        View::Pin => vec![("A", "Type"), ("X", "Delete"), ("Y", "New Code"), ("B", "Cancel")],
+    let hints: Vec<(&str, &str)> = match (state.view, gamepad_hints) {
+        (View::Browse, true) => vec![("A", "Select"), ("X", "Scan Again"), ("Y", "Enter Address"), ("B", back)],
+        (View::Browse, false) => vec![("Enter", "Select"), ("R", "Scan Again"), ("M", "Enter Address"), ("Esc", back)],
+        (View::Manual, true) => vec![("A", "Type"), ("X", "Delete"), ("RB", "Connect"), ("B", "Back")],
+        (View::Manual, false) => vec![("Enter", "Connect"), ("Backspace", "Delete"), ("Ctrl+V", "Paste"), ("Esc", "Back")],
+        (View::Pin, true) => vec![("A", "Type"), ("X", "Delete"), ("Y", "New Code"), ("B", "Cancel")],
+        (View::Pin, false) => vec![("Enter", "Pair"), ("Backspace", "Delete"), ("F2", "New Code"), ("Esc", "Cancel")],
     };
     draw_footer(canvas, fonts, w, h, &hints);
     if let Some((msg, tone)) = &state.status
@@ -1360,6 +1392,8 @@ pub fn run_host_picker(app: &mut SdlApp, store: &mut HostStore, can_return: bool
 
     let texture_creator = app.canvas.texture_creator();
     let mut fonts = FontCache::new(&texture_creator);
+    let mut icons = theme::IconCache::new(&texture_creator);
+    let mut last_input_gamepad = !app.controllers.is_empty();
 
     let outcome = 'outer: loop {
         let mut commands: Vec<PickCommand> = Vec::new();
@@ -1442,6 +1476,7 @@ pub fn run_host_picker(app: &mut SdlApp, store: &mut HostStore, can_return: bool
                     app.handle_controller_hotplug(&ev);
                 }
                 Event::KeyDown { scancode: Some(sc), keymod, repeat, .. } => {
+                    last_input_gamepad = false;
                     if should_ignore_key_repeat(sc, repeat) {
                         continue;
                     }
@@ -1503,6 +1538,9 @@ pub fn run_host_picker(app: &mut SdlApp, store: &mut HostStore, can_return: bool
             }
             let pressed = gp.buttons & !last_buttons;
             if gp.buttons != last_buttons {
+                if gp.buttons != 0 {
+                    last_input_gamepad = true;
+                }
                 dirty = true;
             }
             last_buttons = gp.buttons;
@@ -1533,6 +1571,7 @@ pub fn run_host_picker(app: &mut SdlApp, store: &mut HostStore, can_return: bool
             let now = Instant::now();
             match (dir, held_dir) {
                 (Some(d), Some(old)) if d == old => {
+                    last_input_gamepad = true;
                     if now.duration_since(dir_since) >= Duration::from_millis(280)
                         && now.duration_since(dir_last) >= Duration::from_millis(110)
                     {
@@ -1541,6 +1580,7 @@ pub fn run_host_picker(app: &mut SdlApp, store: &mut HostStore, can_return: bool
                     }
                 }
                 (Some(d), _) => {
+                    last_input_gamepad = true;
                     inputs.push(d);
                     held_dir = Some(d);
                     dir_since = now;
@@ -1687,7 +1727,16 @@ pub fn run_host_picker(app: &mut SdlApp, store: &mut HostStore, can_return: bool
             continue;
         }
         dirty = false;
-        draw_picker(&mut app.canvas, &mut fonts, &state, scroll, hovered, started.elapsed().as_secs_f32());
+        draw_picker(
+            &mut app.canvas,
+            &mut fonts,
+            &mut icons,
+            &state,
+            scroll,
+            hovered,
+            started.elapsed().as_secs_f32(),
+            last_input_gamepad,
+        );
         app.canvas.present();
         std::thread::sleep(Duration::from_millis(16));
     };

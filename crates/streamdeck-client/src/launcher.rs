@@ -139,39 +139,92 @@ fn app_monogram(name: &str) -> String {
         .collect()
 }
 
+fn round_cover_rgba(rgb: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    let mut out = Vec::with_capacity(w * h * 4);
+    if w == 0 || h == 0 || rgb.len() < w * h * 3 {
+        return out;
+    }
+    let rx = (width as f32 / 14.0).clamp(1.0, width as f32 * 0.5);
+    let ry = (height as f32 / (14.0 * 1.46)).clamp(1.0, height as f32 * 0.5);
+    let scale = rx.min(ry);
+    for y in 0..h {
+        let dy_edge = (y as f32 + 0.5).min(height as f32 - y as f32 - 0.5);
+        let qy = (ry - dy_edge).max(0.0);
+        for x in 0..w {
+            let dx_edge = (x as f32 + 0.5).min(width as f32 - x as f32 - 0.5);
+            let qx = (rx - dx_edge).max(0.0);
+            let a = if qx > 0.0 && qy > 0.0 {
+                let d_norm = ((qx / rx).powi(2) + (qy / ry).powi(2)).sqrt();
+                ((0.5 - (d_norm - 1.0) * scale).clamp(0.0, 1.0) * 255.0).round() as u8
+            } else {
+                255
+            };
+            let idx = (y * w + x) * 3;
+            let word = (u32::from(rgb[idx]) << 24)
+                | (u32::from(rgb[idx + 1]) << 16)
+                | (u32::from(rgb[idx + 2]) << 8)
+                | u32::from(a);
+            out.extend_from_slice(&word.to_ne_bytes());
+        }
+    }
+    out
+}
+
 fn upload_cover_texture<'a>(
     creator: &'a TextureCreator<WindowContext>,
     cover: &DecodedCover,
 ) -> Option<Texture<'a>> {
+    let rgba = round_cover_rgba(&cover.rgb, cover.width, cover.height);
+    if rgba.len() != (cover.width as usize) * (cover.height as usize) * 4 {
+        return None;
+    }
     let mut tex = creator
-        .create_texture_static(PixelFormatEnum::RGB24, cover.width, cover.height)
+        .create_texture_static(PixelFormatEnum::RGBA8888, cover.width, cover.height)
         .ok()?;
-    let pitch = (cover.width as usize) * 3;
-    tex.update(None, &cover.rgb, pitch).ok()?;
+    let pitch = (cover.width as usize) * 4;
+    tex.update(None, &rgba, pitch).ok()?;
+    tex.set_blend_mode(BlendMode::Blend);
     Some(tex)
 }
 
-/// The Desktop card: a deep sky gradient with a glowing monitor.
-fn draw_desktop_art(canvas: &mut Canvas<Window>, rect: Rect) {
-    theme::fill_vertical_gradient(canvas, rect, Color::RGB(23, 52, 88), Color::RGB(10, 18, 32));
+/// The Desktop card: a deep sky rounded gradient with a glowing monitor.
+fn draw_desktop_art(canvas: &mut Canvas<Window>, icons: &mut theme::IconCache<'_>, rect: Rect, radius: i32) {
+    theme::fill_rounded_vertical_gradient(
+        canvas,
+        rect,
+        radius,
+        Color::RGB(23, 52, 88),
+        Color::RGB(10, 18, 32),
+        true,
+        true,
+    );
     let c = rect.center();
     let glow = (rect.width() as i32 * 34) / 100;
     theme::fill_circle(canvas, c.x(), rect.y() + rect.height() as i32 * 36 / 100, glow, Color::RGBA(56, 189, 248, 34));
     theme::draw_icon(
         canvas,
+        icons,
         Icon::Monitor,
         c.x(),
         rect.y() + rect.height() as i32 * 38 / 100,
-        (rect.width() as i32 * 52) / 100,
+        (rect.width() as i32 * 44) / 100,
         theme::ACCENT_SKY,
     );
 }
 
-/// A game without cover art: its accent as a soft gradient, and its monogram.
-fn draw_placeholder_art(canvas: &mut Canvas<Window>, fonts: &mut FontCache<'_>, rect: Rect, app: &LauncherApp) {
+/// A game without cover art: its accent as a soft rounded gradient, and its monogram.
+fn draw_placeholder_art(
+    canvas: &mut Canvas<Window>,
+    fonts: &mut FontCache<'_>,
+    rect: Rect,
+    radius: i32,
+    app: &LauncherApp,
+) {
     let acc = card_accent_color(app.app_id);
     let top = Color::RGB(acc.r / 3 + 10, acc.g / 3 + 12, acc.b / 3 + 20);
-    theme::fill_vertical_gradient(canvas, rect, top, Color::RGB(12, 16, 26));
+    theme::fill_rounded_vertical_gradient(canvas, rect, radius, top, Color::RGB(12, 16, 26), true, true);
     let mono = app_monogram(&app.name);
     let px = (rect.width() as i32 / 3).clamp(28, 96) as u16;
     let area = Rect::new(rect.x(), rect.y() + rect.height() as i32 / 5, rect.width(), rect.height() / 3);
@@ -225,7 +278,7 @@ fn compute_grid_layout(win_w: u32, win_h: u32) -> GridLayout {
         gap_x,
         gap_y,
         origin_x,
-        origin_y: HEADER_H + 22,
+        origin_y: HEADER_H + 24,
         viewport_top: HEADER_H,
         viewport_bottom: h - FOOTER_H,
     }
@@ -667,8 +720,8 @@ fn scroll_to_show(selected: usize, layout: &GridLayout, current_scroll: f32, max
         .origin_y
         .saturating_add(row.saturating_mul(layout.card_h + layout.gap_y));
     let sel_bot = sel_top.saturating_add(layout.card_h);
-    let visible_top = layout.viewport_top + 12;
-    let visible_bot = layout.viewport_bottom - 16;
+    let visible_top = layout.viewport_top + 18;
+    let visible_bot = layout.viewport_bottom - 18;
     let scroll = if (sel_top as f32 - current_scroll) < visible_top as f32 {
         // The first row goes all the way back to the top, padding included.
         if row == 0 { 0.0 } else { (sel_top - visible_top) as f32 }
@@ -765,8 +818,8 @@ impl DrawerRow {
             Self::Bitrate => "Max Bitrate",
             Self::Pacing => "Frame Pacing",
             Self::Hud => "Performance HUD",
-            Self::Browser => "PC Browser / TV Client",
-            Self::MonitorsOff => "PC Monitors-Off Streaming",
+            Self::Browser => "Browser / TV Client",
+            Self::MonitorsOff => "Monitors-Off Streaming",
             Self::SwitchPc => "Switch or Pair Desktop PC",
             Self::Refresh => "Refresh Library",
         }
@@ -774,7 +827,11 @@ impl DrawerRow {
 
     fn icon(self) -> Icon {
         match self {
-            Self::Quality | Self::Codec | Self::Bitrate | Self::Pacing | Self::Hud => Icon::Gear,
+            Self::Quality => Icon::Resolution,
+            Self::Codec => Icon::Chip,
+            Self::Bitrate => Icon::Gauge,
+            Self::Pacing => Icon::Timer,
+            Self::Hud => Icon::Activity,
             Self::Browser => Icon::Wifi,
             Self::MonitorsOff => Icon::Monitor,
             Self::SwitchPc => Icon::Controller,
@@ -1013,29 +1070,66 @@ impl Drawer {
     }
 }
 
-/// The drawer panel at its open position, and its rows.
+/// The drawer panel at its open position, its section headers, and its rows.
 #[derive(Debug, Clone, PartialEq)]
 struct DrawerLayout {
     panel: Rect,
     close: Rect,
+    section_labels: Vec<(i32, &'static str)>,
     rows: Vec<Rect>,
+    show_hint_bar: bool,
 }
 
 const DRAWER_HEADER_H: i32 = 68;
+const DRAWER_SECTION_H: i32 = 22;
+const DRAWER_SECTION_GAP: i32 = 8;
+const DRAWER_HINT_BAR_H: i32 = 34;
+
+fn drawer_section_start(i: usize) -> Option<&'static str> {
+    match i {
+        0 => Some("STREAM"),
+        5 => Some("HOST PC"),
+        7 => Some("ACTIONS"),
+        _ => None,
+    }
+}
 
 fn drawer_layout(win_w: u32, win_h: u32) -> DrawerLayout {
     let w = i32::try_from(win_w).unwrap_or(i32::MAX);
     let h = i32::try_from(win_h).unwrap_or(i32::MAX);
     let panel_w = (w * 36 / 100).clamp(340, 460).min(w - 24).max(200);
     let panel = Rect::new(w - panel_w, 0, panel_w as u32, h.max(1) as u32);
-    let close = Rect::new(panel.right() - 20 - ICON_BUTTON, (DRAWER_HEADER_H - ICON_BUTTON) / 2, ICON_BUTTON as u32, ICON_BUTTON as u32);
+    let close = Rect::new(
+        panel.right() - 20 - ICON_BUTTON,
+        (DRAWER_HEADER_H - ICON_BUTTON) / 2,
+        ICON_BUTTON as u32,
+        ICON_BUTTON as u32,
+    );
     let n = DRAWER_ROWS.len() as i32;
     let gap = 4;
-    let row_h = ((h - DRAWER_HEADER_H - 16) / n - gap).clamp(36, 60);
-    let rows = (0..n)
-        .map(|i| Rect::new(panel.x() + 12, DRAWER_HEADER_H + i * (row_h + gap), (panel_w - 24).max(1) as u32, row_h as u32))
-        .collect();
-    DrawerLayout { panel, close, rows }
+    let show_sections = h >= 620;
+    let show_hint_bar = h >= 620;
+    let extra_h = if show_sections {
+        3 * DRAWER_SECTION_H + 2 * DRAWER_SECTION_GAP + DRAWER_HINT_BAR_H + 12
+    } else {
+        16
+    };
+    let row_h = ((h - DRAWER_HEADER_H - extra_h) / n - gap).clamp(36, 56);
+    let mut y = DRAWER_HEADER_H;
+    let mut section_labels = Vec::new();
+    let mut rows = Vec::with_capacity(DRAWER_ROWS.len());
+    for i in 0..DRAWER_ROWS.len() {
+        if show_sections && let Some(title) = drawer_section_start(i) {
+            if i > 0 {
+                y += DRAWER_SECTION_GAP;
+            }
+            section_labels.push((y, title));
+            y += DRAWER_SECTION_H;
+        }
+        rows.push(Rect::new(panel.x() + 12, y, (panel_w - 24).max(1) as u32, row_h as u32));
+        y += row_h + gap;
+    }
+    DrawerLayout { panel, close, section_labels, rows, show_hint_bar }
 }
 
 /// How far right the drawer is drawn for slide progress `anim`, eased.
@@ -1065,11 +1159,13 @@ fn drawer_hit(layout: &DrawerLayout, offset: i32, x: i32, y: i32) -> Option<Draw
 fn draw_drawer(
     canvas: &mut Canvas<Window>,
     fonts: &mut FontCache<'_>,
+    icons: &mut theme::IconCache<'_>,
     drawer: &Drawer,
     prefs: &LauncherPrefs,
     host: &HostSettings,
     host_name: &str,
     hovered: Option<DrawerHit>,
+    gamepad_hints: bool,
 ) {
     let (w, h) = canvas.output_size().unwrap_or((1280, 800));
     let l = drawer_layout(w, h);
@@ -1077,38 +1173,41 @@ fn draw_drawer(
     let shift = |r: Rect| Rect::new(r.x() + off, r.y(), r.width(), r.height());
     // Dim the library behind it as it slides in.
     canvas.set_blend_mode(BlendMode::Blend);
-    canvas.set_draw_color(Color::RGBA(0, 0, 0, (150.0 * drawer.anim.clamp(0.0, 1.0)) as u8));
+    canvas.set_draw_color(Color::RGBA(0, 0, 0, (170.0 * drawer.anim.clamp(0.0, 1.0)) as u8));
     let _ = canvas.fill_rect(Rect::new(0, 0, w, h));
     let panel = shift(l.panel);
-    theme::fill_vertical_gradient(canvas, panel, Color::RGBA(18, 24, 37, 250), Color::RGBA(10, 14, 22, 252));
+    theme::fill_vertical_gradient(canvas, panel, Color::RGB(16, 22, 34), Color::RGB(10, 14, 22));
     canvas.set_draw_color(theme::BORDER_SUBTLE);
     let _ = canvas.fill_rect(Rect::new(panel.x(), 0, 1, h));
     let (_, th) = measure_text("Settings", 22, true);
     fonts.draw_text(canvas, panel.x() + 24, (DRAWER_HEADER_H - th) / 2 - 8, "Settings", 22, true, theme::TEXT_PRIMARY);
     let sub = format!("Streaming from {host_name}");
     fonts.draw_text_truncated(canvas, panel.x() + 24, DRAWER_HEADER_H / 2 + 6, &sub, 13, false, panel.width() as i32 - 100, theme::TEXT_MUTED);
-    theme::draw_icon_button(canvas, shift(l.close), Icon::Close, false, hovered == Some(DrawerHit::Close));
+    theme::draw_icon_button(canvas, icons, shift(l.close), Icon::Close, false, hovered == Some(DrawerHit::Close));
+    for &(sy, label) in &l.section_labels {
+        fonts.draw_text(canvas, panel.x() + 22, sy + 4, label, 11, true, theme::TEXT_MUTED);
+    }
     for (i, (&row, &rect)) in DRAWER_ROWS.iter().zip(&l.rows).enumerate() {
         let r = shift(rect);
         let focused = drawer.focus == i;
         let hover = hovered == Some(DrawerHit::Row(i));
         if focused {
-            theme::fill_rounded_rect(canvas, r, 12, Color::RGBA(56, 189, 248, 40));
-            theme::draw_rounded_rect(canvas, r, 12, theme::with_alpha(theme::BORDER_FOCUS, 200));
+            theme::fill_rounded_rect(canvas, r, 12, Color::RGBA(56, 189, 248, 36));
+            theme::draw_rounded_stroke(canvas, r, 12, 1.5, theme::with_alpha(theme::BORDER_FOCUS, 220));
         } else if hover {
             theme::fill_rounded_rect(canvas, r, 12, Color::RGBA(255, 255, 255, 14));
         }
         let mid = r.y() + r.height() as i32 / 2;
         let action_row = matches!(row, DrawerRow::SwitchPc | DrawerRow::Refresh);
-        let icon_color = if action_row { theme::ACCENT_SKY } else { theme::TEXT_MUTED };
-        theme::draw_icon(canvas, row.icon(), r.x() + 22, mid, 20, icon_color);
-        let title_px = if r.height() >= 48 { 16 } else { 15 };
+        let icon_color = if focused || action_row { theme::ACCENT_SKY } else { theme::TEXT_SECONDARY };
+        theme::draw_icon(canvas, icons, row.icon(), r.x() + 22, mid, 19, icon_color);
+        let title_px = if r.height() >= 46 { 15 } else { 14 };
         let (_, tth) = measure_text(row.title(), title_px, true);
         let value = prefs.value(row, host);
         let right_w = match row.host_setting() {
             Some(_) => theme::TOGGLE_W + 12,
-            None if value.is_empty() => 24,
-            None => measure_text(&value, 15, false).0 + 40,
+            None if value.is_empty() => 26,
+            None => measure_text(&value, 14, false).0 + 48,
         };
         let title_w = r.width() as i32 - 44 - right_w - 12;
         fonts.draw_text_truncated(canvas, r.x() + 44, mid - tth / 2, row.title(), title_px, true, title_w, theme::TEXT_PRIMARY);
@@ -1117,18 +1216,41 @@ fn draw_drawer(
                 let on = if host.pending == Some(setting) { None } else { host.get(setting) };
                 theme::draw_toggle_switch(canvas, r.right() - 12 - theme::TOGGLE_W, mid - theme::TOGGLE_H / 2, on, false);
             }
-            None if action_row => theme::draw_icon(canvas, Icon::ArrowRight, r.right() - 20, mid, 16, theme::TEXT_SECONDARY),
+            None if action_row => {
+                let arrow_c = if focused { theme::TEXT_PRIMARY } else { theme::TEXT_SECONDARY };
+                theme::draw_icon(canvas, icons, Icon::ArrowRight, r.right() - 20, mid, 15, arrow_c);
+            }
             None => {
-                let vw = measure_text(&value, 15, false).0;
-                let vx = r.right() - 30 - vw;
-                let (_, vh) = measure_text(&value, 15, false);
-                if focused {
-                    theme::draw_icon(canvas, Icon::ArrowLeft, vx - 12, mid, 12, theme::TEXT_SECONDARY);
-                }
-                fonts.draw_text(canvas, vx, mid - vh / 2, &value, 15, false, theme::ACCENT_SKY);
-                theme::draw_icon(canvas, Icon::ArrowRight, r.right() - 16, mid, 12, theme::TEXT_SECONDARY);
+                let vw = measure_text(&value, 14, false).0;
+                let vx = r.right() - 32 - vw;
+                let (_, vh) = measure_text(&value, 14, false);
+                let arrow_c = if focused { theme::TEXT_PRIMARY } else { theme::with_alpha(theme::TEXT_MUTED, 165) };
+                theme::draw_icon(canvas, icons, Icon::ArrowLeft, vx - 14, mid, 13, arrow_c);
+                fonts.draw_text(canvas, vx, mid - vh / 2, &value, 14, false, theme::ACCENT_SKY);
+                theme::draw_icon(canvas, icons, Icon::ArrowRight, r.right() - 18, mid, 13, arrow_c);
             }
         }
+    }
+    if l.show_hint_bar {
+        let bar_y = h as i32 - DRAWER_HINT_BAR_H;
+        canvas.set_draw_color(theme::BORDER_SUBTLE);
+        let _ = canvas.fill_rect(Rect::new(panel.x() + 16, bar_y, panel.width().saturating_sub(32), 1));
+        let hint = if gamepad_hints {
+            "A / D-Pad Change  ·  B Close"
+        } else {
+            "Enter / Arrows Change  ·  Esc Close"
+        };
+        let (_, hh) = measure_text(hint, 12, false);
+        fonts.draw_text_truncated(
+            canvas,
+            panel.x() + 22,
+            bar_y + (DRAWER_HINT_BAR_H - hh) / 2,
+            hint,
+            12,
+            false,
+            panel.width() as i32 - 44,
+            theme::TEXT_MUTED,
+        );
     }
 }
 
@@ -1174,6 +1296,9 @@ pub fn run_launcher(
     let texture_creator = app.canvas.texture_creator();
     let mut cover_textures: HashMap<u32, Texture<'_>> = HashMap::new();
     let mut fonts = FontCache::new(&texture_creator);
+    let mut icons = theme::IconCache::new(&texture_creator);
+    let text_input = app.sdl.video().ok().map(|v| v.text_input());
+    let mut typing = false;
 
     let mut filter = LibraryFilter::All;
     let mut search_active = false;
@@ -1896,6 +2021,15 @@ pub fn run_launcher(
             needs_redraw = true;
         }
 
+        // Keep SDL text input active only while the launcher search bar owns typing.
+        let wants_text = search_active && !drawer.open;
+        if wants_text != typing {
+            if let Some(ti) = &text_input {
+                if wants_text { ti.start() } else { ti.stop() }
+            }
+            typing = wants_text;
+        }
+
         // Nothing changed: leave the last frame on screen and save the battery.
         if !needs_redraw {
             std::thread::sleep(FRAME_IDLE);
@@ -1926,6 +2060,44 @@ pub fn run_launcher(
         )));
 
         let card_radius = (layout.card_w / 14).clamp(10, 16);
+        if view.is_empty() {
+            let cw = (win_w as i32 - 80).clamp(260, 520);
+            let ch = 160;
+            let box_r = Rect::new(
+                (win_w as i32 - cw) / 2,
+                layout.viewport_top + (layout.viewport_bottom - layout.viewport_top - ch) / 2,
+                cw as u32,
+                ch as u32,
+            );
+            theme::draw_glass_panel(canvas, box_r, 18);
+            theme::draw_icon(canvas, &mut icons, Icon::Search, box_r.center().x(), box_r.y() + 44, 30, theme::ACCENT_SKY);
+            let heading = if search_query.is_empty() {
+                "No games to show".to_string()
+            } else {
+                format!("No games match \"{search_query}\"")
+            };
+            fonts.draw_text_centered(
+                canvas,
+                Rect::new(box_r.x() + 20, box_r.y() + 72, box_r.width().saturating_sub(40), 28),
+                &heading,
+                18,
+                true,
+                theme::TEXT_PRIMARY,
+            );
+            let hint = if search_query.is_empty() {
+                "Try another filter tab or refresh the library."
+            } else {
+                "Press Esc to clear the search filter."
+            };
+            fonts.draw_text_centered(
+                canvas,
+                Rect::new(box_r.x() + 20, box_r.y() + 106, box_r.width().saturating_sub(40), 24),
+                hint,
+                14,
+                false,
+                theme::TEXT_SECONDARY,
+            );
+        }
         for (idx, &app_idx) in view.iter().enumerate() {
             let Some(item) = catalog.apps.get(app_idx) else { continue };
             let is_sel = idx == selected && !drawer.open;
@@ -1935,38 +2107,37 @@ pub fn run_launcher(
                 continue;
             }
             if is_sel {
-                // The focused card lifts a little.
-                r.y -= 6;
+                // The focused card lifts cleanly inside the viewport margin.
+                r.y -= 5;
             }
-            // The page behind the card, for its rounded corners.
-            let behind = theme::mix(Color::RGB(14, 26, 46), theme::BG_BASE, ((r.y - layout.viewport_top) as f32 / 260.0).clamp(0.0, 1.0));
 
-            theme::draw_shadow(canvas, r, card_radius, if is_sel { 200 } else { 120 });
+            theme::draw_shadow(canvas, r, card_radius, if is_sel { 215 } else { 120 });
             if is_sel {
-                theme::draw_focus_ring(canvas, r, card_radius);
+                theme::draw_card_selection_glow(canvas, r, card_radius);
             }
 
-            // Card Artwork (Desktop illustration / Steam Cover Art / monogram fallback)
+            // Alpha-rounded card artwork (no corner mask patches over focus rings or gradients).
             if item.app_id == 0 {
-                draw_desktop_art(canvas, r);
+                draw_desktop_art(canvas, &mut icons, r, card_radius);
             } else if let Some(tex) = cover_textures.get(&item.app_id) {
                 let _ = canvas.copy(tex, None, Some(r));
             } else {
-                draw_placeholder_art(canvas, &mut fonts, r, item);
+                draw_placeholder_art(canvas, &mut fonts, r, card_radius, item);
             }
 
-            // Smooth caption scrim along the bottom.
-            let scrim_h = 78.min(r.h);
-            theme::fill_vertical_gradient(
+            // Smooth alpha-rounded bottom caption scrim (ease-in curve keeps titles crisp over bright art).
+            let scrim_h = 96.min(r.h);
+            theme::fill_rounded_scrim(
                 canvas,
                 Rect::new(r.x, r.y + r.h - scrim_h, r.w as u32, scrim_h as u32),
-                Color::RGBA(6, 9, 15, 0),
-                Color::RGBA(6, 9, 15, 235),
+                card_radius,
+                Color::RGBA(6, 9, 15, 242),
             );
-            theme::mask_corners(canvas, r, card_radius, behind);
-            if is_hover {
-                theme::draw_rounded_rect(canvas, r, card_radius, Color::RGBA(125, 211, 252, 220));
-            } else if !is_sel {
+            if is_sel {
+                theme::draw_card_selection_frame(canvas, r, card_radius);
+            } else if is_hover {
+                theme::draw_rounded_stroke(canvas, r, card_radius, 2.0, Color::RGBA(125, 211, 252, 220));
+            } else {
                 theme::draw_rounded_rect(canvas, r, card_radius, theme::BORDER_SUBTLE);
             }
 
@@ -2029,14 +2200,23 @@ pub fn run_launcher(
             let hover = hovered_action == Some(HeaderAction::SwitchHost);
             theme::draw_pill(canvas, &mut fonts, r, &pc_label, conn_accent, true, PillStyle::Glass, hover);
         }
+        let seg_pad = 3;
+        let seg_left = chrome.filter_rects[0].x() - seg_pad;
+        let seg_right = chrome.filter_rects[2].right() + seg_pad;
+        let seg_top = chrome.filter_rects[0].y() - seg_pad;
+        let seg_h = chrome.filter_rects[0].height() + (seg_pad * 2) as u32;
+        let seg_track = Rect::new(seg_left, seg_top, (seg_right - seg_left).max(1) as u32, seg_h);
+        let seg_r = (chrome.filter_rects[0].height() as i32 / 2) + seg_pad;
+        theme::fill_rounded_rect(canvas, seg_track, seg_r, theme::BG_SURFACE);
+        theme::draw_rounded_rect(canvas, seg_track, seg_r, theme::BORDER_CONTROL);
         for (i, r) in chrome.filter_rects.iter().enumerate() {
             let f = FILTERS[i];
-            let style = if f == filter { PillStyle::Active } else { PillStyle::Glass };
+            let style = if f == filter { PillStyle::Active } else { PillStyle::Segment };
             let hover = hovered_action == Some(HeaderAction::Filter(f));
             theme::draw_pill(canvas, &mut fonts, *r, f.label(), theme::ACCENT_SKY, false, style, hover);
         }
-        theme::draw_icon_button(canvas, chrome.settings_rect, Icon::Gear, drawer.open, hovered_action == Some(HeaderAction::Settings));
-        theme::draw_icon_button(canvas, chrome.refresh_rect, Icon::Refresh, false, hovered_action == Some(HeaderAction::Refresh));
+        theme::draw_icon_button(canvas, &mut icons, chrome.settings_rect, Icon::Gear, drawer.open, hovered_action == Some(HeaderAction::Settings));
+        theme::draw_icon_button(canvas, &mut icons, chrome.refresh_rect, Icon::Refresh, false, hovered_action == Some(HeaderAction::Refresh));
 
         // --- FOOTER ---
         canvas.set_draw_color(Color::RGBA(10, 14, 23, 248));
@@ -2057,14 +2237,15 @@ pub fn run_launcher(
                 chrome.footer_title_max_w,
                 theme::TEXT_PRIMARY,
             );
+            let activate_btn = if last_input_gamepad { "A" } else { "Enter" };
             let status_txt = if sel_app.app_id == 0 {
                 "Connect directly to your PC desktop".to_string()
             } else if sel_app.is_running {
-                "Already running on the PC · press A to resume".to_string()
+                format!("Already running on the PC · press {activate_btn} to resume")
             } else if sel_app.last_played > 0 {
                 format!("Last played {}", format_last_played(sel_app.last_played, now_unix).to_lowercase())
             } else {
-                "Installed · press A to launch".to_string()
+                format!("Installed · press {activate_btn} to launch")
             };
             // The quality it will stream at comes first: the end is what a narrow window cuts off.
             let status_txt = format!("{} · {status_txt}", prefs.profile.short_label());
@@ -2077,20 +2258,50 @@ pub fn run_launcher(
         }
 
         if drawer.visible() {
-            draw_drawer(canvas, &mut fonts, &drawer, &prefs, &host, &catalog.host_name, hovered_drawer);
+            draw_drawer(
+                canvas,
+                &mut fonts,
+                &mut icons,
+                &drawer,
+                &prefs,
+                &host,
+                &catalog.host_name,
+                hovered_drawer,
+                last_input_gamepad,
+            );
         }
 
         // Optional toast pill (or live search bar when typing `/` or `Ctrl+F`).
         if search_active || !search_query.is_empty() {
             let label = if search_active {
-                format!("Search: {search_query}_")
+                if search_query.is_empty() {
+                    "Type to search…".to_string()
+                } else {
+                    format!("{search_query}_")
+                }
             } else {
-                format!("Filter: {search_query} (Esc to clear)")
+                format!("{search_query}  (Esc to clear)")
             };
             let room = (win_w as i32).saturating_sub(40);
-            let tw = theme::pill_width(&label, true).max(240).min(room);
+            let tw = (measure_text(&label, theme::PILL_PX, false).0 + 56).max(260).min(room);
             let rect = Rect::new(((win_w as i32 - tw) / 2).max(20), layout.viewport_top + 14, tw.max(1) as u32, theme::PILL_H as u32);
-            theme::draw_pill(canvas, &mut fonts, rect, &label, theme::ACCENT_SKY, true, PillStyle::Active, false);
+            let r = rect.height() as i32 / 2;
+            theme::fill_rounded_rect(canvas, rect, r, Color::RGBA(14, 19, 29, 245));
+            if search_active {
+                theme::draw_rounded_stroke(canvas, rect, r, 1.5, theme::BORDER_FOCUS);
+            } else {
+                theme::draw_rounded_rect(canvas, rect, r, theme::BORDER_CONTROL);
+            }
+            theme::draw_icon(canvas, &mut icons, Icon::Search, rect.x() + 20, rect.center().y(), 16, theme::ACCENT_SKY);
+            let tx = rect.x() + 36;
+            let (_, th) = measure_text(&label, theme::PILL_PX, false);
+            let ty = rect.y() + (rect.height() as i32 - th) / 2 + crate::font::visual_center_offset(theme::PILL_PX, false);
+            let ink = if search_active && search_query.is_empty() {
+                theme::TEXT_MUTED
+            } else {
+                theme::TEXT_PRIMARY
+            };
+            fonts.draw_text_truncated(canvas, tx, ty, &label, theme::PILL_PX, false, rect.right() - tx - 14, ink);
         } else if let Some((ref msg, _, _, accent)) = toast {
             let room = (win_w as i32).saturating_sub(40);
             let tw = theme::pill_width(msg, true).min(room);
@@ -2102,6 +2313,9 @@ pub fn run_launcher(
         std::thread::sleep(FRAME_DIRTY);
     };
 
+    if typing && let Some(ti) = &text_input {
+        ti.stop();
+    }
     cover_stop.store(true, Ordering::Relaxed);
     Ok(LauncherExit { outcome, profile: prefs.profile, keep: prefs.keep })
 }
@@ -2656,5 +2870,315 @@ mod tests {
         assert_eq!(max_scroll_for(0, &layout), 0.0);
         assert_eq!(max_scroll_for(1, &layout), 0.0);
         assert!(max_scroll_for(100, &layout) > 0.0);
+    }
+
+    #[test]
+    fn round_cover_rgba_masks_corners_transparent_and_keeps_center_opaque() {
+        let (w, h) = (100u32, 146u32);
+        let rgb = vec![180u8; (w * h * 3) as usize];
+        let rgba = round_cover_rgba(&rgb, w, h);
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        let alpha_at = |x: u32, y: u32| -> u8 {
+            let i = ((y * w + x) * 4) as usize;
+            let word = u32::from_ne_bytes([rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]);
+            (word & 0xFF) as u8
+        };
+        assert_eq!(alpha_at(0, 0), 0);
+        assert_eq!(alpha_at(w - 1, 0), 0);
+        assert_eq!(alpha_at(0, h - 1), 0);
+        assert_eq!(alpha_at(w - 1, h - 1), 0);
+        assert_eq!(alpha_at(w / 2, h / 2), 255);
+        let has_aa = (0..12).any(|y| (0..12).any(|x| (1..255).contains(&alpha_at(x, y))));
+        assert!(has_aa, "expected anti-aliased corner transition pixels");
+    }
+
+    #[test]
+    fn scroll_to_show_leaves_room_for_focus_lift_and_glow() {
+        let layout = compute_grid_layout(1280, 800);
+        let max = max_scroll_for(40, &layout);
+        // Selecting a card on the second row scrolls it cleanly with top margin for -5px lift + 8px glow.
+        let idx = layout.cols;
+        let s = scroll_to_show(idx, &layout, max, max);
+        let r = card_rect(idx, &layout, s);
+        assert!(
+            r.y() - 5 - 8 >= layout.viewport_top,
+            "top glow clipped: r.y={} viewport_top={}",
+            r.y(),
+            layout.viewport_top
+        );
+        // Selecting the last card keeps its bottom glow inside viewport_bottom.
+        let s_bot = scroll_to_show(39, &layout, 0.0, max);
+        let r_bot = card_rect(39, &layout, s_bot);
+        assert!(
+            r_bot.bottom() + 8 <= layout.viewport_bottom,
+            "bottom glow clipped: r.bottom={} viewport_bottom={}",
+            r_bot.bottom(),
+            layout.viewport_bottom
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn render_ui_preview_ppms() {
+        let dir = std::env::var("STREAMDECK_PREVIEW_DIR")
+            .unwrap_or_else(|_| "/tmp/streamdeck-ui-preview".to_string());
+        std::fs::create_dir_all(&dir).expect("create preview dir");
+
+        let save_ppm = |canvas: &Canvas<sdl2::surface::Surface<'_>>, name: &str| {
+            let (w, h) = canvas.output_size().expect("output_size");
+            let bytes = canvas.read_pixels(None, PixelFormatEnum::RGB24).expect("read_pixels");
+            let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+            let pitch = (w as usize) * 3;
+            if bytes.len() == pitch * h as usize {
+                ppm.extend_from_slice(&bytes);
+            } else {
+                // SDL2 may pad rows; copy row-by-row if needed.
+                let stride = bytes.len() / h as usize;
+                for y in 0..h as usize {
+                    ppm.extend_from_slice(&bytes[y * stride..y * stride + pitch]);
+                }
+            }
+            std::fs::write(format!("{dir}/{name}"), ppm).expect("write ppm");
+        };
+
+        // 1) Icons preview: all 17 SDF icons at 20px and 48px + icon button states.
+        {
+            let surf = sdl2::surface::Surface::new(1080, 340, PixelFormatEnum::RGBA8888).expect("surface");
+            let mut canvas = surf.into_canvas().expect("canvas");
+            let creator = canvas.texture_creator();
+            let mut fonts = FontCache::new(&creator);
+            let mut icons = theme::IconCache::new(&creator);
+            canvas.set_draw_color(theme::BG_BASE);
+            canvas.clear();
+
+            let names = [
+                "Monitor", "Controller", "Wifi", "Gear", "Plus", "Refresh", "Lock", "Check",
+                "Close", "Left", "Right", "Res", "Chip", "Gauge", "Timer", "Act", "Search",
+            ];
+            for (i, (&icon, &label)) in theme::ALL_ICONS.iter().zip(names.iter()).enumerate() {
+                let cx = 36 + i as i32 * 62;
+                theme::fill_rounded_rect(&mut canvas, Rect::new(cx - 26, 20, 52, 52), 12, theme::BG_SURFACE);
+                theme::draw_rounded_rect(&mut canvas, Rect::new(cx - 26, 20, 52, 52), 12, theme::BORDER_SUBTLE);
+                theme::draw_icon(&mut canvas, &mut icons, icon, cx, 46, 20, theme::TEXT_PRIMARY);
+                theme::fill_rounded_rect(&mut canvas, Rect::new(cx - 28, 86, 56, 68), 14, theme::BG_SURFACE);
+                theme::draw_icon(&mut canvas, &mut icons, icon, cx, 120, 48, theme::ACCENT_SKY);
+                let (lw, _) = measure_text(label, 11, false);
+                fonts.blit(&mut canvas, (cx - lw / 2, 162), label, 11, false, theme::TEXT_SECONDARY);
+            }
+
+            // Icon buttons: Settings & Refresh (idle, focused/hover, active).
+            let states = [("Idle", false, false), ("Hover / Focus", false, true), ("Active", true, false)];
+            for (idx, &(lbl, active, focused)) in states.iter().enumerate() {
+                let x0 = 60 + idx as i32 * 260;
+                fonts.blit(&mut canvas, (x0, 206), lbl, 14, true, theme::TEXT_SECONDARY);
+                theme::draw_icon_button(&mut canvas, &mut icons, Rect::new(x0, 238, 40, 40), Icon::Gear, active, focused);
+                theme::draw_icon_button(&mut canvas, &mut icons, Rect::new(x0 + 60, 238, 40, 40), Icon::Refresh, active, focused);
+                theme::draw_icon_button(&mut canvas, &mut icons, Rect::new(x0 + 120, 238, 40, 40), Icon::Close, active, focused);
+            }
+            // Toggles: OFF, ON, Pending.
+            fonts.blit(&mut canvas, (840, 206), "Toggles", 14, true, theme::TEXT_SECONDARY);
+            theme::draw_toggle_switch(&mut canvas, 840, 245, Some(false), false);
+            theme::draw_toggle_switch(&mut canvas, 904, 245, Some(true), false);
+            theme::draw_toggle_switch(&mut canvas, 968, 245, None, false);
+            save_ppm(&canvas, "icons_preview.ppm");
+        }
+
+        // 2) Full 1280x800 launcher + open Settings drawer preview.
+        {
+            let (win_w, win_h) = (1280u32, 800u32);
+            let surf = sdl2::surface::Surface::new(win_w, win_h, PixelFormatEnum::RGBA8888).expect("surface");
+            let mut canvas = surf.into_canvas().expect("canvas");
+            let creator = canvas.texture_creator();
+            let mut fonts = FontCache::new(&creator);
+            let mut icons = theme::IconCache::new(&creator);
+            canvas.set_draw_color(theme::BG_BASE);
+            canvas.clear();
+            let layout = compute_grid_layout(win_w, win_h);
+            let pc_label = "Gaming PC · LAN 1.8 ms";
+            let chrome = compute_chrome_layout_for(win_w, win_h, &layout, pc_label, true);
+            theme::fill_vertical_gradient(
+                &mut canvas,
+                Rect::new(0, layout.viewport_top, win_w, 260),
+                Color::RGB(14, 26, 46),
+                theme::BG_BASE,
+            );
+
+            // Synthetic colorful alpha-rounded cover art (200x292).
+            let make_cover = |c1: (u8, u8, u8), c2: (u8, u8, u8)| -> Texture<'_> {
+                let (cw, ch) = (200u32, 292u32);
+                let mut rgb = Vec::with_capacity((cw * ch * 3) as usize);
+                for y in 0..ch {
+                    let ty = y as f32 / ch as f32;
+                    for x in 0..cw {
+                        let tx = x as f32 / cw as f32;
+                        let r = (f32::from(c1.0) * (1.0 - ty) + f32::from(c2.0) * ty + 35.0 * (tx - 0.5).abs()).clamp(0.0, 255.0) as u8;
+                        let g = (f32::from(c1.1) * (1.0 - ty) + f32::from(c2.1) * ty + 20.0 * (1.0 - tx)).clamp(0.0, 255.0) as u8;
+                        let b = (f32::from(c1.2) * (1.0 - ty) + f32::from(c2.2) * ty).clamp(0.0, 255.0) as u8;
+                        rgb.extend_from_slice(&[r, g, b]);
+                    }
+                }
+                let rgba = round_cover_rgba(&rgb, cw, ch);
+                let mut tex = creator.create_texture_static(PixelFormatEnum::RGBA8888, cw, ch).expect("tex");
+                tex.update(None, &rgba, cw as usize * 4).expect("update");
+                tex.set_blend_mode(BlendMode::Blend);
+                tex
+            };
+            let cov1 = make_cover((245, 165, 45), (140, 42, 92));
+            let cov2 = make_cover((72, 185, 225), (28, 45, 128));
+            let cov3 = make_cover((232, 232, 240), (120, 140, 170)); // bright cover to test scrim contrast!
+
+            let card_radius = (layout.card_w / 14).clamp(10, 16);
+            let entries: [(&str, &str, usize); 5] = [
+                ("Desktop", "Stream your PC desktop", 0),
+                ("Cyberpunk 2077", "Playing now", 1),
+                ("Elden Ring", "Yesterday", 2),
+                ("Bright Art Test", "2d ago", 3),
+                ("Hollow Knight", "1w ago", 4),
+            ];
+            for (idx, &(title, sub, kind)) in entries.iter().enumerate() {
+                let is_sel = idx == 1;
+                let is_hover = idx == 2;
+                let mut r = card_rect(idx, &layout, 0.0);
+                if is_sel {
+                    r.y -= 5;
+                }
+                theme::draw_shadow(&mut canvas, r, card_radius, if is_sel { 215 } else { 120 });
+                if is_sel {
+                    theme::draw_card_selection_glow(&mut canvas, r, card_radius);
+                }
+                match kind {
+                    0 => {
+                        theme::fill_rounded_vertical_gradient(&mut canvas, r, card_radius, Color::RGB(23, 52, 88), Color::RGB(10, 18, 32), true, true);
+                        let c = r.center();
+                        theme::fill_circle(&mut canvas, c.x(), r.y() + r.h * 36 / 100, r.w * 34 / 100, Color::RGBA(56, 189, 248, 34));
+                        theme::draw_icon(&mut canvas, &mut icons, Icon::Monitor, c.x(), r.y() + r.h * 38 / 100, r.w * 44 / 100, theme::ACCENT_SKY);
+                    }
+                    1 => { let _ = canvas.copy(&cov1, None, Some(r)); }
+                    2 => { let _ = canvas.copy(&cov2, None, Some(r)); }
+                    3 => { let _ = canvas.copy(&cov3, None, Some(r)); }
+                    _ => {
+                        theme::fill_rounded_vertical_gradient(&mut canvas, r, card_radius, Color::RGB(64, 52, 96), Color::RGB(12, 16, 26), true, true);
+                        let (mw, mh) = measure_text("HK", 68, true);
+                        fonts.blit(&mut canvas, (r.x() + (r.w - mw) / 2, r.y() + r.h / 4 - mh / 2), "HK", 68, true, theme::ACCENT_VIOLET);
+                    }
+                }
+                let scrim_h = 96.min(r.h);
+                theme::fill_rounded_scrim(&mut canvas, Rect::new(r.x(), r.y() + r.h - scrim_h, r.w as u32, scrim_h as u32), card_radius, Color::RGBA(6, 9, 15, 242));
+                if is_sel {
+                    theme::draw_card_selection_frame(&mut canvas, r, card_radius);
+                } else if is_hover {
+                    theme::draw_rounded_stroke(&mut canvas, r, card_radius, 2.0, Color::RGBA(125, 211, 252, 220));
+                } else {
+                    theme::draw_rounded_rect(&mut canvas, r, card_radius, theme::BORDER_SUBTLE);
+                }
+                let sub_c = if idx == 1 { theme::ACCENT_EMERALD } else { theme::TEXT_MUTED };
+                fonts.blit(&mut canvas, (r.x() + 12, r.y() + r.h - 50), title, 16, true, theme::TEXT_PRIMARY);
+                fonts.blit(&mut canvas, (r.x() + 12, r.y() + r.h - 26), sub, 13, false, sub_c);
+            }
+
+            // Top bar with segmented filter track, Settings, and Refresh buttons.
+            theme::fill_vertical_gradient(&mut canvas, Rect::new(0, 0, win_w, HEADER_H as u32), Color::RGBA(16, 22, 35, 250), Color::RGBA(10, 14, 23, 250));
+            canvas.set_draw_color(theme::BORDER_SUBTLE);
+            let _ = canvas.fill_rect(Rect::new(0, HEADER_H - 1, win_w, 1));
+            theme::fill_rounded_rect(&mut canvas, Rect::new(24, HEADER_H / 2 - 15, 6, 30), 3, theme::ACCENT_SKY);
+            let (_, bh) = measure_text(BRAND_TEXT, chrome.brand_px, true);
+            fonts.blit(&mut canvas, (BRAND_X, (HEADER_H - bh) / 2), BRAND_TEXT, chrome.brand_px, true, theme::TEXT_PRIMARY);
+            if let Some(pcr) = chrome.pc_rect {
+                let rad = pcr.height() as i32 / 2;
+                theme::fill_rounded_rect(&mut canvas, pcr, rad, Color::RGBA(28, 36, 52, 232));
+                theme::draw_rounded_rect(&mut canvas, pcr, rad, theme::BORDER_CONTROL);
+                theme::fill_circle(&mut canvas, pcr.x() + 18, pcr.center().y(), 4, theme::ACCENT_EMERALD);
+                let (_, ph) = measure_text(pc_label, theme::PILL_PX, true);
+                fonts.blit(&mut canvas, (pcr.x() + 30, pcr.y() + (pcr.height() as i32 - ph) / 2 + crate::font::visual_center_offset(theme::PILL_PX, true)), pc_label, theme::PILL_PX, true, theme::TEXT_PRIMARY);
+            }
+            let seg_pad = 3;
+            let seg = Rect::new(
+                chrome.filter_rects[0].x() - seg_pad,
+                chrome.filter_rects[0].y() - seg_pad,
+                (chrome.filter_rects[2].right() - chrome.filter_rects[0].x() + seg_pad * 2) as u32,
+                chrome.filter_rects[0].height() + (seg_pad * 2) as u32,
+            );
+            let sr = (chrome.filter_rects[0].height() as i32 / 2) + seg_pad;
+            theme::fill_rounded_rect(&mut canvas, seg, sr, theme::BG_SURFACE);
+            theme::draw_rounded_rect(&mut canvas, seg, sr, theme::BORDER_CONTROL);
+            for (i, r) in chrome.filter_rects.iter().enumerate() {
+                let active = i == 0;
+                if active {
+                    theme::fill_rounded_rect(&mut canvas, *r, r.height() as i32 / 2, theme::ACCENT_SKY);
+                }
+                let lbl = FILTERS[i].label();
+                let (lw, lh) = measure_text(lbl, theme::PILL_PX, true);
+                let c = if active { theme::BG_BASE } else { theme::TEXT_SECONDARY };
+                fonts.blit(&mut canvas, (r.x() + (r.w - lw) / 2, r.y() + (r.h - lh) / 2 + crate::font::visual_center_offset(theme::PILL_PX, true)), lbl, theme::PILL_PX, true, c);
+            }
+            theme::draw_icon_button(&mut canvas, &mut icons, chrome.settings_rect, Icon::Gear, false, true);
+            theme::draw_icon_button(&mut canvas, &mut icons, chrome.refresh_rect, Icon::Refresh, false, false);
+
+            // Footer (drawn before the drawer, matching real render order).
+            canvas.set_draw_color(Color::RGBA(10, 14, 23, 248));
+            let _ = canvas.fill_rect(Rect::new(0, layout.viewport_bottom, win_w, chrome.footer_h));
+            canvas.set_draw_color(theme::BORDER_SUBTLE);
+            let _ = canvas.fill_rect(Rect::new(0, layout.viewport_bottom, win_w, 1));
+            fonts.blit(&mut canvas, (FOOTER_TITLE_X, layout.viewport_bottom + 9), "Cyberpunk 2077", 19, true, theme::TEXT_PRIMARY);
+            fonts.blit(&mut canvas, (FOOTER_TITLE_X, layout.viewport_bottom + 36), "1080p · 90 Hz HEVC10 · Already running on the PC · press A to resume", 13, false, theme::ACCENT_EMERALD);
+
+            // Save unobstructed launcher view first (segmented filter track + Settings & Refresh buttons).
+            save_ppm(&canvas, "header_and_cards_preview.ppm");
+
+            // Now overlay the open Settings drawer on top of the dimmed launcher.
+            canvas.set_blend_mode(BlendMode::Blend);
+            canvas.set_draw_color(Color::RGBA(0, 0, 0, 170));
+            let _ = canvas.fill_rect(Rect::new(0, 0, win_w, win_h));
+            let dlayout = drawer_layout(win_w, win_h);
+            let panel = dlayout.panel;
+            theme::fill_vertical_gradient(&mut canvas, panel, Color::RGB(16, 22, 34), Color::RGB(10, 14, 22));
+            canvas.set_draw_color(theme::BORDER_SUBTLE);
+            let _ = canvas.fill_rect(Rect::new(panel.x(), 0, 1, win_h));
+            let (_, th) = measure_text("Settings", 22, true);
+            fonts.blit(&mut canvas, (panel.x() + 24, (DRAWER_HEADER_H - th) / 2 - 8), "Settings", 22, true, theme::TEXT_PRIMARY);
+            fonts.blit(&mut canvas, (panel.x() + 24, DRAWER_HEADER_H / 2 + 6), "Streaming from Gaming PC", 13, false, theme::TEXT_MUTED);
+            theme::draw_icon_button(&mut canvas, &mut icons, dlayout.close, Icon::Close, false, false);
+            for &(sy, label) in &dlayout.section_labels {
+                fonts.blit(&mut canvas, (panel.x() + 22, sy + 4), label, 11, true, theme::TEXT_MUTED);
+            }
+            let p = prefs();
+            let host = HostSettings { web: Some(false), virtual_display: Some(true), pending: None };
+            for (i, (&row, &r)) in DRAWER_ROWS.iter().zip(&dlayout.rows).enumerate() {
+                let focused = i == 0;
+                if focused {
+                    theme::fill_rounded_rect(&mut canvas, r, 12, Color::RGBA(56, 189, 248, 36));
+                    theme::draw_rounded_stroke(&mut canvas, r, 12, 1.5, theme::with_alpha(theme::BORDER_FOCUS, 220));
+                }
+                let mid = r.y() + r.h / 2;
+                let action_row = matches!(row, DrawerRow::SwitchPc | DrawerRow::Refresh);
+                let ic = if focused || action_row { theme::ACCENT_SKY } else { theme::TEXT_SECONDARY };
+                theme::draw_icon(&mut canvas, &mut icons, row.icon(), r.x() + 22, mid, 19, ic);
+                let (_, tth) = measure_text(row.title(), 15, true);
+                fonts.blit(&mut canvas, (r.x() + 44, mid - tth / 2), row.title(), 15, true, theme::TEXT_PRIMARY);
+                match row.host_setting() {
+                    Some(s) => {
+                        theme::draw_toggle_switch(&mut canvas, r.right() - 12 - theme::TOGGLE_W, mid - theme::TOGGLE_H / 2, host.get(s), false);
+                    }
+                    None if action_row => {
+                        theme::draw_icon(&mut canvas, &mut icons, Icon::ArrowRight, r.right() - 20, mid, 15, theme::TEXT_SECONDARY);
+                    }
+                    None => {
+                        let val = p.value(row, &host);
+                        let (vw, vh) = measure_text(&val, 14, false);
+                        let vx = r.right() - 32 - vw;
+                        let ac = if focused { theme::TEXT_PRIMARY } else { theme::with_alpha(theme::TEXT_MUTED, 165) };
+                        theme::draw_icon(&mut canvas, &mut icons, Icon::ArrowLeft, vx - 14, mid, 13, ac);
+                        fonts.blit(&mut canvas, (vx, mid - vh / 2), &val, 14, false, theme::ACCENT_SKY);
+                        theme::draw_icon(&mut canvas, &mut icons, Icon::ArrowRight, r.right() - 18, mid, 13, ac);
+                    }
+                }
+            }
+            let bar_y = win_h as i32 - DRAWER_HINT_BAR_H;
+            canvas.set_draw_color(theme::BORDER_SUBTLE);
+            let _ = canvas.fill_rect(Rect::new(panel.x() + 16, bar_y, panel.width().saturating_sub(32), 1));
+            fonts.blit(&mut canvas, (panel.x() + 22, bar_y + 10), "A / D-Pad Change  ·  B Close", 12, false, theme::TEXT_MUTED);
+
+            save_ppm(&canvas, "launcher_preview.ppm");
+        }
     }
 }

@@ -386,6 +386,10 @@ const GAMEPAD_SHORTCUTS: &[(&str, &str, bool)] = &[
 ];
 const KEYBOARD_SHORTCUTS: &[(&str, &str, bool)] = &[
     ("F3", "Cycle HUD", false),
+    ("F11", "Fullscreen", false),
+    ("Ctrl+Shift+A", "Mute audio", false),
+    ("Ctrl+Shift+Up/Down", "Bitrate cap", false),
+    ("Ctrl+Shift+P / K / R", "Pacing / Keyframe / Reconnect", false),
     ("Ctrl+Shift+M", "Mouse abs/rel (FPS)", false),
     ("Ctrl+Shift+L", "Launcher", true),
     ("Ctrl+Shift+Q", "Quit", false),
@@ -506,7 +510,9 @@ fn draw_help_overlay(canvas: &mut Canvas<Window>, fonts: &mut FontCache<'_>, has
         };
         if ink == HelpInk::Keys {
             let (cw, ch) = help_item_size(px, text, ink);
-            theme::fill_rounded_rect(canvas, Rect::new(x, y, cw.max(1) as u32, ch.max(1) as u32), 6, Color::RGBA(255, 255, 255, 18));
+            let chip = Rect::new(x, y - 2, cw.max(1) as u32, (ch + 4).max(1) as u32);
+            theme::fill_rounded_rect(canvas, chip, 6, Color::RGBA(255, 255, 255, 20));
+            theme::draw_rounded_rect(canvas, chip, 6, theme::BORDER_CONTROL);
             fonts.draw_text(canvas, x + KEY_CAP_PAD, y, text, px, bold, color);
         } else {
             fonts.draw_text(canvas, x, y, text, px, bold, color);
