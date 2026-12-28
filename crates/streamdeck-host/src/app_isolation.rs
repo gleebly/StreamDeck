@@ -1,4 +1,5 @@
 use crate::steam::AppLaunchInfo;
+#[cfg(any(target_os = "linux", test))]
 use std::collections::{HashMap, HashSet};
 #[cfg(target_os = "linux")]
 use std::process::Command;
@@ -18,6 +19,7 @@ pub const APP_AUDIO_SINK_NAME: &str = "streamdeck_app_audio";
 pub const APP_AUDIO_MONITOR_NAME: &str = "streamdeck_app_audio.monitor";
 
 /// Metadata about a compositor window returned by KWin (`WindowsRunner` + `getWindowInfo`).
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KwinWindow {
     pub uuid: String,
@@ -37,6 +39,7 @@ pub struct KwinWindow {
 }
 
 /// Rank tuple for comparing matched candidate windows (higher is better).
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct WindowRank {
     pub tier: u8,

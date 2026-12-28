@@ -102,7 +102,7 @@ impl AudioEncoder {
 
     fn start_with_device(
         test_tone: bool,
-        device: Option<&str>,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] device: Option<&str>,
         #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] watch_default_sink: bool,
         audio_tx: SyncSender<Vec<u8>>,
     ) -> Result<Self> {
