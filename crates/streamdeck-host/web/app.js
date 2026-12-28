@@ -78,46 +78,84 @@
     focusEl(defaultFocus($(name)));
   }
 
-  // One line of status at the bottom of the picture (in the middle while there is no picture yet).
   let toastTimer = 0;
   let countdownTimer = 0;
+  let isWaiting = false;
+
   function toast(text, ms) {
-    const el = $('toast');
     clearInterval(countdownTimer);
-    el.textContent = text;
-    el.hidden = !text;
     clearTimeout(toastTimer);
+    const el = $('toast');
+    if (isWaiting) {
+      el.hidden = true;
+      $('waitText').textContent = text || 'Connecting…';
+      $('waitHost').textContent = hostName();
+      $('waitSub').hidden = true;
+      $('waitSub').textContent = '';
+      return;
+    }
+    el.textContent = text || '';
+    el.hidden = !text;
     if (text && ms) toastTimer = setTimeout(() => { el.hidden = true; }, ms);
   }
-  // "<what happened> / Trying again in N s", counting down to `at` (a performance.now() time).
+
+  // "<what happened>" with a separate live countdown line while waiting to retry.
   function countdown(text, at) {
+    clearInterval(countdownTimer);
+    clearTimeout(toastTimer);
+    $('toast').hidden = true;
+    $('waitText').textContent = text;
+    $('waitHost').textContent = hostName();
+    const sub = $('waitSub');
+    sub.hidden = false;
     const render = () => {
       const left = Math.max(1, Math.ceil((at - performance.now()) / 1000));
-      $('toast').textContent = text + '\nTrying again in ' + left + ' s. Back opens the menu.';
+      sub.textContent = 'Trying again in ' + left + ' s…';
     };
-    toast(text);
     render();
     countdownTimer = setInterval(render, 500);
   }
-  // A hint for the remote; never over a status that is still current.
+
+  // A hint for the remote; never over a waiting status card.
   let hintAt = 0;
   function hint(text) {
-    if (document.body.classList.contains('waiting')) return;
+    if (isWaiting) return;
     const now = performance.now();
     if (now - hintAt < 1500 && $('toast').textContent === text) return;
     hintAt = now;
     toast(text, 3500);
   }
+
   function setWaiting(on) {
-    document.body.classList.toggle('waiting', !!on);
+    isWaiting = !!on;
+    document.body.classList.toggle('waiting', isWaiting);
+    $('waitOverlay').hidden = !isWaiting;
+    if (!isWaiting) {
+      clearInterval(countdownTimer);
+      $('waitSub').hidden = true;
+      $('waitSub').textContent = '';
+    } else {
+      $('toast').hidden = true;
+      $('waitHost').textContent = hostName();
+    }
   }
+
   function setStatus(id, text, isError) {
     const el = $(id);
     el.textContent = text || '';
     el.classList.toggle('error', !!isError);
   }
 
-  let status = { host: 'the PC', input: true, audio: true };
+  function setGamepadNote(text, kind) {
+    const row = $('gamepadRow');
+    const note = $('gamepadNote');
+    note.textContent = text || '';
+    note.classList.toggle('pad-ready', kind === 'ready');
+    note.classList.toggle('warn', kind === 'warn');
+    row.hidden = !text;
+  }
+
+  let status = { host: 'the PC', input: true, audio: true, av1: false };
   let bootTimer = 0;
   function hostName() {
     return status.host && status.host !== 'the PC' ? status.host : location.hostname;
@@ -126,7 +164,7 @@
   async function boot() {
     clearTimeout(bootTimer);
     if (!window.isSecureContext) {
-      $('gamepadNote').textContent = 'This page is not on HTTPS, so the browser hides controllers from it.';
+      setGamepadNote('HTTP mode: browsers hide controllers until opened on HTTPS.', 'warn');
     }
     if (!window.RTCPeerConnection) {
       setStatus('loadingText', 'This browser cannot play StreamDeck streams (it has no WebRTC). Try another browser '
@@ -146,7 +184,9 @@
       return;
     }
     document.querySelectorAll('.host').forEach((el) => { el.textContent = status.host; });
+    $('av1Badge').hidden = !status.av1;
     renderAllSettings();
+    renderHomeSummary();
     show(status.paired ? 'home' : 'pair');
   }
   $('retryNow').addEventListener('click', () => {
@@ -163,7 +203,9 @@
   function renderCode() {
     const boxes = $('codeBoxes').children;
     for (let i = 0; i < boxes.length; i++) {
-      boxes[i].textContent = code[i] || '';
+      const ch = code[i] || '';
+      boxes[i].textContent = ch;
+      boxes[i].classList.toggle('filled', !!ch);
       boxes[i].classList.toggle('next', codeAsked && i === code.length);
     }
     $('codeBoxes').setAttribute('aria-label', 'Code: ' + (code ? code.split('').join(' ') : 'empty'));
@@ -254,28 +296,66 @@
   renderCode();
 
   // ----------------------------------------------------------------------------------------------------- settings
+  // Session state referenced by renderLiveBitrate() during initial render.
+  let pc = null;
+  let sessionId = null;
+  let streaming = false; // the user wants a stream (reconnects keep it so)
+  let channels = { input: null, pad: null };
+  let current = null; // settings of the running stream
+  let hostRate = { applied: 0, max: 0 };
+  let reconnectTimer = 0;
+  let disconnectTimer = 0;
+  let wakeLock = null;
+
   // Each setting is a row (a button) with its value: left and right change it, OK steps forward. The same setting may
   // appear twice (on the start screen and in the menu's Quality page); every copy shows the one value.
   const TV_UA = /Web0S|webOS|Tizen|SMART-TV|SmartTV|Android TV|BRAVIA|CrKey|AFT[A-Z]|HbbTV|NetCast|VIDAA|Roku/i;
   const DEVICE_NAME_OPTIONS = deviceNameOptions();
+  const PRESETS = {
+    wifi: { resolution: '1920x1080', fps: '60', kbps: '15000' },
+    balanced: { resolution: '1920x1080', fps: '60', kbps: '25000' },
+    crisp: { resolution: '1920x1080', fps: '60', kbps: '35000' },
+    ultra: { resolution: '1920x1080', fps: '60', kbps: '50000' },
+    cinema4k: { resolution: '3840x2160', fps: '60', kbps: '65000' },
+  };
+  const NAMED_PRESETS = ['wifi', 'balanced', 'crisp', 'ultra', 'cinema4k'];
+
   const SETTINGS = {
     deviceName: { value: DEVICE_NAME_OPTIONS[0][0], options: DEVICE_NAME_OPTIONS },
+    preset: { value: 'crisp',
+      options: [['wifi', 'Wi-Fi Safe'], ['balanced', 'Balanced'], ['crisp', 'Crisp TV'], ['ultra', 'Ultra'],
+        ['cinema4k', '4K Cinema'], ['custom', 'Custom']] },
     resolution: { value: '1920x1080',
       options: [['1280x720', '720p'], ['1920x1080', '1080p'], ['2560x1440', '1440p'], ['3840x2160', '4K']] },
     fps: { value: '60', options: [['30', '30'], ['60', '60'], ['90', '90'], ['120', '120']] },
-    kbps: { value: '20000',
-      options: [['10000', '10 Mbps'], ['20000', '20 Mbps'], ['35000', '35 Mbps'], ['50000', '50 Mbps'], ['80000', '80 Mbps']] },
+    kbps: { value: '35000',
+      options: [['10000', '10 Mbps'], ['15000', '15 Mbps'], ['20000', '20 Mbps'], ['25000', '25 Mbps'],
+        ['35000', '35 Mbps'], ['50000', '50 Mbps'], ['65000', '65 Mbps'], ['80000', '80 Mbps']] },
+    fit: { value: 'fit',
+      options: [['fit', 'Fit'], ['fill', 'Fill screen'], ['safe', 'TV safe (95%)']] },
     audio: { toggle: true, value: true },
     input: { toggle: true, value: true },
     keyboard: { toggle: true, value: !TV_UA.test(navigator.userAgent) },
   };
+
   Object.keys(SETTINGS).forEach((name) => {
+    if (name === 'preset') return;
     const s = SETTINGS[name];
     const saved = store.get('setting.' + name, null);
     if (saved === null) return;
     if (s.toggle) s.value = !!saved;
     else if (optionIndex(s, String(saved)) >= 0) s.value = String(saved);
   });
+
+  function detectPreset(resolution, fps, kbps) {
+    for (let i = 0; i < NAMED_PRESETS.length; i++) {
+      const key = NAMED_PRESETS[i];
+      const p = PRESETS[key];
+      if (p.resolution === resolution && p.fps === fps && p.kbps === kbps) return key;
+    }
+    return 'custom';
+  }
+  SETTINGS.preset.value = detectPreset(SETTINGS.resolution.value, SETTINGS.fps.value, SETTINGS.kbps.value);
 
   function optionIndex(s, value) {
     for (let i = 0; i < s.options.length; i++) if (s.options[i][0] === value) return i;
@@ -285,6 +365,30 @@
     const s = SETTINGS[name];
     const i = optionIndex(s, s.value);
     return i >= 0 ? s.options[i][1] : s.value;
+  }
+
+  function applyVideoFit() {
+    const fit = SETTINGS.fit.value;
+    document.body.classList.toggle('fit-fill', fit === 'fill');
+    document.body.classList.toggle('fit-safe', fit === 'safe');
+  }
+
+  function renderHomeSummary() {
+    const box = $('homeSummary');
+    if (!box) return;
+    while (box.firstChild) box.removeChild(box.firstChild);
+    const items = [
+      optionLabel('resolution') + ' · ' + SETTINGS.fps.value + ' fps',
+      optionLabel('kbps'),
+      optionLabel('fit'),
+      settingOn('audio') ? 'Sound on' : 'Muted',
+    ];
+    for (let i = 0; i < items.length; i++) {
+      const chip = document.createElement('span');
+      chip.className = 'badge';
+      chip.textContent = items[i];
+      box.appendChild(chip);
+    }
   }
 
   // Why a setting cannot be changed here, or '' when it can.
@@ -307,6 +411,14 @@
       if (s.toggle) {
         text = locked || (s.value ? 'On' : 'Off');
         el.setAttribute('aria-pressed', String(!locked && s.value));
+      } else if (name === 'preset') {
+        const i = NAMED_PRESETS.indexOf(s.value);
+        text = optionLabel(name);
+        const arrows = el.querySelectorAll('[data-step]');
+        if (arrows.length === 2) {
+          arrows[0].classList.toggle('end', i === 0);
+          arrows[1].classList.toggle('end', i === NAMED_PRESETS.length - 1);
+        }
       } else {
         const i = optionIndex(s, s.value);
         text = optionLabel(name);
@@ -321,16 +433,58 @@
   }
   function renderAllSettings() {
     Object.keys(SETTINGS).forEach(renderSetting);
+    applyVideoFit();
+    renderHomeSummary();
+    renderLiveBitrate();
+  }
+
+  function syncPreset(save) {
+    const next = detectPreset(SETTINGS.resolution.value, SETTINGS.fps.value, SETTINGS.kbps.value);
+    if (SETTINGS.preset.value !== next) {
+      SETTINGS.preset.value = next;
+      if (save !== false) store.set('setting.preset', next);
+      renderSetting('preset');
+    }
   }
 
   function setSetting(name, value, save) {
     const s = SETTINGS[name];
+    if (name === 'preset') {
+      if (!PRESETS[value]) {
+        if (s.value === value) return;
+        s.value = value;
+        renderSetting('preset');
+        return;
+      }
+      const p = PRESETS[value];
+      s.value = value;
+      if (save !== false) store.set('setting.preset', value);
+      SETTINGS.resolution.value = p.resolution;
+      SETTINGS.fps.value = p.fps;
+      SETTINGS.kbps.value = p.kbps;
+      if (save !== false) {
+        store.set('setting.resolution', p.resolution);
+        store.set('setting.fps', p.fps);
+        store.set('setting.kbps', p.kbps);
+      }
+      renderSetting('preset');
+      renderSetting('resolution');
+      renderSetting('fps');
+      renderSetting('kbps');
+      renderHomeSummary();
+      renderLiveBitrate();
+      return;
+    }
     if (s.value === value) return;
     s.value = value;
     if (save !== false) store.set('setting.' + name, value);
     renderSetting(name);
+    if (name === 'resolution' || name === 'fps' || name === 'kbps') syncPreset(save);
+    if (name === 'fit') applyVideoFit();
     if (name === 'input') renderSetting('keyboard');
     if (name === 'keyboard') keyboardChanged();
+    if (name === 'kbps') renderLiveBitrate();
+    renderHomeSummary();
   }
 
   // Steps a setting: toggles flip; lists move by `delta`, wrapping only when `wrap` (OK), stopping at the ends for
@@ -340,6 +494,15 @@
     if (settingLocked(name)) return;
     if (s.toggle) {
       setSetting(name, !s.value);
+      return;
+    }
+    if (name === 'preset') {
+      const idx = NAMED_PRESETS.indexOf(s.value);
+      let nextIdx;
+      if (idx < 0) nextIdx = delta >= 0 ? 0 : NAMED_PRESETS.length - 1;
+      else if (wrap) nextIdx = (idx + delta + NAMED_PRESETS.length) % NAMED_PRESETS.length;
+      else nextIdx = Math.max(0, Math.min(NAMED_PRESETS.length - 1, idx + delta));
+      setSetting('preset', NAMED_PRESETS[nextIdx]);
       return;
     }
     const n = s.options.length;
@@ -372,15 +535,6 @@
   }
 
   // ------------------------------------------------------------------------------------------------------ session
-  let pc = null;
-  let sessionId = null;
-  let streaming = false; // the user wants a stream (reconnects keep it so)
-  let channels = { input: null, pad: null };
-  let current = null; // settings of the running stream
-  let reconnectTimer = 0;
-  let disconnectTimer = 0;
-  let wakeLock = null;
-
   // What this browser decodes: every H.264 profile-level-id it lists (the PC encodes the best of them; most list
   // High or Main besides the Constrained Baseline every browser has), and its codec names for the PC's log.
   function receiverCodecs() {
@@ -404,9 +558,9 @@
   // so the PC sends AV1 only when the answer is power-efficient (hardware).
   async function av1InHardware(s) {
     if (!navigator.mediaCapabilities || !navigator.mediaCapabilities.decodingInfo) return false;
-    const video = { contentType: 'video/AV1', width: s.width, height: s.height, bitrate: s.kbps * 1000, framerate: s.fps };
+    const videoInfo = { contentType: 'video/AV1', width: s.width, height: s.height, bitrate: s.kbps * 1000, framerate: s.fps };
     try {
-      const info = await navigator.mediaCapabilities.decodingInfo({ type: 'webrtc', video: video });
+      const info = await navigator.mediaCapabilities.decodingInfo({ type: 'webrtc', video: videoInfo });
       return !!(info.supported && info.smooth && info.powerEfficient);
     } catch (e) {
       return false; // older browsers know no 'webrtc' type
@@ -438,6 +592,7 @@
     }
     pc = null;
     channels = { input: null, pad: null };
+    hostRate = { applied: 0, max: 0 };
     lastStats = null;
     lastSound = null;
     video.srcObject = null;
@@ -447,11 +602,12 @@
     clearTimeout(reconnectTimer);
     streaming = true;
     current = wantedSettings();
+    hostRate = { applied: current.kbps, max: current.kbps };
     setStatus('homeStatus', '');
     hideScreensForStream();
     armBackTrap();
     setWaiting(true);
-    toast('Connecting to ' + hostName() + '…\nBack opens the menu.');
+    toast('Connecting to ' + hostName() + '…');
     try {
       if (document.documentElement.requestFullscreen && !document.fullscreenElement) {
         document.documentElement.requestFullscreen().catch(() => {});
@@ -480,8 +636,6 @@
   }
 
   // Errors that do not go away by waiting: the browser refused the PC's offer, or the PC refused the request.
-  // Network failures (TypeError from fetch), a stream that ended meanwhile (409) and the PC failing to start a
-  // capture (500, say while the monitor wakes up) are worth another try.
   function isPermanent(e) {
     if (typeof DOMException !== 'undefined' && e instanceof DOMException) return true;
     return e.status === 400 || e.status === 403 || e.status === 404;
@@ -505,7 +659,7 @@
         // Sound may need a gesture first; the picture never does.
         video.muted = true;
         video.play().catch(() => {});
-        if (current.audio && soundOn) toast('Press OK (or click) for sound.', 5000);
+        if (current.audio && soundOn) toast('Sound muted by browser — press OK to unmute.', 6000);
       });
     };
     conn.ondatachannel = (e) => {
@@ -526,18 +680,19 @@
         retryMs = FIRST_RETRY_MS;
         iceFailures = 0;
         setWaiting(false);
-        toast('', 0);
+        if (soundBlocked()) toast('Sound muted by browser — press OK to unmute.', 6000);
+        else toast('', 0);
         showMenuButton();
+        renderMenuStreamMeta();
         clearTimeout(disconnectTimer);
       } else if (conn.connectionState === 'failed' || conn.connectionState === 'closed') {
         iceFailures += 1;
         if (iceFailures >= 2) {
-          retry('Media connection blocked. Allow UDP ports 47991-47995 on the host PC firewall (sudo ufw allow 47991:47995/udp).');
+          retry('Media connection blocked. Allow UDP ports 47991–47995 on the host PC firewall.');
         } else {
           retry('The connection to the PC broke.');
         }
       } else if (conn.connectionState === 'disconnected') {
-        // Browsers wait up to half a minute before calling this "failed"; the PC is either back within seconds or gone.
         clearTimeout(disconnectTimer);
         disconnectTimer = setTimeout(() => {
           if (pc === conn && conn.connectionState === 'disconnected') retry('The PC stopped answering.');
@@ -555,6 +710,16 @@
     if (pc !== conn) return;
     sessionId = offer.id;
     videoName = offer.video || 'H.264';
+    if (offer.width && offer.height) {
+      current.width = offer.width;
+      current.height = offer.height;
+    }
+    if (offer.fps) current.fps = offer.fps;
+    if (offer.kbps) {
+      current.kbps = offer.kbps;
+      hostRate = { applied: offer.kbps, max: offer.kbps };
+    }
+    renderMenuStreamMeta();
     await conn.setRemoteDescription({ type: 'offer', sdp: offer.sdp });
     const answer = await conn.createAnswer();
     await conn.setLocalDescription({ type: 'answer', sdp: stereo(answer.sdp) });
@@ -608,7 +773,6 @@
   function hideScreensForStream() {
     screens.forEach((s) => { $(s).hidden = true; });
     $('stats').hidden = !store.get('stats', false);
-    // A reconnect while the menu is open leaves its focus alone.
     if ($('menu').hidden) video.focus();
   }
 
@@ -619,9 +783,16 @@
 
   // ---------------------------------------------------------------------------------------------- host messages
   function onHostMessage(data) {
-    if (!(data instanceof ArrayBuffer) || data.byteLength < 7) return;
+    if (!(data instanceof ArrayBuffer) || data.byteLength < 1) return;
     const v = new DataView(data);
-    if (v.getUint8(0) === 1) rumble(v.getUint16(1, true), v.getUint16(3, true), v.getUint16(5, true));
+    const kind = v.getUint8(0);
+    if (kind === 1 && data.byteLength >= 7) {
+      rumble(v.getUint16(1, true), v.getUint16(3, true), v.getUint16(5, true));
+    } else if (kind === 2 && data.byteLength >= 9) {
+      hostRate = { applied: v.getUint32(1, true), max: v.getUint32(5, true) };
+      renderLiveBitrate();
+      renderMenuStreamMeta();
+    }
   }
 
   function rumble(low, high, ms) {
@@ -660,6 +831,24 @@
     out[0] = 2;
     out.set(eventBytes, 1);
     ch.send(out);
+  }
+
+  function sendLiveBitrate(kbps) {
+    const ch = channels.input;
+    if (!ch || ch.readyState !== 'open') return false;
+    const out = new Uint8Array(5);
+    const v = new DataView(out.buffer);
+    out[0] = 4;
+    v.setUint32(1, Math.round(kbps) >>> 0, true);
+    ch.send(out);
+    return true;
+  }
+
+  function sendRefreshKeyframe() {
+    const ch = channels.input;
+    if (!ch || ch.readyState !== 'open') return false;
+    ch.send(new Uint8Array([5]));
+    return true;
   }
 
   function sendAlive() {
@@ -914,7 +1103,6 @@
     if (scope === $('pair') && pairKey(e)) return;
     const k = navKey(e);
     if (k === 'back') {
-      // A held Back steps back once (and a held Esc that just opened the menu does not close it again).
       if (e.repeat) {
         if (menuOpen) e.preventDefault();
         return;
@@ -927,9 +1115,8 @@
       e.preventDefault();
       navigate(scope, k);
     } else if (k === 'enter' && !ensureFocus(scope)) {
-      e.preventDefault(); // this OK only put the focus back on the screen
+      e.preventDefault();
     }
-    // OK on a focused button: the browser presses it.
   }, true);
 
   function pairKey(e) {
@@ -964,18 +1151,18 @@
       return;
     }
     if (keys) {
-      const code = KEYS[e.code];
-      if (!code) return;
+      const keyCode = KEYS[e.code];
+      if (!keyCode) return;
       e.preventDefault();
       // Esc held for a second opens the menu after all: a remote whose Back is Esc is never stuck in the game.
-      if (code === KEYS.Escape && !e.repeat) escDownAt = performance.now();
-      if (code === KEYS.Escape && e.repeat && heldKeys.has(code) && performance.now() - escDownAt > 900) {
+      if (keyCode === KEYS.Escape && !e.repeat) escDownAt = performance.now();
+      if (keyCode === KEYS.Escape && e.repeat && heldKeys.has(keyCode) && performance.now() - escDownAt > 900) {
         openMenu();
         return;
       }
-      if (e.repeat || heldKeys.has(code)) return;
-      heldKeys.add(code);
-      sendEvent(encodeKey(code, true));
+      if (e.repeat || heldKeys.has(keyCode)) return;
+      heldKeys.add(keyCode);
+      sendEvent(encodeKey(keyCode, true));
       return;
     }
     // Keys stay on this screen.
@@ -989,20 +1176,20 @@
       wakeUi();
       hint('OK or Back opens the menu.');
     } else if (isTypingKey(e) && current && current.input && !settingLocked('keyboard')) {
-      hint('This keyboard does not reach the PC. Turn on Keyboard and mouse in the menu (Back or Ctrl + Shift + M).');
+      hint('Keyboard stays on this screen. Turn on Keyboard and mouse in the menu.');
     }
   }
 
   document.addEventListener('keyup', (e) => {
-    const code = KEYS[e.code];
-    if (!code || !heldKeys.has(code)) return;
+    const keyCode = KEYS[e.code];
+    if (!keyCode || !heldKeys.has(keyCode)) return;
     e.preventDefault();
-    heldKeys.delete(code);
-    sendEvent(encodeKey(code, false));
+    heldKeys.delete(keyCode);
+    sendEvent(encodeKey(keyCode, false));
   });
 
   function releaseEverything() {
-    heldKeys.forEach((code) => sendEvent(encodeKey(code, false)));
+    heldKeys.forEach((keyCode) => sendEvent(encodeKey(keyCode, false)));
     heldKeys.clear();
     if (mouseButtons) {
       mouseButtons = 0;
@@ -1037,13 +1224,15 @@
     sendEvent(encodeMouse(dx, dy, wheel, mouseButtons, at));
   }
 
-  // Where in the picture a point on the page is, 0..65535 each way, or null outside it (the letterbox bars).
+  // Where in the picture a point on the page is, 0..65535 each way, or null outside it (letterbox bars in fit/safe).
   function pictureAt(clientX, clientY) {
     const vw = video.videoWidth;
     const vh = video.videoHeight;
     if (!vw || !vh) return null;
     const r = video.getBoundingClientRect();
-    const scale = Math.min(r.width / vw, r.height / vh);
+    const scale = SETTINGS.fit.value === 'fill'
+      ? Math.max(r.width / vw, r.height / vh)
+      : Math.min(r.width / vw, r.height / vh);
     const w = vw * scale;
     const h = vh * scale;
     const x = (clientX - r.left - (r.width - w) / 2) / w;
@@ -1088,10 +1277,8 @@
     const soundWasBlocked = soundBlocked();
     unlockSound();
     wakeUi();
-    // The release has to reach us even when the pointer has left the picture by then.
     try { video.setPointerCapture(e.pointerId); } catch (err) { /* pointer gone already */ }
     if (!keysOn()) {
-      // A watcher's tap, or a magic remote's OK: the menu (once there is sound, if this click brought it).
       if (streaming && $('menu').hidden && e.button === 0 && !(soundWasBlocked && !soundBlocked())) {
         e.preventDefault();
         openMenu();
@@ -1167,7 +1354,6 @@
     if (!streaming) return;
     if (inputOn()) {
       flushMouse();
-      // What is held, again and again: a lost release cannot leave a key down on the PC.
       if (now - lastHeld >= 100) {
         sendSnapshot(encodeHeld());
         lastHeld = now;
@@ -1178,18 +1364,14 @@
       lastAlive = now;
     }
   }
-  // Timers rather than animation frames: those stop while the page is hidden and run at the display's pace.
   setInterval(tick, 4);
 
   // -------------------------------------------------------------------------------------------------------- menu
-  let soundOn = true; // the menu's Sound row, for this stream and the next
+  let soundOn = true;
 
-  // Sound was asked for but the browser held it back until someone presses something.
   function soundBlocked() {
     return streaming && !!current && current.audio && soundOn && video.muted;
   }
-  // Called in a key press or a click, which lets the browser play sound. Should it still refuse (a key that does not
-  // count, such as Esc), the picture goes on without sound.
   function unlockSound() {
     if (!soundBlocked()) return;
     video.muted = false;
@@ -1197,13 +1379,68 @@
     if (p && p.catch) p.catch(() => { video.muted = true; video.play().catch(() => {}); });
   }
 
+  function formatMbpsShort(kbps) {
+    const mbps = kbps / 1000;
+    return (Math.round(mbps) === mbps ? String(mbps) : mbps.toFixed(1)) + 'M';
+  }
+
+  function renderLiveBitrate() {
+    const el = $('liveBitrate');
+    if (!el) return;
+    const s = SETTINGS.kbps;
+    const i = optionIndex(s, s.value);
+    el.querySelector('.text').textContent = optionLabel('kbps');
+    const arrows = el.querySelectorAll('[data-step]');
+    if (arrows.length === 2) {
+      arrows[0].classList.toggle('end', i <= 0);
+      arrows[1].classList.toggle('end', i >= s.options.length - 1);
+    }
+    const auto = $('liveBitrateAuto');
+    if (streaming && hostRate.max > 0 && hostRate.applied > 0 && hostRate.applied < hostRate.max) {
+      auto.textContent = '(auto ' + formatMbpsShort(hostRate.applied) + ')';
+      auto.hidden = false;
+    } else {
+      auto.textContent = '';
+      auto.hidden = true;
+    }
+  }
+
+  function stepLiveBitrate(delta, wrap) {
+    const s = SETTINGS.kbps;
+    const n = s.options.length;
+    const i = optionIndex(s, s.value);
+    const next = wrap ? (i + delta + n) % n : Math.max(0, Math.min(n - 1, i + delta));
+    const val = s.options[next][0];
+    setSetting('kbps', val);
+    const num = Number(val);
+    if (current) current.kbps = num;
+    hostRate = { applied: num, max: num };
+    sendLiveBitrate(num);
+    renderLiveBitrate();
+    renderMenuStreamMeta();
+  }
+
+  function renderMenuStreamMeta() {
+    const el = $('menuStreamMeta');
+    if (!el) return;
+    if (!current) {
+      el.textContent = '';
+      return;
+    }
+    const codec = videoName || 'H.264';
+    const rateText = hostRate.max > 0 && hostRate.applied > 0 && hostRate.applied < hostRate.max
+      ? formatMbpsShort(hostRate.applied) + ' of ' + formatMbpsShort(hostRate.max)
+      : formatMbpsShort(current.kbps);
+    el.textContent = current.width + '×' + current.height + ' · ' + current.fps + ' fps · ' + codec + ' · ' + rateText;
+  }
+
   function openMenu() {
     const menu = $('menu');
     if (!streaming || !menu.hidden) return;
     releaseEverything();
     if (document.pointerLockElement && document.exitPointerLock) document.exitPointerLock();
-    menuPadPrev = lastPadButtons; // what was held already is no press in the menu
-    if (!document.body.classList.contains('waiting')) toast('', 0); // a hint has done its work; a status stays
+    menuPadPrev = lastPadButtons;
+    if (!isWaiting) toast('', 0);
     showMenuPage('main');
     menu.hidden = false;
     renderMenu();
@@ -1223,6 +1460,7 @@
   function showMenuPage(name) {
     $('menuMain').hidden = name !== 'main';
     $('menuQuality').hidden = name !== 'quality';
+    $('menuTitle').textContent = name === 'quality' ? 'Quality & resolution' : 'StreamDeck';
   }
 
   function setRow(id, text, on) {
@@ -1237,12 +1475,14 @@
     setRow('sound', soundOn ? (video.muted ? 'Press OK' : 'On') : 'Off', soundOn);
     const stats = !!store.get('stats', false);
     setRow('toggleStats', stats ? 'On' : 'Off', stats);
-    setRow('quality', optionLabel('resolution') + ' · ' + SETTINGS.fps.value + ' fps · ' + optionLabel('kbps'));
+    setRow('quality', optionLabel('resolution') + ' · ' + SETTINGS.fps.value + ' fps');
+    renderLiveBitrate();
+    renderSetting('fit');
+    renderMenuStreamMeta();
     $('menuKeyboard').hidden = !withInput;
     $('lockMouse').hidden = !withInput || !settingOn('keyboard') || !video.requestPointerLock;
     $('fullscreen').hidden = !document.documentElement.requestFullscreen;
     setRow('fullscreen', document.fullscreenElement ? 'On' : 'Off', !!document.fullscreenElement);
-    // A row that just went away took the focus with it.
     ensureFocus($('menu'));
   }
 
@@ -1257,9 +1497,17 @@
   $('resume').addEventListener('click', closeMenu);
   $('menuButton').addEventListener('click', toggleMenu);
   $('stop').addEventListener('click', stopStream);
+  $('liveBitrate').addEventListener('click', (e) => {
+    const arrow = e.target && e.target.closest ? e.target.closest('[data-step]') : null;
+    stepLiveBitrate(arrow ? Number(arrow.getAttribute('data-step')) : 1, !arrow);
+  });
+  $('refreshPicture').addEventListener('click', () => {
+    const sent = sendRefreshKeyframe();
+    closeMenu();
+    toast(sent ? 'Refreshing picture…' : 'Stream is still connecting.', 2200);
+  });
   $('sound').addEventListener('click', () => {
     if (soundBlocked()) {
-      // "Press OK": this press is the one the browser waited for.
       unlockSound();
       renderMenu();
       return;
@@ -1294,7 +1542,7 @@
     renderMenu();
   });
 
-  // The Quality page: changes show at once, take effect with Apply (a new stream), and are undone by Back.
+  // The Quality page: resolution/fps changes reconnect on Apply; bitrate-only changes apply live with zero reconnect.
   let qualityBefore = null;
   const QUALITY = ['resolution', 'fps', 'kbps'];
   $('quality').addEventListener('click', () => {
@@ -1316,10 +1564,26 @@
   $('qualityBack').addEventListener('click', leaveQuality);
   $('applyQuality').addEventListener('click', () => {
     const want = wantedSettings();
+    const prev = qualityBefore;
     qualityBefore = null;
-    if (current && want.width === current.width && want.height === current.height && want.fps === current.fps
-      && want.kbps === current.kbps) {
-      leaveQuality();
+    const sameRes = prev && prev.resolution === SETTINGS.resolution.value;
+    const sameFps = prev && prev.fps === SETTINGS.fps.value;
+    if (sameRes && sameFps) {
+      if (current && want.kbps !== current.kbps) {
+        current.kbps = want.kbps;
+        hostRate = { applied: want.kbps, max: want.kbps };
+        sendLiveBitrate(want.kbps);
+        renderLiveBitrate();
+        renderMenuStreamMeta();
+        showMenuPage('main');
+        renderMenu();
+        focusEl($('quality'));
+        toast('Bitrate updated to ' + optionLabel('kbps') + '.', 2200);
+        return;
+      }
+      showMenuPage('main');
+      renderMenu();
+      focusEl($('quality'));
       return;
     }
     restartStream();
@@ -1337,12 +1601,6 @@
   }
 
   // ----------------------------------------------------------------------------------------------------- TV remote
-  // Arrows move the focus to the nearest control in their direction on the screen in front (or in the menu), never
-  // out of it and never around the edge. Left and right change a setting row instead. OK presses (the browser does
-  // that for a focused button). Back goes back: the menu's Quality page to the menu, the menu to the game, a typed
-  // code digit by digit; on the start and pairing screens it is left to the browser.
-
-  // The screen or menu the remote works, or null while only the picture shows.
   function uiScope() {
     if (!$('menu').hidden) return $('menu');
     for (let i = 0; i < screens.length; i++) if (!$(screens[i]).hidden) return $(screens[i]);
@@ -1367,20 +1625,15 @@
   function focusEl(el) {
     if (!el) return;
     el.focus();
-    try { el.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (e) { /* old browser: focus scrolled */ }
+    try { el.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (e) { /* old browser */ }
   }
 
-  // Puts the focus back on the scope when it got lost (a click on the background, a row that went away). Returns
-  // whether it was there already.
   function ensureFocus(scope) {
     if (focusables(scope).indexOf(document.activeElement) >= 0) return true;
     focusEl(defaultFocus(scope));
     return false;
   }
 
-  // The nearest of `rects` from `from` in direction `dir`, as an index, or -1. Rects are {left, top, right, bottom}.
-  // Only rects wholly past the current one's edge count; distance along the way plus twice the sideways offset
-  // (none while the two overlap sideways) picks among them, so a column or row is followed before a diagonal.
   function nearest(from, rects, dir) {
     let best = -1;
     let bestScore = Infinity;
@@ -1410,7 +1663,11 @@
 
   function navigate(scope, dir) {
     const at = document.activeElement;
-    if (!ensureFocus(scope)) return; // the first press only shows where the focus is
+    if (!ensureFocus(scope)) return;
+    if (at.getAttribute('data-live-bitrate') && (dir === 'left' || dir === 'right')) {
+      stepLiveBitrate(dir === 'left' ? -1 : 1, false);
+      return;
+    }
     const name = at.getAttribute('data-setting');
     if (name && (dir === 'left' || dir === 'right')) {
       stepSetting(name, dir === 'left' ? -1 : 1, false);
@@ -1425,12 +1682,10 @@
     if (i >= 0) focusEl(items[i]);
   }
 
-  // A controller's A: presses the focused control, or first shows where the focus is.
   function activate(scope) {
     if (ensureFocus(scope)) document.activeElement.click();
   }
 
-  // Back on a screen or in the menu. Returns whether it did something (otherwise the browser may have the key).
   function goBack(scope) {
     if (scope === $('menu')) {
       if (!$('menuQuality').hidden) leaveQuality(); else closeMenu();
@@ -1443,8 +1698,6 @@
     return false;
   }
 
-  // Remotes and browsers whose Back is no key event but a step back in the history: while a stream runs, one entry of
-  // our own is on top, and stepping off it opens the menu (or closes it) instead of leaving the page.
   let backHandledAt = 0;
   function armBackTrap() {
     if (!window.history || !history.pushState) return;
@@ -1452,7 +1705,6 @@
   }
   window.addEventListener('popstate', () => {
     if (!streaming) return;
-    // The key event for this Back was handled already.
     if (performance.now() - backHandledAt > 500) {
       const scope = uiScope();
       if (scope) goBack(scope); else openMenu();
@@ -1465,15 +1717,11 @@
   let lastSound = null;
   let videoName = '';
 
-  // [3, fps u16, decoded, dropped, freezes, freeze ms, decode ms (u32 each), buffer ms u16, lost u32], little-endian:
-  // the PC writes it into its quality line, beside what it sent, so a weak link tells from a slow screen.
-  // The jitter buffer's wait over the last second, in ms; its totals would average the whole stream.
   function bufferMs(s, last) {
     const emitted = (s.jitterBufferEmittedCount || 0) - (last ? last.jitterBufferEmittedCount || 0 : 0);
     return emitted > 0 ? ((s.jitterBufferDelay || 0) - (last ? last.jitterBufferDelay || 0 : 0)) / emitted * 1000 : 0;
   }
 
-  // The picture's counters, then (when there is sound) the sound's: see BrowserStats in the host's protocol.rs.
   function sendStats(v, last, a, lastA) {
     const ch = channels.input;
     if (!ch || ch.readyState !== 'open' || ch.bufferedAmount > 65536) return;
@@ -1495,6 +1743,12 @@
       out.setUint32(47, u32(a.packetsLost), true);
     }
     ch.send(out.buffer);
+  }
+
+  function healthLevel(rttMs, bufMs, lossDelta, dropDelta, freezeDelta, throttled) {
+    if (lossDelta > 0 || (rttMs !== null && rttMs > 80) || dropDelta > 0 || freezeDelta > 0) return 'weak';
+    if ((rttMs !== null && rttMs > 35) || bufMs > 70 || throttled) return 'fair';
+    return 'good';
   }
 
   setInterval(async () => {
@@ -1520,29 +1774,44 @@
     lastStats = v;
     lastSound = a;
     if ($('stats').hidden) return;
-    const lines = [];
-    lines.push((v.frameWidth || 0) + 'x' + (v.frameHeight || 0) + ' ' + Math.round(v.framesPerSecond || 0) + ' fps ' + videoName);
+
+    const rttMs = rtt !== null ? Math.round(rtt * 1000) : null;
+    const buf = last ? Math.round(bufferMs(v, last)) : 0;
+    const lossDelta = last ? Math.max(0, (v.packetsLost || 0) - (last.packetsLost || 0)) : 0;
+    const dropDelta = last ? Math.max(0, (v.framesDropped || 0) - (last.framesDropped || 0)) : 0;
+    const freezeDelta = last ? Math.max(0, (v.freezeCount || 0) - (last.freezeCount || 0)) : 0;
+    const throttled = hostRate.max > 0 && hostRate.applied > 0 && hostRate.applied < hostRate.max;
+    const health = healthLevel(rttMs, buf, lossDelta, dropDelta, freezeDelta, throttled);
+
+    $('statsHealth').textContent = health === 'good' ? 'Good' : health === 'fair' ? 'Fair' : 'Weak';
+    $('statsHealthWrap').className = 'stats-health' + (health === 'good' ? '' : ' ' + health);
+    $('statsDot').className = 'dot' + (health === 'good' ? '' : ' ' + health);
+    $('statsMain').textContent = (v.frameWidth || 0) + '×' + (v.frameHeight || 0) + ' · '
+      + Math.round(v.framesPerSecond || 0) + ' fps · ' + videoName;
+
+    const parts = [];
     if (last) {
       const secs = (v.timestamp - last.timestamp) / 1000;
-      if (secs > 0) lines.push(((v.bytesReceived - last.bytesReceived) * 8 / secs / 1e6).toFixed(1) + ' Mbps');
+      if (secs > 0) {
+        const mbps = ((v.bytesReceived - last.bytesReceived) * 8 / secs / 1e6).toFixed(1) + ' Mbps';
+        parts.push(throttled ? mbps + ' (auto ' + formatMbpsShort(hostRate.applied) + ')' : mbps);
+      }
       const decoded = (v.framesDecoded || 0) - (last.framesDecoded || 0);
       if (decoded > 0 && v.totalDecodeTime !== undefined) {
-        lines.push('decode ' + (((v.totalDecodeTime - (last.totalDecodeTime || 0)) / decoded) * 1000).toFixed(1) + ' ms');
+        parts.push('Dec ' + (((v.totalDecodeTime - (last.totalDecodeTime || 0)) / decoded) * 1000).toFixed(1) + ' ms');
       }
-      const emitted = (v.jitterBufferEmittedCount || 0) - (last.jitterBufferEmittedCount || 0);
-      if (emitted > 0) {
-        lines.push('buffer ' + Math.round((v.jitterBufferDelay - last.jitterBufferDelay) / emitted * 1000) + ' ms');
-      }
+      if (buf > 0) parts.push('Buf ' + buf + ' ms');
     }
-    if (rtt !== null) lines.push('round trip ' + Math.round(rtt * 1000) + ' ms');
-    lines.push('lost ' + (v.packetsLost || 0) + ' packets, dropped ' + (v.framesDropped || 0) + ' frames');
+    if (rttMs !== null) parts.push('RTT ' + rttMs + ' ms');
+    parts.push('Loss ' + (v.packetsLost || 0));
+    $('statsMetrics').textContent = parts.join(' · ');
+
     const pad = activePad();
-    lines.push(pad ? 'controller: ' + pad.id.slice(0, 40) : 'no controller seen yet (press a button)');
-    $('stats').textContent = lines.join('\n');
+    $('statsPad').textContent = pad ? 'Controller: ' + pad.id.slice(0, 40) : 'No controller yet';
   }, 1000);
 
   window.addEventListener('gamepadconnected', (e) => {
-    if (!streaming) $('gamepadNote').textContent = 'Controller ready: ' + e.gamepad.id.slice(0, 48);
+    if (!streaming) setGamepadNote('Controller ready: ' + e.gamepad.id.slice(0, 48), 'ready');
     else toast('Controller connected', 2500);
   });
 

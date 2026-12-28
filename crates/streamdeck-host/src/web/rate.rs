@@ -17,7 +17,7 @@ const STANDING_QUEUE_US: u32 = 20_000;
 const DECK_CONGESTED: f32 = 0.1;
 /// Loss the browser reports (the share of the picture's packets its receiver reports count as lost since the previous
 /// statistics) that makes it give way.
-const LOSS: f64 = 0.02;
+const LOSS: f64 = 0.03;
 /// Statistics come once a second; older ones say nothing about the link now.
 const STATS_STALE: Duration = Duration::from_millis(2_500);
 /// A `bitrate` property change costs a keyframe on VA encoders: at most one per this.
@@ -26,9 +26,9 @@ const PROPERTY_EVERY: Duration = Duration::from_secs(5);
 const CUT: f32 = 0.7;
 const CUT_EVERY: Duration = Duration::from_secs(1);
 /// Calm needed before the rate starts to come back, then the share of the full rate regained per `RISE_EVERY`.
-const CALM_BEFORE_RISE: Duration = Duration::from_secs(5);
+const CALM_BEFORE_RISE: Duration = Duration::from_secs(3);
 const RISE_EVERY: Duration = Duration::from_secs(1);
-const RISE_SHARE: u32 = 16;
+const RISE_SHARE: u32 = 10;
 /// The least the browser keeps: a share of the full rate, but never below what still looks like a picture.
 const FLOOR_SHARE: u32 = 4;
 const FLOOR_KBPS: u32 = 1_500;
@@ -143,6 +143,23 @@ impl BrowserRate {
         self.kbps
     }
 
+    pub fn max_kbps(&self) -> u32 {
+        self.max_kbps
+    }
+
+    /// Updates the user's chosen bitrate ceiling live and resets the floor and calm timer.
+    pub fn set_max_kbps(&mut self, max_kbps: u32, now: Instant) -> Option<u32> {
+        self.max_kbps = max_kbps;
+        self.min_kbps = (max_kbps / FLOOR_SHARE).max(FLOOR_KBPS).min(max_kbps);
+        self.calm_since = None;
+        self.last_change = Some(now);
+        if self.kbps == max_kbps {
+            return None;
+        }
+        self.kbps = max_kbps;
+        Some(max_kbps)
+    }
+
     /// What pushes the rate down now, if anything.
     pub fn pressure(deck_congested: Option<f32>, loss: Option<f64>) -> Option<Pressure> {
         if deck_congested.is_some_and(|s| s >= DECK_CONGESTED) {
@@ -199,19 +216,19 @@ mod tests {
         // Never below a quarter of the full rate.
         assert_eq!(rate.update(secs(t0, 3.0), Some(Pressure::Deck)), Some(5_000));
         assert_eq!(rate.update(secs(t0, 4.0), Some(Pressure::Deck)), None);
-        // Calm: nothing for five seconds, then a sixteenth of the full rate a second.
-        for s in [5.0, 7.0, 9.0] {
+        // Calm: nothing for three seconds, then a tenth of the full rate a second.
+        for s in [5.0, 7.0] {
             assert_eq!(rate.update(secs(t0, s), None), None, "{s}");
         }
-        assert_eq!(rate.update(secs(t0, 10.0), None), Some(6_250));
-        assert_eq!(rate.update(secs(t0, 10.5), None), None);
-        assert_eq!(rate.update(secs(t0, 11.0), None), Some(7_500));
+        assert_eq!(rate.update(secs(t0, 8.0), None), Some(7_000));
+        assert_eq!(rate.update(secs(t0, 8.5), None), None);
+        assert_eq!(rate.update(secs(t0, 9.0), None), Some(9_000));
         // Pressure again restarts the calm.
-        assert_eq!(rate.update(secs(t0, 12.0), Some(Pressure::Deck)), Some(5_250));
-        assert_eq!(rate.update(secs(t0, 13.0), None), None);
-        assert_eq!(rate.update(secs(t0, 17.9), None), None);
-        assert_eq!(rate.update(secs(t0, 18.0), None), Some(6_500));
-        let mut t = 18.0;
+        assert_eq!(rate.update(secs(t0, 10.0), Some(Pressure::Deck)), Some(6_300));
+        assert_eq!(rate.update(secs(t0, 11.0), None), None);
+        assert_eq!(rate.update(secs(t0, 13.9), None), None);
+        assert_eq!(rate.update(secs(t0, 14.0), None), Some(8_300));
+        let mut t = 14.0;
         while rate.kbps() < 20_000 {
             t += 1.0;
             rate.update(secs(t0, t), None);
@@ -222,9 +239,29 @@ mod tests {
     #[test]
     fn pressure_needs_a_tenth_of_the_decks_windows_or_real_loss() {
         assert_eq!(BrowserRate::pressure(None, None), None);
-        assert_eq!(BrowserRate::pressure(Some(0.05), Some(0.01)), None);
+        assert_eq!(BrowserRate::pressure(Some(0.05), Some(0.02)), None);
         assert_eq!(BrowserRate::pressure(Some(0.1), None), Some(Pressure::Deck));
         assert_eq!(BrowserRate::pressure(Some(0.0), Some(0.03)), Some(Pressure::Loss));
+    }
+
+    #[test]
+    fn set_max_kbps_updates_ceiling_floor_and_responds_to_deck_pressure() {
+        let t0 = Instant::now();
+        let mut rate = BrowserRate::new(20_000);
+        assert_eq!(rate.max_kbps(), 20_000);
+        assert_eq!(rate.set_max_kbps(20_000, t0), None);
+        assert_eq!(rate.set_max_kbps(50_000, secs(t0, 1.0)), Some(50_000));
+        assert_eq!((rate.kbps(), rate.max_kbps()), (50_000, 50_000));
+        assert_eq!(rate.update(secs(t0, 2.0), Some(Pressure::Deck)), Some(35_000));
+        assert_eq!(rate.set_max_kbps(12_000, secs(t0, 3.0)), Some(12_000));
+        assert_eq!((rate.kbps(), rate.max_kbps()), (12_000, 12_000));
+        // Floor follows the new ceiling (12_000 / 4 = 3_000).
+        let mut t = 4.0;
+        for _ in 0..8 {
+            rate.update(secs(t0, t), Some(Pressure::Deck));
+            t += 1.0;
+        }
+        assert_eq!(rate.kbps(), 3_000);
     }
 
     #[test]

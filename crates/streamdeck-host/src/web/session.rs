@@ -19,10 +19,11 @@ use gstreamer as gst;
 use gstreamer::glib;
 use gstreamer::prelude::*;
 use gstreamer_sdp as gst_sdp;
+use gstreamer_video as gst_video;
 use gstreamer_webrtc as gst_webrtc;
 use streamdeck_proto::packet::{GamepadState, InputEvent};
 use std::os::fd::IntoRawFd;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -97,6 +98,8 @@ const TICK: Duration = Duration::from_millis(4);
 const QUALITY_EVERY: Duration = Duration::from_secs(5);
 /// How often the browser's rate follows the Deck's link and the browser's loss.
 const RATE_EVERY: Duration = Duration::from_secs(1);
+/// Minimum wait between browser-requested keyframes.
+const KEYFRAME_COOLDOWN: Duration = Duration::from_millis(500);
 
 struct InputFreshness {
     gamepad_at: Option<Instant>,
@@ -142,6 +145,10 @@ pub struct WebSession {
     pub id: u64,
     /// The codec in use, as the page shows it: AV1 falls back to H.264 when it cannot start.
     pub video: String,
+    pub width: u16,
+    pub height: u16,
+    pub fps: u16,
+    live_kbps: Arc<AtomicU32>,
     pipeline: gst::Pipeline,
     webrtc: gst::Element,
     stop: Arc<AtomicBool>,
@@ -211,7 +218,7 @@ impl WebSession {
         pointer_area: PointerArea,
         kwin: &Arc<Option<KwinCapture>>,
     ) -> Result<(Self, String)> {
-        let pipeline = build_pipeline(id, video_source, params, audio_monitor)?;
+        let (pipeline, gate) = build_pipeline(id, video_source, params, audio_monitor)?;
         let webrtc = pipeline.by_name("web").context("webrtcbin missing from the browser pipeline")?;
         // Fixed UDP ports, so that a firewall can let them in (`ufw allow 47991:47995/udp`); otherwise the picture
         // would leave from a random port that a default-deny firewall drops the browser's connection checks to.
@@ -219,10 +226,15 @@ impl WebSession {
         ice.set_property("min-rtp-port", u32::from(*super::WEBRTC_UDP_PORTS.start()));
         ice.set_property("max-rtp-port", u32::from(*super::WEBRTC_UDP_PORTS.end()));
         ice.set_property("ice-tcp", false);
+        let live_kbps = Arc::new(AtomicU32::new(params.kbps));
         // From here on, dropping `session` (an error included) tears the pipeline down again.
         let mut session = Self {
             id,
             video: params.video_name(),
+            width: params.width,
+            height: params.height,
+            fps: params.fps,
+            live_kbps: Arc::clone(&live_kbps),
             pipeline: pipeline.clone(),
             webrtc: webrtc.clone(),
             stop: Arc::new(AtomicBool::new(false)),
@@ -304,6 +316,8 @@ impl WebSession {
             id,
             pipeline,
             webrtc,
+            gate,
+            live_kbps,
             msg_rx,
             opened,
             closed,
@@ -372,6 +386,11 @@ impl WebSession {
     pub fn has_ended(&self) -> bool {
         self.ended.load(Ordering::Relaxed)
     }
+
+    /// The user-selected bitrate ceiling currently in effect for this session.
+    pub fn live_kbps(&self) -> u32 {
+        self.live_kbps.load(Ordering::Relaxed)
+    }
 }
 
 impl Drop for WebSession {
@@ -417,21 +436,23 @@ fn build_pipeline(
     source: &VideoSource,
     params: &StreamParams,
     audio_monitor: Option<&str>,
-) -> Result<gst::Pipeline> {
+) -> Result<(gst::Pipeline, Arc<Mutex<RateGate>>)> {
     let StreamParams { width, height, fps, kbps, h264, .. } = *params;
     let mut owned_fd = None;
     let src = match source {
         VideoSource::PipeWirePortal(portal) => {
             let fd = portal.open_pipewire_fd().context("Could not open a PipeWire connection for the browser")?;
             let desc = format!(
-                "pipewiresrc fd={} path={} do-timestamp=true keepalive-time=11",
+                "pipewiresrc fd={} path={} do-timestamp=true keepalive-time=11 max-buffers=3",
                 std::os::fd::AsRawFd::as_raw_fd(&fd),
                 portal.node_id
             );
             owned_fd = Some(fd);
             desc
         }
-        VideoSource::PipeWireNode(node) => format!("pipewiresrc path={node} do-timestamp=true keepalive-time=11"),
+        VideoSource::PipeWireNode(node) => {
+            format!("pipewiresrc path={node} do-timestamp=true keepalive-time=11 max-buffers=3")
+        }
         VideoSource::TestPattern => format!(
             "videotestsrc is-live=true pattern=ball horizontal-speed=16 ! \
              video/x-raw,width={width},height={height},framerate={fps}/1,format=BGRx"
@@ -448,11 +469,12 @@ fn build_pipeline(
     if params.av1 && !can_send_av1() {
         bail!("AV1 needs vaav1enc, av1parse and rtpav1pay");
     }
-    // About three frames of buffer: frames stay even in size without a keyframe flooding the link.
-    let cpb_kb = (kbps * 3 / u32::from(fps)).max(300);
-    // A keyframe every ten seconds as a last resort; lost packets are resent, and the browser asks for a keyframe
-    // when that is not enough.
-    let key_int = u32::from(fps) * 10;
+    // Tighter two-frame VBV/CPB keeps keyframes from causing large single-frame Wi-Fi bursts while leaving room
+    // for crisp 1080p/1440p/4K detail.
+    let cpb_kb = (kbps * 2 / u32::from(fps.max(30))).clamp(600, 2_000);
+    // Long GOP avoids periodic unrequested IDR spikes over Wi-Fi; lost packets are resent, and WebRTC PLI/FIR or
+    // manual Refresh Picture triggers an immediate keyframe on demand.
+    let key_int = (u32::from(fps) * 30).max(1024);
     // The Deck comes first on the GPU's one video encode engine, which both streams share: the encoder's default
     // effort (target usage 4). The slowest settings (target usage 1, trellis) raised the Deck's longest encode wait
     // from 11-13 ms to 19-20 ms with the TV streaming, longer than a 60 fps frame, and the Deck stuttered.
@@ -467,11 +489,12 @@ fn build_pipeline(
              application/x-rtp,media=video,encoding-name=AV1,payload=96,clock-rate=90000 ! web."
         )
     } else {
-        // Bitrate shared out per macroblock costs the encoder next to nothing.
+        // Bitrate shared out per macroblock costs the encoder next to nothing; min-qp=12 avoids wasting CPB bits on
+        // flat areas while keeping sharper detail than the Deck's min-qp=16.
         let profile = h264.profile.encoder_profile();
         format!(
             "vah264enc name=venc rate-control=cbr bitrate={kbps} cpb-size={cpb_kb} b-frames=0 ref-frames=1 \
-               key-int-max={key_int} num-slices=1 target-usage=4 mbbrc=enabled ! \
+               key-int-max={key_int} num-slices=1 target-usage=4 mbbrc=enabled min-qp=12 max-qp=51 ! \
              video/x-h264,profile={profile} ! h264parse config-interval=-1 ! \
              rtph264pay config-interval=-1 aggregate-mode=zero-latency mtu=1200 pt=96 ! \
              application/x-rtp,media=video,encoding-name=H264,payload=96,clock-rate=90000 ! web."
@@ -479,7 +502,7 @@ fn build_pipeline(
     };
     let srgb = crate::video::SRGB_AS_YUV;
     let video = format!(
-        "{src} ! queue max-size-buffers=1 leaky=downstream ! vapostproc name=post qos=false ! \
+        "{src} ! queue max-size-buffers=1 leaky=downstream ! vapostproc name=post qos=false add-borders=true ! \
          video/x-raw(memory:VAMemory),width={width},height={height},format=NV12,colorimetry={srgb} ! \
          capssetter join=true caps=\"video/x-raw(memory:VAMemory),framerate={fps}/1\" ! {encoder}"
     );
@@ -494,7 +517,7 @@ fn build_pipeline(
         let _ = fd.into_raw_fd();
     }
     use_steady_clock(&pipeline);
-    gate_frames(&pipeline, fps, source.is_pipewire())?;
+    let gate = gate_frames(&pipeline, fps, source.is_pipewire())?;
     // VA encoders create their rate-control buffers in the thread that pushes the frame: this encoder keeps its own
     // rate instead of following the Deck's, and `va_live` retargets it by the stream's number. Events too: a caps event
     // can make the encoder start a new sequence, with a rate-control buffer.
@@ -504,7 +527,7 @@ fn build_pipeline(
             gst::PadProbeReturn::Ok
         });
     }
-    Ok(pipeline)
+    Ok((pipeline, gate))
 }
 
 /// Makes webrtcbin send RTCP Sender Reports. By default rtpsession adds the pipeline's latency to each packet's
@@ -603,20 +626,21 @@ fn use_steady_clock(pipeline: &gst::Pipeline) {
 /// Limits the frame rate ahead of vapostproc as the Deck's pipeline does (`RateGate`): it tells the capture's
 /// repeats of an unchanged picture (every 11 ms, in the same memory) from new frames, and no caps renegotiation
 /// from KWin can trip it, unlike videorate. A frame turned away here costs no GPU work.
-fn gate_frames(pipeline: &gst::Pipeline, fps: u16, repeats_share_memory: bool) -> Result<()> {
+fn gate_frames(pipeline: &gst::Pipeline, fps: u16, repeats_share_memory: bool) -> Result<Arc<Mutex<RateGate>>> {
     let pad = pipeline.by_name("post").and_then(|p| p.static_pad("sink")).context("vapostproc missing")?;
-    let gate = Mutex::new(RateGate::new(fps));
+    let gate = Arc::new(Mutex::new(RateGate::new(fps)));
+    let probe_gate = Arc::clone(&gate);
     let previous = AtomicUsize::new(0);
     pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
         let memory = info.buffer().filter(|b| b.n_memory() > 0).map_or(0, |b| b.peek_memory(0).as_ptr() as usize);
         let is_repeat = previous.swap(memory, Ordering::Relaxed) == memory && memory != 0 && repeats_share_memory;
-        if gate.lock().unwrap_or_else(|e| e.into_inner()).admit(Instant::now(), is_repeat) {
+        if probe_gate.lock().unwrap_or_else(|e| e.into_inner()).admit(Instant::now(), is_repeat) {
             gst::PadProbeReturn::Ok
         } else {
             gst::PadProbeReturn::Drop
         }
     });
-    Ok(())
+    Ok(gate)
 }
 
 /// Waits until every stream into webrtcbin has caps, failing early when the pipeline reports an error.
@@ -713,7 +737,8 @@ struct EncoderRate {
     id: u64,
     /// The encoder, if its `bitrate` property can be set.
     venc: Option<gst::Element>,
-    applied_kbps: u32,
+    applied_target_kbps: u32,
+    applied_live_kbps: u32,
     property: PropertyRate,
     warned: bool,
 }
@@ -721,16 +746,42 @@ struct EncoderRate {
 impl EncoderRate {
     fn new(id: u64, venc: Option<gst::Element>, kbps: u32) -> Self {
         let venc = venc.filter(|e| e.find_property("bitrate").is_some_and(|p| p.value_type() == u32::static_type()));
-        Self { id, venc, applied_kbps: kbps, property: PropertyRate::default(), warned: false }
+        Self {
+            id,
+            venc,
+            applied_target_kbps: kbps,
+            applied_live_kbps: kbps,
+            property: PropertyRate::default(),
+            warned: false,
+        }
     }
 
-    /// `target` is the controller's new rate, if it changed. Returns the rate the encoder has now.
+    /// `target` is the controller's new rate, if it changed. Returns the unscaled target rate the encoder has now.
+    #[cfg(test)]
     fn apply(&mut self, now: Instant, target: Option<u32>) -> u32 {
-        if let Some(kbps) = target {
-            if crate::va_live::set_bitrate_of(crate::va_live::Encoder::Browser(self.id), kbps) {
-                self.applied_kbps = kbps;
+        self.apply_scaled(now, target, target.unwrap_or(self.applied_target_kbps), 1.0)
+    }
+
+    /// Applies the target rate scaled for the game's actual frame pacing when the live VA path is available.
+    /// Returns the unscaled target rate currently applied to the encoder.
+    fn apply_scaled(
+        &mut self,
+        now: Instant,
+        target_changed: Option<u32>,
+        target_kbps: u32,
+        frame_scale: f64,
+    ) -> u32 {
+        let scaled = ((f64::from(target_kbps) * frame_scale.clamp(1.0, 1.5)).round() as u32)
+            .max(target_kbps)
+            .min(100_000);
+        let scale_shifted =
+            scaled.abs_diff(self.applied_live_kbps) * 100 >= self.applied_live_kbps.max(1) * 3;
+        if target_changed.is_some() || scale_shifted {
+            if crate::va_live::set_bitrate_of(crate::va_live::Encoder::Browser(self.id), scaled) {
+                self.applied_live_kbps = scaled;
+                self.applied_target_kbps = target_kbps;
                 self.property.cancel();
-            } else {
+            } else if let Some(kbps) = target_changed {
                 if !self.warned {
                     self.warned = true;
                     match self.venc {
@@ -743,12 +794,12 @@ impl EncoderRate {
                             "Browser stream {}: the encoder can change its rate neither live nor by a bitrate \
                              property; it stays at {} kbps",
                             self.id,
-                            self.applied_kbps
+                            self.applied_target_kbps
                         ),
                     }
                 }
                 // Back where the encoder already is: nothing to set, and no keyframe spent on it.
-                if kbps == self.applied_kbps {
+                if kbps == self.applied_target_kbps {
                     self.property.cancel();
                 } else {
                     self.property.want(kbps);
@@ -759,9 +810,10 @@ impl EncoderRate {
             && let Some(kbps) = self.property.due(now)
         {
             venc.set_property("bitrate", kbps);
-            self.applied_kbps = kbps;
+            self.applied_target_kbps = kbps;
+            self.applied_live_kbps = kbps;
         }
-        self.applied_kbps
+        self.applied_target_kbps
     }
 }
 
@@ -770,6 +822,8 @@ struct Worker {
     id: u64,
     pipeline: gst::Pipeline,
     webrtc: gst::Element,
+    gate: Arc<Mutex<RateGate>>,
+    live_kbps: Arc<AtomicU32>,
     msg_rx: Receiver<Vec<u8>>,
     opened: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
@@ -819,6 +873,8 @@ impl Worker {
         let mut encoder = EncoderRate::new(self.id, self.pipeline.by_name("venc"), self.max_kbps);
         let mut deck = DeckLink::new();
         let mut gave_way = 0u32;
+        let mut last_keyframe_req: Option<Instant> = None;
+        let mut last_reported_rate: Option<(u32, u32)> = None;
         loop {
             if self.stop.load(Ordering::Relaxed) {
                 return "replaced or host stopping".into();
@@ -837,7 +893,8 @@ impl Worker {
             }
             match self.msg_rx.recv_timeout(TICK) {
                 Ok(bytes) => {
-                    heard_at = Some(Instant::now());
+                    let now = Instant::now();
+                    heard_at = Some(now);
                     let Some(msg) = protocol::parse(&bytes) else { continue };
                     let event = match msg {
                         BrowserMessage::Alive => continue,
@@ -850,6 +907,34 @@ impl Worker {
                         BrowserMessage::Event(event) => event,
                         BrowserMessage::Stats(stats) => {
                             browser_stats = Some(stats);
+                            continue;
+                        }
+                        BrowserMessage::SetBitrate(kbps) => {
+                            let bounded = kbps.clamp(2_000, 100_000);
+                            let changed = rate.set_max_kbps(bounded, now);
+                            self.live_kbps.store(rate.max_kbps(), Ordering::Relaxed);
+                            let scale = self.gate.lock().unwrap_or_else(|e| e.into_inner()).bits_per_frame_scale();
+                            let applied = encoder.apply_scaled(
+                                now,
+                                changed.or(Some(rate.kbps())),
+                                rate.kbps(),
+                                scale,
+                            );
+                            let report = (applied, rate.max_kbps());
+                            self.send(&protocol::encode_rate_status(report.0, report.1));
+                            last_reported_rate = Some(report);
+                            log::info!("Browser stream {}: live bitrate set to {} kbps", self.id, bounded);
+                            continue;
+                        }
+                        BrowserMessage::RequestKeyframe => {
+                            if last_keyframe_req.is_none_or(|t| now.saturating_duration_since(t) >= KEYFRAME_COOLDOWN)
+                                && let Some(src_pad) = self.pipeline.by_name("venc").and_then(|e| e.static_pad("src"))
+                            {
+                                last_keyframe_req = Some(now);
+                                let ev = gst_video::UpstreamForceKeyUnitEvent::builder().all_headers(true).build();
+                                let sent = src_pad.send_event(ev);
+                                log::info!("Browser stream {}: keyframe requested by browser (sent={sent})", self.id);
+                            }
                             continue;
                         }
                     };
@@ -903,7 +988,13 @@ impl Worker {
                     newest_stats = reply.or(newest_stats);
                     let pressure = BrowserRate::pressure(deck.congested_share(), loss.take(now, reply));
                     gave_way += u32::from(pressure.is_some());
-                    let applied = encoder.apply(now, rate.update(now, pressure));
+                    let scale = self.gate.lock().unwrap_or_else(|e| e.into_inner()).bits_per_frame_scale();
+                    let applied = encoder.apply_scaled(now, rate.update(now, pressure), rate.kbps(), scale);
+                    let report = (applied, rate.max_kbps());
+                    if last_reported_rate != Some(report) {
+                        self.send(&protocol::encode_rate_status(report.0, report.1));
+                        last_reported_rate = Some(report);
+                    }
                     if logged_at.is_none_or(|at| now.saturating_duration_since(at) >= QUALITY_EVERY) {
                         logged_at = Some(now);
                         // The first only sets the baseline.
@@ -1593,6 +1684,20 @@ mod tests {
         assert_eq!((p.width, p.height, p.fps, p.kbps), (3840, 240, 120, 2_000));
         let p = StreamParams::bounded(1921, 1081, 60, 20_000, H264Choice::default(), true);
         assert_eq!((p.width, p.height), (1920, 1080), "sizes stay even");
+    }
+
+    #[test]
+    fn apply_scaled_never_restarts_encoder_for_frame_scale_only() {
+        let mut encoder = EncoderRate::new(99_999, None, 20_000);
+        let t0 = Instant::now();
+        // Frame scale shifts alone without a live VA path must not warn or queue a property restart.
+        assert_eq!(encoder.apply_scaled(t0, None, 20_000, 1.35), 20_000);
+        assert!(!encoder.warned);
+        assert_eq!(encoder.property.due(t0 + Duration::from_secs(10)), None);
+        // An explicit target change does warn and keeps the unscaled target tracked.
+        assert_eq!(encoder.apply_scaled(t0 + Duration::from_secs(1), Some(35_000), 35_000, 1.35), 20_000);
+        assert!(encoder.warned);
+        assert_eq!(encoder.property.due(t0 + Duration::from_secs(1)), Some(35_000));
     }
 
     /// A second webrtcbin playing the browser: answers `offer`, decodes the picture (counted in the returned counter)

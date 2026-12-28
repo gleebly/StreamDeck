@@ -7,115 +7,432 @@
 <title>StreamDeck</title>
 <style>
   /* Made for a TV seen from the couch: everything is sized in rem, and on a landscape screen 1rem is 2.5% of its
-     height (27 px on a 1080p page), so the page looks the same on any TV whatever size its browser reports. Nothing
+     height (27 px on a 1080p page), so the page reads the same on any TV regardless of viewport reporting. Nothing
      sits within 5% of an edge, where TVs may cut the picture (overscan). Old TV browsers (Chromium 68 and up) must
-     read it too: no inset, clamp(), min(), flex gap or :focus-visible. */
+     read it too: no inset, clamp(), min(), max(), flex gap, or :focus-visible. */
   :root {
-    --bg: #0b0f1a; --panel: #131a29; --raised: #1b2438; --line: #2f3b54; --text: #f1f5f9; --dim: #94a3b8;
-    --accent: #38bdf8; --on: #34d399; --bad: #f87171; --focus: #ffd166;
+    --bg: #070b14;
+    --panel: #111827;
+    --panel-2: #0d1320;
+    --raised: #1a2438;
+    --raised-hover: #22304a;
+    --line: #2e3b52;
+    --border-ui: #5a6b84;
+    --text: #f8fafc;
+    --dim: #cbd5e1;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --accent-ink: #041322;
+    --on: #34d399;
+    --warn: #fbbf24;
+    --bad: #f87171;
+    --focus: #ffd166;
   }
   * { box-sizing: border-box; }
-  html { font-size: 18px; }
+  html {
+    font-size: 18px;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
   @media (min-aspect-ratio: 4/3) and (min-height: 480px) { html { font-size: 2.5vh; } }
   @media (min-aspect-ratio: 4/3) and (min-height: 1760px) { html { font-size: 44px; } }
-  html, body { margin: 0; height: 100%; background: #000; color: var(--text); overflow: hidden; }
-  body { font: 1rem/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
-  video { position: fixed; top: 0; right: 0; bottom: 0; left: 0; width: 100%; height: 100%; object-fit: contain;
-    background: #000; outline: none; touch-action: none; }
+  html, body { margin: 0; width: 100%; height: 100%; background: #000; color: var(--text); overflow: hidden; }
+  body { font: 400 1rem/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+
+  video {
+    position: fixed; top: 0; right: 0; bottom: 0; left: 0;
+    width: 100%; height: 100%;
+    object-fit: contain;
+    background: #000; outline: none; touch-action: none;
+  }
+  body.fit-fill video { object-fit: cover; }
+  body.fit-safe video {
+    top: 2.5%; right: 2.5%; bottom: 2.5%; left: 2.5%;
+    width: 95%; height: 95%;
+    object-fit: contain;
+  }
   body.idle video { cursor: none; }
 
-  .screen { position: fixed; top: 0; right: 0; bottom: 0; left: 0; display: flex; align-items: center;
-    justify-content: center; background: var(--bg); padding: 5vh 5vw; }
-  .card { width: 100%; max-width: 40rem; background: var(--panel); border: 0.08rem solid var(--line);
-    border-radius: 1rem; padding: 1.6rem 2rem; box-shadow: 0 1rem 3rem rgba(0,0,0,.5); max-height: 90vh; overflow: auto; }
+  .screen {
+    position: fixed; top: 0; right: 0; bottom: 0; left: 0;
+    display: flex; align-items: center; justify-content: center;
+    background: radial-gradient(circle at 20% 10%, #101b33 0%, var(--bg) 62%);
+    padding: 5vh 5vw;
+    overflow: hidden;
+  }
+  .card {
+    width: 100%; max-width: 34rem; max-height: 90vh;
+    background: var(--panel);
+    border: 0.08rem solid var(--line);
+    border-radius: 1rem;
+    padding: 1.5rem 1.8rem;
+    box-shadow: 0 1.2rem 3.5rem rgba(0, 0, 0, 0.58);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
   .card.wide { max-width: 72rem; }
-  .cols { display: grid; grid-template-columns: 1.1fr 1fr; grid-gap: 2.5rem; gap: 2.5rem; align-items: start; }
-  @media (max-aspect-ratio: 1/1) { .cols { display: block; } .cols > * + * { margin-top: 1.5rem; } }
-  h1 { margin: 0 0 0.4rem; font-size: 2.1rem; line-height: 1.2; }
-  h2 { margin: 0 0 0.8rem; font-size: 1.5rem; }
-  p, ol { margin: 0.5rem 0; color: var(--dim); }
-  ol { padding-left: 1.4rem; }
-  li { margin: 0.3rem 0; }
-  b { color: var(--text); }
-  .lead { color: var(--text); font-size: 1.15rem; }
-  .host { color: var(--accent); font-weight: 600; }
-  .status { min-height: 1.45em; color: var(--text); font-weight: 600; }
+  .cols { display: grid; grid-template-columns: 1fr 1.15fr; grid-gap: 2.2rem; gap: 2.2rem; align-items: start; }
+  .cols.pair-cols { grid-template-columns: 1.05fr 1fr; }
+  @media (max-aspect-ratio: 1/1) {
+    .cols, .cols.pair-cols { display: block; }
+    .cols > * + *, .cols.pair-cols > * + * { margin-top: 1.35rem; }
+  }
+
+  .brand-row { display: flex; align-items: center; margin-bottom: 0.55rem; }
+  .brand-mark {
+    display: flex; align-items: center; justify-content: center;
+    width: 2.2rem; height: 2.2rem; flex-shrink: 0;
+    border-radius: 0.55rem;
+    background: rgba(56, 189, 248, 0.14);
+    border: 0.08rem solid rgba(56, 189, 248, 0.42);
+    color: var(--accent);
+    margin-right: 0.65rem;
+  }
+  .brand-mark svg { width: 1.3rem; height: 1.3rem; }
+  h1 { margin: 0; font-size: 1.95rem; line-height: 1.15; letter-spacing: -0.02em; font-weight: 800; }
+  h2 { margin: 0; font-size: 1.35rem; line-height: 1.2; letter-spacing: -0.01em; font-weight: 700; }
+  p, ol { margin: 0.45rem 0; color: var(--dim); }
+  ol { padding-left: 0; list-style: none; }
+  b { color: var(--text); font-weight: 600; }
+  .lead { color: var(--dim); font-size: 1rem; line-height: 1.4; margin-top: 0.4rem; }
+  .host { color: var(--text); font-weight: 700; }
+
+  .pill-row { display: flex; flex-wrap: wrap; align-items: center; margin-top: 0.85rem; }
+  .badge {
+    display: inline-flex; align-items: center;
+    padding: 0.28rem 0.65rem;
+    border-radius: 999px;
+    background: var(--panel-2);
+    border: 0.06rem solid var(--line);
+    color: var(--dim);
+    font-size: 0.78rem; line-height: 1.25; font-weight: 600;
+    margin: 0 0.45rem 0.4rem 0;
+    font-variant-numeric: tabular-nums;
+  }
+  .badge.host-ready { color: var(--text); border-color: rgba(52, 211, 153, 0.45); background: rgba(52, 211, 153, 0.1); }
+  .badge.pad-ready { color: var(--on); border-color: rgba(52, 211, 153, 0.45); background: rgba(52, 211, 153, 0.1); border-radius: 0.85rem; }
+  .badge.warn { color: var(--warn); border-color: rgba(251, 191, 36, 0.45); background: rgba(251, 191, 36, 0.08); }
+  .badge.accent { color: var(--accent); border-color: rgba(56, 189, 248, 0.4); background: rgba(56, 189, 248, 0.1); }
+  .dot {
+    width: 0.5rem; height: 0.5rem; border-radius: 50%; flex-shrink: 0;
+    background: var(--on); margin-right: 0.42rem;
+  }
+  .dot.fair { background: var(--warn); }
+  .dot.weak { background: var(--bad); }
+
+  .steps { margin: 0.8rem 0 1rem; }
+  .steps li { display: flex; align-items: flex-start; margin: 0.55rem 0; color: var(--dim); font-size: 0.92rem; line-height: 1.4; }
+  .step-num {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 1.45rem; height: 1.45rem; flex-shrink: 0;
+    border-radius: 50%;
+    background: rgba(56, 189, 248, 0.16);
+    border: 0.08rem solid rgba(56, 189, 248, 0.5);
+    color: var(--accent);
+    font-size: 0.8rem; font-weight: 700;
+    margin: 0.05rem 0.6rem 0 0;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .status { min-height: 1.45em; color: var(--text); font-weight: 600; font-size: 0.9rem; margin-top: 0.7rem; }
   .status.error { color: var(--bad); }
-  .note { font-size: 0.8rem; color: var(--dim); border-top: 0.06rem solid var(--line); margin-top: 1.2rem; padding-top: 0.8rem; }
-  .note + .note { border-top: 0; margin-top: 0.4rem; padding-top: 0; }
-  code { font-size: 0.9em; color: var(--text); }
+  .note {
+    font-size: 0.76rem; line-height: 1.4; color: var(--muted);
+    border-top: 0.06rem solid var(--line);
+    margin-top: 0.85rem; padding-top: 0.65rem;
+  }
+  .note + .note { border-top: 0; margin-top: 0.35rem; padding-top: 0; }
+  .section-label {
+    font-size: 0.7rem; line-height: 1.2; font-weight: 700; letter-spacing: 0.06em;
+    text-transform: uppercase; color: var(--muted);
+    margin: 0.65rem 0 0.3rem 0.15rem;
+  }
+  .section-label:first-child { margin-top: 0; }
 
-  button { font: inherit; color: var(--text); background: var(--raised); border: 0.12rem solid var(--line);
-    border-radius: 0.6rem; padding: 0.45rem 1rem; min-height: 2.7rem; cursor: pointer; text-align: left; }
-  button.primary { background: var(--accent); border-color: var(--accent); color: #031021; font-weight: 700; }
-  button.big { width: 100%; min-height: 3.4rem; font-size: 1.3rem; text-align: center; margin-bottom: 1rem; }
+  .summary-chips { display: flex; flex-wrap: wrap; margin-top: 0.55rem; }
+  .home-actions { margin-top: 1.05rem; }
+
+  button {
+    font: inherit; color: var(--text);
+    background: var(--raised);
+    border: 0.11rem solid var(--border-ui);
+    border-radius: 0.6rem;
+    padding: 0.42rem 0.85rem;
+    min-height: 2.35rem;
+    cursor: pointer; text-align: left;
+    transition: background-color 140ms ease-out, border-color 140ms ease-out, box-shadow 140ms ease-out, color 140ms ease-out;
+  }
+  button.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-ink);
+    font-weight: 800;
+  }
+  button.danger {
+    color: #fca5a5;
+    border-color: rgba(248, 113, 113, 0.45);
+    background: rgba(248, 113, 113, 0.08);
+  }
+  button.big {
+    display: flex; align-items: center; justify-content: center;
+    width: 100%; min-height: 3.1rem; font-size: 1.2rem; text-align: center;
+    padding: 0.55rem 1.2rem;
+  }
+  .btn-row { display: flex; align-items: center; width: 100%; min-width: 0; }
+  .btn-icon {
+    width: 1.1rem; height: 1.1rem; flex-shrink: 0;
+    margin-right: 0.55rem; opacity: 0.92;
+  }
+  button.big .btn-icon { width: 1.25rem; height: 1.25rem; margin-right: 0.5rem; }
+  button.centered { display: flex; align-items: center; justify-content: center; text-align: center; }
   button[disabled] { opacity: 0.45; cursor: default; }
-  /* The focus ring is the remote's cursor: thick, yellow and with a halo, on every focusable thing. */
-  button:focus, video:focus { outline: none; }
-  button:focus { border-color: var(--focus); box-shadow: 0 0 0 0.22rem var(--focus), 0 0 1.2rem 0.3rem rgba(255,209,102,.45);
-    background: #2d3750; color: #fff; }
-  button.primary:focus { background: #9ccbff; color: #031021; }
 
-  .list > button { display: block; width: 100%; margin: 0 0 0.55rem; }
-  .list > button.big { margin-bottom: 1rem; }
-  .setting { display: flex !important; align-items: center; justify-content: space-between; }
-  .setting .name small { display: block; font-size: 0.75rem; color: var(--dim); line-height: 1.3; }
-  .setting:focus .name small { color: #e3e8f2; }
-  .setting .value { display: flex; align-items: center; margin-left: 1rem; font-weight: 700; color: var(--accent);
-    white-space: nowrap; }
+  @media (hover: hover) {
+    button:not([disabled]):hover { background: var(--raised-hover); border-color: #64748b; }
+    button.primary:not([disabled]):hover { background: #7dd3fc; border-color: #7dd3fc; color: var(--accent-ink); }
+    button.danger:not([disabled]):hover { background: rgba(248, 113, 113, 0.18); border-color: var(--bad); color: #fecaca; }
+  }
+  /* The focus ring is the remote's cursor: thick, high-contrast yellow with halo on every focusable control. */
+  button:focus, video:focus { outline: none; }
+  button:focus {
+    border-color: var(--focus);
+    box-shadow: 0 0 0 0.2rem var(--focus), 0 0 1rem 0.2rem rgba(255, 209, 102, 0.42);
+    background: #273552;
+    color: #fff;
+  }
+  button.primary:focus { background: #bae6fd; border-color: var(--focus); color: var(--accent-ink); }
+  button.danger:focus { background: #5a1f28; border-color: var(--focus); color: #fff; }
+  button.primary:focus .btn-icon { color: var(--accent-ink); }
+
+  .list > button { display: block; width: 100%; margin: 0 0 0.4rem; }
+  .list > button:last-child { margin-bottom: 0; }
+  .list > button.big { margin-bottom: 0.75rem; }
+  .setting { display: flex !important; align-items: center; justify-content: space-between; min-width: 0; }
+  .setting .name { display: flex; align-items: center; min-width: 0; flex: 1; font-size: 0.92rem; line-height: 1.25; }
+  .setting .name-copy { min-width: 0; }
+  .setting .name small { display: block; font-size: 0.7rem; color: var(--muted); line-height: 1.25; margin-top: 0.08rem; }
+  .setting:focus .name small { color: #e2e8f0; }
+  .setting .value {
+    display: flex; align-items: center; flex-shrink: 0;
+    margin-left: 0.8rem; font-weight: 700; font-size: 0.88rem;
+    color: var(--accent); white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
   .setting[aria-pressed="true"] .value { color: var(--on); }
+  .setting[aria-pressed="false"] .value { color: var(--muted); }
   .setting:focus .value { color: var(--focus); }
-  .arrow { display: inline-block; padding: 0 0.45rem; font-size: 1.2em; color: var(--dim); }
+  .setting .auto-tag { color: var(--warn); font-weight: 600; font-size: 0.76rem; margin-left: 0.35rem; }
+  .arrow {
+    display: inline-flex; align-items: center; justify-content: center;
+    padding: 0 0.38rem; font-size: 1.15em; line-height: 1; color: var(--muted);
+  }
   .setting:focus .arrow { color: var(--focus); }
   .arrow.end { visibility: hidden; }
 
-  .boxes { display: flex; justify-content: space-between; margin: 0 0 1rem; }
-  .boxes span { display: block; width: 15%; height: 3.6rem; line-height: 3.4rem; text-align: center; font-size: 2.2rem;
-    font-weight: 700; font-variant-numeric: tabular-nums; border: 0.12rem solid var(--line); border-radius: 0.6rem;
-    background: #0f1219; }
-  .boxes span.next { border-color: var(--accent); }
-  .keypad { display: grid; grid-template-columns: 1fr 1fr 1fr; grid-gap: 0.55rem; gap: 0.55rem; }
-  .keypad button { text-align: center; font-size: 1.6rem; font-weight: 700; min-height: 3.2rem; padding: 0.2rem; }
-  .keypad button.word { font-size: 1.05rem; }
+  .legend {
+    display: flex; flex-wrap: wrap; align-items: center;
+    margin-top: 1rem; padding-top: 0.7rem;
+    border-top: 0.06rem solid var(--line);
+    color: var(--muted); font-size: 0.74rem; line-height: 1.3;
+  }
+  .legend-item { display: inline-flex; align-items: center; margin: 0.15rem 1.05rem 0.15rem 0; }
+  .legend-item:last-child { margin-right: 0; }
+  .keycap {
+    display: inline-block;
+    padding: 0.1rem 0.38rem;
+    margin-right: 0.35rem;
+    border-radius: 0.3rem;
+    background: var(--panel-2);
+    border: 0.06rem solid var(--border-ui);
+    color: var(--text);
+    font-size: 0.7rem; font-weight: 700; line-height: 1.2;
+    font-variant-numeric: tabular-nums;
+  }
 
-  #toast { position: fixed; left: 10vw; right: 10vw; bottom: 9vh; margin: 0 auto; width: -webkit-fit-content;
-    width: fit-content; max-width: 80vw; background: rgba(10,12,18,.9); border: 0.08rem solid var(--line);
-    border-radius: 0.8rem; padding: 0.7rem 1.3rem; text-align: center; white-space: pre-line; font-size: 1.15rem;
-    pointer-events: none; }
-  body.waiting #toast { bottom: auto; top: 42vh; font-size: 1.35rem; }
-  #stats { position: fixed; top: 5vh; left: 5vw; background: rgba(0,0,0,.72); padding: 0.5rem 0.8rem;
-    border-radius: 0.5rem; font: 0.85rem/1.4 ui-monospace, "SF Mono", Menlo, Consolas, monospace; white-space: pre;
-    pointer-events: none; }
-  #menuButton { position: fixed; top: 5vh; right: 5vw; opacity: .85; text-align: center; }
+  .boxes { display: flex; justify-content: space-between; margin: 0 0 0.85rem; }
+  .boxes span {
+    display: block; width: 15%; height: 3.3rem; line-height: 3.1rem; text-align: center;
+    font-size: 2rem; font-weight: 800; font-variant-numeric: tabular-nums;
+    border: 0.12rem solid var(--border-ui); border-radius: 0.6rem;
+    background: var(--panel-2); color: var(--text);
+  }
+  .boxes span.filled { border-color: var(--accent); color: var(--accent); }
+  .boxes span.next { border-color: var(--focus); box-shadow: 0 0 0 0.12rem rgba(255, 209, 102, 0.35); }
+  .keypad { display: grid; grid-template-columns: 1fr 1fr 1fr; grid-gap: 0.5rem; gap: 0.5rem; }
+  .keypad button { text-align: center; font-size: 1.5rem; font-weight: 700; min-height: 2.95rem; padding: 0.2rem; font-variant-numeric: tabular-nums; }
+  .keypad button.word { font-size: 0.95rem; }
+
+  /* Loading spinner: static crisp arc under reduced motion, rotates when motion is allowed. */
+  .spinner {
+    width: 1.8rem; height: 1.8rem; flex-shrink: 0;
+    border-radius: 50%;
+    border: 0.2rem solid rgba(56, 189, 248, 0.22);
+    border-top-color: var(--accent);
+    margin-right: 0.75rem;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .spinner { animation: sd-spin 0.85s linear infinite; }
+    @keyframes sd-spin { to { transform: rotate(360deg); } }
+  }
+  .wait-head { display: flex; align-items: center; }
+
+  /* Centered 10-foot waiting / reconnecting card */
+  #waitOverlay {
+    position: fixed; top: 0; right: 0; bottom: 0; left: 0;
+    display: flex; align-items: center; justify-content: center;
+    padding: 5vh 5vw;
+    background: rgba(5, 8, 16, 0.78);
+    pointer-events: none;
+  }
+  .wait-card {
+    width: 100%; max-width: 28rem;
+    background: var(--panel);
+    border: 0.08rem solid var(--line);
+    border-radius: 1rem;
+    padding: 1.4rem 1.7rem;
+    box-shadow: 0 1.2rem 3.5rem rgba(0, 0, 0, 0.65);
+  }
+  .wait-title { font-size: 1.2rem; font-weight: 700; color: var(--text); margin: 0; line-height: 1.25; }
+  .wait-host { font-size: 0.82rem; color: var(--accent); font-weight: 600; margin-top: 0.15rem; }
+  .wait-sub { margin: 0.65rem 0 0; font-size: 0.9rem; color: var(--dim); font-variant-numeric: tabular-nums; line-height: 1.4; }
+  .wait-hint { margin: 0.85rem 0 0; font-size: 0.78rem; color: var(--muted); }
+
+  /* Brief non-blocking hints & unmute prompt */
+  #toast {
+    position: fixed; left: 10vw; right: 10vw; bottom: 6vh; margin: 0 auto;
+    width: -webkit-fit-content; width: fit-content; max-width: 80vw;
+    background: rgba(13, 19, 32, 0.94);
+    border: 0.08rem solid var(--border-ui);
+    border-radius: 0.75rem;
+    padding: 0.55rem 1.15rem;
+    text-align: center; white-space: pre-line;
+    font-size: 0.96rem; font-weight: 600; color: var(--text);
+    box-shadow: 0 0.6rem 2rem rgba(0, 0, 0, 0.5);
+    pointer-events: none;
+  }
+
+  /* 10-foot Stats HUD pill */
+  #stats {
+    position: fixed; top: 5vh; left: 5vw;
+    max-width: 60vw;
+    background: rgba(7, 11, 20, 0.86);
+    border: 0.07rem solid var(--line);
+    border-radius: 0.75rem;
+    padding: 0.55rem 0.9rem;
+    font-size: 0.8rem; line-height: 1.38;
+    font-variant-numeric: tabular-nums;
+    box-shadow: 0 0.5rem 1.8rem rgba(0, 0, 0, 0.48);
+    pointer-events: none;
+  }
+  .stats-top { display: flex; align-items: center; flex-wrap: wrap; font-weight: 700; color: var(--text); }
+  .stats-health { display: inline-flex; align-items: center; margin-right: 0.65rem; font-size: 0.76rem; color: var(--on); }
+  .stats-health.fair { color: var(--warn); }
+  .stats-health.weak { color: var(--bad); }
+  .stats-metrics { margin-top: 0.18rem; color: var(--dim); font-weight: 500; }
+  .stats-pad { margin-top: 0.12rem; color: var(--muted); font-size: 0.72rem; }
+
+  /* Floating menu button for pointer / touch */
+  #menuButton {
+    position: fixed; top: 5vh; right: 5vw;
+    display: inline-flex; align-items: center; justify-content: center;
+    opacity: 0.9; text-align: center; font-weight: 600; font-size: 0.88rem;
+    padding: 0.42rem 0.85rem;
+    background: rgba(17, 24, 39, 0.88);
+    border: 0.08rem solid var(--border-ui);
+    transition: opacity 150ms ease-out, background-color 140ms ease-out, border-color 140ms ease-out;
+  }
+  #menuButton svg { width: 1rem; height: 1rem; margin-right: 0.4rem; flex-shrink: 0; }
   body.idle #menuButton { opacity: 0; pointer-events: none; }
   @media (pointer: coarse) {
-    #menuButton { top: 14px; right: 14px; min-width: 68px; min-height: 44px; opacity: .75; }
-    body.idle #menuButton { opacity: .45; pointer-events: auto; }
+    #menuButton { top: 14px; right: 14px; min-width: 76px; min-height: 44px; opacity: 0.82; }
+    body.idle #menuButton { opacity: 0.5; pointer-events: auto; }
   }
-  #menu { position: fixed; top: 0; right: 0; bottom: 0; left: 0; display: flex; align-items: center;
-    justify-content: center; background: rgba(0,0,0,.55); padding: 5vh 5vw; }
-  #menu .card { max-width: 30rem; padding: 1.2rem 1.4rem; }
-  #menu .list > button { min-height: 2.5rem; margin-bottom: 0.45rem; }
-  #menu h2 { margin-bottom: 0.6rem; }
-  #menu .note { margin-top: 0.6rem; }
+
+  /* Right-anchored TV side-drawer menu so the live game stays visible behind the scrim */
+  #menu {
+    position: fixed; top: 0; right: 0; bottom: 0; left: 0;
+    display: flex; align-items: stretch; justify-content: flex-end;
+    background: rgba(4, 7, 15, 0.58);
+    padding: 3vh 4vw;
+  }
+  .drawer {
+    width: 100%; max-width: 26rem;
+    display: flex; flex-direction: column;
+    background: rgba(13, 19, 32, 0.96);
+    border: 0.08rem solid var(--line);
+    border-radius: 1rem;
+    box-shadow: -0.8rem 0 3rem rgba(0, 0, 0, 0.65);
+    overflow: hidden;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .drawer { animation: sd-drawer-in 180ms ease-out; }
+    @keyframes sd-drawer-in {
+      from { opacity: 0; transform: translateX(1.2rem); }
+      to { opacity: 1; transform: translateX(0); }
+    }
+  }
+  .drawer-head {
+    padding: 0.68rem 1.2rem 0.48rem;
+    border-bottom: 0.06rem solid var(--line);
+    background: var(--panel);
+  }
+  .drawer-meta {
+    margin: 0.18rem 0 0;
+    font-size: 0.72rem; line-height: 1.25; font-weight: 600;
+    color: var(--accent);
+    font-variant-numeric: tabular-nums;
+  }
+  .drawer-body {
+    flex: 1;
+    padding: 0.52rem 1.1rem;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .drawer .list > button { min-height: 2rem; padding: 0.27rem 0.72rem; margin-bottom: 0.26rem; }
+  .drawer .setting .name { font-size: 0.85rem; }
+  .drawer .setting .name small { font-size: 0.66rem; margin-top: 0.02rem; }
+  .drawer .setting .value { font-size: 0.82rem; }
+  .drawer-sep { border-top: 0.06rem solid var(--line); margin: 0.32rem 0; }
+  .drawer .note { margin-top: 0.42rem; padding-top: 0.4rem; font-size: 0.68rem; line-height: 1.3; }
+  .drawer-foot {
+    padding: 0.42rem 1.1rem;
+    border-top: 0.06rem solid var(--line);
+    background: var(--panel);
+  }
+  .drawer-foot .legend { margin-top: 0; padding-top: 0; border-top: 0; }
+
+  @media (max-width: 640px) {
+    html { font-size: 16px; }
+    .screen { padding: 14px 12px; }
+    #menu { padding: 12px; }
+    .drawer { max-width: 100%; }
+  }
   @media (max-width: 520px) {
     html { font-size: 16px; }
-    .screen, #menu { padding: 12px 10px; }
-    .card, #menu .card { padding: 1rem 0.9rem; max-width: 100%; border-radius: 0.75rem; }
+    .screen { align-items: flex-start; overflow-y: auto; padding: 12px 10px; }
+    .card { padding: 1rem 0.9rem; max-width: 100%; max-height: none; overflow: visible; border-radius: 0.75rem; }
+    #menu { padding: 8px; }
+    .drawer { border-radius: 0.75rem; }
+    .drawer-head, .drawer-body, .drawer-foot { padding-left: 0.85rem; padding-right: 0.85rem; }
     .setting { display: block !important; }
-    .setting .value { margin-left: 0; margin-top: 0.35rem; white-space: normal; flex-wrap: wrap; }
-    .setting .name, .setting .name small, .note, code, p, li, button { overflow-wrap: break-word; word-break: break-word; max-width: 100%; }
-    .boxes span { height: 2.8rem; line-height: 2.6rem; font-size: 1.5rem; }
+    .setting .value { margin-left: 0; margin-top: 0.28rem; white-space: normal; flex-wrap: wrap; }
+    .setting .name, .setting .name-copy, .setting .name small, .note, p, li, button, .badge, .drawer-meta {
+      overflow-wrap: break-word; word-break: break-word; max-width: 100%;
+    }
+    .boxes span { height: 2.75rem; line-height: 2.55rem; font-size: 1.45rem; }
     .keypad { grid-gap: 0.35rem; gap: 0.35rem; }
-    .keypad button { min-width: 0; min-height: 2.6rem; font-size: 1.25rem; }
-    .keypad button.word { font-size: 0.85rem; }
-    #stats { max-width: 90vw; overflow: hidden; white-space: pre-wrap; word-break: break-word; }
+    .keypad button { min-width: 0; min-height: 2.55rem; font-size: 1.2rem; }
+    .keypad button.word { font-size: 0.82rem; }
+    #stats { top: 10px; left: 10px; max-width: 92vw; padding: 0.45rem 0.65rem; font-size: 0.74rem; }
+    .wait-card { padding: 1rem 1.05rem; }
+    .legend-item { margin-right: 0.7rem; }
   }
   @media (max-width: 380px) {
-    h1 { font-size: 1.65rem; }
-    h2 { font-size: 1.25rem; }
-    .card, #menu .card { padding: 0.8rem 0.7rem; }
-    button.big { font-size: 1.05rem; min-height: 2.8rem; }
+    h1 { font-size: 1.55rem; }
+    h2 { font-size: 1.2rem; }
+    .card { padding: 0.85rem 0.72rem; }
+    button.big { font-size: 1.05rem; min-height: 2.75rem; }
+    .drawer .list > button { padding: 0.36rem 0.6rem; }
   }
   [hidden] { display: none !important; }
 </style>
@@ -125,116 +442,291 @@
 
 <section id="loading" class="screen">
   <div class="card">
-    <h1>StreamDeck</h1>
-    <p class="status" id="loadingText" role="status">Looking for the PC…</p>
-    <div class="list"><button id="retryNow" type="button" hidden>Try again now</button></div>
+    <div class="brand-row">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="18" x2="12" y2="21"/></svg>
+      </div>
+      <h1>StreamDeck</h1>
+    </div>
+    <div class="wait-head" style="margin-top:0.85rem;">
+      <div class="spinner" aria-hidden="true"></div>
+      <p class="status" id="loadingText" role="status" style="margin:0;">Looking for the PC…</p>
+    </div>
+    <div class="list" style="margin-top:1rem;"><button id="retryNow" type="button" class="centered" hidden>Try again now</button></div>
   </div>
 </section>
 
 <section id="pair" class="screen" hidden>
-  <div class="card wide"><div class="cols">
-    <div>
-      <h1>StreamDeck</h1>
-      <p class="lead">Pair this screen with <span class="host"></span>. This is needed only once.</p>
-      <ol>
-        <li>Choose <b>Show a code on the PC</b>.</li>
-        <li>Enter its six digits with the remote's number keys, or with the keypad here (arrows and OK).</li>
-      </ol>
-      <div class="list">
-        <button type="button" class="setting" data-setting="deviceName"><span class="name">This device<small>Shown in the StreamDeck app on your PC</small></span>
-          <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span></button>
-        <button id="askCode" class="primary big" type="button">Show a code on the PC</button>
+  <div class="card wide">
+    <div class="cols pair-cols">
+      <div>
+        <div class="brand-row">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="18" x2="12" y2="21"/></svg>
+          </div>
+          <h1>StreamDeck</h1>
+        </div>
+        <p class="lead">Pair this screen with <span class="host"></span>. You only need to do this once.</p>
+        <ol class="steps">
+          <li><span class="step-num" aria-hidden="true">1</span><span>Choose <b>Show a code on the PC</b>.</span></li>
+          <li><span class="step-num" aria-hidden="true">2</span><span>Enter the six digits using the remote's number keys or the keypad.</span></li>
+        </ol>
+        <div class="list">
+          <button type="button" class="setting" data-setting="deviceName">
+            <span class="name"><span class="name-copy">This device<small>Shown in the StreamDeck app on your PC</small></span></span>
+            <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span>
+          </button>
+          <button id="askCode" class="primary big" type="button">Show a code on the PC</button>
+        </div>
+        <p class="status" id="pairStatus" role="status"></p>
+        <p class="note">The code appears in the StreamDeck app and as a notification on the PC (or over the Steam Deck picture while it streams).</p>
       </div>
-      <p class="status" id="pairStatus" role="status"></p>
-      <p class="note">The code appears in the StreamDeck desktop app and as a notification on the host PC (or in the Steam
-        Deck's picture while it streams).</p>
+      <div>
+        <div class="boxes" id="codeBoxes" aria-label="Code">
+          <span></span><span></span><span></span><span></span><span></span><span></span>
+        </div>
+        <div class="keypad">
+          <button type="button" data-digit="1" id="pad1">1</button>
+          <button type="button" data-digit="2">2</button>
+          <button type="button" data-digit="3">3</button>
+          <button type="button" data-digit="4">4</button>
+          <button type="button" data-digit="5">5</button>
+          <button type="button" data-digit="6">6</button>
+          <button type="button" data-digit="7">7</button>
+          <button type="button" data-digit="8">8</button>
+          <button type="button" data-digit="9">9</button>
+          <button type="button" id="erase" class="word" aria-label="Delete a digit">Delete</button>
+          <button type="button" data-digit="0">0</button>
+          <button type="button" id="pairButton" class="primary word">Pair</button>
+        </div>
+      </div>
     </div>
-    <div>
-      <div class="boxes" id="codeBoxes" aria-label="Code">
-        <span></span><span></span><span></span><span></span><span></span><span></span>
-      </div>
-      <div class="keypad">
-        <button type="button" data-digit="1" id="pad1">1</button>
-        <button type="button" data-digit="2">2</button>
-        <button type="button" data-digit="3">3</button>
-        <button type="button" data-digit="4">4</button>
-        <button type="button" data-digit="5">5</button>
-        <button type="button" data-digit="6">6</button>
-        <button type="button" data-digit="7">7</button>
-        <button type="button" data-digit="8">8</button>
-        <button type="button" data-digit="9">9</button>
-        <button type="button" id="erase" class="word" aria-label="Delete a digit">Delete</button>
-        <button type="button" data-digit="0">0</button>
-        <button type="button" id="pairButton" class="primary word">Pair</button>
-      </div>
+    <div class="legend" aria-hidden="true">
+      <span class="legend-item"><span class="keycap">0–9</span>Type</span>
+      <span class="legend-item"><span class="keycap">↑ ↓ ← →</span>Move</span>
+      <span class="legend-item"><span class="keycap">OK</span>Select</span>
+      <span class="legend-item"><span class="keycap">Back</span>Delete</span>
     </div>
-  </div></div>
+  </div>
 </section>
 
 <section id="home" class="screen" hidden>
-  <div class="card wide"><div class="cols">
-    <div>
-      <h1>StreamDeck</h1>
-      <p class="lead">Play <span class="host"></span> on this screen.</p>
-      <p class="status" id="homeStatus" role="status"></p>
-      <p class="note">With a TV remote: up and down choose, left and right change a setting, OK starts.
-        While playing, Back (or OK) opens the menu.</p>
-      <p class="note" id="gamepadNote"></p>
+  <div class="card wide">
+    <div class="cols">
+      <div>
+        <div class="brand-row">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="18" x2="12" y2="21"/></svg>
+          </div>
+          <h1>StreamDeck</h1>
+        </div>
+        <div class="pill-row">
+          <span class="badge host-ready"><span class="dot" aria-hidden="true"></span>Ready on <span class="host" style="margin-left:0.28rem;"></span></span>
+          <span class="badge accent" id="av1Badge" hidden>AV1 supported</span>
+        </div>
+        <p class="lead">Stream games and desktop from <span class="host"></span> to this screen.</p>
+        <div class="summary-chips" id="homeSummary" aria-label="Current stream settings"></div>
+        <div class="home-actions">
+          <button id="start" class="primary big" type="button">
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6,4 20,12 6,20"/></svg>
+            Play
+          </button>
+        </div>
+        <p class="status" id="homeStatus" role="status"></p>
+        <div class="pill-row" id="gamepadRow" hidden>
+          <span class="badge" id="gamepadNote"></span>
+        </div>
+      </div>
+      <div class="list">
+        <div class="section-label">Picture &amp; quality</div>
+        <button type="button" class="setting" data-setting="preset">
+          <span class="name"><span class="name-copy">Quality preset<small>Sets picture, frame rate, and bitrate together</small></span></span>
+          <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span>
+        </button>
+        <button type="button" class="setting" data-setting="resolution">
+          <span class="name"><span class="name-copy">Picture</span></span>
+          <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span>
+        </button>
+        <button type="button" class="setting" data-setting="fps">
+          <span class="name"><span class="name-copy">Frames per second</span></span>
+          <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span>
+        </button>
+        <button type="button" class="setting" data-setting="kbps">
+          <span class="name"><span class="name-copy">Bitrate<small>Higher is sharper; lower helps on weak Wi-Fi</small></span></span>
+          <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span>
+        </button>
+        <button type="button" class="setting" data-setting="fit">
+          <span class="name"><span class="name-copy">Screen fit<small>Use TV safe if edges are cut off</small></span></span>
+          <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span>
+        </button>
+        <div class="section-label">Sound &amp; controls</div>
+        <button type="button" class="setting" data-setting="audio">
+          <span class="name"><span class="name-copy">Sound on this screen</span></span>
+          <span class="value"><span class="text"></span></span>
+        </button>
+        <button type="button" class="setting" data-setting="input">
+          <span class="name"><span class="name-copy">Controls on this screen<small>Off to only watch while the Steam Deck plays</small></span></span>
+          <span class="value"><span class="text"></span></span>
+        </button>
+        <button type="button" class="setting" data-setting="keyboard">
+          <span class="name"><span class="name-copy">Keyboard and mouse<small>Off keeps a TV remote controlling this menu</small></span></span>
+          <span class="value"><span class="text"></span></span>
+        </button>
+      </div>
     </div>
-    <div class="list">
-      <button id="start" class="primary big" type="button">Play</button>
-      <button type="button" class="setting" data-setting="resolution"><span class="name">Picture</span>
-        <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span></button>
-      <button type="button" class="setting" data-setting="fps"><span class="name">Frames per second</span>
-        <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span></button>
-      <button type="button" class="setting" data-setting="kbps"><span class="name">Bitrate<small>Lower it if the TV is on Wi-Fi</small></span>
-        <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span></button>
-      <button type="button" class="setting" data-setting="audio"><span class="name">Sound on this screen</span>
-        <span class="value"><span class="text"></span></span></button>
-      <button type="button" class="setting" data-setting="input"><span class="name">Controls on this screen<small>Off to only
-        watch, for example while the Steam Deck is the controller</small></span>
-        <span class="value"><span class="text"></span></span></button>
-      <button type="button" class="setting" data-setting="keyboard"><span class="name">Keyboard and mouse<small>On sends
-        their keys to the PC. Off for a TV remote</small></span>
-        <span class="value"><span class="text"></span></span></button>
+    <div class="legend" aria-hidden="true">
+      <span class="legend-item"><span class="keycap">↑ ↓</span>Move</span>
+      <span class="legend-item"><span class="keycap">← →</span>Change</span>
+      <span class="legend-item"><span class="keycap">OK</span>Select</span>
+      <span class="legend-item"><span class="keycap">Back</span>Menu (while playing)</span>
     </div>
-  </div></div>
+  </div>
 </section>
 
-<div id="stats" hidden></div>
-<button id="menuButton" type="button" tabindex="-1" hidden>Menu</button>
+<div id="stats" hidden>
+  <div class="stats-top">
+    <span class="stats-health" id="statsHealthWrap"><span class="dot" id="statsDot" aria-hidden="true"></span><span id="statsHealth">Good</span></span>
+    <span id="statsMain"></span>
+  </div>
+  <div class="stats-metrics" id="statsMetrics"></div>
+  <div class="stats-pad" id="statsPad"></div>
+</div>
+
+<button id="menuButton" type="button" tabindex="-1" hidden>
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>
+  Menu
+</button>
+
+<div id="waitOverlay" hidden>
+  <div class="wait-card">
+    <div class="wait-head">
+      <div class="spinner" aria-hidden="true"></div>
+      <div>
+        <p class="wait-title" id="waitText" role="status">Connecting…</p>
+        <div class="wait-host" id="waitHost"></div>
+      </div>
+    </div>
+    <p class="wait-sub" id="waitSub" hidden></p>
+    <p class="wait-hint">Back opens the menu.</p>
+  </div>
+</div>
+
 <div id="toast" role="status" hidden></div>
 
 <section id="menu" role="dialog" aria-modal="true" aria-label="StreamDeck menu" hidden>
-  <div class="card">
-    <div class="list" id="menuMain">
-      <h2>StreamDeck</h2>
-      <button id="resume" class="primary" type="button">Back to the game</button>
-      <button id="sound" class="setting" type="button"><span class="name">Sound</span>
-        <span class="value"><span class="text"></span></span></button>
-      <button id="toggleStats" class="setting" type="button"><span class="name">Statistics</span>
-        <span class="value"><span class="text"></span></span></button>
-      <button id="quality" class="setting" type="button"><span class="name">Quality</span>
-        <span class="value"><span class="text"></span><span class="arrow">›</span></span></button>
-      <button type="button" class="setting" data-setting="keyboard" id="menuKeyboard"><span class="name">Keyboard and mouse</span>
-        <span class="value"><span class="text"></span></span></button>
-      <button id="lockMouse" type="button">Capture the mouse<small class="sub"> (for games that turn the camera with it)</small></button>
-      <button id="fullscreen" class="setting" type="button"><span class="name">Full screen</span>
-        <span class="value"><span class="text"></span></span></button>
-      <button id="stop" type="button">Disconnect</button>
-      <p class="note">Back returns to the game. Also opens this menu: hold LB + RB + View on a controller, or Ctrl + Shift + M.</p>
+  <div class="drawer">
+    <div class="drawer-head">
+      <h2 id="menuTitle">StreamDeck</h2>
+      <p class="drawer-meta" id="menuStreamMeta"></p>
     </div>
-    <div class="list" id="menuQuality" hidden>
-      <h2>Quality</h2>
-      <button type="button" class="setting" data-setting="resolution"><span class="name">Picture</span>
-        <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span></button>
-      <button type="button" class="setting" data-setting="fps"><span class="name">Frames per second</span>
-        <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span></button>
-      <button type="button" class="setting" data-setting="kbps"><span class="name">Bitrate</span>
-        <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span></button>
-      <button id="applyQuality" class="primary" type="button">Apply (reconnects)</button>
-      <button id="qualityBack" type="button">Back</button>
-      <p class="note">Left and right change a setting.</p>
+    <div class="drawer-body">
+      <div class="list" id="menuMain">
+        <button id="resume" class="primary" type="button">
+          <span class="btn-row">
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6,4 20,12 6,20"/></svg>
+            Back to game
+          </span>
+        </button>
+        <button id="liveBitrate" class="setting" type="button" data-live-bitrate="1">
+          <span class="name">
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="20" x2="4" y2="14"/><line x1="10" y1="20" x2="10" y2="10"/><line x1="16" y1="20" x2="16" y2="6"/><line x1="22" y1="20" x2="22" y2="12"/></svg>
+            <span class="name-copy">Live bitrate<small>Changes instantly, no reconnect</small></span>
+          </span>
+          <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="auto-tag" id="liveBitrateAuto" hidden></span><span class="arrow" data-step="1">›</span></span>
+        </button>
+        <button type="button" class="setting" data-setting="fit" id="menuFit">
+          <span class="name">
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+            <span class="name-copy">Screen fit</span>
+          </span>
+          <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span>
+        </button>
+        <button id="sound" class="setting" type="button">
+          <span class="name">
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19 5a10 10 0 0 1 0 14"/></svg>
+            <span class="name-copy">Sound</span>
+          </span>
+          <span class="value"><span class="text"></span></span>
+        </button>
+        <button id="refreshPicture" type="button">
+          <span class="btn-row">
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            Refresh picture
+          </span>
+        </button>
+        <button id="quality" class="setting" type="button">
+          <span class="name">
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+            <span class="name-copy">Quality &amp; resolution</span>
+          </span>
+          <span class="value"><span class="text"></span><span class="arrow">›</span></span>
+        </button>
+        <button id="toggleStats" class="setting" type="button">
+          <span class="name">
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+            <span class="name-copy">Statistics HUD</span>
+          </span>
+          <span class="value"><span class="text"></span></span>
+        </button>
+        <button type="button" class="setting" data-setting="keyboard" id="menuKeyboard">
+          <span class="name">
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><line x1="6" y1="8" x2="6" y2="8"/><line x1="10" y1="8" x2="10" y2="8"/><line x1="14" y1="8" x2="14" y2="8"/><line x1="18" y1="8" x2="18" y2="8"/><line x1="6" y1="16" x2="18" y2="16"/></svg>
+            <span class="name-copy">Keyboard and mouse</span>
+          </span>
+          <span class="value"><span class="text"></span></span>
+        </button>
+        <button id="lockMouse" type="button">
+          <span class="btn-row">
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4l7 17 2.5-6.5L20 12 4 4z"/></svg>
+            Capture mouse
+          </span>
+        </button>
+        <button id="fullscreen" class="setting" type="button">
+          <span class="name">
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>
+            <span class="name-copy">Full screen</span>
+          </span>
+          <span class="value"><span class="text"></span></span>
+        </button>
+        <div class="drawer-sep"></div>
+        <button id="stop" class="danger" type="button">
+          <span class="btn-row">
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+            Disconnect
+          </span>
+        </button>
+        <p class="note">Also opens this menu: hold LB + RB + View on a controller, or Ctrl + Shift + M.</p>
+      </div>
+      <div class="list" id="menuQuality" hidden>
+        <button type="button" class="setting" data-setting="preset">
+          <span class="name"><span class="name-copy">Quality preset</span></span>
+          <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span>
+        </button>
+        <button type="button" class="setting" data-setting="resolution">
+          <span class="name"><span class="name-copy">Picture</span></span>
+          <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span>
+        </button>
+        <button type="button" class="setting" data-setting="fps">
+          <span class="name"><span class="name-copy">Frames per second</span></span>
+          <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span>
+        </button>
+        <button type="button" class="setting" data-setting="kbps">
+          <span class="name"><span class="name-copy">Bitrate</span></span>
+          <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span>
+        </button>
+        <div class="drawer-sep"></div>
+        <button id="applyQuality" class="primary centered" type="button">Apply</button>
+        <button id="qualityBack" class="centered" type="button">Back</button>
+        <p class="note">Bitrate-only changes apply instantly without reconnecting.</p>
+      </div>
+    </div>
+    <div class="drawer-foot">
+      <div class="legend" aria-hidden="true">
+        <span class="legend-item"><span class="keycap">↑ ↓</span>Move</span>
+        <span class="legend-item"><span class="keycap">← →</span>Change</span>
+        <span class="legend-item"><span class="keycap">OK</span>Select</span>
+        <span class="legend-item"><span class="keycap">Back</span>Close</span>
+      </div>
     </div>
   </div>
 </section>
