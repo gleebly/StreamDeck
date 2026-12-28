@@ -7,8 +7,12 @@
 //! - `[2, InputEvent]`: a key or mouse change, on the reliable ordered channel.
 //! - `[3, BrowserStats]`: what the browser received and showed, once a second on the reliable channel (exactly
 //!   `BrowserStats::LEN` bytes, or `BrowserStats::WITH_SOUND_LEN` with the sound's part; see there).
+//! - `[4, kbps: u32 LE]`: live bitrate target change from the browser menu (exact length 5).
+//! - `[5]`: immediate keyframe request from the browser menu (exact length 1).
 //!
-//! Host to browser: `[1, low: u16 LE, high: u16 LE, duration ms: u16 LE]`, rumble; `(0, 0, 0)` stops it.
+//! Host to browser:
+//! - `[1, low: u16 LE, high: u16 LE, duration ms: u16 LE]`, rumble; `(0, 0, 0)` stops it.
+//! - `[2, applied_kbps: u32 LE, max_kbps: u32 LE]`, active bitrate status.
 //!
 //! `InputEvent` is the Deck's own encoding (`streamdeck_proto::packet`).
 
@@ -20,6 +24,8 @@ pub enum BrowserMessage {
     Snapshot { seq: u32, event: InputEvent },
     Event(InputEvent),
     Stats(BrowserStats),
+    SetBitrate(u32),
+    RequestKeyframe,
 }
 
 /// The browser's own view of the picture (its `inbound-rtp` statistics). Counters run from the start of the stream;
@@ -130,6 +136,8 @@ pub fn parse(bytes: &[u8]) -> Option<BrowserMessage> {
             matches!(event, InputEvent::Key { .. } | InputEvent::Mouse { .. }).then_some(BrowserMessage::Event(event))
         }
         3 => BrowserStats::decode(bytes.get(1..)?).map(BrowserMessage::Stats),
+        4 if bytes.len() == 5 => Some(BrowserMessage::SetBitrate(u32::from_le_bytes(bytes.get(1..5)?.try_into().ok()?))),
+        5 if bytes.len() == 1 => Some(BrowserMessage::RequestKeyframe),
         _ => None,
     }
 }
@@ -139,6 +147,13 @@ pub fn encode_rumble(low: u16, high: u16, duration_ms: u16) -> [u8; 7] {
     out[1..3].copy_from_slice(&low.to_le_bytes());
     out[3..5].copy_from_slice(&high.to_le_bytes());
     out[5..7].copy_from_slice(&duration_ms.to_le_bytes());
+    out
+}
+
+pub fn encode_rate_status(applied_kbps: u32, max_kbps: u32) -> [u8; 9] {
+    let mut out = [2u8; 9];
+    out[1..5].copy_from_slice(&applied_kbps.to_le_bytes());
+    out[5..9].copy_from_slice(&max_kbps.to_le_bytes());
     out
 }
 
@@ -312,5 +327,25 @@ mod tests {
     #[test]
     fn rumble_layout() {
         assert_eq!(encode_rumble(0x0102, 0x0304, 0x0506), [1, 2, 1, 4, 3, 6, 5]);
+    }
+
+    #[test]
+    fn live_control_and_rate_status_messages() {
+        let mut set_rate = vec![4u8];
+        set_rate.extend_from_slice(&35_000u32.to_le_bytes());
+        assert_eq!(parse(&set_rate), Some(BrowserMessage::SetBitrate(35_000)));
+        assert_eq!(parse(&set_rate[..4]), None, "truncated bitrate");
+        let mut long_rate = set_rate.clone();
+        long_rate.push(0);
+        assert_eq!(parse(&long_rate), None, "oversized bitrate");
+
+        assert_eq!(parse(&[5]), Some(BrowserMessage::RequestKeyframe));
+        assert_eq!(parse(&[5, 0]), None, "trailing byte on keyframe request");
+        assert_eq!(parse(&[9]), None, "unknown kind");
+
+        let status = encode_rate_status(24_500, 35_000);
+        assert_eq!(status[0], 2);
+        assert_eq!(u32::from_le_bytes(status[1..5].try_into().unwrap()), 24_500);
+        assert_eq!(u32::from_le_bytes(status[5..9].try_into().unwrap()), 35_000);
     }
 }

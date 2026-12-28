@@ -117,9 +117,14 @@ impl WebServer {
     /// The browser stream that runs, and whose it is.
     pub fn active_session_info(&self) -> Option<ActiveWebSessionInfo> {
         let session = self.server.session.lock().unwrap_or_else(|e| e.into_inner());
-        let id = session.as_ref().filter(|s| !s.has_ended())?.id;
+        let active = session.as_ref().filter(|s| !s.has_ended())?;
+        let id = active.id;
+        let kbps = active.live_kbps();
         let info = self.server.session_info.lock().unwrap_or_else(|e| e.into_inner());
-        info.as_ref().filter(|i| i.session_id == id).cloned()
+        info.as_ref().filter(|i| i.session_id == id).cloned().map(|mut i| {
+            i.kbps = kbps;
+            i
+        })
     }
 
     /// Ends the browser stream, if one runs; true when there was one.
@@ -683,6 +688,7 @@ async fn route(server: &Arc<Server>, request: Request, peer: SocketAddr) -> Resp
                     "host": host,
                     "input": server.opts.input,
                     "audio": server.opts.audio,
+                    "av1": session::can_send_av1(),
                 }),
             )
         }
@@ -864,6 +870,10 @@ async fn start_session(
         match WebSession::start(id, &server.opts.source, params, input) {
             Ok((session, sdp)) => {
                 let video = session.video.clone();
+                let width = session.width;
+                let height = session.height;
+                let fps = session.fps;
+                let kbps = session.live_kbps();
                 let info = ActiveWebSessionInfo {
                     session_id: id,
                     client_id: client_hash.get(..16).unwrap_or(&client_hash).to_string(),
@@ -873,17 +883,28 @@ async fn start_session(
                     started_at_unix: std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |d| d.as_secs()),
-                    width: u32::from(params.width),
-                    height: u32::from(params.height),
-                    fps: u32::from(params.fps),
+                    width: u32::from(width),
+                    height: u32::from(height),
+                    fps: u32::from(fps),
                     codec: video.clone(),
-                    kbps: params.kbps,
+                    kbps,
                 };
                 let mut slot = server.session.lock().unwrap_or_else(|e| e.into_inner());
                 *slot = Some(session);
                 *server.session_info.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
                 drop(slot);
-                Response::json(200, serde_json::json!({ "id": id, "sdp": sdp, "video": video }))
+                Response::json(
+                    200,
+                    serde_json::json!({
+                        "id": id,
+                        "sdp": sdp,
+                        "video": video,
+                        "width": width,
+                        "height": height,
+                        "fps": fps,
+                        "kbps": kbps,
+                    }),
+                )
             }
             Err(e) => {
                 log::error!("Browser stream {id} failed to start: {e:#}");
