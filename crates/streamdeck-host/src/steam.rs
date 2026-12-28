@@ -349,6 +349,256 @@ fn collect_localconfig_last_played(steam_root: &Path) -> HashMap<u32, u64> {
     map
 }
 
+/// Metadata for isolating a launched game/app's window and audio stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppLaunchInfo {
+    pub app_id: u32,
+    pub name: String,
+    pub is_non_steam: bool,
+    pub install_dir: Option<PathBuf>,
+    pub exe_hint: Option<PathBuf>,
+}
+
+/// Extracts a Steam AppID (32-bit standard or 64-bit non-Steam shortcut GameID) from raw
+/// NUL-delimited `/proc/<pid>/environ` bytes.
+pub(crate) fn parse_steam_env_appid(environ: &[u8]) -> Option<u32> {
+    for item in environ.split(|&b| b == 0) {
+        if let Some(val) = item
+            .strip_prefix(b"SteamGameId=")
+            .or_else(|| item.strip_prefix(b"SteamAppId="))
+            && let Ok(val_str) = std::str::from_utf8(val)
+            && let Ok(raw_id) = val_str.parse::<u64>()
+            && raw_id > 0
+        {
+            let aid = if raw_id <= u32::MAX as u64 {
+                raw_id as u32
+            } else if (raw_id & 0xFFFF_FFFF) == 0x0200_0000 {
+                // 64-bit Steam non-Steam shortcut GameID: `(appid << 32) | 0x02000000`
+                (raw_id >> 32) as u32
+            } else {
+                0
+            };
+            if aid > 0 {
+                return Some(aid);
+            }
+        }
+    }
+    None
+}
+
+/// Parses `(state_char, ppid)` from a `/proc/<pid>/stat` line (handling spaces and parentheses in comm).
+pub(crate) fn parse_proc_stat_ppid(stat: &str) -> Option<(char, u32)> {
+    let rparen = stat.rfind(')')?;
+    let rest = stat.get(rparen + 1..)?.trim_start();
+    let mut parts = rest.split_whitespace();
+    let state = parts.next()?.chars().next()?;
+    let ppid = parts.next()?.parse::<u32>().ok()?;
+    Some((state, ppid))
+}
+
+/// Returns `roots` plus every descendant reachable through `children_by_ppid`.
+pub(crate) fn collect_descendants(
+    roots: &HashSet<u32>,
+    children_by_ppid: &HashMap<u32, Vec<u32>>,
+) -> HashSet<u32> {
+    let mut out = roots.clone();
+    let mut queue: std::collections::VecDeque<u32> = roots.iter().copied().collect();
+    while let Some(pid) = queue.pop_front() {
+        if let Some(children) = children_by_ppid.get(&pid) {
+            for &child in children {
+                if out.insert(child) {
+                    queue.push_back(child);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Processes belonging to the Steam launcher itself rather than a launched game.
+pub(crate) fn is_steam_launcher_comm(comm: &str) -> bool {
+    matches!(
+        comm.trim().to_ascii_lowercase().as_str(),
+        "steam" | "steamwebhelper" | "steam-runtime-l" | "gldriverquery" | "fossilize_repla"
+    )
+}
+
+/// Executable names that are generic interpreters/wrappers and must never be used alone to match a game.
+pub(crate) fn is_generic_launcher_exe(exe_name: &str) -> bool {
+    let lower = exe_name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    matches!(
+        stem,
+        "sh" | "bash"
+            | "dash"
+            | "zsh"
+            | "env"
+            | "flatpak"
+            | "flatpak-spawn"
+            | "steam"
+            | "steamwebhelper"
+            | "proton"
+            | "wine"
+            | "wine64"
+            | "wine-preloader"
+            | "wine64-preloader"
+            | "wineserver"
+            | "python"
+            | "python3"
+            | "java"
+            | "javaw"
+            | "explorer"
+            | "cmd"
+            | "powershell"
+            | "rundll32"
+    ) || stem.starts_with("python3.")
+        || stem.starts_with("wine")
+}
+
+/// Returns `roots` plus all live descendant host PIDs on Linux.
+pub fn collect_pid_tree_for_roots(roots: &HashSet<u32>) -> HashSet<u32> {
+    if roots.is_empty() {
+        return HashSet::new();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(proc_dir) = std::fs::read_dir("/proc") else {
+            return roots.clone();
+        };
+        let mut children_by_ppid: HashMap<u32, Vec<u32>> = HashMap::new();
+        for entry in proc_dir.flatten() {
+            let fname = entry.file_name();
+            let Some(s) = fname.to_str() else { continue };
+            if !s.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(pid) = s.parse::<u32>() else { continue };
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            let Some((state, ppid)) = parse_proc_stat_ppid(&stat) else {
+                continue;
+            };
+            if state == 'Z' {
+                continue;
+            }
+            children_by_ppid.entry(ppid).or_default().push(pid);
+        }
+        collect_descendants(roots, &children_by_ppid)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        roots.clone()
+    }
+}
+
+/// Checks whether a normalized exe/cmdline string matches a game's `install_dir` or non-generic `exe_hint`.
+pub(crate) fn path_matches_app(proc_text: &str, app: &AppLaunchInfo) -> bool {
+    if proc_text.is_empty() {
+        return false;
+    }
+    let hay = proc_text.replace('\\', "/").to_ascii_lowercase();
+    if let Some(dir) = app.install_dir.as_ref() {
+        let dir_str = dir.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
+        if dir_str.len() >= 6 && hay.contains(&dir_str) {
+            return true;
+        }
+    }
+    if let Some(exe) = app.exe_hint.as_ref()
+        && let Some(fname) = exe.file_name().and_then(|s| s.to_str())
+    {
+        let fname_lower = fname.to_ascii_lowercase();
+        if fname_lower.len() >= 4 && !is_generic_launcher_exe(&fname_lower) {
+            // Require path boundary or exact token match.
+            if hay == fname_lower
+                || hay.ends_with(&format!("/{fname_lower}"))
+                || hay.contains(&format!("/{fname_lower} "))
+                || hay.contains(&format!("/{fname_lower}\0"))
+                || hay.contains(&format!(" {fname_lower}"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Collects all host PIDs belonging to `app`, including descendants spawned by Proton/Wine/launchers,
+/// while strictly excluding Steam launcher processes (`steam`, `steamwebhelper`, etc.).
+pub fn collect_app_pids(info: &AppLaunchInfo) -> HashSet<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(proc_dir) = std::fs::read_dir("/proc") else {
+            return HashSet::new();
+        };
+        let mut roots: HashSet<u32> = HashSet::new();
+        let mut children_by_ppid: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut comms: HashMap<u32, String> = HashMap::new();
+        let has_path_hints = info.install_dir.is_some() || info.exe_hint.is_some();
+
+        for entry in proc_dir.flatten() {
+            let fname = entry.file_name();
+            let Some(s) = fname.to_str() else { continue };
+            if !s.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(pid) = s.parse::<u32>() else { continue };
+            let proc_path = entry.path();
+            let Ok(stat) = std::fs::read_to_string(proc_path.join("stat")) else {
+                continue;
+            };
+            let Some((state, ppid)) = parse_proc_stat_ppid(&stat) else {
+                continue;
+            };
+            if state == 'Z' {
+                continue;
+            }
+            children_by_ppid.entry(ppid).or_default().push(pid);
+            let comm = std::fs::read_to_string(proc_path.join("comm"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let is_launcher = is_steam_launcher_comm(&comm);
+            comms.insert(pid, comm);
+            if is_launcher {
+                continue;
+            }
+
+            if let Ok(env_bytes) = std::fs::read(proc_path.join("environ"))
+                && parse_steam_env_appid(&env_bytes) == Some(info.app_id)
+            {
+                roots.insert(pid);
+                continue;
+            }
+
+            if has_path_hints {
+                let exe_match = std::fs::read_link(proc_path.join("exe"))
+                    .ok()
+                    .is_some_and(|p| path_matches_app(&p.to_string_lossy(), info));
+                let cmd_match = !exe_match
+                    && std::fs::read(proc_path.join("cmdline"))
+                        .ok()
+                        .is_some_and(|bytes| {
+                            let text = String::from_utf8_lossy(&bytes);
+                            path_matches_app(&text, info)
+                        });
+                if exe_match || cmd_match {
+                    roots.insert(pid);
+                }
+            }
+        }
+
+        let mut all = collect_descendants(&roots, &children_by_ppid);
+        all.retain(|pid| !comms.get(pid).is_some_and(|c| is_steam_launcher_comm(c)));
+        all
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = info;
+        HashSet::new()
+    }
+}
+
 /// Detects the currently running Steam game (or non-Steam Steam shortcut) AppID by inspecting
 /// `/proc/<pid>/environ` for `SteamAppId=` / `SteamGameId=` among our own user processes.
 fn detect_running_steam_app(installed_ids: &HashSet<u32>) -> u32 {
@@ -363,8 +613,8 @@ fn detect_running_steam_app(installed_ids: &HashSet<u32>) -> u32 {
         }
         let stat_path = entry.path().join("stat");
         if let Ok(stat) = std::fs::read_to_string(&stat_path)
-            && let Some(rparen) = stat.rfind(')')
-            && stat[rparen + 1..].trim_start().starts_with('Z')
+            && let Some((state, _)) = parse_proc_stat_ppid(&stat)
+            && state == 'Z'
         {
             continue;
         }
@@ -372,26 +622,10 @@ fn detect_running_steam_app(installed_ids: &HashSet<u32>) -> u32 {
         let Ok(bytes) = std::fs::read(&env_path) else {
             continue;
         };
-        for item in bytes.split(|&b| b == 0) {
-            if let Some(val) = item
-                .strip_prefix(b"SteamGameId=")
-                .or_else(|| item.strip_prefix(b"SteamAppId="))
-                && let Ok(val_str) = std::str::from_utf8(val)
-                && let Ok(raw_id) = val_str.parse::<u64>()
-                && raw_id > 0
-            {
-                let aid = if raw_id <= u32::MAX as u64 {
-                    raw_id as u32
-                } else if (raw_id & 0xFFFF_FFFF) == 0x0200_0000 {
-                    // 64-bit Steam non-Steam shortcut GameID: `(appid << 32) | 0x02000000`
-                    (raw_id >> 32) as u32
-                } else {
-                    0
-                };
-                if aid > 0 && installed_ids.contains(&aid) {
-                    return aid;
-                }
-            }
+        if let Some(aid) = parse_steam_env_appid(&bytes)
+            && installed_ids.contains(&aid)
+        {
+            return aid;
         }
     }
     0
@@ -403,6 +637,8 @@ struct NonSteamShortcut {
     name: String,
     last_played: u64,
     icon: Option<PathBuf>,
+    exe: Option<PathBuf>,
+    start_dir: Option<PathBuf>,
     source_mtime: std::time::SystemTime,
 }
 
@@ -553,11 +789,16 @@ fn parse_shortcuts_vdf(data: &[u8], source_mtime: std::time::SystemTime) -> Vec<
         if name.is_empty() {
             continue;
         }
-        let exe = entry.get_str_ci("Exe").unwrap_or("");
+        let exe_raw = entry.get_str_ci("Exe").unwrap_or("");
+        let exe_clean = exe_raw.trim().trim_matches('"');
+        let exe = (!exe_clean.is_empty()).then(|| PathBuf::from(exe_clean));
+        let start_dir_raw = entry.get_str_ci("StartDir").unwrap_or("");
+        let start_dir_clean = start_dir_raw.trim().trim_matches('"');
+        let start_dir = (!start_dir_clean.is_empty()).then(|| PathBuf::from(start_dir_clean));
         let app_id = entry
             .get_u32_ci("appid")
             .filter(|&id| id != 0)
-            .unwrap_or_else(|| compute_shortcut_appid(exe, &name));
+            .unwrap_or_else(|| compute_shortcut_appid(exe_raw, &name));
         let last_played = entry.get_u32_ci("LastPlayTime").unwrap_or(0) as u64;
         let icon = entry
             .get_str_ci("icon")
@@ -575,6 +816,8 @@ fn parse_shortcuts_vdf(data: &[u8], source_mtime: std::time::SystemTime) -> Vec<
             name,
             last_played,
             icon,
+            exe,
+            start_dir,
             source_mtime,
         });
     }
@@ -743,6 +986,8 @@ pub struct SteamLibrary {
     cover_paths: HashMap<u32, PathBuf>,
     cover_jpeg_cache: HashMap<u32, (Option<PathBuf>, Option<Vec<u8>>)>,
     app_names: HashMap<u32, String>,
+    install_dirs: HashMap<u32, PathBuf>,
+    exe_hints: HashMap<u32, PathBuf>,
     non_steam_ids: HashSet<u32>,
     recent_launch_nonces: Vec<[u8; 16]>,
 }
@@ -756,9 +1001,29 @@ impl SteamLibrary {
             cover_paths: HashMap::new(),
             cover_jpeg_cache: HashMap::new(),
             app_names: HashMap::new(),
+            install_dirs: HashMap::new(),
+            exe_hints: HashMap::new(),
             non_steam_ids: HashSet::new(),
             recent_launch_nonces: Vec::new(),
         }
+    }
+
+    /// Launch metadata for isolating the launched game's window and audio (`None` for Desktop `app_id == 0`).
+    pub fn app_launch_info(&self, app_id: u32) -> Option<AppLaunchInfo> {
+        if app_id == 0 {
+            return None;
+        }
+        Some(AppLaunchInfo {
+            app_id,
+            name: self
+                .app_names
+                .get(&app_id)
+                .cloned()
+                .unwrap_or_else(|| format!("Steam App {app_id}")),
+            is_non_steam: self.non_steam_ids.contains(&app_id),
+            install_dir: self.install_dirs.get(&app_id).cloned(),
+            exe_hint: self.exe_hints.get(&app_id).cloned(),
+        })
     }
 
     /// Scans all Steam libraries and returns `[Desktop, ...installed games sorted by LastPlayed DESC]`.
@@ -788,6 +1053,8 @@ impl SteamLibrary {
 
         self.cover_paths.clear();
         self.app_names.clear();
+        self.install_dirs.clear();
+        self.exe_hints.clear();
         let mut games_map: HashMap<u32, LauncherApp> = HashMap::new();
         for lib in &lib_paths {
             let steamapps = lib.join("steamapps");
@@ -838,6 +1105,10 @@ impl SteamLibrary {
                 if let Some(cp) = cover_path {
                     self.cover_paths.insert(app_id, cp);
                 }
+                if let Some(dir) = state.get_str_ci("installdir").map(str::trim).filter(|d| !d.is_empty()) {
+                    self.install_dirs
+                        .insert(app_id, lib.join("steamapps/common").join(dir));
+                }
                 self.app_names.insert(app_id, name.clone());
 
                 games_map.insert(
@@ -866,6 +1137,18 @@ impl SteamLibrary {
                 self.cover_paths.insert(app_id, cp);
             }
             self.non_steam_ids.insert(app_id);
+            if let Some(dir) = sc.start_dir.clone().or_else(|| {
+                sc.exe
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+            }) {
+                self.install_dirs.insert(app_id, dir);
+            }
+            if let Some(exe) = sc.exe.clone() {
+                self.exe_hints.insert(app_id, exe);
+            }
             self.app_names.insert(app_id, sc.name.clone());
 
             games_map.insert(
@@ -1299,6 +1582,8 @@ mod tests {
             cover_paths: HashMap::new(),
             cover_jpeg_cache: HashMap::new(),
             app_names: HashMap::new(),
+            install_dirs: HashMap::new(),
+            exe_hints: HashMap::new(),
             non_steam_ids: HashSet::new(),
             recent_launch_nonces: Vec::new(),
         };
@@ -1323,5 +1608,53 @@ mod tests {
         assert!(lib.get_cover_jpeg(4242).is_some());
         assert_eq!(lib.cover_jpeg_cache.len(), MAX_CACHED_COVERS);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_steam_env_appids_and_shortcuts() {
+        assert_eq!(parse_steam_env_appid(b"HOME=/home/pc\0SteamAppId=730\0"), Some(730));
+        assert_eq!(parse_steam_env_appid(b"FOO=bar\0SteamGameId=427520\0"), Some(427520));
+        let shortcut_id = 4_094_547_177u32;
+        let game_id64 = ((shortcut_id as u64) << 32) | 0x0200_0000;
+        let env = format!("PATH=/usr/bin\0SteamGameId={game_id64}\0");
+        assert_eq!(parse_steam_env_appid(env.as_bytes()), Some(shortcut_id));
+        assert_eq!(parse_steam_env_appid(b"SteamAppId=0\0SteamGameId=notanumber\0"), None);
+        assert_eq!(parse_steam_env_appid(b"TERM=xterm\0"), None);
+    }
+
+    #[test]
+    fn parses_proc_stat_ppid_and_descendant_trees() {
+        assert_eq!(parse_proc_stat_ppid("1234 (My Game (64-bit)) S 500 1 2"), Some(('S', 500)));
+        assert_eq!(parse_proc_stat_ppid("99 (zombie) Z 1 2 3"), Some(('Z', 1)));
+        assert_eq!(parse_proc_stat_ppid("malformed"), None);
+
+        let roots: HashSet<u32> = [10].into_iter().collect();
+        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+        children.insert(10, vec![20, 21]);
+        children.insert(20, vec![30]);
+        children.insert(99, vec![100]);
+        let tree = collect_descendants(&roots, &children);
+        assert_eq!(tree, [10, 20, 21, 30].into_iter().collect());
+        assert!(is_steam_launcher_comm("steamwebhelper"));
+        assert!(is_steam_launcher_comm("Steam"));
+        assert!(!is_steam_launcher_comm("GTA5.exe"));
+    }
+
+    #[test]
+    fn matches_app_paths_without_generic_wrappers() {
+        let app = AppLaunchInfo {
+            app_id: 1,
+            name: "Cool Game".into(),
+            is_non_steam: true,
+            install_dir: Some(PathBuf::from("/games/CoolGame")),
+            exe_hint: Some(PathBuf::from("/usr/bin/bash")),
+        };
+        assert!(path_matches_app("/games/CoolGame/bin/game.exe", &app));
+        assert!(!path_matches_app("/usr/bin/bash", &app));
+        let real = AppLaunchInfo {
+            exe_hint: Some(PathBuf::from("/opt/other/MyCoolGame.exe")),
+            ..app
+        };
+        assert!(path_matches_app("Z:\\opt\\other\\MyCoolGame.exe -dx12", &real));
     }
 }

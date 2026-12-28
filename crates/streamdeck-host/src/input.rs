@@ -6,11 +6,13 @@ use std::collections::HashSet;
 /// A virtual pointer with absolute axes spans the whole desktop, every monitor together (KWin maps it that way), so a
 /// point in the Deck's picture has to be moved into the streamed monitor's part of it.
 #[cfg(target_os = "linux")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PointerArea {
     pub monitor: [i32; 4],
     /// The box around all monitors.
     pub desktop: [i32; 4],
+    /// Active picture region inside the encoded stream frame: `[u0, v0, u_span, v_span]`.
+    pub viewport: [f64; 4],
 }
 
 #[cfg(target_os = "linux")]
@@ -18,7 +20,7 @@ impl Default for PointerArea {
     /// The picture is the whole desktop: right for a single monitor, and all we can assume without a compositor to ask.
     fn default() -> Self {
         const FULL: [i32; 4] = [0, 0, 1 << 16, 1 << 16];
-        Self { monitor: FULL, desktop: FULL }
+        Self::full_frame(FULL, FULL)
     }
 }
 
@@ -28,6 +30,32 @@ impl PointerArea {
     /// fraction of a pixel on any desktop.
     pub const AXIS_MAX: i32 = (1 << 20) - 1;
 
+    /// Picture fills the full encoded stream frame (standard monitor capture).
+    pub fn full_frame(monitor: [i32; 4], desktop: [i32; 4]) -> Self {
+        Self {
+            monitor,
+            desktop,
+            viewport: [0.0, 0.0, 1.0, 1.0],
+        }
+    }
+
+    /// Maps an isolated game window onto the desktop while accounting for `add-borders=true`
+    /// letterboxing/pillarboxing when the window aspect ratio differs from `stream_size`.
+    pub fn for_window(window: [i32; 4], desktop: [i32; 4], stream_size: (u16, u16)) -> Self {
+        let win_w = f64::from(window[2].max(1));
+        let win_h = f64::from(window[3].max(1));
+        let stream_w = f64::from(stream_size.0.max(1));
+        let stream_h = f64::from(stream_size.1.max(1));
+        let scale = (stream_w / win_w).min(stream_h / win_h);
+        let u_span = ((win_w * scale) / stream_w).clamp(1e-6, 1.0);
+        let v_span = ((win_h * scale) / stream_h).clamp(1e-6, 1.0);
+        Self {
+            monitor: window,
+            desktop,
+            viewport: [(1.0 - u_span) * 0.5, (1.0 - v_span) * 0.5, u_span, v_span],
+        }
+    }
+
     /// Absolute axis values for a point in the picture (0 to 65535 across and down): a quarter into the monitor pixel
     /// under it. KWin rounds the position where the pointer is drawn and programs cut the fraction off when they ask
     /// what is under it; both agree from there.
@@ -35,7 +63,10 @@ impl PointerArea {
         let axis = |at: u16, i: usize| {
             let (mon_pos, mon_len) = (self.monitor[i], f64::from(self.monitor[i + 2].max(1)));
             let (desk_pos, desk_len) = (self.desktop[i], f64::from(self.desktop[i + 2].max(1)));
-            let pixel = (f64::from(at) * mon_len / 65536.0).floor().min(mon_len - 1.0);
+            let u0 = self.viewport[i];
+            let span = self.viewport[i + 2].max(1e-6);
+            let norm = (((f64::from(at) / 65536.0) - u0) / span).clamp(0.0, 1.0 - f64::EPSILON);
+            let pixel = (norm * mon_len).floor().min(mon_len - 1.0);
             let on_desktop = f64::from(mon_pos - desk_pos) + pixel + 0.25;
             ((on_desktop * f64::from(Self::AXIS_MAX + 1) / desk_len) as i32).clamp(0, Self::AXIS_MAX)
         };
@@ -1598,7 +1629,7 @@ mod tests {
     #[test]
     fn a_point_in_the_picture_lands_on_the_streamed_monitor() {
         // This PC: three monitors side by side, the streamed one in the middle.
-        let area = PointerArea { monitor: [1920, 0, 1920, 1080], desktop: [0, 0, 5760, 1080] };
+        let area = PointerArea::full_frame([1920, 0, 1920, 1080], [0, 0, 5760, 1080]);
         let land = |at| {
             let (x, y) = area.axes(at);
             (on_desktop(x, 5760), on_desktop(y, 1080))
@@ -1610,15 +1641,41 @@ mod tests {
         let (x, y) = PointerArea::default().axes((0, 65535));
         assert_eq!((on_desktop(x, 1 << 16), on_desktop(y, 1 << 16)), (0, 65535));
         // Monitors left of or above the desktop's origin, and a fractional scale (2560x1440 at 150%).
-        let area = PointerArea { monitor: [-1707, -200, 1707, 960], desktop: [-1707, -200, 3627, 1280] };
+        let area = PointerArea::full_frame([-1707, -200, 1707, 960], [-1707, -200, 3627, 1280]);
         let (x, y) = area.axes((65535, 65535));
         assert_eq!((on_desktop(x, 3627), on_desktop(y, 1280)), (1706, 959));
     }
 
     #[test]
+    fn a_point_in_a_letterboxed_or_pillarboxed_window_lands_inside_the_window() {
+        // 4:3 window (800x600) centered at (200, 100) on a 1920x1080 desktop, streamed in 16:9 (1920x1080).
+        // Scaled width is 1440/1920 = 0.75, leaving 0.125 black bar on left and right.
+        let pillar = PointerArea::for_window([200, 100, 800, 600], [0, 0, 1920, 1080], (1920, 1080));
+        let land_p = |at| {
+            let (x, y) = pillar.axes(at);
+            (on_desktop(x, 1920), on_desktop(y, 1080))
+        };
+        assert_eq!(land_p((0, 32768)), (200, 400), "left bar clamps to left window edge");
+        assert_eq!(land_p((8192, 0)), (200, 100), "exact left edge of 4:3 picture");
+        assert_eq!(land_p((32768, 32768)), (600, 400), "center of window");
+        assert_eq!(land_p((57343, 65535)), (999, 699), "exact right/bottom edge of 4:3 picture");
+        assert_eq!(land_p((65535, 32768)), (999, 400), "right bar clamps to right window edge");
+
+        // 16:9 window (1280x720) on a 16:10 stream (1280x800): 40px top/bottom bars (v_span = 0.9, v0 = 0.05).
+        let letter = PointerArea::for_window([100, 50, 1280, 720], [0, 0, 1920, 1080], (1280, 800));
+        let land_l = |at| {
+            let (x, y) = letter.axes(at);
+            (on_desktop(x, 1920), on_desktop(y, 1080))
+        };
+        assert_eq!(land_l((32768, 0)), (740, 50), "top bar clamps to top edge");
+        assert_eq!(land_l((32768, 32768)), (740, 410), "center of 16:9 window");
+        assert_eq!(land_l((32768, 65535)), (740, 769), "bottom bar clamps to bottom edge");
+    }
+
+    #[test]
     fn a_touch_moves_the_pointer_before_it_clicks() {
         let (mut input, mut events) = VirtualInput::recording();
-        input.set_pointer_area(PointerArea { monitor: [1920, 0, 1920, 1080], desktop: [0, 0, 5760, 1080] });
+        input.set_pointer_area(PointerArea::full_frame([1920, 0, 1920, 1080], [0, 0, 5760, 1080]));
         let touch = |buttons, at| InputEvent::Mouse { dx: 40, dy: -2, wheel_y: 0, buttons, at: Some(at) };
         input.apply(touch(1, (32768, 32768))).unwrap();
         let evs = events();
@@ -1662,7 +1719,7 @@ mod tests {
         let (monitor, desktop) = crate::kwin_capture::desktop_layout(&name).expect("monitor layout from KWin");
         let before = kwin_cursor().expect("cursor position from KWin");
         let mut input = VirtualInput::new().unwrap();
-        input.set_pointer_area(PointerArea { monitor, desktop });
+        input.set_pointer_area(PointerArea::full_frame(monitor, desktop));
         std::thread::sleep(std::time::Duration::from_millis(1500)); // until the compositor has the new devices
         fn place(input: &mut VirtualInput, dx: i16, at: (u16, u16)) -> (i32, i32) {
             input.apply(InputEvent::Mouse { dx, dy: 0, wheel_y: 0, buttons: 0, at: Some(at) }).unwrap();

@@ -163,6 +163,7 @@ struct CaptureState {
     sc_iface: Box<WlInterface>,
     _sc_msgs: Box<[WlMessage; 4]>,
     _sc_types: Box<SyncTypes<3>>,
+    _sc_window_types: Box<SyncTypes<3>>,
     _sc_virtual_types: Box<SyncTypes<6>>,
     order_mgr: *mut WlProxy,
     node_id: Option<u32>,
@@ -400,6 +401,8 @@ pub enum CaptureTarget {
     /// A new virtual output of this size in pixels, which KWin keeps exactly as long as the capture is open. KWin
     /// gives it a name of its own, derived from `name`.
     Virtual { name: String, width: u32, height: u32 },
+    /// A single compositor window identified by KWin's UUID (e.g. `{8812e412-...}`).
+    Window { uuid: String, title: String },
 }
 
 /// Holds an active zero-popup KWin Wayland PipeWire screencast stream open in the background.
@@ -515,6 +518,12 @@ pub fn open_kwin_screencast(target: &CaptureTarget) -> Result<KwinCapture> {
                 unsafe { &wl_output_interface as *const WlInterface },
                 ptr::null(),
             ]));
+            // stream_window(new_id stream, string uuid, uint pointer)
+            let sc_window_types = Box::new(SyncTypes([
+                &ZKDE_SCREENCAST_STREAM_INTERFACE as *const WlInterface,
+                ptr::null(),
+                ptr::null(),
+            ]));
             // stream_virtual_output(new_id stream, string name, int width, int height, fixed scale, uint pointer)
             let sc_virtual_types = Box::new(SyncTypes([
                 &ZKDE_SCREENCAST_STREAM_INTERFACE as *const WlInterface,
@@ -533,7 +542,7 @@ pub fn open_kwin_screencast(target: &CaptureTarget) -> Result<KwinCapture> {
                 WlMessage {
                     name: c"stream_window".as_ptr(),
                     signature: c"nsu".as_ptr(),
-                    types: ptr::null(),
+                    types: sc_window_types.0.as_ptr(),
                 },
                 WlMessage {
                     name: c"destroy".as_ptr(),
@@ -566,6 +575,7 @@ pub fn open_kwin_screencast(target: &CaptureTarget) -> Result<KwinCapture> {
                 sc_iface,
                 _sc_msgs: sc_msgs,
                 _sc_types: sc_types,
+                _sc_window_types: sc_window_types,
                 _sc_virtual_types: sc_virtual_types,
                 order_mgr: ptr::null_mut(),
                 node_id: None,
@@ -694,6 +704,29 @@ pub fn open_kwin_screencast(target: &CaptureTarget) -> Result<KwinCapture> {
                         }
                     }
                 }
+                CaptureTarget::Window { uuid, title } => match CString::new(uuid.as_str()) {
+                    Err(_) => Err(anyhow::anyhow!("window UUID {uuid:?} contains a NUL byte")),
+                    Ok(cuuid) => {
+                        // SAFETY: `sc_mgr` is a live proxy whose interface lists opcode 1 (`stream_window`) with
+                        // signature `nsu`; arguments are new_id placeholder, live C string, and cursor mode (2 =
+                        // embedded cursor).
+                        let stream = unsafe {
+                            wl_proxy_marshal_constructor(
+                                (*state).sc_mgr,
+                                1,
+                                &ZKDE_SCREENCAST_STREAM_INTERFACE,
+                                ptr::null::<c_void>(),
+                                cuuid.as_ptr(),
+                                2u32 as c_uint,
+                            )
+                        };
+                        if stream.is_null() {
+                            Err(anyhow::anyhow!("zkde_screencast stream_window returned null"))
+                        } else {
+                            Ok((stream, Some((title.clone(), None))))
+                        }
+                    }
+                },
             };
             let (stream, monitor) = match requested {
                 Ok(requested) => requested,
@@ -781,7 +814,7 @@ pub fn open_kwin_screencast(target: &CaptureTarget) -> Result<KwinCapture> {
                     unsafe { wait_for_new_output(dpy, state, outputs_before, name) }
                         .map(|(output, mode)| (output, mode.or(Some((*width, *height, 0)))))
                 }
-                (None, CaptureTarget::Monitor { .. }) => None,
+                (None, CaptureTarget::Monitor { .. } | CaptureTarget::Window { .. }) => None,
             };
             let Some((output_name, mode)) = output else {
                 // Closing the stream takes the virtual output away again.
@@ -1004,9 +1037,8 @@ fn bounding_box(rects: &[[i32; 4]]) -> Option<[i32; 4]> {
     Some([left, top, right - left, bottom - top])
 }
 
-/// Where the monitor called `output_name` lies on the desktop, and the box around all monitors: x, y, width and
-/// height in the compositor's logical pixels. `None` without a compositor that says so.
-pub fn desktop_layout(output_name: &str) -> Option<([i32; 4], [i32; 4])> {
+/// All outputs and their logical rects `(name, [x, y, w, h])` from `zxdg_output_manager_v1`.
+fn query_xdg_outputs() -> Option<Vec<(String, [i32; 4])>> {
     let dpy = unsafe { wl_display_connect(ptr::null()) };
     if dpy.is_null() {
         return None;
@@ -1065,19 +1097,17 @@ pub fn desktop_layout(output_name: &str) -> Option<([i32; 4], [i32; 4])> {
                     }
                 }
                 if wl_display_roundtrip(dpy) >= 0 {
-                    let placed: Vec<(&str, [i32; 4])> = outputs
+                    let placed: Vec<(String, [i32; 4])> = outputs
                         .iter()
                         .zip(&rects)
                         .filter_map(|(&out, &r)| {
                             let ((x, y), (w, h)) = ((*r).pos?, (*r).size?);
-                            Some(((*out).name.as_str(), [x, y, w, h]))
+                            Some(((*out).name.clone(), [x, y, w, h]))
                         })
                         .collect();
-                    let all: Vec<[i32; 4]> = placed.iter().map(|&(_, r)| r).collect();
-                    found = placed
-                        .iter()
-                        .find(|&&(name, _)| name == output_name)
-                        .and_then(|&(_, monitor)| Some((monitor, bounding_box(&all)?)));
+                    if !placed.is_empty() {
+                        found = Some(placed);
+                    }
                 }
             }
             for xdg in xdg_outputs {
@@ -1104,6 +1134,25 @@ pub fn desktop_layout(output_name: &str) -> Option<([i32; 4], [i32; 4])> {
     // `state` pointed into these; they go last.
     drop((mgr_iface, mgr_msgs, mgr_types));
     found
+}
+
+/// Where the monitor called `output_name` lies on the desktop, and the box around all monitors: x, y, width and
+/// height in the compositor's logical pixels. `None` without a compositor that says so.
+pub fn desktop_layout(output_name: &str) -> Option<([i32; 4], [i32; 4])> {
+    let placed = query_xdg_outputs()?;
+    let all: Vec<[i32; 4]> = placed.iter().map(|(_, r)| *r).collect();
+    let bounds = bounding_box(&all)?;
+    placed
+        .iter()
+        .find(|(name, _)| name == output_name)
+        .map(|(_, monitor)| (*monitor, bounds))
+}
+
+/// The bounding box around all outputs on the desktop (`[x, y, width, height]` in logical pixels).
+pub fn desktop_bounds() -> Option<[i32; 4]> {
+    let placed = query_xdg_outputs()?;
+    let all: Vec<[i32; 4]> = placed.iter().map(|(_, r)| *r).collect();
+    bounding_box(&all)
 }
 
 /// The outputs KWin has now, by name, and its output order (main output first). A monitor in standby is still listed;

@@ -31,6 +31,8 @@ pub enum VideoSource {
     #[cfg(target_os = "windows")]
     WindowsDesktop,
     TestPattern,
+    /// Dark placeholder frame shown while waiting for an isolated app window (or after it closes).
+    WaitingApp { title: String, detail: String },
     /// Raw GStreamer source description supplied by the benchmark harness (`--test-source`).
     Custom(String),
 }
@@ -199,7 +201,20 @@ impl VideoEncoder {
             VideoSource::TestPattern => {
                 "videotestsrc is-live=true pattern=ball horizontal-speed=16".to_string()
             }
+            VideoSource::WaitingApp { .. } => {
+                "videotestsrc is-live=true pattern=solid-color foreground-color=0xFF0B0F17".to_string()
+            }
             VideoSource::Custom(desc) => desc.clone(),
+        };
+        let waiting_text = match source {
+            VideoSource::WaitingApp { title, detail } => Some(format!("{title}\n\n{detail}")),
+            _ => None,
+        };
+        let use_text_overlay = waiting_text.is_some() && has_element("textoverlay");
+        let overlay_desc = if use_text_overlay {
+            "textoverlay name=wait_text halignment=center valignment=center shaded-background=false color=0xFFF0F4FC font-desc=\"Sans Bold 26\" ! "
+        } else {
+            ""
         };
 
         // Long GOP (~11.4s at 90Hz) eliminates periodic 4s keyframe Wi-Fi spikes; keyframes still fire
@@ -223,6 +238,13 @@ impl VideoEncoder {
                 VideoSource::TestPattern => format!(
                     "{src_desc} ! video/x-raw,width={width},height={height},framerate={fps}/1,format=NV12,colorimetry=bt709 ! \
                      {enc_desc} ! \
+                     appsink name=sink sync=false emit-signals=false max-buffers=1 drop=false"
+                ),
+                VideoSource::WaitingApp { .. } => format!(
+                    "{src_desc} ! video/x-raw,width={width},height={height},framerate=30/1,format=BGRx ! \
+                     {overlay_desc}videoconvert ! \
+                     video/x-raw,width={width},height={height},format=NV12,colorimetry=bt709 ! \
+                     {rate_cap}{enc_desc} ! \
                      appsink name=sink sync=false emit-signals=false max-buffers=1 drop=false"
                 ),
                 _ => {
@@ -303,11 +325,30 @@ impl VideoEncoder {
                         )
                     }
                 }
+                VideoSource::WaitingApp { .. } => {
+                    if use_va_post {
+                        format!(
+                            "{src_desc} ! video/x-raw,width={width},height={height},framerate=30/1,format=BGRx ! \
+                             {overlay_desc}vapostproc qos=false ! \
+                             video/x-raw(memory:VAMemory),width={width},height={height},format={pixel_fmt},colorimetry={SRGB_AS_YUV} ! \
+                             {va_fps_fix}{enc_desc} ! \
+                             appsink name=sink sync=false emit-signals=false max-buffers=1 drop=false"
+                        )
+                    } else {
+                        format!(
+                            "{src_desc} ! video/x-raw,width={width},height={height},framerate=30/1,format=BGRx ! \
+                             {overlay_desc}videoconvert ! \
+                             video/x-raw,width={width},height={height},format=NV12,colorimetry=bt709 ! \
+                             {raw_fps_fix}{enc_desc} ! \
+                             appsink name=sink sync=false emit-signals=false max-buffers=1 drop=false"
+                        )
+                    }
+                }
                 _ => {
                     if use_va_post {
                         format!(
                             "{src_desc} ! queue name=captured max-size-buffers=1 leaky=downstream ! \
-                             vapostproc name=post qos=false ! \
+                             vapostproc name=post qos=false add-borders=true ! \
                              video/x-raw(memory:VAMemory),width={width},height={height},format={pixel_fmt},colorimetry={SRGB_AS_YUV} ! \
                              {va_fps_fix}{enc_desc} ! \
                              appsink name=sink sync=false async=false enable-last-sample=false emit-signals=false max-buffers=1 drop=false"
@@ -315,7 +356,7 @@ impl VideoEncoder {
                     } else {
                         format!(
                             "{src_desc} ! queue max-size-buffers=1 leaky=downstream ! \
-                             videoscale ! videoconvert ! \
+                             videoscale add-borders=true ! videoconvert ! \
                              video/x-raw,width={width},height={height},format=NV12,colorimetry=bt709 ! \
                              {rate_cap}{raw_fps_fix}{enc_desc} ! \
                              appsink name=sink sync=false emit-signals=false max-buffers=1 drop=false"
@@ -342,6 +383,13 @@ impl VideoEncoder {
         let pipeline = element
             .downcast::<gst::Pipeline>()
             .map_err(|_| anyhow::anyhow!("Parsed element is not a gst::Pipeline"))?;
+
+        // Set waiting text via GObject property so titles containing quotes or `!` cannot alter the pipeline.
+        if let Some(text) = waiting_text.as_deref()
+            && let Some(overlay) = pipeline.by_name("wait_text")
+        {
+            overlay.set_property("text", text);
+        }
 
         let encoder = pipeline
             .by_name("enc")
@@ -791,6 +839,27 @@ fn build_windows_encoder_desc(codec: VideoCodec, bitrate_kbps: u32, key_int: u32
             } else {
                 bail!("No Windows hardware H.264 encoder found")
             }
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waiting_app_pipeline_handles_special_characters_safely() {
+        let _ = gst::init();
+        let src = VideoSource::WaitingApp {
+            title: "Game's \"Special\" ! Title \\ 100%".into(),
+            detail: "Waiting for window — desktop hidden".into(),
+        };
+        let (tx, _rx) = frame_channel();
+        let counter = Arc::new(std::sync::atomic::AtomicU32::new(1));
+        let abr = Arc::new(Mutex::new(AbrController::new(6_000, 2_500, 20_000, 30)));
+        if has_element("vah264enc") {
+            let enc = VideoEncoder::start(&src, VideoCodec::H264, 1280, 720, 30, 6_000, tx, counter, abr);
+            assert!(enc.is_ok(), "WaitingApp pipeline failed: {:?}", enc.err());
         }
     }
 }
