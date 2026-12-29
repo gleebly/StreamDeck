@@ -11,7 +11,7 @@ use crate::hosts::{HostStore, SavedHost, now_unix};
 use crate::launcher::format_last_played;
 use crate::net::{self, DiscoveredHost, PairConfirmOutcome, PairInitOutcome, PendingClientPair};
 use crate::pointer::normalize_wheel_y;
-use crate::theme::{self, Icon, PillStyle};
+use crate::theme::{self, Icon, PillStyle, UiScale};
 use crate::ui::{SdlApp, read_merged_controllers};
 use anyhow::Result;
 use streamdeck_proto::packet::{PairChallengeStatus, buttons};
@@ -754,17 +754,29 @@ impl PairUiState {
 // ============================================================================
 
 /// Height of the title bar.
-fn header_h(h: i32) -> i32 {
-    if h < 600 { 64 } else { 84 }
+fn header_h(h: i32, scale: UiScale) -> i32 {
+    scale.safe_margin_y + scale.px(if h < scale.px(600) { 64 } else { 84 })
 }
 
-/// Left edge and width of the centered content column.
-fn content_column(w: i32) -> (i32, i32) {
-    let cw = (w - 48).clamp(200, 820);
+fn content_column(w: i32, scale: UiScale) -> (i32, i32) {
+    let cw = (w - 2 * scale.safe_margin_x - scale.px(48)).clamp(1, scale.px(820).max(1));
     ((w - cw) / 2, cw)
 }
 
-pub const FOOTER_H: i32 = 44;
+const FOOTER_H: i32 = 44;
+
+fn footer_y(h: i32, scale: UiScale) -> i32 {
+    h - scale.safe_margin_y - scale.px(FOOTER_H)
+}
+
+fn keypad_scale(w: i32, h: i32, mut scale: UiScale) -> UiScale {
+    // Keep the full keypad visible in short windows and within TV overscan margins.
+    scale.scale = scale.scale
+        .min((w - 2 * scale.safe_margin_x) as f32 / 340.0)
+        .min((h - 2 * scale.safe_margin_y) as f32 / 464.0)
+        .max(0.15);
+    scale
+}
 
 /// The list of PCs, in content coordinates (before scrolling). `titles` are section headings at their top edge.
 #[derive(Debug, Clone)]
@@ -783,53 +795,75 @@ const CARD_GAP: i32 = 12;
 const SECTION_TITLE_H: i32 = 34;
 const BUTTON_H: i32 = 40;
 
-fn saved_buttons(card: Rect) -> (Rect, Rect, Rect) {
-    let narrow = card.width() < 600;
-    let (cw, pw, rw) = if narrow { (86, 78, 76) } else { (112, 96, 96) };
-    let gap = 8;
-    let y = card.y() + (SAVED_CARD_H - BUTTON_H) / 2;
-    let remove = Rect::new(card.right() - 16 - rw, y, rw as u32, BUTTON_H as u32);
-    let repair = Rect::new(remove.x() - gap - pw, y, pw as u32, BUTTON_H as u32);
-    let connect = Rect::new(repair.x() - gap - cw, y, cw as u32, BUTTON_H as u32);
+fn stacked_card(width: i32, scale: UiScale) -> bool {
+    width < scale.px(480)
+}
+
+fn saved_card_h(width: i32, scale: UiScale) -> i32 {
+    scale.px(if stacked_card(width, scale) { 126 } else { SAVED_CARD_H })
+}
+
+fn saved_buttons(card: Rect, scale: UiScale) -> (Rect, Rect, Rect) {
+    let width = card.width() as i32;
+    let gap = scale.px(8);
+    let pad = scale.px(16);
+    let button_h = scale.u32_px(BUTTON_H as u32);
+    let stacked = stacked_card(width, scale);
+    let (cw, pw, rw) = if stacked {
+        let third = ((width - 2 * (pad + gap)) / 3).max(1);
+        (third, third, third)
+    } else if width < scale.px(600) {
+        (scale.px(86), scale.px(78), scale.px(76))
+    } else {
+        (scale.px(112), scale.px(96), scale.px(96))
+    };
+    let y = if stacked { card.bottom() - pad - button_h as i32 }
+        else { card.y() + (card.height() as i32 - button_h as i32) / 2 };
+    let remove = Rect::new(card.right() - pad - rw, y, rw as u32, button_h);
+    let repair = Rect::new(remove.x() - gap - pw, y, pw as u32, button_h);
+    let connect = Rect::new(repair.x() - gap - cw, y, cw as u32, button_h);
     (connect, repair, remove)
 }
 
-pub fn browse_layout(w: i32, h: i32, state: &PairUiState) -> BrowseLayout {
-    let (x, cw) = content_column(w);
-    let top = header_h(h);
-    let mut y = top + 12;
+fn browse_layout(w: i32, h: i32, state: &PairUiState, scale: UiScale) -> BrowseLayout {
+    let px = |n| scale.px(n);
+    let (x, cw) = content_column(w, scale);
+    let top = header_h(h, scale);
+    let mut y = top + px(12);
     let mut items = Vec::new();
     let mut titles = Vec::new();
     if !state.saved.is_empty() {
         titles.push((y, "Your Paired PCs"));
-        y += SECTION_TITLE_H;
+        y += px(SECTION_TITLE_H);
+        let card_h = saved_card_h(cw, scale);
         for i in 0..state.saved.len() {
-            let card = Rect::new(x, y, cw as u32, SAVED_CARD_H as u32);
-            let (connect, repair, remove) = saved_buttons(card);
+            let card = Rect::new(x, y, cw as u32, card_h as u32);
+            let (connect, repair, remove) = saved_buttons(card, scale);
             items.push((Target::SavedConnect(i), connect));
             items.push((Target::SavedRePair(i), repair));
             items.push((Target::SavedRemove(i), remove));
-            y += SAVED_CARD_H + CARD_GAP;
+            y += card_h + px(CARD_GAP);
         }
-        y += 8;
+        y += px(8);
     }
     titles.push((y, "Available PCs on Your Network"));
-    y += SECTION_TITLE_H;
+    y += px(SECTION_TITLE_H);
+    let found_h = px(FOUND_CARD_H);
     let mut placeholder = None;
     if state.found.is_empty() {
-        placeholder = Some(Rect::new(x, y, cw as u32, FOUND_CARD_H as u32));
-        y += FOUND_CARD_H + CARD_GAP;
+        placeholder = Some(Rect::new(x, y, cw as u32, found_h as u32));
+        y += found_h + px(CARD_GAP);
     }
     for i in 0..state.found.len() {
-        items.push((Target::Found(i), Rect::new(x, y, cw as u32, FOUND_CARD_H as u32)));
-        y += FOUND_CARD_H + CARD_GAP;
+        items.push((Target::Found(i), Rect::new(x, y, cw as u32, found_h as u32)));
+        y += found_h + px(CARD_GAP);
     }
-    y += 6;
-    let half = (cw - 12) / 2;
-    items.push((Target::ScanAgain, Rect::new(x, y, half.max(1) as u32, 44)));
-    items.push((Target::Manual, Rect::new(x + half + 12, y, (cw - half - 12).max(1) as u32, 44)));
-    y += 44 + 16;
-    BrowseLayout { items, titles, placeholder, content_bottom: y, viewport: (top, h - FOOTER_H) }
+    y += px(6);
+    let half = (cw - px(12)) / 2;
+    items.push((Target::ScanAgain, Rect::new(x, y, half.max(1) as u32, scale.u32_px(44))));
+    items.push((Target::Manual, Rect::new(x + half + px(12), y, (cw - half - px(12)).max(1) as u32, scale.u32_px(44))));
+    y += px(44 + 16);
+    BrowseLayout { items, titles, placeholder, content_bottom: y, viewport: (top, footer_y(h, scale).max(top + 1)) }
 }
 
 /// The rect of what `focus` points at on the list.
@@ -870,18 +904,19 @@ pub struct ManualLayout {
     pub error_y: i32,
 }
 
-pub fn manual_layout(w: i32, h: i32) -> ManualLayout {
-    let (x, cw) = content_column(w);
-    let top = header_h(h);
-    let title_y = top + 8;
-    let input = Rect::new(x, title_y + 36, cw as u32, 52);
-    let error_y = input.bottom() + 6;
-    let keys_top = error_y + 28;
-    let gap = 8;
+fn manual_layout(w: i32, h: i32, scale: UiScale) -> ManualLayout {
+    let px = |n| scale.px(n);
+    let (x, cw) = content_column(w, scale);
+    let top = header_h(h, scale);
+    let title_y = top + px(8);
+    let input = Rect::new(x, title_y + px(36), cw as u32, scale.u32_px(52));
+    let error_y = input.bottom() + px(6);
+    let keys_top = error_y + px(28);
+    let gap = px(8);
     let rows = MANUAL_KEYS.len() as i32;
-    let key_h = ((h - FOOTER_H - 12 - keys_top) / rows - gap).clamp(30, 60);
+    let key_h = ((footer_y(h, scale) - px(8) - keys_top) / rows - gap).clamp(1, px(60).max(1));
     let widest = MANUAL_KEYS.iter().map(|r| r.len()).max().unwrap_or(1) as i32;
-    let key_w = ((cw - gap * (widest - 1)) / widest).min(72);
+    let key_w = ((cw - gap * (widest - 1)) / widest).clamp(1, px(72).max(1));
     let mut keys = Vec::new();
     for (r, row) in MANUAL_KEYS.iter().enumerate() {
         let y = keys_top + r as i32 * (key_h + gap);
@@ -912,34 +947,35 @@ pub struct PinLayout {
 }
 
 /// Top of the room the code card has: under the title bar, which small windows leave out on this screen.
-fn pin_top(h: i32) -> i32 {
-    if h < 600 { 0 } else { header_h(h) }
+fn pin_top(h: i32, scale: UiScale) -> i32 {
+    if h - 2 * scale.safe_margin_y < scale.px(650) { scale.safe_margin_y } else { header_h(h, scale) }
 }
 
-pub fn pin_layout(w: i32, h: i32) -> PinLayout {
-    let card_w = (w - 32).clamp(280, 520);
-    let top = pin_top(h);
-    let room = h - FOOTER_H - top - 16;
-    let compact = h < 700;
-    let pad = 24;
-    let inner_w = card_w - 2 * pad;
-    let box_gap = 10;
-    let box_s = ((inner_w - 5 * box_gap) / 6).min(if compact { 46 } else { 58 });
-    let key_gap = 8;
-    let key_w = (inner_w - 2 * key_gap) / 3;
-    // Fixed parts: padding, title, subtitle, boxes, status, pills, gaps.
-    let fixed = pad + 30 + 26 + 14 + box_s + 16 + 4 * key_gap + 10 + 24 + 10 + 40 + pad;
-    let key_h = ((room - fixed) / 4).clamp(30, 54);
+fn pin_layout(w: i32, h: i32, scale: UiScale) -> PinLayout {
+    let px = |n| scale.px(n);
+    let card_w = (w - 2 * scale.safe_margin_x - px(32)).clamp(1, px(520).max(1));
+    let top = pin_top(h, scale);
+    let bottom = footer_y(h, scale);
+    let room = bottom - top - px(16);
+    let compact = room < px(560);
+    let pad = px(24);
+    let inner_w = (card_w - 2 * pad).max(1);
+    let box_gap = px(10);
+    let box_s = ((inner_w - 5 * box_gap) / 6).clamp(1, px(if compact { 46 } else { 58 }).max(1));
+    let key_gap = px(8);
+    let key_w = ((inner_w - 2 * key_gap) / 3).max(1);
+    let fixed = 2 * pad + px(30) + px(40) + box_s + px(16) + 4 * key_gap + px(2) + px(34) + px(40);
+    let key_h = ((room - fixed) / 4).clamp(1, px(54).max(1));
     let card_h = fixed + 4 * key_h;
-    let card = Rect::new((w - card_w) / 2, top + ((h - FOOTER_H - top - card_h) / 2).max(4), card_w as u32, card_h as u32);
+    let card = Rect::new((w - card_w) / 2, top + ((bottom - top - card_h) / 2).max(0), card_w as u32, card_h as u32);
     let x = card.x() + pad;
     let title_y = card.y() + pad;
-    let subtitle_y = title_y + 30;
-    let boxes_y = subtitle_y + 26 + 14;
+    let subtitle_y = title_y + px(30);
+    let boxes_y = subtitle_y + px(40);
     let boxes_w = 6 * box_s + 5 * box_gap;
     let bx = x + (inner_w - boxes_w) / 2;
     let boxes = (0..6).map(|i| Rect::new(bx + i * (box_s + box_gap), boxes_y, box_s as u32, box_s as u32)).collect();
-    let keys_y = boxes_y + box_s + 16;
+    let keys_y = boxes_y + box_s + px(16);
     let keys = (0..12)
         .map(|k| {
             let (r, c) = (k as i32 / 3, k as i32 % 3);
@@ -947,37 +983,32 @@ pub fn pin_layout(w: i32, h: i32) -> PinLayout {
             (Target::PinKey(k), rect)
         })
         .collect();
-    let status_y = keys_y + 4 * (key_h + key_gap) + 2;
-    let pills_y = status_y + 24 + 10;
-    let half = (inner_w - 12) / 2;
+    let status_y = keys_y + 4 * (key_h + key_gap) + px(2);
+    let pills_y = status_y + px(34);
+    let half = (inner_w - px(12)) / 2;
     PinLayout {
-        card,
-        title_y,
-        subtitle_y,
-        boxes,
-        keys,
-        status_y,
-        new_code: Rect::new(x, pills_y, half as u32, 40),
-        cancel: Rect::new(x + half + 12, pills_y, (inner_w - half - 12) as u32, 40),
+        card, title_y, subtitle_y, boxes, keys, status_y,
+        new_code: Rect::new(x, pills_y, half.max(1) as u32, scale.u32_px(40)),
+        cancel: Rect::new(x + half + px(12), pills_y, (inner_w - half - px(12)).max(1) as u32, scale.u32_px(40)),
     }
 }
 
 /// What is under (`x`, `y`) in the current view (canvas pixels), given the list's scroll offset.
-pub fn target_at(state: &PairUiState, w: i32, h: i32, x: i32, y: i32, scroll: i32) -> Option<Target> {
+fn target_at(state: &PairUiState, w: i32, h: i32, x: i32, y: i32, scroll: i32, scale: UiScale) -> Option<Target> {
     let hit = |items: &[(Target, Rect)], dy: i32| {
         items.iter().find(|(_, r)| Rect::new(r.x(), r.y() - dy, r.width(), r.height()).contains_point((x, y))).map(|(t, _)| *t)
     };
     match state.view {
         View::Browse => {
-            let l = browse_layout(w, h, state);
+            let l = browse_layout(w, h, state, scale);
             if y < l.viewport.0 || y >= l.viewport.1 {
                 return None;
             }
             hit(&l.items, scroll)
         }
-        View::Manual => hit(&manual_layout(w, h).keys, 0),
+        View::Manual => hit(&manual_layout(w, h, scale).keys, 0),
         View::Pin => {
-            let l = pin_layout(w, h);
+            let l = pin_layout(w, h, scale);
             if l.new_code.contains_point((x, y)) {
                 return Some(Target::NewCode);
             }
@@ -1020,6 +1051,7 @@ fn tone_color(tone: Tone) -> Color {
 }
 
 /// A rounded button with a centered label; accent-filled when `primary`, ringed when focused.
+#[allow(clippy::too_many_arguments)]
 fn draw_button(
     canvas: &mut Canvas<Window>,
     fonts: &mut FontCache<'_>,
@@ -1028,8 +1060,9 @@ fn draw_button(
     px: u16,
     primary: Option<Color>,
     focused: bool,
+    scale: UiScale,
 ) {
-    let radius = (rect.height() as i32 / 2).min(14);
+    let radius = (rect.height() as i32 / 2).min(scale.px(14));
     if focused {
         theme::draw_focus_ring(canvas, rect, radius);
     }
@@ -1042,46 +1075,49 @@ fn draw_button(
     if primary.is_none() {
         theme::draw_rounded_rect(canvas, rect, radius, theme::BORDER_CONTROL);
     }
-    fonts.draw_text_centered(canvas, rect, label, px, true, ink);
+    fonts.draw_text_centered(canvas, rect, label, scale.font_px(px), true, ink);
 }
 
-fn draw_header(canvas: &mut Canvas<Window>, fonts: &mut FontCache<'_>, w: i32, h: i32, title: &str) {
-    let hh = header_h(h);
+fn draw_header(canvas: &mut Canvas<Window>, fonts: &mut FontCache<'_>, w: i32, h: i32, title: &str, scale: UiScale) {
+    let px = |n| scale.px(n);
+    let hh = header_h(h, scale);
+    let mid = (hh + scale.safe_margin_y) / 2;
     theme::fill_vertical_gradient(canvas, Rect::new(0, 0, w as u32, hh as u32), theme::BG_SURFACE, theme::BG_BASE);
     canvas.set_draw_color(theme::BORDER_SUBTLE);
     let _ = canvas.fill_rect(Rect::new(0, hh - 1, w as u32, 1));
-    theme::fill_rounded_rect(canvas, Rect::new(24, hh / 2 - 14, 6, 28), 3, theme::ACCENT_SKY);
-    let brand_px = if h < 600 { 22 } else { 26 };
+    let left = scale.safe_margin_x;
+    theme::fill_rounded_rect(canvas, Rect::new(left + px(24), mid - px(14), scale.u32_px(6), scale.u32_px(28)), px(3), theme::ACCENT_SKY);
+    let brand_px = scale.font_px(if h < px(600) { 22 } else { 26 });
     let (_, bh) = measure_text("StreamDeck", brand_px, true);
-    let bw = fonts.draw_text(canvas, 40, (hh - bh) / 2, "StreamDeck", brand_px, true, theme::TEXT_PRIMARY);
-    let (_, th) = measure_text(title, 17, false);
-    let tx = 40 + bw + 16;
-    fonts.draw_text_truncated(canvas, tx, (hh - th) / 2 + 2, title, 17, false, w - tx - 24, theme::TEXT_SECONDARY);
+    let bw = fonts.draw_text(canvas, left + px(40), mid - bh / 2, "StreamDeck", brand_px, true, theme::TEXT_PRIMARY);
+    let title_px = scale.font_px(17);
+    let (_, th) = measure_text(title, title_px, false);
+    let tx = left + px(56) + bw;
+    fonts.draw_text_truncated(canvas, tx, mid - th / 2 + px(2), title, title_px, false, w - tx - left - px(24), theme::TEXT_SECONDARY);
 }
 
-fn draw_footer(canvas: &mut Canvas<Window>, fonts: &mut FontCache<'_>, w: i32, h: i32, hints: &[(&str, &str)]) {
-    let y = h - FOOTER_H;
+fn draw_footer(canvas: &mut Canvas<Window>, fonts: &mut FontCache<'_>, w: i32, h: i32, hints: &[(&str, &str)], scale: UiScale) {
+    let y = footer_y(h, scale);
     canvas.set_draw_color(Color::RGBA(10, 14, 22, 245));
-    let _ = canvas.fill_rect(Rect::new(0, y, w as u32, FOOTER_H as u32));
+    let _ = canvas.fill_rect(Rect::new(0, y, w as u32, (h - y).max(1) as u32));
     canvas.set_draw_color(theme::BORDER_SUBTLE);
     let _ = canvas.fill_rect(Rect::new(0, y, w as u32, 1));
-    // As many hints as fit, from the left.
-    let mut x = 24;
+    let mut x = scale.safe_margin_x + scale.px(24);
     for (key, label) in hints {
-        let hw = theme::key_hint_width(key, label);
-        if x + hw > w - 16 {
+        let hw = theme::key_hint_width_scaled(key, label, scale);
+        if x + hw > w - scale.safe_margin_x - scale.px(16) {
             break;
         }
-        x += theme::draw_key_hint(canvas, fonts, x, y + (FOOTER_H - 22) / 2, key, label) + 22;
+        x += theme::draw_key_hint_scaled(canvas, fonts, x, y + scale.px(FOOTER_H - 22) / 2, key, label, scale) + scale.px(22);
     }
 }
 
 /// A small three-dot activity indicator; `phase` advances it.
-fn draw_spinner(canvas: &mut Canvas<Window>, x: i32, y: i32, phase: f32) {
+fn draw_spinner(canvas: &mut Canvas<Window>, x: i32, y: i32, phase: f32, scale: UiScale) {
     for i in 0..3 {
         let t = ((phase * 3.0 - i as f32).rem_euclid(3.0) / 3.0 * std::f32::consts::TAU).cos() * 0.5 + 0.5;
         let a = (90.0 + 165.0 * t) as u8;
-        theme::fill_circle(canvas, x + i * 12, y, 4, theme::with_alpha(theme::ACCENT_SKY, a));
+        theme::fill_circle(canvas, x + i * scale.px(12), y, scale.px(4), theme::with_alpha(theme::ACCENT_SKY, a));
     }
 }
 
@@ -1096,31 +1132,37 @@ fn draw_browse(
     scroll: i32,
     hovered: Option<Target>,
     phase: f32,
+    scale: UiScale,
 ) {
-    let l = browse_layout(w, h, state);
+    let px = |n| scale.px(n);
+    let l = browse_layout(w, h, state, scale);
     let (vt, vb) = l.viewport;
     canvas.set_clip_rect(Some(Rect::new(0, vt, w as u32, (vb - vt).max(1) as u32)));
     let now = now_unix();
     let shift = |r: Rect| Rect::new(r.x(), r.y() - scroll, r.width(), r.height());
     let focus = focus_rect(&l, state.focus).map(shift);
     for &(ty, title) in &l.titles {
-        fonts.draw_text(canvas, content_column(w).0, ty - scroll + 6, title, 17, true, theme::TEXT_SECONDARY);
+        fonts.draw_text(canvas, content_column(w, scale).0, ty - scroll + px(6), title, scale.font_px(17), true, theme::TEXT_SECONDARY);
     }
-    let (cx, cw) = content_column(w);
+    let (cx, cw) = content_column(w, scale);
     for (i, host) in state.saved.iter().enumerate() {
         let Some(&(_, connect)) = l.items.iter().find(|(t, _)| *t == Target::SavedConnect(i)) else { continue };
-        let card = shift(Rect::new(cx, connect.y() - (SAVED_CARD_H - BUTTON_H) / 2, cw as u32, SAVED_CARD_H as u32));
-        let (connect, repair, remove) = saved_buttons(card);
+        let ch = saved_card_h(cw, scale);
+        let stacked = stacked_card(cw, scale);
+        let button_offset = if stacked { ch - px(16) - px(BUTTON_H) } else { (ch - px(BUTTON_H)) / 2 };
+        let card = shift(Rect::new(cx, connect.y() - button_offset, cw as u32, ch as u32));
+        let (connect, repair, remove) = saved_buttons(card, scale);
         let card_focused = matches!(state.focus, BrowseFocus::Saved(f, _) if f == i);
-        theme::draw_shadow(canvas, card, 18, 120);
-        theme::fill_rounded_rect(canvas, card, 18, if card_focused { theme::BG_ELEVATED } else { theme::BG_SURFACE });
-        theme::draw_rounded_rect(canvas, card, 18, if card_focused { theme::with_alpha(theme::BORDER_FOCUS, 120) } else { theme::BORDER_SUBTLE });
-        let icon_c = (card.x() + 44, card.y() + SAVED_CARD_H / 2);
-        theme::fill_circle(canvas, icon_c.0, icon_c.1, 24, Color::RGBA(56, 189, 248, 38));
-        theme::draw_icon(canvas, icons, Icon::Monitor, icon_c.0, icon_c.1, 24, theme::ACCENT_SKY);
-        let text_x = card.x() + 82;
-        let text_w = connect.x() - 14 - text_x;
-        fonts.draw_text_truncated(canvas, text_x, card.y() + 16, &host.host_name, 20, true, text_w, theme::TEXT_PRIMARY);
+        theme::draw_shadow(canvas, card, px(18), 120);
+        theme::fill_rounded_rect(canvas, card, px(18), if card_focused { theme::BG_ELEVATED } else { theme::BG_SURFACE });
+        theme::draw_rounded_rect(canvas, card, px(18), if card_focused { theme::with_alpha(theme::BORDER_FOCUS, 120) } else { theme::BORDER_SUBTLE });
+        let icon_c = (card.x() + px(44), card.y() + px(SAVED_CARD_H) / 2);
+        theme::fill_circle(canvas, icon_c.0, icon_c.1, px(24), Color::RGBA(56, 189, 248, 38));
+        theme::draw_icon(canvas, icons, Icon::Monitor, icon_c.0, icon_c.1, px(24), theme::ACCENT_SKY);
+        let text_x = card.x() + px(82);
+        let edge = if stacked { card.right() } else { connect.x() };
+        let text_w = edge - px(14) - text_x;
+        fonts.draw_text_truncated(canvas, text_x, card.y() + px(16), &host.host_name, scale.font_px(20), true, text_w, theme::TEXT_PRIMARY);
         let online = state.online.iter().find(|(id, _, _)| id.eq_ignore_ascii_case(&host.host_id));
         let (detail, color) = match online {
             Some((_, _, rtt)) => (format!("Online · {:.0} ms", rtt.as_secs_f64() * 1000.0), theme::ACCENT_EMERALD),
@@ -1130,47 +1172,47 @@ fn draw_browse(
             None => ("Paired".to_string(), theme::TEXT_MUTED),
         };
         if online.is_some() {
-            theme::fill_circle(canvas, text_x + 4, card.y() + 56, 4, theme::ACCENT_EMERALD);
-            fonts.draw_text_truncated(canvas, text_x + 14, card.y() + 46, &detail, 14, false, text_w - 14, color);
+            theme::fill_circle(canvas, text_x + px(4), card.y() + px(56), px(4), theme::ACCENT_EMERALD);
+            fonts.draw_text_truncated(canvas, text_x + px(14), card.y() + px(46), &detail, scale.font_px(14), false, text_w - px(14), color);
         } else {
-            fonts.draw_text_truncated(canvas, text_x, card.y() + 46, &detail, 14, false, text_w, color);
+            fonts.draw_text_truncated(canvas, text_x, card.y() + px(46), &detail, scale.font_px(14), false, text_w, color);
         }
         let confirming = state.confirm_remove.as_deref() == Some(host.host_id.as_str());
         let f_connect = state.focus == BrowseFocus::Saved(i, SavedButton::Connect);
         let f_repair = state.focus == BrowseFocus::Saved(i, SavedButton::RePair);
         let f_remove = state.focus == BrowseFocus::Saved(i, SavedButton::Remove);
-        draw_button(canvas, fonts, connect, "Connect", 15, Some(theme::ACCENT_SKY), f_connect || hovered == Some(Target::SavedConnect(i)));
-        draw_button(canvas, fonts, repair, "Re-pair", 15, None, f_repair || hovered == Some(Target::SavedRePair(i)));
+        draw_button(canvas, fonts, connect, "Connect", 15, Some(theme::ACCENT_SKY), f_connect || hovered == Some(Target::SavedConnect(i)), scale);
+        draw_button(canvas, fonts, repair, "Re-pair", 15, None, f_repair || hovered == Some(Target::SavedRePair(i)), scale);
         let (rlabel, rfill) = if confirming { ("Sure?", Some(theme::ACCENT_CORAL)) } else { ("Remove", None) };
-        draw_button(canvas, fonts, remove, rlabel, 15, rfill, f_remove || hovered == Some(Target::SavedRemove(i)));
+        draw_button(canvas, fonts, remove, rlabel, 15, rfill, f_remove || hovered == Some(Target::SavedRemove(i)), scale);
     }
     if let Some(p) = l.placeholder {
         let p = shift(p);
-        theme::fill_rounded_rect(canvas, p, 18, Color::RGBA(14, 19, 29, 160));
-        theme::draw_rounded_rect(canvas, p, 18, theme::BORDER_SUBTLE);
+        theme::fill_rounded_rect(canvas, p, px(18), Color::RGBA(14, 19, 29, 160));
+        theme::draw_rounded_rect(canvas, p, px(18), theme::BORDER_SUBTLE);
         let text = if state.scanning { "Looking for StreamDeck PCs on your network…" } else { "No other PCs found. Make sure StreamDeck runs on the PC, or enter its address." };
         if state.scanning {
-            draw_spinner(canvas, p.x() + 28, p.y() + FOUND_CARD_H / 2, phase);
+            draw_spinner(canvas, p.x() + px(28), p.center().y(), phase, scale);
         }
-        let (_, th) = measure_text(text, 15, false);
-        fonts.draw_text_truncated(canvas, p.x() + 70, p.y() + (FOUND_CARD_H - th) / 2, text, 15, false, p.width() as i32 - 90, theme::TEXT_MUTED);
+        let (_, th) = measure_text(text, scale.font_px(15), false);
+        fonts.draw_text_truncated(canvas, p.x() + px(70), p.y() + (p.height() as i32 - th) / 2, text, scale.font_px(15), false, p.width() as i32 - px(90), theme::TEXT_MUTED);
     }
     for (i, h_found) in state.found.iter().enumerate() {
         let Some(&(_, r)) = l.items.iter().find(|(t, _)| *t == Target::Found(i)) else { continue };
         let card = shift(r);
         let focused = state.focus == BrowseFocus::Found(i);
         if focused || hovered == Some(Target::Found(i)) {
-            theme::draw_focus_ring(canvas, card, 18);
+            theme::draw_focus_ring(canvas, card, px(18));
         }
-        theme::fill_rounded_rect(canvas, card, 18, if focused { theme::BG_ELEVATED } else { theme::BG_SURFACE });
-        theme::draw_rounded_rect(canvas, card, 18, theme::BORDER_SUBTLE);
-        let icon_c = (card.x() + 40, card.y() + FOUND_CARD_H / 2);
-        theme::draw_icon(canvas, icons, Icon::Wifi, icon_c.0, icon_c.1, 24, theme::ACCENT_VIOLET);
-        let pill_w = theme::pill_width("Pair", false) + 20;
-        let pill = Rect::new(card.right() - 16 - pill_w, card.y() + (FOUND_CARD_H - 34) / 2, pill_w as u32, 34);
-        let text_x = card.x() + 76;
-        let text_w = pill.x() - 12 - text_x;
-        fonts.draw_text_truncated(canvas, text_x, card.y() + 12, &h_found.host_name, 19, true, text_w, theme::TEXT_PRIMARY);
+        theme::fill_rounded_rect(canvas, card, px(18), if focused { theme::BG_ELEVATED } else { theme::BG_SURFACE });
+        theme::draw_rounded_rect(canvas, card, px(18), theme::BORDER_SUBTLE);
+        let icon_c = (card.x() + px(40), card.center().y());
+        theme::draw_icon(canvas, icons, Icon::Wifi, icon_c.0, icon_c.1, px(24), theme::ACCENT_VIOLET);
+        let pill_w = theme::pill_width_scaled("Pair", false, scale) + px(20);
+        let pill = Rect::new(card.right() - px(16) - pill_w, card.y() + (px(FOUND_CARD_H) - px(34)) / 2, pill_w as u32, scale.u32_px(34));
+        let text_x = card.x() + px(76);
+        let text_w = pill.x() - px(12) - text_x;
+        fonts.draw_text_truncated(canvas, text_x, card.y() + px(12), &h_found.host_name, scale.font_px(19), true, text_w, theme::TEXT_PRIMARY);
         let mut detail = format!("{} · {:.0} ms", h_found.addr.ip(), h_found.rtt.as_secs_f64() * 1000.0);
         if h_found.is_streaming() {
             detail.push_str(" · streaming now");
@@ -1178,65 +1220,67 @@ fn draw_browse(
         if !h_found.pairing_available() {
             detail.push_str(" · pairing off");
         }
-        fonts.draw_text_truncated(canvas, text_x, card.y() + 40, &detail, 14, false, text_w, theme::TEXT_MUTED);
-        theme::draw_pill(canvas, fonts, pill, "Pair", theme::ACCENT_VIOLET, false, PillStyle::Active, false);
+        fonts.draw_text_truncated(canvas, text_x, card.y() + px(40), &detail, scale.font_px(14), false, text_w, theme::TEXT_MUTED);
+        theme::draw_pill_scaled(canvas, fonts, pill, "Pair", theme::ACCENT_VIOLET, false, PillStyle::Active, false, scale);
     }
     for (target, label, icon) in [(Target::ScanAgain, "Scan Again", Icon::Refresh), (Target::Manual, "Enter Address", Icon::Plus)] {
         let Some(&(_, r)) = l.items.iter().find(|(t, _)| *t == target) else { continue };
         let r = shift(r);
         let focused = focus == Some(r) || hovered == Some(target);
         if focused {
-            theme::draw_focus_ring(canvas, r, 22);
+            theme::draw_focus_ring(canvas, r, px(22));
         }
-        theme::fill_rounded_rect(canvas, r, 22, if focused { Color::RGBA(56, 70, 98, 245) } else { Color::RGBA(28, 36, 52, 225) });
-        theme::draw_rounded_rect(canvas, r, 22, theme::BORDER_CONTROL);
+        theme::fill_rounded_rect(canvas, r, px(22), if focused { Color::RGBA(56, 70, 98, 245) } else { Color::RGBA(28, 36, 52, 225) });
+        theme::draw_rounded_rect(canvas, r, px(22), theme::BORDER_CONTROL);
         let label = if target == Target::ScanAgain && state.scanning { "Scanning…" } else { label };
-        let lw = measure_text(label, 16, true).0 + 30;
+        let lw = measure_text(label, scale.font_px(16), true).0 + px(30);
         let lx = r.x() + (r.width() as i32 - lw) / 2;
-        theme::draw_icon(canvas, icons, icon, lx + 10, r.y() + 22, 18, theme::TEXT_PRIMARY);
-        let (_, th) = measure_text(label, 16, true);
-        fonts.draw_text_truncated(canvas, lx + 30, r.y() + (44 - th) / 2, label, 16, true, r.width() as i32 - 40, theme::TEXT_PRIMARY);
+        theme::draw_icon(canvas, icons, icon, lx + px(10), r.y() + px(22), px(18), theme::TEXT_PRIMARY);
+        let (_, th) = measure_text(label, scale.font_px(16), true);
+        fonts.draw_text_truncated(canvas, lx + px(30), r.y() + (r.height() as i32 - th) / 2, label, scale.font_px(16), true, r.width() as i32 - px(40), theme::TEXT_PRIMARY);
     }
     canvas.set_clip_rect(None);
 }
 
-fn draw_manual(canvas: &mut Canvas<Window>, fonts: &mut FontCache<'_>, state: &PairUiState, w: i32, h: i32, hovered: Option<Target>, phase: f32) {
-    let l = manual_layout(w, h);
+#[allow(clippy::too_many_arguments)]
+fn draw_manual(canvas: &mut Canvas<Window>, fonts: &mut FontCache<'_>, state: &PairUiState, w: i32, h: i32, hovered: Option<Target>, phase: f32, scale: UiScale) {
+    let px = |n| scale.px(n);
+    let l = manual_layout(w, h, scale);
     let m = &state.manual;
-    fonts.draw_text(canvas, l.input.x(), l.title_y, "Enter your PC's address", 22, true, theme::TEXT_PRIMARY);
+    fonts.draw_text(canvas, l.input.x(), l.title_y, "Enter your PC's address", scale.font_px(22), true, theme::TEXT_PRIMARY);
     let hint = "IP or name, e.g. 192.168.1.20 or [fd7a::1]:47998 · Ctrl+V to paste";
-    let hint_x = l.input.x() + measure_text("Enter your PC's address", 22, true).0 + 16;
-    fonts.draw_text_truncated(canvas, hint_x, l.title_y + 6, hint, 14, false, l.input.right() - hint_x, theme::TEXT_MUTED);
-    theme::fill_rounded_rect(canvas, l.input, 14, theme::BG_SURFACE);
-    theme::draw_rounded_rect(canvas, l.input, 14, theme::with_alpha(theme::BORDER_FOCUS, 150));
+    let hint_x = l.input.x() + measure_text("Enter your PC's address", scale.font_px(22), true).0 + px(16);
+    fonts.draw_text_truncated(canvas, hint_x, l.title_y + px(6), hint, scale.font_px(14), false, l.input.right() - hint_x, theme::TEXT_MUTED);
+    theme::fill_rounded_rect(canvas, l.input, px(14), theme::BG_SURFACE);
+    theme::draw_rounded_rect(canvas, l.input, px(14), theme::with_alpha(theme::BORDER_FOCUS, 150));
     let shown = if m.text.is_empty() { "192.168.1.20" } else { m.text.as_str() };
     let ink = if m.text.is_empty() { theme::TEXT_MUTED } else { theme::TEXT_PRIMARY };
-    let (_, th) = measure_text(shown, 22, false);
-    let max_w = l.input.width() as i32 - 40;
+    let (_, th) = measure_text(shown, scale.font_px(22), false);
+    let max_w = l.input.width() as i32 - px(40);
     // Long input scrolls: the end, where typing happens, stays in view.
     let mut visible = shown.to_string();
-    while measure_text(&visible, 22, false).0 > max_w && !visible.is_empty() {
+    while measure_text(&visible, scale.font_px(22), false).0 > max_w && !visible.is_empty() {
         visible.remove(0);
     }
-    let tw = fonts.draw_text(canvas, l.input.x() + 18, l.input.y() + (52 - th) / 2, &visible, 22, false, ink);
+    let tw = fonts.draw_text(canvas, l.input.x() + px(18), l.input.y() + (l.input.height() as i32 - th) / 2, &visible, scale.font_px(22), false, ink);
     if !m.busy && (phase * 2.0).fract() < 0.6 {
-        let cx = if m.text.is_empty() { l.input.x() + 18 } else { l.input.x() + 18 + tw + 2 };
+        let cx = if m.text.is_empty() { l.input.x() + px(18) } else { l.input.x() + px(18) + tw + px(2) };
         canvas.set_draw_color(theme::ACCENT_SKY);
-        let _ = canvas.fill_rect(Rect::new(cx, l.input.y() + 13, 2, 26));
+        let _ = canvas.fill_rect(Rect::new(cx, l.input.y() + px(13), scale.u32_px(2), scale.u32_px(26)));
     }
     if m.busy {
-        draw_spinner(canvas, l.input.right() - 52, l.input.y() + 26, phase);
-        fonts.draw_text(canvas, l.input.x(), l.error_y, "Looking for StreamDeck at that address…", 15, false, theme::TEXT_SECONDARY);
+        draw_spinner(canvas, l.input.right() - px(52), l.input.y() + px(26), phase, scale);
+        fonts.draw_text(canvas, l.input.x(), l.error_y, "Looking for StreamDeck at that address…", scale.font_px(15), false, theme::TEXT_SECONDARY);
     } else if let Some(err) = &m.error {
-        fonts.draw_text_truncated(canvas, l.input.x(), l.error_y, err, 15, false, l.input.width() as i32, theme::ACCENT_AMBER);
+        fonts.draw_text_truncated(canvas, l.input.x(), l.error_y, err, scale.font_px(15), false, l.input.width() as i32, theme::ACCENT_AMBER);
     }
     for &(target, rect) in &l.keys {
         let Target::ManualKey(r, c) = target else { continue };
         let label = MANUAL_KEYS.get(r).and_then(|row| row.get(c)).copied().unwrap_or("");
         let focused = m.focus == (r, c) || hovered == Some(target);
         let primary = (label == "Connect").then_some(theme::ACCENT_SKY);
-        let px = if label.len() > 1 { 15 } else { 19 };
-        draw_button(canvas, fonts, rect, label, px, primary, focused);
+        let key_font = if label.len() > 1 { 15 } else { 19 };
+        draw_button(canvas, fonts, rect, label, key_font, primary, focused, scale);
     }
 }
 
@@ -1250,23 +1294,25 @@ fn draw_pin(
     h: i32,
     hovered: Option<Target>,
     phase: f32,
+    scale: UiScale,
 ) {
-    let l = pin_layout(w, h);
-    theme::draw_shadow(canvas, l.card, 24, 160);
-    theme::fill_rounded_rect(canvas, l.card, 24, theme::BG_GLASS);
-    theme::draw_rounded_rect(canvas, l.card, 24, theme::BORDER_SUBTLE);
-    let inner = Rect::new(l.card.x() + 24, 0, l.card.width() - 48, 1);
+    let px = |n| scale.px(n);
+    let l = pin_layout(w, h, scale);
+    theme::draw_shadow(canvas, l.card, px(24), 160);
+    theme::fill_rounded_rect(canvas, l.card, px(24), theme::BG_GLASS);
+    theme::draw_rounded_rect(canvas, l.card, px(24), theme::BORDER_SUBTLE);
+    let inner = Rect::new(l.card.x() + px(24), 0, l.card.width().saturating_sub(scale.u32_px(48)), 1);
     // The title, with a lock before it: the code never leaves this device, only proof of it does.
     let title = format!("Sync with {}", pin.host_name);
-    let title_w = measure_text(&title, 24, true).0.min(inner.width() as i32 - 30);
-    let title_x = inner.x() + (inner.width() as i32 - title_w - 30) / 2;
-    theme::draw_icon(canvas, icons, Icon::Lock, title_x + 10, l.title_y + 15, 20, theme::ACCENT_SKY);
-    fonts.draw_text_truncated(canvas, title_x + 30, l.title_y, &title, 24, true, inner.width() as i32 - 30, theme::TEXT_PRIMARY);
+    let title_w = measure_text(&title, scale.font_px(24), true).0.min(inner.width() as i32 - px(30));
+    let title_x = inner.x() + (inner.width() as i32 - title_w - px(30)) / 2;
+    theme::draw_icon(canvas, icons, Icon::Lock, title_x + px(10), l.title_y + px(15), px(20), theme::ACCENT_SKY);
+    fonts.draw_text_truncated(canvas, title_x + px(30), l.title_y, &title, scale.font_px(24), true, inner.width() as i32 - px(30), theme::TEXT_PRIMARY);
     fonts.draw_text_centered(
         canvas,
-        Rect::new(inner.x(), l.subtitle_y, inner.width(), 24),
+        Rect::new(inner.x(), l.subtitle_y, inner.width(), scale.u32_px(24)),
         "Enter the 6-digit code shown in StreamDeck on your PC",
-        15,
+        scale.font_px(15),
         false,
         theme::TEXT_SECONDARY,
     );
@@ -1276,17 +1322,17 @@ fn draw_pin(
         if is_active {
             theme::draw_rounded_stroke(
                 canvas,
-                Rect::new(b.x() - 3, b.y() - 3, b.width() + 6, b.height() + 6),
-                15,
-                4.0,
+                Rect::new(b.x() - px(3), b.y() - px(3), b.width() + scale.u32_px(6), b.height() + scale.u32_px(6)),
+                px(15),
+                4.0 * scale.scale,
                 theme::with_alpha(theme::ACCENT_SKY, 42),
             );
         }
-        theme::fill_rounded_rect(canvas, *b, 12, theme::BG_SURFACE);
+        theme::fill_rounded_rect(canvas, *b, px(12), theme::BG_SURFACE);
         if is_active {
-            theme::draw_rounded_stroke(canvas, *b, 12, 2.0, theme::ACCENT_SKY);
+            theme::draw_rounded_stroke(canvas, *b, px(12), 2.0, theme::ACCENT_SKY);
         } else {
-            theme::draw_rounded_rect(canvas, *b, 12, theme::BORDER_CONTROL);
+            theme::draw_rounded_rect(canvas, *b, px(12), theme::BORDER_CONTROL);
         }
         if let Some(d) = pin.digits.get(i..i + 1) {
             fonts.draw_text_centered(canvas, *b, d, (b.height() as f32 * 0.55) as u16, true, theme::TEXT_PRIMARY);
@@ -1297,34 +1343,34 @@ fn draw_pin(
         let label = PIN_KEYS[k];
         let focused = pin.focus == k || hovered == Some(target);
         if k == PIN_KEY_PAIR && pin.digits.len() < PIN_LEN {
-            let radius = (rect.height() as i32 / 2).min(14);
+            let radius = (rect.height() as i32 / 2).min(px(14));
             if focused {
                 theme::draw_focus_ring(canvas, rect, radius);
             }
             theme::fill_rounded_rect(canvas, rect, radius, Color::RGB(30, 38, 54));
             theme::draw_rounded_rect(canvas, rect, radius, theme::BORDER_SUBTLE);
-            fonts.draw_text_centered(canvas, rect, label, 16, true, theme::TEXT_MUTED);
+            fonts.draw_text_centered(canvas, rect, label, scale.font_px(16), true, theme::TEXT_MUTED);
         } else {
             let primary = (k == PIN_KEY_PAIR).then_some(theme::ACCENT_EMERALD);
-            draw_button(canvas, fonts, rect, label, if label.len() > 1 { 16 } else { 22 }, primary, focused);
+            draw_button(canvas, fonts, rect, label, if label.len() > 1 { 16 } else { 22 }, primary, focused, scale);
         }
     }
     let (msg, tone) = &pin.status;
     if pin.busy {
-        let sw = measure_text(msg, 15, false).0.min(inner.width() as i32 - 50);
-        let sx = inner.x() + (inner.width() as i32 - sw - 44) / 2;
-        draw_spinner(canvas, sx, l.status_y + 11, phase);
-        fonts.draw_text_truncated(canvas, sx + 44, l.status_y, msg, 15, false, inner.width() as i32 - 50, tone_color(*tone));
+        let sw = measure_text(msg, scale.font_px(15), false).0.min(inner.width() as i32 - px(50));
+        let sx = inner.x() + (inner.width() as i32 - sw - px(44)) / 2;
+        draw_spinner(canvas, sx, l.status_y + px(11), phase, scale);
+        fonts.draw_text_truncated(canvas, sx + px(44), l.status_y, msg, scale.font_px(15), false, inner.width() as i32 - px(50), tone_color(*tone));
     } else if *tone == Tone::Success {
-        let sw = measure_text(msg, 15, false).0.min(inner.width() as i32 - 50);
-        let sx = inner.x() + (inner.width() as i32 - sw - 26) / 2;
-        theme::draw_icon(canvas, icons, Icon::Check, sx + 9, l.status_y + 11, 18, tone_color(*tone));
-        fonts.draw_text_truncated(canvas, sx + 26, l.status_y, msg, 15, false, inner.width() as i32 - 50, tone_color(*tone));
+        let sw = measure_text(msg, scale.font_px(15), false).0.min(inner.width() as i32 - px(50));
+        let sx = inner.x() + (inner.width() as i32 - sw - px(26)) / 2;
+        theme::draw_icon(canvas, icons, Icon::Check, sx + px(9), l.status_y + px(11), px(18), tone_color(*tone));
+        fonts.draw_text_truncated(canvas, sx + px(26), l.status_y, msg, scale.font_px(15), false, inner.width() as i32 - px(50), tone_color(*tone));
     } else {
-        fonts.draw_text_centered(canvas, Rect::new(inner.x(), l.status_y, inner.width(), 22), msg, 15, false, tone_color(*tone));
+        fonts.draw_text_centered(canvas, Rect::new(inner.x(), l.status_y, inner.width(), scale.u32_px(22)), msg, scale.font_px(15), false, tone_color(*tone));
     }
-    draw_button(canvas, fonts, l.new_code, "New Code", 15, None, hovered == Some(Target::NewCode));
-    draw_button(canvas, fonts, l.cancel, "Cancel", 15, None, hovered == Some(Target::Cancel));
+    draw_button(canvas, fonts, l.new_code, "New Code", 15, None, hovered == Some(Target::NewCode), scale);
+    draw_button(canvas, fonts, l.cancel, "Cancel", 15, None, hovered == Some(Target::Cancel), scale);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1337,8 +1383,10 @@ fn draw_picker(
     hovered: Option<Target>,
     phase: f32,
     gamepad_hints: bool,
+    scale: UiScale,
 ) {
     let (w, h) = canvas.output_size().map(|(w, h)| (w as i32, h as i32)).unwrap_or((1280, 800));
+    let px = |n| scale.px(n);
     theme::fill_vertical_gradient(canvas, Rect::new(0, 0, w as u32, h as u32), Color::RGB(10, 15, 26), theme::BG_BASE);
     let title = match state.view {
         View::Browse => "Choose a PC to stream from",
@@ -1346,16 +1394,16 @@ fn draw_picker(
         View::Pin => "Pair this device",
     };
     match state.view {
-        View::Browse => draw_browse(canvas, fonts, icons, state, w, h, scroll, hovered, phase),
-        View::Manual => draw_manual(canvas, fonts, state, w, h, hovered, phase),
+        View::Browse => draw_browse(canvas, fonts, icons, state, w, h, scroll, hovered, phase, scale),
+        View::Manual => draw_manual(canvas, fonts, state, w, h, hovered, phase, scale),
         View::Pin => {
             if let Some(pin) = &state.pin {
-                draw_pin(canvas, fonts, icons, pin, w, h, hovered, phase);
+                draw_pin(canvas, fonts, icons, pin, w, h, hovered, phase, scale);
             }
         }
     }
-    if state.view != View::Pin || pin_top(h) > 0 {
-        draw_header(canvas, fonts, w, h, title);
+    if state.view != View::Pin || pin_top(h, scale) > scale.safe_margin_y {
+        draw_header(canvas, fonts, w, h, title, scale);
     }
     let back = if state.can_return { "Back" } else { "Quit" };
     let hints: Vec<(&str, &str)> = match (state.view, gamepad_hints) {
@@ -1366,13 +1414,13 @@ fn draw_picker(
         (View::Pin, true) => vec![("A", "Type"), ("X", "Delete"), ("Y", "New Code"), ("B", "Cancel")],
         (View::Pin, false) => vec![("Enter", "Pair"), ("Backspace", "Delete"), ("F2", "New Code"), ("Esc", "Cancel")],
     };
-    draw_footer(canvas, fonts, w, h, &hints);
+    draw_footer(canvas, fonts, w, h, &hints, scale);
     if let Some((msg, tone)) = &state.status
         && state.view == View::Browse
     {
-        let pw = (theme::pill_width(msg, true)).min(w - 40);
-        let rect = Rect::new((w - pw) / 2, h - FOOTER_H - 50, pw as u32, theme::PILL_H as u32);
-        theme::draw_pill(canvas, fonts, rect, msg, tone_color(*tone), true, PillStyle::Glass, false);
+        let pw = theme::pill_width_scaled(msg, true, scale).min(w - 2 * scale.safe_margin_x - px(40)).max(1);
+        let rect = Rect::new((w - pw) / 2, footer_y(h, scale) - px(50), pw as u32, scale.u32_px(theme::PILL_H as u32));
+        theme::draw_pill_scaled(canvas, fonts, rect, msg, tone_color(*tone), true, PillStyle::Glass, false, scale);
     }
 }
 
@@ -1491,6 +1539,8 @@ pub fn run_host_picker(app: &mut SdlApp, store: &mut HostStore, can_return: bool
         }
 
         let (w, h) = app.canvas.output_size().map(|(w, h)| (w as i32, h as i32)).unwrap_or((1280, 800));
+        let ui_scale = app.ui_scale(w as u32, h as u32);
+        let scale_for = |view| if view == View::Browse { ui_scale } else { keypad_scale(w, h, ui_scale) };
         let logical = app.canvas.window().size();
         let to_canvas = |x: i32, y: i32| {
             let (lw, lh) = (logical.0.max(1) as f64, logical.1.max(1) as f64);
@@ -1543,7 +1593,7 @@ pub fn run_host_picker(app: &mut SdlApp, store: &mut HostStore, can_return: bool
                 }
                 Event::MouseWheel { y, direction, .. } if state.view == View::Browse => {
                     let dy = normalize_wheel_y(y, direction == MouseWheelDirection::Flipped);
-                    let l = browse_layout(w, h, &state);
+                    let l = browse_layout(w, h, &state, ui_scale);
                     let max = (l.content_bottom - l.viewport.1).max(0);
                     scroll = (scroll - i32::from(dy) * 60).clamp(0, max);
                 }
@@ -1553,7 +1603,7 @@ pub fn run_host_picker(app: &mut SdlApp, store: &mut HostStore, can_return: bool
                 Event::MouseButtonUp { mouse_btn: MouseButton::Left, x, y, .. } => {
                     let (x, y) = to_canvas(x, y);
                     pointer = Some((x, y));
-                    if let Some(t) = target_at(&state, w, h, x, y, scroll) {
+                    if let Some(t) = target_at(&state, w, h, x, y, scroll, scale_for(state.view)) {
                         commands.extend(state.tap(t));
                     }
                 }
@@ -1742,7 +1792,7 @@ pub fn run_host_picker(app: &mut SdlApp, store: &mut HostStore, can_return: bool
 
         // Keep the focused item in view, and follow the pointer.
         if state.view == View::Browse {
-            let l = browse_layout(w, h, &state);
+            let l = browse_layout(w, h, &state, ui_scale);
             if let Some(r) = focus_rect(&l, state.focus) {
                 let s = scroll_to_show(r, l.viewport, scroll, l.content_bottom);
                 if s != scroll {
@@ -1751,7 +1801,7 @@ pub fn run_host_picker(app: &mut SdlApp, store: &mut HostStore, can_return: bool
                 }
             }
         }
-        let hover = pointer.and_then(|(x, y)| target_at(&state, w, h, x, y, scroll));
+        let hover = pointer.and_then(|(x, y)| target_at(&state, w, h, x, y, scroll, scale_for(state.view)));
         if hover != hovered {
             hovered = hover;
             dirty = true;
@@ -1772,6 +1822,7 @@ pub fn run_host_picker(app: &mut SdlApp, store: &mut HostStore, can_return: bool
             hovered,
             started.elapsed().as_secs_f32(),
             last_input_gamepad,
+            scale_for(state.view),
         );
         app.canvas.present();
         std::thread::sleep(Duration::from_millis(16));
@@ -2150,35 +2201,39 @@ mod tests {
     fn taps_land_on_what_is_drawn_at_every_size() {
         let mut s = PairUiState::new(vec![saved("a", "Den PC"), saved("b", "Office")], false);
         s.on_scan(vec![found(2, "Laptop"), found(3, "Studio")]);
-        for (w, h) in [(640, 480), (800, 600), (1280, 800), (1920, 1080), (3840, 2160)] {
-            // The list: every item's center hits it (scrolled into view first), and items never overlap.
-            let l = browse_layout(w, h, &s);
-            for (i, (t, r)) in l.items.iter().enumerate() {
-                assert!(r.x() >= 0 && r.right() <= w, "{t:?} leaves {w}x{h}");
-                for (u, q) in &l.items[i + 1..] {
-                    assert!(!r.has_intersection(*q), "{t:?} overlaps {u:?} at {w}x{h}");
-                }
-                let scroll = scroll_to_show(*r, l.viewport, 0, l.content_bottom);
-                let c = r.center();
-                assert_eq!(target_at(&s, w, h, c.x(), c.y() - scroll, scroll), Some(*t), "{t:?} at {w}x{h}");
-            }
-            // The keypads fit the window and do not overlap.
-            for (view, keys) in [(View::Manual, manual_layout(w, h).keys), (View::Pin, pin_layout(w, h).keys)] {
-                for (i, (t, r)) in keys.iter().enumerate() {
-                    assert!(r.x() >= 0 && r.right() <= w && r.y() >= 0 && r.bottom() <= h - FOOTER_H, "{t:?} leaves {w}x{h}");
-                    for (u, q) in &keys[i + 1..] {
-                        assert!(!r.has_intersection(*q), "{t:?} overlaps {u:?}");
+        for (w, h) in [(320, 240), (640, 480), (800, 600), (1280, 800), (1920, 1080), (3840, 2160)] {
+            for mode in [theme::UiMode::Auto, theme::UiMode::Desktop, theme::UiMode::Handheld, theme::UiMode::Tv] {
+                let scale = UiScale::compute(w as u32, h as u32, mode);
+                // The list: every item's center hits it (scrolled into view first), and items never overlap.
+                let l = browse_layout(w, h, &s, scale);
+                for (i, (t, r)) in l.items.iter().enumerate() {
+                    assert!(r.x() >= 0 && r.right() <= w, "{t:?} leaves {w}x{h}");
+                    for (u, q) in &l.items[i + 1..] {
+                        assert!(!r.has_intersection(*q), "{t:?} overlaps {u:?} at {w}x{h}");
                     }
-                    let mut st = s.clone();
-                    st.view = view;
-                    assert_eq!(target_at(&st, w, h, r.center().x(), r.center().y(), 0), Some(*t));
+                    let scroll = scroll_to_show(*r, l.viewport, 0, l.content_bottom);
+                    let c = r.center();
+                    assert_eq!(target_at(&s, w, h, c.x(), c.y() - scroll, scroll, scale), Some(*t), "{t:?} at {w}x{h}");
                 }
+                let scale = keypad_scale(w, h, scale);
+                // The keypads fit the window and do not overlap.
+                for (view, keys) in [(View::Manual, manual_layout(w, h, scale).keys), (View::Pin, pin_layout(w, h, scale).keys)] {
+                    for (i, (t, r)) in keys.iter().enumerate() {
+                        assert!(r.x() >= 0 && r.right() <= w && r.y() >= 0 && r.bottom() <= footer_y(h, scale), "{t:?} leaves {w}x{h}");
+                        for (u, q) in &keys[i + 1..] {
+                            assert!(!r.has_intersection(*q), "{t:?} overlaps {u:?}");
+                        }
+                        let mut st = s.clone();
+                        st.view = view;
+                        assert_eq!(target_at(&st, w, h, r.center().x(), r.center().y(), 0, scale), Some(*t));
+                    }
+                }
+                let p = pin_layout(w, h, scale);
+                assert!(p.card.y() >= pin_top(h, scale) && p.card.bottom() <= footer_y(h, scale), "code card leaves {w}x{h}: {:?}", p.card);
+                assert!(p.cancel.bottom() <= p.card.bottom() && p.boxes.iter().all(|b| b.right() <= p.card.right()));
+                let m = manual_layout(w, h, scale);
+                assert!(m.input.bottom() < m.keys[0].1.y());
             }
-            let p = pin_layout(w, h);
-            assert!(p.card.y() >= pin_top(h) && p.card.bottom() <= h - FOOTER_H, "code card leaves {w}x{h}: {:?}", p.card);
-            assert!(p.cancel.bottom() <= p.card.bottom() && p.boxes.iter().all(|b| b.right() <= p.card.right()));
-            let m = manual_layout(w, h);
-            assert!(m.input.bottom() < m.keys[0].1.y());
         }
         // A tap on Found starts pairing, like A does.
         let mut st = s.clone();

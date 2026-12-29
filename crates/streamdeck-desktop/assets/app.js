@@ -36,6 +36,7 @@
     logShown: false,
     selectedUrl: '',
     qrCache: new Map(),
+    updateStatus: null, updateDismissed: null, updateBusy: false, qcTab: 'deck', logLines: [],
   };
 
   // ---------- DOM helpers ----------
@@ -340,6 +341,7 @@
     }
     for (const key of Array.from(ui.deadlines.keys())) if (!live.has(key)) ui.deadlines.delete(key);
     renderHostPill();
+    renderUpdate();
     renderPairings();
     renderNavBadge();
     renderOverview();
@@ -491,7 +493,8 @@
       h('div', {},
         h('p', { class: 'stream-name', text: name }),
         kind === 'deck' && h('p', { id: 'deck-isolation', class: 'stream-stats stream-name', role: 'status', hidden: true }),
-        h('p', { class: 'stream-stats', 'data-stat': kind }),
+        h('p', { class: 'stream-stats telemetry', 'data-stat': kind }),
+        kind === 'deck' && h('p', { id: 'deck-version', class: 'stream-version' }),
         h('p', { class: 'stream-stats', text: 'From ' + peer + (started ? ' · since ' + new Date(started * 1000).toLocaleTimeString() : '') })),
       disconnect);
   }
@@ -521,19 +524,27 @@
       }
       return cards;
     });
-    const deckStats = document.querySelector('[data-stat="deck"]');
-    if (deckStats && deck) {
+    for (const [kind, session] of [['deck', deck], ['browser', web]]) {
+      const stats = document.querySelector('[data-stat="' + kind + '"]');
+      if (!stats || !session) continue;
+      const target = kind === 'deck' ? session.bitrate_kbps : session.kbps;
+      const applied = session.applied_kbps;
+      const bitrate = applied != null && target != null && applied < target
+        ? fmtMbps(applied) + ' (auto of ' + fmtMbps(target) + ')' : target != null ? fmtMbps(target) : '';
+      const chips = [session.width && session.height ? session.width + ' × ' + session.height + (session.fps ? ' · ' + session.fps + ' fps' : '') : '',
+        session.codec ? String(session.codec).toUpperCase() : '', bitrate,
+        session.rtt_ms != null ? Number(session.rtt_ms).toFixed(1) + ' ms RTT' : '',
+        session.loss_pct != null ? Number(session.loss_pct).toFixed(1) + '% loss' : ''];
+      stats.replaceChildren(...chips.filter(Boolean).map((text) => h('span', { class: 'tag', text })));
+    }
+    if (deck) {
       const isolation = isolationStatus(deck);
       setText('deck-isolation', isolation);
       show('deck-isolation', Boolean(isolation));
-      deckStats.textContent = deck.width + '×' + deck.height + ' · ' + deck.fps + ' fps · ' + String(deck.codec || '').toUpperCase() +
-        ' · ' + fmtMbps(deck.bitrate_kbps) + ' · ' + Number(deck.rtt_ms || 0).toFixed(1) + ' ms round trip · ' +
-        Number(deck.loss_pct || 0).toFixed(1) + '% loss';
-    }
-    const webStats = document.querySelector('[data-stat="browser"]');
-    if (webStats && web) {
-      webStats.textContent = web.width + '×' + web.height + ' · ' + web.fps + ' fps · ' + String(web.codec || '').toUpperCase() +
-        ' · ' + fmtMbps(web.kbps);
+      const version = $('deck-version');
+      const hostVersion = ui.snap.state.version;
+      version.replaceChildren(...(deck.client_version ? [h('span', { class: 'tag', text: 'Client v' + deck.client_version }),
+        hostVersion && deck.client_version !== hostVersion ? h('span', { class: 'tag tag-warn', text: 'Client update available' }) : null].filter(Boolean) : []));
     }
   }
 
@@ -649,8 +660,11 @@
       setText('vpn-banner-text',
         'Active VPN (' + vpn.join(', ') + '). Enable Local network sharing for home streaming, or use Tailscale / ZeroTier for away-from-home play.');
     }
-    show('qc-web-section', caps.browser_client);
-    show('qc-qr-box', caps.browser_client);
+    show('qc-web-section', caps.browser_client && ui.qcTab !== 'deck');
+    show('qc-qr-box', caps.browser_client && ui.qcTab !== 'deck');
+    show('qc-native', ui.qcTab === 'deck');
+    setText('qc-steps', ui.qcTab === 'deck' ? 'Open the StreamDeck client, enter an address below, then enter the pairing PIN shown on this PC.' : ui.qcTab === 'phone' ? 'Scan the QR code or open the link on your phone or tablet, then enter the pairing PIN.' : 'Open the link in your TV or browser, then enter the pairing PIN.');
+    setText('qc-qr-caption', ui.qcTab === 'phone' ? 'Scan with your phone or tablet.' : 'Scan or enter the link on your TV or browser.');
     show('sync-tab-tv', caps.browser_client);
     show('set-group-web', caps.browser_client);
     show('set-virtual-row', caps.virtual_display);
@@ -720,6 +734,16 @@
   const TYPE_LABEL = { steam_deck: 'Steam Deck', desktop: 'PC client', other: 'Other device', browser: 'TV / browser' };
   const TYPE_ICON = { steam_deck: 'deck', desktop: 'desktop', other: 'desktop', browser: 'tv' };
 
+  function deviceIcon(d) {
+    const value = (d.type + ' ' + d.name).toLowerCase();
+    if (/steam[_ ]?deck/.test(value)) return 'deck';
+    if (/ipad|tablet/.test(value)) return 'tablet';
+    if (/iphone|android|phone/.test(value)) return 'phone';
+    if (/tv|webos|tizen|fire|chromecast/.test(value)) return 'tv';
+    if (/windows|mac|linux|desktop|\bpc\b/.test(value)) return 'desktop';
+    return TYPE_ICON[d.type] || 'desktop';
+  }
+
   function buildDeviceRow(d) {
     const fk = d.kind + '-' + d.id;
     const rename = h('button', { type: 'button', class: 'btn btn-small', 'data-fk': 'rename-' + fk, 'aria-label': 'Rename ' + d.name },
@@ -732,7 +756,7 @@
     if (d.kind === 'native') meta.push('last seen ' + fmtAgo(d.seen));
     if (d.addr) meta.push(d.addr);
     return h('li', { class: 'device' },
-      icon(TYPE_ICON[d.type] || 'desktop', 'device-icon'),
+      icon(deviceIcon(d), 'device-icon'),
       h('div', { class: 'device-main' },
         h('div', { class: 'device-name-row' },
           h('h3', { class: 'device-name', text: d.name }),
@@ -898,7 +922,7 @@
     host_name: 'Host name', discoverable: 'LAN auto-discovery', monitor: 'Preferred monitor',
     virtual_display: 'Monitors-off streaming', virtual_size: 'Virtual display resolution', codec: 'Preferred codec',
     max_bitrate_kbps: 'Maximum bitrate', min_bitrate_kbps: 'Minimum bitrate', web_enabled: 'Browser / TV streaming',
-    web_port: 'Web port', audio_enabled: 'Stream PC audio', input_enabled: 'Remote controller, mouse and keyboard',
+    auto_update: 'Automatic updates', web_port: 'Web port', audio_enabled: 'Stream PC audio', input_enabled: 'Remote controller, mouse and keyboard',
   };
 
   function fieldEl(field) {
@@ -906,7 +930,7 @@
   }
 
   function clampMbps(kbps, el) {
-    const v = Math.round((Number(kbps) || 0) / 1000);
+    const v = (Number(kbps) || 0) / 1000;
     return Math.min(Number(el.max), Math.max(Number(el.min), v));
   }
 
@@ -915,7 +939,7 @@
     const el = fieldEl(field);
     switch (field) {
       case 'host_name': return el.value.trim();
-      case 'discoverable': case 'virtual_display': case 'web_enabled': case 'audio_enabled': case 'input_enabled':
+      case 'auto_update': case 'discoverable': case 'virtual_display': case 'web_enabled': case 'audio_enabled': case 'input_enabled':
         return el.checked;
       case 'virtual_size': return el.value.split('x').map(Number);
       case 'max_bitrate_kbps': case 'min_bitrate_kbps': return Number(el.value) * 1000;
@@ -951,14 +975,14 @@
     const rt = s.state.runtime || {};
     if (!ui.dirtyRev.has('host_name')) $('set-host-name').value = c.host_name || '';
     $('set-host-name').placeholder = s.state.effective_host_name || '';
-    for (const field of ['discoverable', 'virtual_display', 'web_enabled', 'audio_enabled', 'input_enabled']) {
+    for (const field of ['discoverable', 'virtual_display', 'web_enabled', 'audio_enabled', 'input_enabled', 'auto_update']) {
       if (!ui.dirtyRev.has(field)) fieldEl(field).checked = Boolean(c[field]);
     }
     const monitors = (rt.monitors || []).filter((m) => typeof m === 'string');
     if (c.monitor && !monitors.includes(c.monitor)) monitors.push(c.monitor);
     if (!ui.dirtyRev.has('monitor')) setOptions($('set-monitor'), [['', 'Auto (main monitor)']].concat(monitors.map((m) => [m, m])), c.monitor || '');
     const size = c.virtual_size[0] + 'x' + c.virtual_size[1];
-    const presets = [['1280x800', '1280 × 800 (Steam Deck)'], ['1920x1080', '1920 × 1080'], ['1920x1200', '1920 × 1200'], ['2560x1440', '2560 × 1440']];
+    const presets = [['1280x800', '1280 × 800 (Steam Deck)'], ['1920x1080', '1920 × 1080'], ['1920x1200', '1920 × 1200'], ['2560x1440', '2560 × 1440'], ['3840x2160', '3840 × 2160 (4K TV)']];
     if (!presets.some(([v]) => v === size)) presets.push([size, c.virtual_size[0] + ' × ' + c.virtual_size[1] + ' (custom)']);
     if (!ui.dirtyRev.has('virtual_size')) setOptions($('set-virtual-size'), presets, size);
     if (!ui.dirtyRev.has('codec')) $('set-codec').value = c.codec;
@@ -1132,22 +1156,87 @@
     }
   }
 
-  async function loadLogs() {
+  function renderLogs() {
     const view = $('log-view');
     const atBottom = view.scrollHeight - view.scrollTop - view.clientHeight < 24;
+    const query = $('log-filter').value.toLocaleLowerCase();
+    const lines = ui.logLines.filter((line) => String(line).toLocaleLowerCase().includes(query));
+    view.textContent = lines.length ? lines.join('\n') : (ui.logLines.length ? 'No matching log lines.' : 'The host has not written a log yet.');
+    setText('log-filter-status', plural(lines.length, 'matching line', 'matching lines') + '.');
+    if (atBottom || !ui.logShown) view.scrollTop = view.scrollHeight;
+    ui.logShown = true;
+  }
+
+  async function loadLogs() {
     try {
       const result = await send('logs', { lines: Number($('log-lines').value) || 200 });
-      const lines = Array.isArray(result.lines) ? result.lines : [];
-      const text = lines.length ? lines.join('\n') : 'The host has not written a log yet.';
-      if (view.textContent !== text) {
-        view.textContent = text;
-        if (atBottom || !ui.logShown) view.scrollTop = view.scrollHeight;
-      }
-      ui.logShown = true;
+      ui.logLines = Array.isArray(result.lines) ? result.lines : [];
+      renderLogs();
       setText('log-path', result.path ? 'From ' + result.path : '');
     } catch (err) {
-      view.textContent = 'Could not read the log: ' + rawMessage(err);
+      $('log-view').textContent = 'Could not read the log: ' + rawMessage(err);
+      setText('log-filter-status', '');
     }
+  }
+
+  function updateView() {
+    const runtime = ui.snap && ui.snap.state.runtime;
+    return (ui.snap && ui.snap.host_online && runtime && runtime.update) || ui.updateStatus || (runtime && runtime.update) || null;
+  }
+
+  function renderUpdate() {
+    const status = updateView();
+    const state = String(status && status.state || '').toLowerCase();
+    const progressing = /download|ready|restart|install|apply/.test(state);
+    const available = Boolean(status && (status.update_available || progressing));
+    const versionKey = status && (status.latest_version || status.current_version || 'update');
+    show('update-banner', available && ui.updateDismissed !== versionKey);
+    setText('update-banner-title', /ready|restart/.test(state) ? 'Update ready — restarting…' : /download|install|apply/.test(state) ? 'Downloading update…' : 'Update available: v' + (status && status.current_version || '—') + ' → v' + (status && status.latest_version || '—'));
+    setText('update-banner-notes', status && status.release_notes || '');
+    $('btn-update-now').disabled = ui.updateBusy || progressing;
+    $('btn-settings-update').disabled = ui.updateBusy || progressing;
+    show('btn-settings-update', Boolean(status && status.update_available));
+    setText('update-current', status && status.current_version || (ui.snap && ui.snap.state.version) || '—');
+    setText('update-latest', status && status.latest_version ? (status.update_available ? status.latest_version : 'Up to date (' + status.latest_version + ')') : 'Not checked yet');
+    setText('update-ota', status && status.ota_client_ready ? 'Client OTA ready' : 'No client binary staged');
+    $('update-ota').classList.toggle('tag-ok', Boolean(status && status.ota_client_ready));
+    setText('update-settings-status', status && status.error ? status.error : progressing ? (/ready|restart/.test(state) ? 'Update ready — restarting…' : 'Downloading update…') : status && status.last_checked_unix ? 'Last checked ' + fmtAgo(status.last_checked_unix) + '.' : '');
+  }
+
+  async function updateAction(command) {
+    if (ui.updateBusy) return;
+    ui.updateBusy = true;
+    renderUpdate();
+    setText('update-settings-status', command === 'check_update' ? 'Checking for updates…' : 'Starting update…');
+    try {
+      const status = await send(command);
+      ui.updateStatus = status;
+      // A command reply is newer than the last pushed snapshot, even while online.
+      if (ui.snap && ui.snap.state.runtime) ui.snap.state.runtime.update = status;
+      renderUpdate();
+      if (command === 'check_update' && !status.error) setText('update-settings-status', status.update_available ? 'An update is available.' : 'Check complete.');
+    } catch (err) {
+      setText('update-settings-status', messageOf(err));
+      if (command === 'apply_update') showError(messageOf(err));
+    } finally {
+      ui.updateBusy = false;
+      $('btn-update-now').disabled = false;
+      $('btn-settings-update').disabled = false;
+      const state = String(updateView() && updateView().state || '').toLowerCase();
+      if (/download|ready|restart|install|apply/.test(state)) $('btn-update-now').disabled = $('btn-settings-update').disabled = true;
+    }
+  }
+
+  function selectQuickTab(name, focus) {
+    ui.qcTab = name;
+    for (const item of ['deck', 'phone', 'tv']) {
+      const tab = $('qc-tab-' + item);
+      tab.setAttribute('aria-selected', String(item === name));
+      tab.tabIndex = item === name ? 0 : -1;
+    }
+    $('qc-panel').setAttribute('aria-labelledby', 'qc-tab-' + name);
+    if (ui.snap) renderQuickConnect(ui.snap);
+    if (focus) $('qc-tab-' + name).focus();
   }
 
   // ---------- Tabs ----------
@@ -1181,6 +1270,16 @@
     for (const button of document.querySelectorAll('.nav-item')) {
       button.addEventListener('click', () => switchTab(button.dataset.tab, true));
     }
+    $('btn-check-update').addEventListener('click', () => updateAction('check_update'));
+    for (const id of ['btn-update-now', 'btn-settings-update']) $(id).addEventListener('click', () => updateAction('apply_update'));
+    $('btn-update-dismiss').addEventListener('click', () => { const status = updateView(); ui.updateDismissed = status && (status.latest_version || status.current_version || 'update'); renderUpdate(); });
+    const qcOrder = ['deck', 'phone', 'tv'];
+    for (const name of qcOrder) $('qc-tab-' + name).addEventListener('click', () => selectQuickTab(name, false));
+    document.querySelector('.qc-tabs').addEventListener('keydown', (event) => {
+      const at = qcOrder.indexOf(ui.qcTab);
+      const next = event.key === 'ArrowRight' ? (at + 1) % 3 : event.key === 'ArrowLeft' ? (at + 2) % 3 : event.key === 'Home' ? 0 : event.key === 'End' ? 2 : -1;
+      if (next >= 0) { event.preventDefault(); selectQuickTab(qcOrder[next], true); }
+    });
     $('btn-error-dismiss').addEventListener('click', () => show('error-banner', false));
 
     $('btn-start').addEventListener('click', (e) => serviceAction('start', e.currentTarget));
@@ -1252,10 +1351,19 @@
     form.addEventListener('change', onSettingsInput);
     form.addEventListener('submit', saveSettings);
     $('btn-discard').addEventListener('click', discardSettings);
+    for (const button of document.querySelectorAll('[data-preset]')) button.addEventListener('click', () => {
+      if (!ui.snap) return;
+      const values = { lan: [120, 2.5], wifi: [65, 2.5], remote: [25, 1.5] }[button.dataset.preset];
+      for (const [id, value] of [['set-codec', 'hevc10'], ['set-max-bitrate', values[0]], ['set-min-bitrate', values[1]]]) {
+        const el = $(id); el.value = String(value); onSettingsInput({ target: el });
+      }
+      validateSettings();
+    });
 
     // Diagnostics.
     $('btn-run-checks').addEventListener('click', runChecks);
     $('btn-log-refresh').addEventListener('click', loadLogs);
+    $('log-filter').addEventListener('input', renderLogs);
     $('log-lines').addEventListener('change', loadLogs);
     $('btn-log-copy').addEventListener('click', (e) => copyText($('log-view').textContent, e.currentTarget));
     window.setInterval(() => {

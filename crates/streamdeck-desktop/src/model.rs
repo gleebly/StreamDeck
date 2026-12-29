@@ -19,6 +19,8 @@ pub struct HostConfigView {
     pub audio_enabled: bool,
     pub input_enabled: bool,
     pub discoverable: bool,
+    #[serde(default)]
+    pub auto_update: bool,
 }
 
 /// A partial change to the settings; fields left out stay as they are. The host's `ConfigPatch`, field for field.
@@ -49,6 +51,8 @@ pub struct ConfigPatch {
     pub input_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub discoverable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_update: Option<bool>,
 }
 
 impl ConfigPatch {
@@ -90,10 +94,12 @@ pub struct DeckSession {
     pub window_attached: Option<bool>,
     #[serde(default)]
     pub audio_isolated: Option<bool>,
+    #[serde(default)]
+    pub client_version: Option<String>,
 }
 
 /// The browser's session (`ActiveWebSessionInfo` in the host), without the token hash.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WebSession {
     #[serde(default)]
     pub client_id: String,
@@ -113,6 +119,38 @@ pub struct WebSession {
     pub codec: String,
     #[serde(default)]
     pub kbps: u32,
+    #[serde(default)]
+    pub applied_kbps: u32,
+    #[serde(default)]
+    pub rtt_ms: f32,
+    #[serde(default)]
+    pub loss_pct: f32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateStatusView {
+    #[serde(default)]
+    pub current_version: String,
+    #[serde(default)]
+    pub latest_version: Option<String>,
+    #[serde(default)]
+    pub update_available: bool,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub release_notes: Option<String>,
+    #[serde(default)]
+    pub release_url: Option<String>,
+    #[serde(default)]
+    pub ota_client_version: Option<String>,
+    #[serde(default)]
+    pub ota_client_ready: bool,
+    #[serde(default)]
+    pub last_checked_unix: u64,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,6 +204,8 @@ pub struct RuntimeView {
     pub web_session: Option<WebSession>,
     #[serde(default, deserialize_with = "pending_list")]
     pub pending_pairings: Vec<PendingPairing>,
+    #[serde(default, deserialize_with = "lenient_option")]
+    pub update: Option<UpdateStatusView>,
 }
 
 /// The host as `get_state` reports it (offline: as its files say).
@@ -262,6 +302,19 @@ fn pending_list<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<PendingPairing>, 
 mod tests {
     use super::*;
 
+    const LEGACY_STATE: &str = r#"{
+        "config": {
+            "web_enabled": true, "virtual_display": true, "virtual_size": [1280,800],
+            "web_port": 47990, "codec": "hevc10", "max_bitrate_kbps": 120000,
+            "min_bitrate_kbps": 2500, "audio_enabled": true, "input_enabled": true,
+            "discoverable": true
+        },
+        "runtime": {
+            "deck_session": {"device_name": "Deck"},
+            "web_session": {"client_name": "TV", "kbps": 8000}
+        }
+    }"#;
+
     #[test]
     fn a_patch_serializes_only_what_it_changes() {
         let patch = ConfigPatch {
@@ -274,6 +327,13 @@ mod tests {
             r#"{"web_port":48000,"monitor":""}"#
         );
         assert!(ConfigPatch::default().is_empty());
+        let opt_out: ConfigPatch = serde_json::from_str(r#"{"auto_update":false}"#).unwrap();
+        assert_eq!(opt_out.auto_update, Some(false));
+        assert!(!opt_out.is_empty());
+        assert_eq!(
+            serde_json::to_string(&opt_out).unwrap(),
+            r#"{"auto_update":false}"#
+        );
         assert!(
             serde_json::from_str::<ConfigPatch>(r#"{"web_prot":1}"#).is_err(),
             "typos are refused"
@@ -282,6 +342,51 @@ mod tests {
             serde_json::from_str::<ConfigPatch>(r#"{"web_port":70000}"#).is_err(),
             "out of u16 range"
         );
+    }
+
+    #[test]
+    fn legacy_state_defaults_update_and_session_fields() {
+        let state: HostState = serde_json::from_str(LEGACY_STATE).unwrap();
+        assert!(!state.config.auto_update);
+        assert_eq!(state.runtime.update, None);
+        assert_eq!(state.runtime.deck_session.unwrap().client_version, None);
+        let web = state.runtime.web_session.unwrap();
+        assert_eq!(web.kbps, 8000);
+        assert_eq!((web.applied_kbps, web.rtt_ms, web.loss_pct), (0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn state_preserves_update_details_and_session_telemetry() {
+        let mut raw: serde_json::Value = serde_json::from_str(LEGACY_STATE).unwrap();
+        raw["config"]["auto_update"] = true.into();
+        raw["runtime"]["deck_session"]["client_version"] = "0.2.0".into();
+        raw["runtime"]["web_session"]["applied_kbps"] = 6400.into();
+        raw["runtime"]["web_session"]["rtt_ms"] = 12.5.into();
+        raw["runtime"]["web_session"]["loss_pct"] = 0.25.into();
+        raw["runtime"]["update"] = serde_json::json!({
+            "current_version": "0.2.0",
+            "latest_version": "0.3.0",
+            "update_available": true,
+            "state": "available",
+            "source": "github",
+            "release_notes": "Improved streaming",
+            "release_url": "https://example.org/releases/v0.3.0",
+            "ota_client_version": "0.3.0",
+            "ota_client_ready": true,
+            "last_checked_unix": 12345678,
+            "error": null
+        });
+        let state: HostState = serde_json::from_value(raw.clone()).unwrap();
+        assert!(state.config.auto_update);
+        let deck = state.runtime.deck_session.as_ref().unwrap();
+        assert_eq!(deck.client_version.as_deref(), Some("0.2.0"));
+        let web = state.runtime.web_session.as_ref().unwrap();
+        assert_eq!(
+            (web.applied_kbps, web.rtt_ms, web.loss_pct),
+            (6400, 12.5, 0.25)
+        );
+        let shown = serde_json::to_value(state).unwrap();
+        assert_eq!(shown["runtime"]["update"], raw["runtime"]["update"]);
     }
 
     #[test]
@@ -328,6 +433,7 @@ mod tests {
                  "device_name":"Deck","device_kind":"steam_deck"}
             ],
             "deck_session": {"weird": true, "width": "wide"},
+            "update": {"update_available": "unknown"},
         }))
         .unwrap();
         let ips: Vec<_> = runtime
@@ -336,6 +442,7 @@ mod tests {
             .map(|p| p.peer_ip.as_str())
             .collect();
         assert_eq!(ips, ["192.168.5.30", "fe80::1"]);
+        assert_eq!(runtime.update, None);
         assert_eq!(
             runtime.deck_session, None,
             "a session that does not read is not shown"

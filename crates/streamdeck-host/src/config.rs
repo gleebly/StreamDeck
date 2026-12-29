@@ -8,14 +8,15 @@
 //! same): `host_name=` (1-48 characters; empty means the system's host name), `web_port=` (1024-65535, default 47990),
 //! `monitor=` (an output name such as `DP-2`; empty or `auto` means KWin's main monitor), `codec=hevc10|hevc|av1|h264`,
 //! `max_bitrate_kbps=` (5000-250000, default 120000), `min_bitrate_kbps=` (1000-50000, default 2500; above the
-//! maximum it falls back to 2500), `audio=on|off`, `input=on|off`, `discoverable=on|off` (all on by default). A line
+//! maximum it falls back to 2500), `audio=on|off`, `input=on|off`, `discoverable=on|off` (all on by default),
+//! and `auto_update=on|off` (off by default). A line
 //! that makes no sense keeps the default, as before. Command-line flags still win for the run they start.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct HostConfig {
     pub web_enabled: bool,
     pub virtual_display: bool,
@@ -33,6 +34,8 @@ pub struct HostConfig {
     pub audio_enabled: bool,
     pub input_enabled: bool,
     pub discoverable: bool,
+    #[serde(default)]
+    pub auto_update: bool,
     #[serde(skip)]
     file: Option<PathBuf>,
 }
@@ -67,6 +70,7 @@ impl Default for HostConfig {
             audio_enabled: true,
             input_enabled: true,
             discoverable: true,
+            auto_update: false,
             file: None,
         }
     }
@@ -180,6 +184,7 @@ impl HostConfig {
                 "audio" => config.audio_enabled = parse_bool(value).unwrap_or(config.audio_enabled),
                 "input" => config.input_enabled = parse_bool(value).unwrap_or(config.input_enabled),
                 "discoverable" => config.discoverable = parse_bool(value).unwrap_or(config.discoverable),
+                "auto_update" => config.auto_update = parse_bool(value).unwrap_or(config.auto_update),
                 _ => {}
             }
         }
@@ -211,6 +216,9 @@ impl HostConfig {
         extra(self.audio_enabled != defaults.audio_enabled, format!("audio={}", on_off(self.audio_enabled)));
         extra(self.input_enabled != defaults.input_enabled, format!("input={}", on_off(self.input_enabled)));
         extra(self.discoverable != defaults.discoverable, format!("discoverable={}", on_off(self.discoverable)));
+        if self.auto_update != defaults.auto_update {
+            text.push_str("auto_update=on\n");
+        }
         text
     }
 
@@ -274,6 +282,9 @@ impl HostConfig {
         if let Some(v) = patch.discoverable {
             next.discoverable = v;
         }
+        if let Some(v) = patch.auto_update {
+            next.auto_update = v;
+        }
         Ok(next)
     }
 
@@ -302,6 +313,7 @@ pub struct ConfigPatch {
     pub audio_enabled: Option<bool>,
     pub input_enabled: Option<bool>,
     pub discoverable: Option<bool>,
+    pub auto_update: Option<bool>,
 }
 
 #[cfg(test)]
@@ -320,6 +332,30 @@ mod tests {
         assert!(c.web_enabled);
         assert!(c.virtual_display);
         assert_eq!(HostConfig::parse(""), c);
+    }
+
+    #[test]
+    fn auto_update_spelling_and_persistence() {
+        for value in ["on", "true", "1"] {
+            assert!(HostConfig::parse(&format!("auto_update={value}")).auto_update);
+        }
+        for value in ["off", "false", "0", "invalid"] {
+            assert!(!HostConfig::parse(&format!("auto_update={value}")).auto_update);
+        }
+
+        let dir = temp_dir("auto-update");
+        let file = dir.join("host.conf");
+        let mut config = HostConfig::load_from(file.clone());
+        for enabled in [true, false] {
+            let patch = serde_json::from_value(serde_json::json!({ "auto_update": enabled })).unwrap();
+            config = config.with_patch(&patch).unwrap();
+            config.save().unwrap();
+            assert_eq!(HostConfig::load_from(file.clone()), config);
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(text.contains("auto_update=on\n"), enabled);
+            assert!(!text.contains("auto_update=off"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

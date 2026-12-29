@@ -34,8 +34,7 @@ pub fn listed(codecs: &[String]) -> bool {
 /// expected one (no audio section with Opus at `OPUS_PT`, or `RED_PT` already in use): the sound then goes out
 /// without RED.
 /// Off: measured in real Chrome 159, RED made the browser hold about 114 ms of sound against 39 ms without it,
-/// which put the sound about 75 ms behind the picture. Opus's in-band FEC (on in the encoder) recovers a single
-/// lost packet without that wait.
+/// which put the sound about 75 ms behind the picture. The encoder uses plain CELT Opus at 10 ms per packet.
 pub const OFFER: bool = false;
 
 pub fn rewrite_offer(sdp: &str) -> Option<String> {

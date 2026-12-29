@@ -1,12 +1,12 @@
 //! The browser stream's bitrate. The Deck comes first: it is the controller and a screen held in the hand, while the
 //! TV is watched from across the room. Both streams leave the PC over the same radio, so when the Deck's link
-//! backs up (a standing queue its own congestion control cannot cut away) or the browser reports loss, the browser's
-//! encoder gives up part of its rate, and takes it back slowly once both have been calm for a while.
+//! backs up or the browser sees loss, sustained RTT inflation or freezes, the browser's encoder gives up part of
+//! its rate and takes it back slowly once both have been calm for a while.
 //!
 //! The browser stream had no congestion control at all before: a fixed rate that, on a link that weakened, took
 //! airtime from the Deck until the Deck held back a fifth of its frames.
 
-use super::quality::HostStats;
+use super::{protocol::BrowserStats, quality::HostStats};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -30,8 +30,8 @@ const CALM_BEFORE_RISE: Duration = Duration::from_secs(3);
 const RISE_EVERY: Duration = Duration::from_secs(1);
 const RISE_SHARE: u32 = 10;
 /// The least the browser keeps: a share of the full rate, but never below what still looks like a picture.
-const FLOOR_SHARE: u32 = 4;
-const FLOOR_KBPS: u32 = 1_500;
+const FLOOR_SHARE: u32 = 5;
+const FLOOR_KBPS: u32 = 1_000;
 
 static DECK_WINDOWS: AtomicU64 = AtomicU64::new(0);
 static DECK_QUEUED: AtomicU64 = AtomicU64::new(0);
@@ -89,6 +89,58 @@ impl BrowserLoss {
     }
 }
 
+/// A rolling RTT baseline built from the minimum in each of the last four five-second buckets.
+#[derive(Default)]
+pub struct BrowserRttQueue {
+    epoch: Option<Instant>,
+    buckets: [Option<(u64, f64)>; 4],
+    inflated_last_tick: bool,
+}
+
+impl BrowserRttQueue {
+    pub fn rtt_ms(now: Instant, reply: Option<(Instant, HostStats)>) -> Option<f64> {
+        let (at, stats) = reply?;
+        let rtt_ms = stats.rtt_s? * 1_000.0;
+        (now.saturating_duration_since(at) <= STATS_STALE && rtt_ms.is_finite() && rtt_ms >= 0.0)
+            .then_some(rtt_ms)
+    }
+
+    pub fn observe(&mut self, now: Instant, rtt_ms: Option<f64>) -> bool {
+        let Some(rtt_ms) = rtt_ms else {
+            self.inflated_last_tick = false;
+            return false;
+        };
+        let bucket = now.saturating_duration_since(*self.epoch.get_or_insert(now)).as_secs() / 5;
+        let count = self.buckets.len() as u64;
+        let slot = &mut self.buckets[(bucket % count) as usize];
+        let minimum = slot.filter(|(index, _)| *index == bucket)
+            .map_or(rtt_ms, |(_, previous)| previous.min(rtt_ms));
+        *slot = Some((bucket, minimum));
+        let baseline = self.buckets.iter().flatten()
+            .filter(|(index, _)| bucket.saturating_sub(*index) < count)
+            .map(|&(_, minimum)| minimum)
+            .fold(rtt_ms, f64::min);
+        let inflated = rtt_ms - baseline >= 35.0;
+        inflated & std::mem::replace(&mut self.inflated_last_tick, inflated)
+    }
+}
+
+/// Each fresh browser counter report contributes at most one freeze signal.
+#[derive(Default)]
+pub struct BrowserFreezeTracker {
+    previous: Option<BrowserStats>,
+}
+
+impl BrowserFreezeTracker {
+    pub fn observe(&mut self, stats: Option<BrowserStats>) -> bool {
+        let Some(stats) = stats else { return false };
+        let Some(previous) = self.previous.replace(stats) else { return false };
+        stats.freezes > previous.freezes
+            || (stats.dropped.saturating_sub(previous.dropped) >= 4
+                && stats.decoded.saturating_sub(previous.decoded) >= 15)
+    }
+}
+
 /// For encoders that `va_live` cannot retarget: their `bitrate` property, which costs a keyframe, changes at most once
 /// per `PROPERTY_EVERY`, to the newest target.
 #[derive(Default)]
@@ -123,6 +175,19 @@ impl PropertyRate {
 pub enum Pressure {
     Deck,
     Loss,
+    RttQueue,
+    Freeze,
+}
+
+impl Pressure {
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Deck => 1,
+            Self::Loss => 2,
+            Self::RttQueue => 3,
+            Self::Freeze => 4,
+        }
+    }
 }
 
 pub struct BrowserRate {
@@ -171,6 +236,17 @@ impl BrowserRate {
         }
     }
 
+    pub fn pressure_extended(
+        deck_congested: Option<f32>,
+        loss: Option<f64>,
+        rtt_congested: bool,
+        freeze_burst: bool,
+    ) -> Option<Pressure> {
+        Self::pressure(deck_congested, loss)
+            .or(rtt_congested.then_some(Pressure::RttQueue))
+            .or(freeze_burst.then_some(Pressure::Freeze))
+    }
+
     /// Takes the latest signals; returns the new rate when it changes.
     pub fn update(&mut self, now: Instant, pressure: Option<Pressure>) -> Option<u32> {
         let since_change = self.last_change.map_or(Duration::MAX, |t| now.saturating_duration_since(t));
@@ -213,21 +289,21 @@ mod tests {
         assert_eq!(rate.update(secs(t0, 0.5), Some(Pressure::Deck)), None);
         assert_eq!(rate.update(secs(t0, 1.0), Some(Pressure::Deck)), Some(9_800));
         assert_eq!(rate.update(secs(t0, 2.0), Some(Pressure::Loss)), Some(6_860));
-        // Never below a quarter of the full rate.
-        assert_eq!(rate.update(secs(t0, 3.0), Some(Pressure::Deck)), Some(5_000));
-        assert_eq!(rate.update(secs(t0, 4.0), Some(Pressure::Deck)), None);
+        // Never below a fifth of the full rate.
+        assert_eq!(rate.update(secs(t0, 3.0), Some(Pressure::Deck)), Some(4_802));
+        assert_eq!(rate.update(secs(t0, 4.0), Some(Pressure::Deck)), Some(4_000));
         // Calm: nothing for three seconds, then a tenth of the full rate a second.
         for s in [5.0, 7.0] {
             assert_eq!(rate.update(secs(t0, s), None), None, "{s}");
         }
-        assert_eq!(rate.update(secs(t0, 8.0), None), Some(7_000));
+        assert_eq!(rate.update(secs(t0, 8.0), None), Some(6_000));
         assert_eq!(rate.update(secs(t0, 8.5), None), None);
-        assert_eq!(rate.update(secs(t0, 9.0), None), Some(9_000));
+        assert_eq!(rate.update(secs(t0, 9.0), None), Some(8_000));
         // Pressure again restarts the calm.
-        assert_eq!(rate.update(secs(t0, 10.0), Some(Pressure::Deck)), Some(6_300));
+        assert_eq!(rate.update(secs(t0, 10.0), Some(Pressure::Deck)), Some(5_600));
         assert_eq!(rate.update(secs(t0, 11.0), None), None);
         assert_eq!(rate.update(secs(t0, 13.9), None), None);
-        assert_eq!(rate.update(secs(t0, 14.0), None), Some(8_300));
+        assert_eq!(rate.update(secs(t0, 14.0), None), Some(7_600));
         let mut t = 14.0;
         while rate.kbps() < 20_000 {
             t += 1.0;
@@ -255,13 +331,13 @@ mod tests {
         assert_eq!(rate.update(secs(t0, 2.0), Some(Pressure::Deck)), Some(35_000));
         assert_eq!(rate.set_max_kbps(12_000, secs(t0, 3.0)), Some(12_000));
         assert_eq!((rate.kbps(), rate.max_kbps()), (12_000, 12_000));
-        // Floor follows the new ceiling (12_000 / 4 = 3_000).
+        // Floor follows the new ceiling (12_000 / 5 = 2_400).
         let mut t = 4.0;
         for _ in 0..8 {
             rate.update(secs(t0, t), Some(Pressure::Deck));
             t += 1.0;
         }
-        assert_eq!(rate.kbps(), 3_000);
+        assert_eq!(rate.kbps(), 2_400);
     }
 
     #[test]
@@ -325,9 +401,48 @@ mod tests {
     fn small_full_rates_keep_a_floor_that_still_shows_a_picture() {
         let t0 = Instant::now();
         let mut rate = BrowserRate::new(2_000);
-        assert_eq!(rate.update(t0, Some(Pressure::Deck)), Some(1_500));
-        assert_eq!(rate.update(secs(t0, 1.0), Some(Pressure::Deck)), None);
+        assert_eq!(rate.update(t0, Some(Pressure::Deck)), Some(1_400));
+        assert_eq!(rate.update(secs(t0, 1.0), Some(Pressure::Deck)), Some(1_000));
+        assert_eq!(rate.update(secs(t0, 2.0), Some(Pressure::Deck)), None);
         let mut tiny = BrowserRate::new(1_000);
         assert_eq!(tiny.update(t0, Some(Pressure::Deck)), None, "the floor never exceeds the full rate");
+    }
+
+    #[test]
+    fn rtt_queue_needs_two_ticks_and_ages_out_its_baseline() {
+        let start = Instant::now();
+        let mut queue = BrowserRttQueue::default();
+        for (second, ms, congested) in [
+            (0.0, Some(10.0), false),
+            (1.0, Some(44.0), false),
+            (2.0, Some(45.0), false),
+            (3.0, None, false),
+            (4.0, Some(45.0), false),
+            (5.0, Some(46.0), true),
+            (19.0, Some(46.0), true),
+            (20.0, Some(46.0), false),
+        ] {
+            assert_eq!(queue.observe(secs(start, second), ms), congested);
+        }
+        assert_eq!(BrowserRate::pressure_extended(None, None, true, false), Some(Pressure::RttQueue));
+    }
+
+    #[test]
+    fn freeze_pressure_uses_deltas_and_checks_decoded_frames_for_drops() {
+        let mut tracker = BrowserFreezeTracker::default();
+        let mut stats = BrowserStats { decoded: 100, dropped: 4, freezes: 1, ..BrowserStats::default() };
+        assert!(!tracker.observe(Some(stats)));
+        stats.decoded += 14;
+        stats.dropped += 4;
+        assert!(!tracker.observe(Some(stats)));
+        stats.decoded += 15;
+        stats.dropped += 4;
+        assert!(tracker.observe(Some(stats)));
+        assert!(!tracker.observe(Some(stats)));
+        stats.freezes += 1;
+        assert!(tracker.observe(Some(stats)));
+        assert!(!tracker.observe(None));
+        assert_eq!(BrowserRate::pressure_extended(None, None, false, true), Some(Pressure::Freeze));
+        assert_eq!([Pressure::Deck, Pressure::Loss, Pressure::RttQueue, Pressure::Freeze].map(Pressure::code), [1, 2, 3, 4]);
     }
 }

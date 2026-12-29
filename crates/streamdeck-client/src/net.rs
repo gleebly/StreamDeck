@@ -554,6 +554,61 @@ pub fn resolve_endpoints(hosts: &[String], default_port: u16) -> Vec<SocketAddr>
     out
 }
 
+/// Requests authenticated update metadata from the paired endpoint.
+pub fn query_host_update_info(
+    peer: SocketAddr, psk: &str, client_version: &str, target: &str,
+) -> Result<UpdateInfoReplyPayload> {
+    query_host_update_info_for_protocol(peer, psk, client_version, target, PROTOCOL_VERSION)
+}
+
+pub(crate) fn query_host_update_info_for_protocol(
+    peer: SocketAddr, psk: &str, client_version: &str, target: &str, host_protocol: u8,
+) -> Result<UpdateInfoReplyPayload> {
+    let socket = create_dual_stack_client_socket()?;
+    socket.connect(to_v6_mapped(peer))?;
+    let nonce = streamdeck_proto::pairing::random_bytes()?;
+    let mut request = encode_update_info_req(psk, &UpdateInfoReqPayload {
+        client_version: client_version.to_owned(),
+        target: target.to_owned(),
+        nonce,
+        auth_tag: [0; 16],
+    })?;
+    // The stable update payload is signed independently of the framing version.
+    request[2] = host_protocol;
+    socket.send(&request)?;
+
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    let mut buf = [0; 1024];
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            bail!("host update query timed out");
+        }
+        socket.set_read_timeout(Some(deadline - now))?;
+        let n = match socket.recv(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e).context("receiving host update info"),
+        };
+        let packet = &buf[..n];
+        // The update payload has its own stable format and authentication across builds.
+        let body = match parse_header(packet) {
+            Ok((PacketType::UpdateInfoReply, 0, body)) => body,
+            _ if foreign_protocol_version(packet).is_some()
+                && packet[3] == PacketType::UpdateInfoReply as u8 && packet[4..8] == [0; 4] =>
+            {
+                &packet[HEADER_LEN..]
+            }
+            _ => continue,
+        };
+        if let Ok(reply) = decode_update_info_reply(psk, body)
+            && reply.nonce == nonce
+        {
+            return Ok(reply);
+        }
+    }
+}
+
 pub fn create_dual_stack_client_socket() -> Result<UdpSocket> {
     let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_only_v6(false)?;
@@ -723,7 +778,7 @@ fn add_discovered_endpoints(
 
 /// The host answered, but in another protocol version: host and client come from different builds.
 #[derive(Debug)]
-pub struct OtherBuild(pub u8);
+pub struct OtherBuild(pub u8, pub SocketAddr);
 
 impl std::fmt::Display for OtherBuild {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -816,7 +871,7 @@ pub fn race_endpoints_discovering_cancellable(
     // Only a fast LAN answer shortens the cold-path discovery budget.
     let mut deadline = start + Duration::from_millis(1200);
     let mut buf = [0u8; 512];
-    let mut other_build: Option<u8> = None;
+    let mut other_build = None;
 
     while Instant::now() < deadline {
         check_cancelled(cancel)?;
@@ -833,12 +888,12 @@ pub fn race_endpoints_discovering_cancellable(
             continue;
         };
         if let Some(theirs) = foreign_protocol_version(&buf[..n]) {
-            if other_build.is_none() {
+            if other_build.is_none() && probed.contains(&to_v6_mapped(peer)) {
                 log::warn!(
                     "{peer} answered in StreamDeck protocol v{theirs}; this client speaks v{PROTOCOL_VERSION}"
                 );
+                other_build = Some(OtherBuild(theirs, peer));
             }
-            other_build = Some(theirs);
             continue;
         }
         // Only answers from an address that was pinged, carrying a time that has already passed: a reply from
@@ -902,7 +957,7 @@ pub fn race_endpoints_discovering_cancellable(
     if best.is_none()
         && let Some(theirs) = other_build
     {
-        return Err(OtherBuild(theirs).into());
+        return Err(theirs.into());
     }
     let (peer, rtt) = best.context(
         "No host responded to UDP probes (is streamdeck-host running and port 47998 open?)",
@@ -3629,6 +3684,55 @@ pub fn detect_device_kind() -> PairDeviceKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_update_query_requires_the_right_nonce_and_device_key() {
+        for protocol in [PROTOCOL_VERSION, PROTOCOL_VERSION.wrapping_add(1)] {
+            let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+            host.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let endpoint = host.local_addr().unwrap();
+            let worker = std::thread::spawn(move || {
+                let mut packet = [0; 1024];
+                let (len, peer) = host.recv_from(&mut packet).unwrap();
+                assert_eq!(&packet[..2], &MAGIC);
+                assert_eq!(packet[2], protocol);
+                assert_eq!(packet[3], PacketType::UpdateInfoReq as u8);
+                assert_eq!(packet[4..8], [0; 4]);
+                let psk = "paired-device-key";
+                let request = decode_update_info_req(psk, &packet[HEADER_LEN..len]).unwrap();
+                assert_eq!(request.client_version, "1.1.0");
+                assert_eq!(request.target, "linux-x86_64");
+
+                let mut reply = UpdateInfoReplyPayload {
+                    host_version: "1.2.0".into(),
+                    host_protocol: protocol,
+                    latest_version: None,
+                    ota_available: true,
+                    ota_port: 8443,
+                    ota_size: 100,
+                    ota_blake3: [5; 32],
+                    ota_cert_sha256: [6; 32],
+                    nonce: request.nonce,
+                    auth_tag: [0; 16],
+                };
+                let send = |key, reply: &UpdateInfoReplyPayload| {
+                    let mut packet = encode_update_info_reply(key, reply).unwrap();
+                    packet[2] = protocol;
+                    host.send_to(&packet, peer).unwrap();
+                };
+                reply.nonce[0] ^= 1;
+                send(psk, &reply);
+                reply.nonce = request.nonce;
+                send("another device", &reply);
+                send(psk, &reply);
+            });
+            let reply = query_host_update_info_for_protocol(
+                endpoint, "paired-device-key", "1.1.0", "linux-x86_64", protocol,
+            ).unwrap();
+            assert_eq!((reply.host_protocol, reply.ota_available, reply.ota_port), (protocol, true, 8443));
+            worker.join().unwrap();
+        }
+    }
 
     #[test]
     fn zerotier_subnets_take_precedence_over_lan_path_labels() {

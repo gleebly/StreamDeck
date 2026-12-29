@@ -13,6 +13,7 @@
 //! Host to browser:
 //! - `[1, low: u16 LE, high: u16 LE, duration ms: u16 LE]`, rumble; `(0, 0, 0)` stops it.
 //! - `[2, applied_kbps: u32 LE, max_kbps: u32 LE]`, active bitrate status.
+//! - `[3, rtt_ms_x10: u16 LE, loss_permille: u16 LE, pressure: u8]`, current link telemetry.
 //!
 //! `InputEvent` is the Deck's own encoding (`streamdeck_proto::packet`).
 
@@ -157,6 +158,12 @@ pub fn encode_rate_status(applied_kbps: u32, max_kbps: u32) -> [u8; 9] {
     out
 }
 
+pub fn encode_link_telemetry(rtt_ms_x10: u16, loss_permille: u16, pressure: u8) -> [u8; 6] {
+    let [rtt_lo, rtt_hi] = rtt_ms_x10.to_le_bytes();
+    let [loss_lo, loss_hi] = loss_permille.to_le_bytes();
+    [3, rtt_lo, rtt_hi, loss_lo, loss_hi, pressure]
+}
+
 /// Drops a snapshot that an already applied one of its kind has overtaken.
 #[derive(Debug, Default)]
 pub struct SnapshotFilter {
@@ -182,6 +189,12 @@ impl SnapshotFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn link_telemetry_is_six_little_endian_bytes() {
+        assert_eq!(encode_link_telemetry(0x1234, 0x0256, 4), [3, 0x34, 0x12, 0x56, 0x02, 4]);
+        assert_eq!(encode_link_telemetry(0, 0, 0), [3, 0, 0, 0, 0, 0]);
+    }
     use streamdeck_proto::packet::{GamepadState, HeldInput};
 
     fn snapshot(seq: u32, event: InputEvent) -> Vec<u8> {

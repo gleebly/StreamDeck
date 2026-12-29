@@ -87,6 +87,10 @@ pub enum PacketType {
     PairResult = 28,
     /// Host -> Client: confirmation of the current bitrate cap and its allowed bounds.
     BitrateCapAck = 29,
+    /// Client -> Host: authenticated request for update information.
+    UpdateInfoReq = 30,
+    /// Host -> Client: authenticated version and OTA download information.
+    UpdateInfoReply = 31,
 }
 
 impl PacketType {
@@ -121,6 +125,8 @@ impl PacketType {
             27 => Ok(Self::PairConfirm),
             28 => Ok(Self::PairResult),
             29 => Ok(Self::BitrateCapAck),
+            30 => Ok(Self::UpdateInfoReq),
+            31 => Ok(Self::UpdateInfoReply),
             _ => bail!("unknown packet type: {v}"),
         }
     }
@@ -1866,6 +1872,123 @@ pub fn decode_pair_result(body: &[u8]) -> Result<PairResult> {
     Ok(PairResult { client_nonce, status, tries_left, retry_after_secs, message, encrypted_bundle })
 }
 
+const MAX_UPDATE_STRING: usize = 32;
+const UPDATE_REQ_DOMAIN: &str = "streamdeck-update-req-v1";
+const UPDATE_REPLY_DOMAIN: &str = "streamdeck-update-reply-v1";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateInfoReqPayload {
+    pub client_version: String,
+    pub target: String,
+    pub nonce: [u8; 16],
+    pub auth_tag: [u8; 16],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateInfoReplyPayload {
+    pub host_version: String,
+    pub host_protocol: u8,
+    pub latest_version: Option<String>,
+    pub ota_available: bool,
+    pub ota_port: u16,
+    pub ota_size: u64,
+    pub ota_blake3: [u8; 32],
+    pub ota_cert_sha256: [u8; 32],
+    pub nonce: [u8; 16],
+    pub auth_tag: [u8; 16],
+}
+
+fn put_update_string(buf: &mut Vec<u8>, value: &str) -> Result<()> {
+    if value.len() > MAX_UPDATE_STRING {
+        bail!("update string exceeds {MAX_UPDATE_STRING} UTF-8 bytes");
+    }
+    put_short_str(buf, value, MAX_UPDATE_STRING);
+    Ok(())
+}
+
+// Both packets carry nonce | signed fields | tag in a session-zero packet.
+fn read_update_body<'a>(
+    psk: &str, domain: &str, body: &'a [u8],
+) -> Result<([u8; 16], Reader<'a>, [u8; 16])> {
+    let mut envelope = Reader::new(body);
+    let nonce = envelope.array()?;
+    let signed = envelope.take(body.len().checked_sub(32).context("missing update tag")?)?;
+    let tag = envelope.array()?;
+    if !verify_handshake_tag(psk, domain, &nonce, signed, &tag) {
+        bail!("update packet with a bad tag (another PSK?)");
+    }
+    Ok((nonce, Reader::new(signed), tag))
+}
+
+/// Encodes a request and computes its tag from the supplied PSK and nonce.
+pub fn encode_update_info_req(psk: &str, req: &UpdateInfoReqPayload) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    write_header(&mut buf, PacketType::UpdateInfoReq, 0);
+    buf.extend_from_slice(&req.nonce);
+    let signed_from = buf.len();
+    put_update_string(&mut buf, &req.client_version)?;
+    put_update_string(&mut buf, &req.target)?;
+    let tag = handshake_tag(psk, UPDATE_REQ_DOMAIN, &req.nonce, &buf[signed_from..]);
+    buf.extend_from_slice(&tag);
+    Ok(buf)
+}
+
+pub fn decode_update_info_req(psk: &str, body: &[u8]) -> Result<UpdateInfoReqPayload> {
+    let (nonce, mut signed, auth_tag) = read_update_body(psk, UPDATE_REQ_DOMAIN, body)?;
+    let client_version = signed.short_str(MAX_UPDATE_STRING, "client version")?;
+    let target = signed.short_str(MAX_UPDATE_STRING, "update target")?;
+    signed.finish()?;
+    Ok(UpdateInfoReqPayload { client_version, target, nonce, auth_tag })
+}
+
+/// Encodes a reply and computes its tag from the supplied PSK and nonce.
+pub fn encode_update_info_reply(psk: &str, reply: &UpdateInfoReplyPayload) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    write_header(&mut buf, PacketType::UpdateInfoReply, 0);
+    buf.extend_from_slice(&reply.nonce);
+    let signed_from = buf.len();
+    put_update_string(&mut buf, &reply.host_version)?;
+    buf.push(reply.host_protocol);
+    buf.push(u8::from(reply.latest_version.is_some()));
+    if let Some(version) = &reply.latest_version {
+        put_update_string(&mut buf, version)?;
+    }
+    buf.push(u8::from(reply.ota_available));
+    buf.extend_from_slice(&reply.ota_port.to_le_bytes());
+    buf.extend_from_slice(&reply.ota_size.to_le_bytes());
+    buf.extend_from_slice(&reply.ota_blake3);
+    buf.extend_from_slice(&reply.ota_cert_sha256);
+    let tag = handshake_tag(psk, UPDATE_REPLY_DOMAIN, &reply.nonce, &buf[signed_from..]);
+    buf.extend_from_slice(&tag);
+    Ok(buf)
+}
+
+/// Decodes an authenticated reply. The caller checks that the nonce matches its request.
+pub fn decode_update_info_reply(psk: &str, body: &[u8]) -> Result<UpdateInfoReplyPayload> {
+    let (nonce, mut signed, auth_tag) = read_update_body(psk, UPDATE_REPLY_DOMAIN, body)?;
+    let host_version = signed.short_str(MAX_UPDATE_STRING, "host version")?;
+    let host_protocol = signed.u8()?;
+    let latest_version = match signed.u8()? {
+        0 => None,
+        1 => Some(signed.short_str(MAX_UPDATE_STRING, "latest version")?),
+        _ => bail!("invalid latest version presence flag"),
+    };
+    let ota_available = match signed.u8()? {
+        0 => false,
+        1 => true,
+        _ => bail!("invalid OTA availability flag"),
+    };
+    let ota_port = signed.u16()?;
+    let ota_size = u64::from_le_bytes(signed.array()?);
+    let ota_blake3 = signed.array()?;
+    let ota_cert_sha256 = signed.array()?;
+    signed.finish()?;
+    Ok(UpdateInfoReplyPayload {
+        host_version, host_protocol, latest_version, ota_available, ota_port, ota_size,
+        ota_blake3, ota_cert_sha256, nonce, auth_tag,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2380,7 +2503,7 @@ mod tests {
         assert_eq!(PacketType::from_u8(21).unwrap(), PacketType::SettingsReq);
         assert_eq!(PacketType::from_u8(22).unwrap(), PacketType::SettingsReply);
         assert_eq!(PacketType::from_u8(23).unwrap(), PacketType::DiscoverReq);
-        assert!(PacketType::from_u8(30).is_err());
+        assert!(PacketType::from_u8(32).is_err());
     }
 
     /// The body of `pkt`, checking its header.
@@ -2396,6 +2519,74 @@ mod tests {
             assert!(decode(&body[..len]).is_err(), "cut to {len} of {} bytes accepted", body.len());
         }
         assert!(decode(&[body, &[0]].concat()).is_err(), "a trailing byte accepted");
+    }
+
+    fn refuses_bad_update_tags<T>(body: &[u8], decode: impl Fn(&str, &[u8]) -> Result<T>, other_domain: &str) {
+        assert!(decode("wrong PSK", body).is_err());
+        for i in 0..body.len() {
+            let mut tampered = body.to_vec();
+            tampered[i] ^= 1;
+            assert!(decode(PSK, &tampered).is_err(), "changed update byte {i} accepted");
+        }
+        let tag_at = body.len() - 16;
+        let tag = handshake_tag(PSK, other_domain, body[..16].try_into().unwrap(), &body[16..tag_at]);
+        assert!(decode(PSK, &[&body[..tag_at], &tag].concat()).is_err());
+    }
+
+    #[test]
+    fn update_info_packets_round_trip_and_authenticate_all_fields() {
+        assert_eq!(PacketType::from_u8(30).unwrap(), PacketType::UpdateInfoReq);
+        assert_eq!(PacketType::from_u8(31).unwrap(), PacketType::UpdateInfoReply);
+        let mut req = UpdateInfoReqPayload {
+            client_version: "é".repeat(16), target: "linux-aarch64".into(), nonce: [2; 16], auth_tag: [0; 16],
+        };
+        let pkt = encode_update_info_req(PSK, &req).unwrap();
+        let body = lan_body(&pkt, PacketType::UpdateInfoReq);
+        req.auth_tag = body[body.len() - 16..].try_into().unwrap();
+        assert_eq!(decode_update_info_req(PSK, body).unwrap(), req);
+        refuses_cuts_and_extras(body, |b| decode_update_info_req(PSK, b));
+        refuses_bad_update_tags(body, decode_update_info_req, UPDATE_REPLY_DOMAIN);
+        req.target = "a".repeat(33);
+        assert!(encode_update_info_req(PSK, &req).is_err());
+
+        let mut reply = UpdateInfoReplyPayload {
+            host_version: "0.2.0".into(), host_protocol: PROTOCOL_VERSION, latest_version: Some("0.3.0".into()),
+            ota_available: true, ota_port: 47990, ota_size: 0x123456789, ota_blake3: [3; 32],
+            ota_cert_sha256: [4; 32], nonce: req.nonce, auth_tag: [0; 16],
+        };
+        for (latest_version, ota_available) in [(Some("0.3.0".into()), true), (None, false)] {
+            reply.latest_version = latest_version;
+            reply.ota_available = ota_available;
+            let pkt = encode_update_info_reply(PSK, &reply).unwrap();
+            let body = lan_body(&pkt, PacketType::UpdateInfoReply);
+            reply.auth_tag = body[body.len() - 16..].try_into().unwrap();
+            assert_eq!(decode_update_info_reply(PSK, body).unwrap(), reply);
+            refuses_cuts_and_extras(body, |b| decode_update_info_reply(PSK, b));
+            refuses_bad_update_tags(body, decode_update_info_reply, UPDATE_REQ_DOMAIN);
+        }
+        reply.latest_version = Some("é".repeat(17));
+        assert!(encode_update_info_reply(PSK, &reply).is_err());
+    }
+
+    #[test]
+    fn update_info_packets_reject_malformed_signed_fields() {
+        let tagged = |domain: &str, fields: &[u8]| {
+            let nonce = [1; 16];
+            let tag = handshake_tag(PSK, domain, &nonce, fields);
+            [&nonce[..], fields, &tag].concat()
+        };
+        let oversized = [33; 35];
+        for fields in [&[1, 0xff, 0][..], &oversized, &[0, 0, 9]] {
+            assert!(decode_update_info_req(PSK, &tagged(UPDATE_REQ_DOMAIN, fields)).is_err());
+        }
+        let mut reply = [0; 4 + 2 + 8 + 32 + 32];
+        for index in [2, 3] {
+            reply[index] = 2;
+            assert!(decode_update_info_reply(PSK, &tagged(UPDATE_REPLY_DOMAIN, &reply)).is_err());
+            reply[index] = 0;
+        }
+        assert!(decode_update_info_reply(PSK, &tagged(UPDATE_REPLY_DOMAIN, &[1, 0xff])).is_err());
+        assert!(decode_update_info_reply(PSK, &tagged(UPDATE_REPLY_DOMAIN, &[&reply[..], &[0]].concat())).is_err());
     }
 
     fn sample_endpoints() -> Vec<SocketAddr> {

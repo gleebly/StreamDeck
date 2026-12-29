@@ -66,7 +66,7 @@ Primary target, built and tested on KDE Plasma 6 (Wayland) with AMD Mesa VA-API 
 - **OpenGL** (used for zero-copy DMABuf/shader video output, with automatic fallback to SDL textures)
 
 ### Steam Deck Deployment
-- SSH enabled on the Steam Deck (`deck@<your-deck-ip>`).
+- SSH enabled on the Steam Deck (`deck@<your-deck-ip>`) for the deployment script below. Subsequent paired LAN OTA updates do not need SSH.
 - `scripts/deploy-to-steamdeck.sh` bundles the required GStreamer VA-API shared libraries and plugins from your build host while excluding `liborc` and `libopus` so SteamOS uses its native Zen 2 copies.
 
 ### Windows (Experimental / Portable)
@@ -174,6 +174,7 @@ Launch **StreamDeck** from your application menu (or run `streamdeck-desktop`):
 - **Devices & Sync:** Click **Sync new device** for Steam Deck or TV/browser instructions, view incoming **6-digit pairing PINs** live, rename paired devices, or revoke access (immediately disconnecting any active stream).
 - **Settings:** Configure friendly host name, LAN auto-discovery, preferred monitor, monitors-off streaming toggle and virtual display resolution, preferred codec, min/max bitrate, browser/TV streaming toggle & port, audio, and remote input.
 - **Diagnostics:** Run checks for host service, GPU VA-API encoders, network interface, Tailscale, ZeroTier, firewall ports, and Steam library, and inspect a sanitized tail of `host.log`.
+- The responsive interface supports windows down to `420×520`, including laptop, tiling-window-manager, and Steam Deck Desktop Mode layouts. Quick Connect offers device-specific tabs and Deck, PC, phone, tablet, and TV icons. It also shows live WebRTC telemetry and client version status; settings include one-click host quality presets and a 4K virtual display, and diagnostics include a live log filter.
 
 For headless backend diagnostics (no window, pairing codes and secrets omitted):
 ```bash
@@ -188,7 +189,7 @@ streamdeck-desktop --check-backend
 | :--- | :--- | :--- |
 | Browse library | D-Pad / Left Stick | Arrow keys / `WASD` (`PageUp`/`PageDown`, `Home`/`End`) |
 | Launch game / Desktop | `A` | `Enter` / `Space` / Click |
-| Cycle quality preset, not saved (`1080p·90`, `800p·90`, `800p·60`, `1080p·60`) | `Y` | `Y` |
+| Cycle quality preset, not saved (including `1440p·90/120` and `4K·60`) | `Y` | `Y` |
 | Filter library (`All` / `Recent` / `Running`) | `LB` / `RB` | `Tab` / `Shift+Tab` / `1`–`3` |
 | Refresh Steam library | `X` | `R` / `F5` |
 | Open / close **Settings & PC Controls** drawer | `Menu` | `M` / `F2` |
@@ -198,6 +199,8 @@ streamdeck-desktop --check-backend
 Inside the **Settings & PC Controls** drawer you can adjust **Quality Preset**, **Video Codec** (keyboard shortcut `C`), **Max Bitrate** (`10`–`120 Mbps`), **Frame Pacing**, **Performance HUD**, toggle **PC Browser / TV Client** (`B`), toggle **PC Monitors-Off Streaming** (`V`), **Switch or Pair Desktop PC**, or **Refresh Library**.
 
 A quality or codec picked in the drawer is remembered for that PC. The `Y` and `C` shortcuts are not saved: they last until you quit or switch PC, so a stray press cannot lower the picture for good. The line under the selected game's name shows the quality it will stream at.
+
+The launcher has inline library search and a fullscreen button. Its resolution-independent UI supports `Auto`, `Handheld`, `Desktop`, and `TV` scaling, with a TV overscan safe margin. **Image Sharpness** (`Off`, `Subtle`, `Crisp`) adjusts the separable OpenGL Lanczos scaler kernel without an extra rendering pass; `Off` uses the ordinary kernel. The anti-aliased dark-glass OLED telemetry HUD includes labeled health badges.
 
 #### While Streaming
 
@@ -229,7 +232,17 @@ Open the QR code or `https://<host-ip>:47990` shown in the desktop app from any 
   2. **Gamepad connected to the TV/browser device:** Works via the browser Gamepad API and appears on the PC as an Xbox 360 controller (with rumble where supported).
   3. **Keyboard & mouse:** Enable *Keyboard and mouse* (off by default on TVs, on elsewhere). Use *Capture the mouse* in the menu for camera-look games (`Esc` releases).
 - **TV remote navigation:** Every screen is sized in viewport units with overscan padding and a high-contrast yellow focus ring. Arrows move/adjust, `OK` activates, and `Back` (or `OK` while keyboard input is off) opens the in-stream menu (`LB + RB + View` or `Ctrl + Shift + M` also opens it).
-- **Video, audio & Deck priority:** Uses its own KWin capture and WebRTC stream alongside a Deck session. Encodes the best H.264 profile the browser decodes (`High` → `Constrained High` → `Main` → `Constrained Baseline`), or hardware AV1 when supported by both browser and host (`gst-plugin-rsrtp`). Audio uses Opus; when the Deck experiences a standing queue or browser packet loss reaches 2%, the browser encoder steps down 30% per second (to a 25% floor) and recovers 1/16 per second after 5 calm seconds. *(Note: browser audio RED is currently disabled in code while keeping Opus latency tight.)*
+- **Layouts and touch:** Choose `Auto`, `Desktop`, `Mobile`, or `TV`. Mobile uses a safe-area-aware bottom-sheet menu and offers Touchpad mode (one-finger movement/tap; two-finger right-click/scroll), a multitouch virtual gamepad with opacity control, and an on-screen keyboard toggle. PC and mobile can enter the pairing code directly; TVs retain the remote-friendly keypad.
+- **Playback and telemetry:** Mobile, 1440p, and 4K quality presets sit alongside local volume and Stretch screen fit controls. The compact or detailed HUD shows telemetry and the host's current adaptive-bitrate reason; detailed mode includes a round-trip-time sparkline.
+- **Video, audio & adaptation:** Uses its own KWin capture and WebRTC stream alongside a Deck session. Encodes a browser-supported H.264 profile or optional hardware AV1. Standing RTT queues and browser freeze bursts trigger adaptive backoff down to a 1 Mbps floor on weak links; encoder VBV/CPB sizing scales with bitrate and frame rate (`300–3500 kb`). Audio uses 160 kbps, 10 ms stereo Opus; browser audio RED is currently disabled. Native ABR also reports link quality grades and bottleneck classification and recovers faster after transient clean-link dips.
+
+### Updates and LAN OTA
+
+The host and native client check upstream [GitHub Releases](https://github.com/gleebly/StreamDeck/releases/latest). A paired client can also discover a staged update from its PC host and download it directly over HTTPS using device authentication, a pinned TLS certificate, and BLAKE3 verification. After initial pairing and installation this LAN OTA path needs no SSH push to the Steam Deck. LAN OTA requires a staged compatible client and the host's HTTPS server to be available.
+
+Automatic updates default to off: available updates are shown with an Update action. When enabled, downloads and verification run in the background. The host waits until idle to apply an automatic update; the client offers a Restart action in the launcher when ready. Set `auto_update=on` or `auto_update=off` in `~/.config/streamdeck/host.conf`; the native client's current parser uses `auto_update=true` or `auto_update=false` in `~/.config/streamdeck/client.conf`.
+
+For releases, `scripts/package-release.sh` builds and packages binaries and checksums; `--no-build` uses existing release binaries and `--stage-ota` stages the client for LAN distribution. `scripts/host-install.sh` also stages an executable client found beside the host binary when installing the host.
 
 ### Monitors-Off Streaming (Virtual Display)
 
@@ -248,6 +261,7 @@ Toggle live from the Desktop Companion App, the Steam Deck launcher drawer, or t
 | :--- | :--- |
 | `scripts/install-desktop-app.sh` | Build/install/uninstall `streamdeck-desktop`, icon, and `.desktop` entry |
 | `scripts/deploy-to-steamdeck.sh` | Build matching client & host, deploy isolated SteamOS bundle (`--pair-on-deck`, `--native`, `--codec`) |
+| `scripts/package-release.sh` | Package release binaries and checksums; optionally stage the LAN OTA client (`--stage-ota`, `--no-build`) |
 | `scripts/host-autostart.sh` | Set up or remove (`--undo`) `streamdeck-host.service` |
 | `scripts/streamdeck-ctl.sh` | Inspect or toggle `web` and `virtual` live via Unix socket (or offline in `host.conf`) |
 | `scripts/setup-remote-host.sh` | Install user service and check Tailscale, ZeroTier, global IPv6, and UFW readiness |
@@ -258,14 +272,14 @@ Toggle live from the Desktop Companion App, the Steam Deck launcher drawer, or t
 
 | Path | Description |
 | :--- | :--- |
-| `~/.config/streamdeck/host.conf` | Persistent host settings (`web`, `virtual_display`, `virtual_size`, `host_name`, `web_port`, `monitor`, `codec`, `max_bitrate_kbps`, `min_bitrate_kbps`, `audio`, `input`, `discoverable`) |
+| `~/.config/streamdeck/host.conf` | Persistent host settings (`web`, `virtual_display`, `virtual_size`, `host_name`, `web_port`, `monitor`, `codec`, `max_bitrate_kbps`, `min_bitrate_kbps`, `audio`, `input`, `discoverable`, `auto_update`) |
 | `~/.config/streamdeck/devices.json` | Paired native clients and per-device keys (mode `0600`) |
 | `~/.config/streamdeck/host-id` | Stable 16-byte hex host identifier |
 | `~/.config/streamdeck/psk` | Legacy shared pairing key (mode `0600`, used when deploying without `--pair-on-deck`) |
 | `~/.config/streamdeck/web-clients` | Paired browser/TV clients (mode `0600`) |
 | `~/.config/streamdeck/web-cert.pem` | Self-signed HTTPS certificate for the browser/TV server |
 | `~/.config/streamdeck/hosts.json` | Client-side paired PCs and the quality picked for each in the drawer (mode `0600`) |
-| `~/.config/streamdeck/client.conf` | Client-side remembered HUD, pacing, and bitrate cap |
+| `~/.config/streamdeck/client.conf` | Client-side remembered HUD, pacing, bitrate cap, UI mode, sharpness, and automatic updates |
 | `~/.local/state/streamdeck/host.log` | Host runtime and 5-second `quality:` telemetry log (UTC) |
 | `~/Applications/streamdeck/client.log` | Steam Deck client runtime and `quality:` log (UTC) |
 | `$XDG_RUNTIME_DIR/streamdeck-host.sock` | User-only Unix control socket (mode `0600`) |

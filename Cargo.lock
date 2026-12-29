@@ -3203,6 +3203,7 @@ dependencies = [
  "log",
  "serde",
  "serde_json",
+ "streamdeck-proto",
  "tao",
  "wry",
 ]

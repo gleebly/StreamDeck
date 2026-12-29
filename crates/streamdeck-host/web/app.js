@@ -185,6 +185,8 @@
     }
     document.querySelectorAll('.host').forEach((el) => { el.textContent = status.host; });
     $('av1Badge').hidden = !status.av1;
+    $('updateBadge').hidden = !status.update_available;
+    $('updateBadge').textContent = status.update_available ? 'Host update available' + (status.latest_version ? ': ' + status.latest_version : '') : '';
     renderAllSettings();
     renderHomeSummary();
     show(status.paired ? 'home' : 'pair');
@@ -201,6 +203,8 @@
   let pairing = false;
 
   function renderCode() {
+    $('pairCodeInput').disabled = !codeAsked || pairing;
+    $('pairCodeInput').value = code;
     const boxes = $('codeBoxes').children;
     for (let i = 0; i < boxes.length; i++) {
       const ch = code[i] || '';
@@ -285,10 +289,11 @@
   document.querySelectorAll('[data-digit]').forEach((el) => {
     el.addEventListener('click', () => typeDigit(el.getAttribute('data-digit')));
   });
+  $('pairCodeInput').addEventListener('input', (e) => { code = e.target.value.replace(/\D/g, '').slice(0, 6); renderCode(); if (code.length === 6) pair(); });
   $('erase').addEventListener('click', eraseDigit);
   $('pairButton').addEventListener('click', pair);
   document.addEventListener('paste', (e) => {
-    if ($('pair').hidden || !e.clipboardData) return;
+    if ($('pair').hidden || !e.clipboardData || e.target === $('pairCodeInput')) return;
     const digits = e.clipboardData.getData('text').replace(/\D/g, '').slice(0, 6 - code.length);
     e.preventDefault();
     for (let i = 0; i < digits.length; i++) typeDigit(digits[i]);
@@ -303,6 +308,7 @@
   let channels = { input: null, pad: null };
   let current = null; // settings of the running stream
   let hostRate = { applied: 0, max: 0 };
+  let hostTelemetry = { rtt: 0, loss: 0, pressure: 0 };
   let reconnectTimer = 0;
   let disconnectTimer = 0;
   let wakeLock = null;
@@ -312,27 +318,34 @@
   const TV_UA = /Web0S|webOS|Tizen|SMART-TV|SmartTV|Android TV|BRAVIA|CrKey|AFT[A-Z]|HbbTV|NetCast|VIDAA|Roku/i;
   const DEVICE_NAME_OPTIONS = deviceNameOptions();
   const PRESETS = {
+    mobile: { resolution: '1280x720', fps: '60', kbps: '8000' },
+    pc120: { resolution: '1920x1080', fps: '120', kbps: '50000' },
+    qhd: { resolution: '2560x1440', fps: '60', kbps: '50000' },
     wifi: { resolution: '1920x1080', fps: '60', kbps: '15000' },
     balanced: { resolution: '1920x1080', fps: '60', kbps: '25000' },
     crisp: { resolution: '1920x1080', fps: '60', kbps: '35000' },
     ultra: { resolution: '1920x1080', fps: '60', kbps: '50000' },
     cinema4k: { resolution: '3840x2160', fps: '60', kbps: '65000' },
   };
-  const NAMED_PRESETS = ['wifi', 'balanced', 'crisp', 'ultra', 'cinema4k'];
+  const NAMED_PRESETS = ['mobile', 'wifi', 'balanced', 'crisp', 'pc120', 'qhd', 'cinema4k'];
 
   const SETTINGS = {
+    deviceMode: { value: 'auto', options: [['auto', 'Auto'], ['desktop', 'Desktop'], ['mobile', 'Mobile'], ['tv', 'TV']] },
+    touchMode: { value: 'off', options: [['off', 'Off'], ['touchpad', 'Touchpad'], ['gamepad', 'Gamepad']] },
+    touchOpacity: { value: 'medium', options: [['low', 'Low'], ['medium', 'Medium'], ['high', 'High']] },
+    volume: { value: '100', options: Array.from({length: 11}, (_, i) => [String(i * 10), String(i * 10) + '%']) },
     deviceName: { value: DEVICE_NAME_OPTIONS[0][0], options: DEVICE_NAME_OPTIONS },
     preset: { value: 'crisp',
-      options: [['wifi', 'Wi-Fi Safe'], ['balanced', 'Balanced'], ['crisp', 'Crisp TV'], ['ultra', 'Ultra'],
+      options: [['mobile', 'Mobile'], ['pc120', 'PC 120'], ['qhd', 'QHD'], ['wifi', 'Wi-Fi Safe'], ['balanced', 'Balanced'], ['crisp', 'Crisp TV'], ['ultra', 'Ultra'],
         ['cinema4k', '4K Cinema'], ['custom', 'Custom']] },
     resolution: { value: '1920x1080',
       options: [['1280x720', '720p'], ['1920x1080', '1080p'], ['2560x1440', '1440p'], ['3840x2160', '4K']] },
     fps: { value: '60', options: [['30', '30'], ['60', '60'], ['90', '90'], ['120', '120']] },
     kbps: { value: '35000',
-      options: [['10000', '10 Mbps'], ['15000', '15 Mbps'], ['20000', '20 Mbps'], ['25000', '25 Mbps'],
+      options: [['1000', '1 Mbps'], ['2000', '2 Mbps'], ['4000', '4 Mbps'], ['6000', '6 Mbps'], ['8000', '8 Mbps'], ['10000', '10 Mbps'], ['15000', '15 Mbps'], ['20000', '20 Mbps'], ['25000', '25 Mbps'],
         ['35000', '35 Mbps'], ['50000', '50 Mbps'], ['65000', '65 Mbps'], ['80000', '80 Mbps']] },
     fit: { value: 'fit',
-      options: [['fit', 'Fit'], ['fill', 'Fill screen'], ['safe', 'TV safe (95%)']] },
+      options: [['fit', 'Fit'], ['fill', 'Fill screen'], ['safe', 'TV safe (95%)'], ['stretch', 'Stretch']] },
     audio: { toggle: true, value: true },
     input: { toggle: true, value: true },
     keyboard: { toggle: true, value: !TV_UA.test(navigator.userAgent) },
@@ -347,6 +360,22 @@
     else if (optionIndex(s, String(saved)) >= 0) s.value = String(saved);
   });
 
+  function detectedDevice() {
+    if (TV_UA.test(navigator.userAgent)) return 'tv';
+    const coarse = window.matchMedia && (window.matchMedia('(pointer: coarse)').matches || window.matchMedia('(hover: none)').matches);
+    return coarse && Math.min(window.innerWidth, window.innerHeight) <= 1024 ? 'mobile' : 'desktop';
+  }
+  function applyDevice() {
+    const device = SETTINGS.deviceMode.value === 'auto' ? detectedDevice() : SETTINGS.deviceMode.value;
+    if (document.documentElement.getAttribute('data-device') !== device && streaming) resetVirtual();
+    document.documentElement.setAttribute('data-device', device);
+    if (store.get('setting.touchMode', null) === null) {
+      SETTINGS.touchMode.value = device === 'mobile' ? 'touchpad' : 'off';
+      renderSetting('touchMode');
+    }
+    updateTouchUI();
+  }
+  window.addEventListener('resize', applyDevice);
   function detectPreset(resolution, fps, kbps) {
     for (let i = 0; i < NAMED_PRESETS.length; i++) {
       const key = NAMED_PRESETS[i];
@@ -371,6 +400,7 @@
     const fit = SETTINGS.fit.value;
     document.body.classList.toggle('fit-fill', fit === 'fill');
     document.body.classList.toggle('fit-safe', fit === 'safe');
+    document.body.classList.toggle('fit-stretch', fit === 'stretch');
   }
 
   function renderHomeSummary() {
@@ -481,6 +511,9 @@
     renderSetting(name);
     if (name === 'resolution' || name === 'fps' || name === 'kbps') syncPreset(save);
     if (name === 'fit') applyVideoFit();
+    if (name === 'deviceMode') applyDevice();
+    if (name === 'touchMode' || name === 'touchOpacity') { resetVirtual(); updateTouchUI(); }
+    if (name === 'volume') video.volume = Number(value) / 100;
     if (name === 'input') renderSetting('keyboard');
     if (name === 'keyboard') keyboardChanged();
     if (name === 'kbps') renderLiveBitrate();
@@ -610,7 +643,7 @@
     toast('Connecting to ' + hostName() + '…');
     try {
       if (document.documentElement.requestFullscreen && !document.fullscreenElement) {
-        document.documentElement.requestFullscreen().catch(() => {});
+        try { const request = document.documentElement.requestFullscreen(); if (request && request.catch) request.catch(() => {}); } catch (_) {}
       }
       if (navigator.wakeLock && !wakeLock) {
         navigator.wakeLock.request('screen').then((l) => { wakeLock = l; l.addEventListener('release', () => { wakeLock = null; }); })
@@ -752,10 +785,13 @@
     if (id !== null) api('/api/session/stop', { id: id }, { keepalive: true }).catch(() => {});
     if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
     if (document.exitPointerLock && document.pointerLockElement) document.exitPointerLock();
-    if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(() => {});
+    if (document.fullscreenElement && document.exitFullscreen) {
+      try { const result = document.exitFullscreen(); if (result && result.catch) result.catch(() => {}); } catch (_) {}
+    }
     $('menu').hidden = true;
     $('menuButton').hidden = true;
     $('stats').hidden = true;
+    resetVirtual(); updateTouchUI();
     setWaiting(false);
     toast('', 0);
     show('home');
@@ -772,7 +808,8 @@
 
   function hideScreensForStream() {
     screens.forEach((s) => { $(s).hidden = true; });
-    $('stats').hidden = !store.get('stats', false);
+    updateStatsMode();
+    updateTouchUI();
     if ($('menu').hidden) video.focus();
   }
 
@@ -792,6 +829,8 @@
       hostRate = { applied: v.getUint32(1, true), max: v.getUint32(5, true) };
       renderLiveBitrate();
       renderMenuStreamMeta();
+    } else if (kind === 3 && data.byteLength >= 6) {
+      hostTelemetry = { rtt: v.getUint16(1, true) / 10, loss: v.getUint16(3, true), pressure: v.getUint8(5) };
     }
   }
 
@@ -959,6 +998,11 @@
       lastPadKey[i] = key;
       if (i === activeIndex) state = s;
     }
+    if (streaming && current && current.input && $('menu').hidden && SETTINGS.touchMode.value === 'gamepad') {
+      state = state || Object.assign({}, NEUTRAL);
+      state.buttons |= virtualState.buttons;
+      ['lx', 'ly', 'rx', 'ry', 'lt', 'rt'].forEach((key) => { if (virtualState[key]) state[key] = virtualState[key]; });
+    }
     if (!state) {
       if (hadPad) releasePad(now);
       if (padNeutralRetries > 0 && now >= nextPadNeutralAt) {
@@ -1087,6 +1131,8 @@
 
   // Capture phase on the window: the page decides before any element does what a key means.
   window.addEventListener('keydown', (e) => {
+    if (e.target === $('oskInput')) return;
+    if (streaming && $('menu').hidden && e.code === 'F3') { e.preventDefault(); if (!e.repeat) $('toggleStats').click(); return; }
     if (isTvOnlyKey(e)) noticeRemote();
     if (streaming && $('menu').hidden) {
       playingKey(e);
@@ -1100,6 +1146,7 @@
       if (!e.repeat) closeMenu();
       return;
     }
+    if (scope === $('pair') && e.target === $('pairCodeInput')) return;
     if (scope === $('pair') && pairKey(e)) return;
     const k = navKey(e);
     if (k === 'back') {
@@ -1230,6 +1277,10 @@
     const vh = video.videoHeight;
     if (!vw || !vh) return null;
     const r = video.getBoundingClientRect();
+    if (SETTINGS.fit.value === 'stretch') {
+      return [Math.round(Math.max(0, Math.min(1, (clientX - r.left) / r.width)) * 65535),
+        Math.round(Math.max(0, Math.min(1, (clientY - r.top) / r.height)) * 65535)];
+    }
     const scale = SETTINGS.fit.value === 'fill'
       ? Math.max(r.width / vw, r.height / vh)
       : Math.min(r.width / vw, r.height / vh);
@@ -1438,11 +1489,13 @@
     const menu = $('menu');
     if (!streaming || !menu.hidden) return;
     releaseEverything();
+    resetVirtual(); updateTouchUI();
     if (document.pointerLockElement && document.exitPointerLock) document.exitPointerLock();
     menuPadPrev = lastPadButtons;
     if (!isWaiting) toast('', 0);
     showMenuPage('main');
     menu.hidden = false;
+    updateTouchUI();
     renderMenu();
     focusEl($('resume'));
   }
@@ -1450,6 +1503,7 @@
     if ($('menu').hidden) return;
     if (!$('menuQuality').hidden) restoreQuality();
     $('menu').hidden = true;
+    updateTouchUI();
     padSuppress = true;
     video.focus();
   }
@@ -1473,8 +1527,7 @@
     const withInput = !!(current && current.input);
     $('sound').hidden = !(current && current.audio);
     setRow('sound', soundOn ? (video.muted ? 'Press OK' : 'On') : 'Off', soundOn);
-    const stats = !!store.get('stats', false);
-    setRow('toggleStats', stats ? 'On' : 'Off', stats);
+    setRow('toggleStats', statsMode.charAt(0).toUpperCase() + statsMode.slice(1), statsMode !== 'off');
     setRow('quality', optionLabel('resolution') + ' · ' + SETTINGS.fps.value + ' fps');
     renderLiveBitrate();
     renderSetting('fit');
@@ -1522,23 +1575,27 @@
   });
   $('fullscreen').addEventListener('click', () => {
     const done = () => { if (!$('menu').hidden) renderMenu(); };
-    if (document.fullscreenElement) document.exitFullscreen().then(done, done);
-    else if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().then(done, done);
+    try {
+      const result = document.fullscreenElement && document.exitFullscreen ? document.exitFullscreen() :
+        document.documentElement.requestFullscreen ? document.documentElement.requestFullscreen() : null;
+      if (result && result.then) result.then(done, done); else done();
+    } catch (_) { done(); }
   });
   $('lockMouse').addEventListener('click', () => {
+    if (!video.requestPointerLock) return;
     closeMenu();
     try {
       const p = video.requestPointerLock({ unadjustedMovement: true });
-      if (p && p.catch) p.catch(() => video.requestPointerLock());
+      if (p && p.catch) p.catch(() => { try { video.requestPointerLock(); } catch (_) {} });
     } catch (e) {
-      video.requestPointerLock();
+      try { video.requestPointerLock(); } catch (_) {}
     }
     toast('Esc gives the mouse back.', 3000);
   });
   $('toggleStats').addEventListener('click', () => {
-    const on = !store.get('stats', false);
-    store.set('stats', on);
-    $('stats').hidden = !on;
+    statsMode = ['off', 'compact', 'detailed'][(['off', 'compact', 'detailed'].indexOf(statsMode) + 1) % 3];
+    store.set('setting.statsMode', statsMode);
+    updateStatsMode();
     renderMenu();
   });
 
@@ -1713,6 +1770,12 @@
   });
 
   // --------------------------------------------------------------------------------------------------- stats
+  let statsMode = store.get('setting.statsMode', null);
+  if (['off', 'compact', 'detailed'].indexOf(statsMode) < 0) {
+    statsMode = store.get('stats', false) ? 'compact' : 'off';
+    store.set('setting.statsMode', statsMode);
+  }
+  function updateStatsMode() { $('stats').hidden = !streaming || statsMode === 'off'; $('stats').setAttribute('data-mode', statsMode); }
   let lastStats = null;
   let lastSound = null;
   let videoName = '';
@@ -1745,6 +1808,14 @@
     ch.send(out.buffer);
   }
 
+  const sparkValues = [];
+  function drawSpark(value) {
+    sparkValues.push(value || 0); if (sparkValues.length > 24) sparkValues.shift();
+    const svg = $('statsSpark'); while (svg.firstChild) svg.removeChild(svg.firstChild);
+    sparkValues.forEach((v, i) => { const bar = document.createElementNS('http:' + '//www.w3.org/2000/svg', 'rect');
+      const height = Math.max(1, Math.min(24, v / 5)); bar.setAttribute('x', String(i * 5)); bar.setAttribute('y', String(24 - height));
+      bar.setAttribute('width', '3'); bar.setAttribute('height', String(height)); bar.setAttribute('fill', 'currentColor'); svg.appendChild(bar); });
+  }
   function healthLevel(rttMs, bufMs, lossDelta, dropDelta, freezeDelta, throttled) {
     if (lossDelta > 0 || (rttMs !== null && rttMs > 80) || dropDelta > 0 || freezeDelta > 0) return 'weak';
     if ((rttMs !== null && rttMs > 35) || bufMs > 70 || throttled) return 'fair';
@@ -1787,7 +1858,8 @@
     $('statsHealthWrap').className = 'stats-health' + (health === 'good' ? '' : ' ' + health);
     $('statsDot').className = 'dot' + (health === 'good' ? '' : ' ' + health);
     $('statsMain').textContent = (v.frameWidth || 0) + '×' + (v.frameHeight || 0) + ' · '
-      + Math.round(v.framesPerSecond || 0) + ' fps · ' + videoName;
+      + Math.round(v.framesPerSecond || 0) + ' fps · ' + videoName
+      + (hostRate.applied ? ' · ' + formatMbpsShort(hostRate.applied) : '');
 
     const parts = [];
     if (last) {
@@ -1802,12 +1874,16 @@
       }
       if (buf > 0) parts.push('Buf ' + buf + ' ms');
     }
-    if (rttMs !== null) parts.push('RTT ' + rttMs + ' ms');
-    parts.push('Loss ' + (v.packetsLost || 0));
+    if (rttMs !== null || hostTelemetry.rtt) parts.push('RTT ' + (rttMs !== null ? rttMs : hostTelemetry.rtt) + ' ms');
+    if (throttled && hostTelemetry.pressure) parts.push(['', 'Deck priority', 'Packet loss', 'RTT queue', 'Browser freeze'][hostTelemetry.pressure] || 'Host adjustment');
+    parts.push('Freezes ' + (v.freezeCount || 0));
+    if (a) parts.push('Audio loss ' + (a.packetsLost || 0) + ', buffer ' + Math.round(bufferMs(a, lastA)) + ' ms');
+    drawSpark(rttMs !== null ? rttMs : hostTelemetry.rtt);
+    parts.push('Loss ' + (v.packetsLost || 0) + (hostTelemetry.loss ? ' · host ' + hostTelemetry.loss + '‰' : ''));
     $('statsMetrics').textContent = parts.join(' · ');
 
     const pad = activePad();
-    $('statsPad').textContent = pad ? 'Controller: ' + pad.id.slice(0, 40) : 'No controller yet';
+    $('statsPad').textContent = pad ? 'Controller: ' + pad.id.slice(0, 40) : SETTINGS.touchMode.value === 'gamepad' ? 'Virtual controller' : 'No controller yet';
   }, 1000);
 
   window.addEventListener('gamepadconnected', (e) => {
@@ -1815,5 +1891,134 @@
     else toast('Controller connected', 2500);
   });
 
+  // Touch pointers are independent of the browser's emulated mouse events.
+  const virtualState = Object.assign({}, NEUTRAL);
+  const virtualPointers = new Map();
+  const touchPoints = new Map();
+  let gesture = null;
+  function resetVirtual() {
+    virtualPointers.clear();
+    document.querySelectorAll('#virtualPad .pressed').forEach((el) => { el.classList.remove('pressed'); });
+    document.querySelectorAll('#virtualPad .stick-nub').forEach((el) => { el.style.transform = ''; });
+    touchPoints.clear(); if (gesture) clearTimeout(gesture.timer); gesture = null;
+    pendingDx = 0; pendingDy = 0; wheelAccum = 0;
+    Object.keys(virtualState).forEach((key) => { virtualState[key] = 0; });
+    if (mouseButtons) { mouseButtons = 0; if (streaming) sendMouse(0, 0, 0, null); }
+    if (streaming && current && current.input) sendSnapshot(encodePad(NEUTRAL));
+  }
+  function updateTouchUI() {
+    const mobile = document.documentElement.getAttribute('data-device') === 'mobile';
+    const enabled = mobile && streaming && current && current.input && $('menu').hidden;
+    $('virtualPad').hidden = !enabled || SETTINGS.touchMode.value !== 'gamepad';
+    $('virtualPad').style.opacity = { low: '0.4', medium: '0.65', high: '0.85' }[SETTINGS.touchOpacity.value];
+    $('oskButton').hidden = !enabled;
+    $('oskInput').disabled = !enabled;
+    if (!enabled) $('oskInput').blur();
+  }
+  function rebuildVirtual() {
+    Object.keys(virtualState).forEach((key) => { virtualState[key] = 0; });
+    virtualPointers.forEach((p) => {
+      if (p.button === 'LT') virtualState.lt = 255;
+      else if (p.button === 'RT') virtualState.rt = 255;
+      else if (p.button) virtualState.buttons |= BTN[p.button] || 0;
+      else if (p.stick) { virtualState[p.stick === 'left' ? 'lx' : 'rx'] = p.x; virtualState[p.stick === 'left' ? 'ly' : 'ry'] = p.y; }
+    });
+  }
+  const overlay = $('virtualPad');
+  function moveVirtual(e) {
+    const p = virtualPointers.get(e.pointerId);
+    if (!p || !p.stick) return;
+    const r = p.element.getBoundingClientRect();
+    let x = (e.clientX - r.left - r.width / 2) / (r.width / 2);
+    let y = (e.clientY - r.top - r.height / 2) / (r.height / 2);
+    const length = Math.sqrt(x * x + y * y); if (length > 1) { x /= length; y /= length; }
+    const nub = p.element.querySelector('.stick-nub');
+    if (nub) nub.style.transform = 'translate(' + (x * 20) + 'px, ' + (y * 20) + 'px)';
+    p.x = Math.round(x * (x < 0 ? 32768 : 32767)); p.y = Math.round(y * (y < 0 ? 32768 : 32767));
+    rebuildVirtual();
+  }
+  overlay.addEventListener('pointerdown', (e) => {
+    const button = e.target.getAttribute('data-pad'); const stick = e.target.getAttribute('data-stick');
+    if (!button && !stick) return;
+    e.preventDefault(); try { e.target.setPointerCapture(e.pointerId); } catch (_) {}
+    virtualPointers.set(e.pointerId, { button: button, stick: stick, element: e.target, x: 0, y: 0 });
+    if (stick) moveVirtual(e); else { e.target.classList.add('pressed'); rebuildVirtual(); }
+  });
+  overlay.addEventListener('pointermove', moveVirtual);
+  function endVirtual(e) {
+    const p = virtualPointers.get(e.pointerId);
+    if (!p) return;
+    virtualPointers.delete(e.pointerId);
+    if (p.stick) { const nub = p.element.querySelector('.stick-nub'); if (nub) nub.style.transform = ''; }
+    else if (!Array.from(virtualPointers.values()).some((other) => other.element === p.element)) p.element.classList.remove('pressed');
+    rebuildVirtual();
+  }
+  overlay.addEventListener('pointerup', endVirtual);
+  overlay.addEventListener('pointercancel', endVirtual);
+  overlay.addEventListener('lostpointercapture', endVirtual);
+  function touchEvent(e) { return e.pointerType === 'touch' && inputOn() && SETTINGS.touchMode.value === 'touchpad'; }
+  video.addEventListener('pointerdown', (e) => {
+    if (!touchEvent(e)) return;
+    e.preventDefault(); e.stopImmediatePropagation(); unlockSound();
+    try { video.setPointerCapture(e.pointerId); } catch (_) {}
+    touchPoints.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (!gesture) {
+      gesture = { start: performance.now(), moved: false, count: 1, dragging: false };
+      gesture.timer = setTimeout(() => { if (gesture && gesture.count === 1 && !gesture.moved && inputOn()) { gesture.dragging = true; mouseButtons = 1; sendMouse(0, 0, 0, null); } }, 450);
+    }
+    gesture.count = Math.max(gesture.count, touchPoints.size);
+    if (gesture.count > 1) { clearTimeout(gesture.timer); if (gesture.dragging) { mouseButtons = 0; sendMouse(0, 0, 0, null); gesture.dragging = false; } }
+  }, true);
+  video.addEventListener('pointermove', (e) => {
+    if (!touchPoints.has(e.pointerId)) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+    const p = touchPoints.get(e.pointerId); const dx = e.clientX - p.x; const dy = e.clientY - p.y;
+    p.x = e.clientX; p.y = e.clientY;
+    if (Math.abs(dx) + Math.abs(dy) > 1) gesture.moved = true;
+    if (touchPoints.size > 1) wheelAccum += dy * 2;
+    else { pendingDx += Math.round(dx); pendingDy += Math.round(dy); }
+  }, true);
+  function endTouch(e) {
+    if (!touchPoints.has(e.pointerId)) return;
+    e.preventDefault(); e.stopImmediatePropagation(); touchPoints.delete(e.pointerId);
+    if (e.type !== 'pointerup') { resetVirtual(); return; }
+    if (!touchPoints.size && gesture) {
+      clearTimeout(gesture.timer);
+      if (gesture.dragging) { mouseButtons = 0; sendMouse(0, 0, 0, null); }
+      else if (!gesture.moved && performance.now() - gesture.start < 400) {
+        mouseButtons = gesture.count > 1 ? 2 : 1; sendMouse(0, 0, 0, null); mouseButtons = 0; sendMouse(0, 0, 0, null);
+      }
+      gesture = null;
+    }
+  }
+  ['pointerup', 'pointercancel', 'lostpointercapture'].forEach((name) => video.addEventListener(name, endTouch, true));
+  window.addEventListener('blur', resetVirtual);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) resetVirtual(); });
+  $('oskButton').addEventListener('click', () => $('oskInput').focus());
+  function tapKey(code, shift) {
+    if (!inputOn() || !code) return;
+    if (shift) sendEvent(encodeKey(KEYS.ShiftLeft, true));
+    sendEvent(encodeKey(code, true)); sendEvent(encodeKey(code, false));
+    if (shift) sendEvent(encodeKey(KEYS.ShiftLeft, false));
+  }
+  $('oskInput').addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.key === 'Backspace' || e.key === 'Enter') { e.preventDefault(); tapKey(KEYS[e.key], false); }
+  }, true);
+  $('oskInput').addEventListener('input', (e) => {
+    const chars = e.target.value; e.target.value = '';
+    const plain = '1234567890-=[]\\;\'`,./'; const shifted = '!@#$%^&*()_+{}|:"~<>?';
+    const names = ['Digit1','Digit2','Digit3','Digit4','Digit5','Digit6','Digit7','Digit8','Digit9','Digit0','Minus','Equal','BracketLeft','BracketRight','Backslash','Semicolon','Quote','Backquote','Comma','Period','Slash'];
+    Array.from(chars).forEach((ch) => {
+      let name = ''; let shift = false;
+      if (/[a-z]/i.test(ch) && ch.length === 1) { name = 'Key' + ch.toUpperCase(); shift = ch !== ch.toLowerCase(); }
+      else if (ch === ' ') name = 'Space';
+      else { let i = plain.indexOf(ch); if (i < 0) { i = shifted.indexOf(ch); shift = i >= 0; } if (i >= 0) name = names[i]; }
+      tapKey(KEYS[name], shift);
+    });
+  });
+
+  applyDevice();
+  video.volume = Number(SETTINGS.volume.value) / 100;
   boot();
 })();

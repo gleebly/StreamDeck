@@ -105,7 +105,7 @@ pub fn run(backend: Backend) -> Result<()> {
     let window = WindowBuilder::new()
         .with_title("StreamDeck")
         .with_inner_size(LogicalSize::new(1080.0, 740.0))
-        .with_min_inner_size(LogicalSize::new(820.0, 580.0))
+        .with_min_inner_size(LogicalSize::new(420.0, 520.0))
         .build(&event_loop)
         .context("opening the window")?;
 

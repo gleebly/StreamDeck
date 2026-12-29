@@ -27,6 +27,11 @@
   <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 11v6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="7.8" r="1.1" fill="currentColor"/></symbol>
   <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
   <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5" fill="none" stroke="currentColor" stroke-width="1.8"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-4-4 4 4 4-4M4 18v3h16v-3" fill="none" stroke="currentColor" stroke-width="1.8"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5M5 9a8 8 0 0 1 14-2l1 5M4 12l1 5a8 8 0 0 0 14-2" fill="none" stroke="currentColor" stroke-width="1.8"/></symbol>
+  <symbol id="i-phone" viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="20" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M11 19h2" stroke="currentColor" stroke-width="1.8"/></symbol>
+  <symbol id="i-tablet" viewBox="0 0 24 24"><rect x="4" y="2" width="16" height="20" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M11 19h2" stroke="currentColor" stroke-width="1.8"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="m15 15 5 5" stroke="currentColor" stroke-width="1.8"/></symbol>
 </svg>
 
 <a class="skip-link" href="#main">Skip to content</a>
@@ -58,6 +63,13 @@
       <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-fail"/></svg>
       <p id="error-text"></p>
       <button type="button" class="btn btn-ghost btn-small" id="btn-error-dismiss">Dismiss</button>
+    </div>
+
+    <div id="update-banner" class="banner banner-update" role="status" hidden>
+      <svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>
+      <div class="banner-body"><p class="banner-title" id="update-banner-title"></p><p id="update-banner-notes" class="update-notes"></p></div>
+      <button type="button" class="btn btn-primary" id="btn-update-now">Update now</button>
+      <button type="button" class="btn btn-ghost" id="btn-update-dismiss">Dismiss</button>
     </div>
 
     <!-- Overview -->
@@ -104,14 +116,21 @@
 
         <article class="card wide" aria-labelledby="h-connect">
           <div class="card-head"><h2 id="h-connect">Quick connect</h2></div>
-          <div class="connect">
+          <div class="tablist qc-tabs" role="tablist" aria-label="Connect a device">
+            <button type="button" class="tab-btn" role="tab" id="qc-tab-deck" aria-controls="qc-panel" aria-selected="true" tabindex="0">Steam Deck / PC</button>
+            <button type="button" class="tab-btn" role="tab" id="qc-tab-phone" aria-controls="qc-panel" aria-selected="false" tabindex="-1">Phone / Tablet</button>
+            <button type="button" class="tab-btn" role="tab" id="qc-tab-tv" aria-controls="qc-panel" aria-selected="false" tabindex="-1">Smart TV / Browser</button>
+          </div>
+          <p class="help" id="qc-steps"></p>
+          <div class="connect" id="qc-panel" role="tabpanel" aria-labelledby="qc-tab-deck">
             <div class="connect-info">
               <h3 class="label">This PC</h3>
               <p class="big-name" id="qc-name">—</p>
-              <h3 class="label">Addresses for Steam Deck or PC client</h3>
+              <div id="qc-native"><h3 class="label">Addresses for Steam Deck or PC client</h3>
               <ul class="endpoint-list" id="qc-endpoints"></ul>
               <div class="btn-row">
                 <button type="button" class="btn btn-small" id="btn-copy-invite"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-copy"/></svg><span>Copy friend invite</span></button>
+              </div>
               </div>
               <div id="qc-web-section">
                 <h3 class="label" id="qc-url-label">Browser / TV link</h3>
@@ -204,12 +223,14 @@
               <option value="1920x1080">1920 × 1080</option>
               <option value="1920x1200">1920 × 1200</option>
               <option value="2560x1440">2560 × 1440</option>
+              <option value="3840x2160">3840 × 2160 (4K TV)</option>
             </select>
           </div>
         </section>
 
         <section class="card" role="group" aria-labelledby="set-group-3">
           <h2 id="set-group-3">Streaming quality</h2>
+          <div><p class="label">Host quality presets</p><div class="btn-row" aria-label="Host quality presets"><button type="button" class="btn btn-small" data-preset="lan">LAN Max</button><button type="button" class="btn btn-small" data-preset="wifi">Balanced Wi-Fi</button><button type="button" class="btn btn-small" data-preset="remote">Remote / Mobile</button></div></div>
           <div class="field">
             <label for="set-codec">Preferred codec</label>
             <select id="set-codec" data-field="codec">
@@ -225,7 +246,7 @@
           </div>
           <div class="field">
             <div class="range-head"><label for="set-min-bitrate">Minimum bitrate</label><output id="out-min-bitrate" for="set-min-bitrate"></output></div>
-            <input type="range" id="set-min-bitrate" min="1" max="25" step="1" data-field="min_bitrate_kbps" aria-describedby="set-bitrate-err">
+            <input type="range" id="set-min-bitrate" min="1" max="25" step="0.5" data-field="min_bitrate_kbps" aria-describedby="set-bitrate-err">
             <p class="field-error" id="set-bitrate-err" hidden></p>
           </div>
         </section>
@@ -256,6 +277,14 @@
           </div>
         </section>
 
+        <section class="card" id="set-group-updates" aria-labelledby="h-updates">
+          <h2 id="h-updates">Updates</h2>
+          <dl class="facts"><div><dt>Current version</dt><dd id="update-current">—</dd></div><div><dt>Latest version</dt><dd id="update-latest">Not checked yet</dd></div></dl>
+          <div><span class="label">Steam Deck / LAN OTA sync</span><p><span id="update-ota" class="tag">No client binary staged</span></p></div>
+          <div class="btn-row"><button type="button" class="btn" id="btn-check-update"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg><span>Check for updates</span></button><button type="button" class="btn btn-primary" id="btn-settings-update" hidden>Download &amp; update</button></div>
+          <div class="switch-row"><label for="set-auto-update"><span class="switch-title">Automatically download &amp; install updates</span><span class="switch-desc">Downloads verified updates in the background and restarts only when idle.</span></label><input type="checkbox" role="switch" class="switch" id="set-auto-update" data-field="auto_update"></div>
+          <p id="update-settings-status" class="help" role="status"></p>
+        </section>
         <div class="save-bar" id="save-bar" hidden>
           <p id="save-status" role="status">You have unsaved changes.</p>
           <button type="button" class="btn btn-ghost" id="btn-discard">Discard</button>
@@ -294,6 +323,7 @@
           </div>
         </div>
         <p class="help" id="log-path"></p>
+        <div class="field"><label for="log-filter">Filter log lines</label><input type="search" id="log-filter" autocomplete="off"><p id="log-filter-status" class="help" role="status"></p></div>
         <pre class="log" id="log-view" tabindex="0" role="region" aria-label="Host log, newest last"></pre>
       </article>
     </section>

@@ -1,14 +1,63 @@
-//! The host's files, for while it is not running: `host.conf`, `devices.json` and `web-clients` in
-//! `~/.config/streamdeck`. Read and written the way `streamdeck-host` does (its `config.rs`, `devices.rs` and
+//! Update checks and access to `host.conf`, `devices.json` and `web-clients` while the host is offline.
+//! The files live in `~/.config/streamdeck` and follow `streamdeck-host` (its `config.rs`, `devices.rs` and
 //! `web/auth.rs`): the same keys, defaults and bounds, whole-file atomic `0600` writes, and lines or fields this app
 //! does not know are kept.
 //!
 //! A device's `key` in `devices.json` is never read into anything here: the file is edited as JSON, and the list the
 //! app shows is made of the visible fields only.
 
-use crate::model::{BrowserDeviceView, ConfigPatch, HostConfigView, NativeDeviceView};
+use crate::model::{
+    BrowserDeviceView, ConfigPatch, HostConfigView, NativeDeviceView, UpdateStatusView,
+};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+use streamdeck_proto::updater::{self, ReleaseInfo, SemVer};
+
+pub const RELEASES_URL: &str = "https://github.com/gleebly/StreamDeck/releases/latest";
+
+pub fn check_update() -> UpdateStatusView {
+    release_status(updater::fetch_latest_release(None))
+}
+
+fn release_status(release: Result<ReleaseInfo>) -> UpdateStatusView {
+    let current_version = env!("CARGO_PKG_VERSION");
+    let mut status = UpdateStatusView {
+        current_version: current_version.into(),
+        source: Some("github".into()),
+        release_url: Some(RELEASES_URL.into()),
+        last_checked_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs()),
+        ..UpdateStatusView::default()
+    };
+    let (release, current) = match release.and_then(|release| {
+        let current = SemVer::parse(current_version)?;
+        Ok((release, current))
+    }) {
+        Ok(versions) => versions,
+        Err(error) => {
+            log::warn!("Could not check for updates while the host is offline: {error:#}");
+            status.state = "error".into();
+            status.error = Some(
+                "Could not check for updates. Check your internet connection and try again.".into(),
+            );
+            return status;
+        }
+    };
+    status.update_available = release.version.is_newer_than(&current);
+    status.state = if status.update_available {
+        "available".into()
+    } else {
+        "up_to_date".into()
+    };
+    status.latest_version = Some(release.version.to_string());
+    status.release_notes = release.body;
+    if let Some(url) = release.html_url {
+        status.release_url = Some(url);
+    }
+    status
+}
 
 pub const DEFAULT_VIRTUAL_SIZE: (u32, u32) = (1280, 800);
 const VIRTUAL_WIDTHS: std::ops::RangeInclusive<u32> = 640..=3840;
@@ -76,6 +125,7 @@ impl Default for HostConfigView {
             audio_enabled: true,
             input_enabled: true,
             discoverable: true,
+            auto_update: false,
         }
     }
 }
@@ -209,7 +259,7 @@ fn on_off(value: bool) -> &'static str {
     if value { "on" } else { "off" }
 }
 
-const KNOWN_KEYS: [&str; 12] = [
+const KNOWN_KEYS: [&str; 13] = [
     "web",
     "virtual_display",
     "virtual_size",
@@ -222,6 +272,7 @@ const KNOWN_KEYS: [&str; 12] = [
     "audio",
     "input",
     "discoverable",
+    "auto_update",
 ];
 
 /// The settings `text` gives, as the host reads them: a line that makes no sense keeps the default.
@@ -247,6 +298,7 @@ pub fn parse_host_conf(text: &str) -> HostConfigView {
             "audio" => c.audio_enabled = parse_bool(value).unwrap_or(c.audio_enabled),
             "input" => c.input_enabled = parse_bool(value).unwrap_or(c.input_enabled),
             "discoverable" => c.discoverable = parse_bool(value).unwrap_or(c.discoverable),
+            "auto_update" => c.auto_update = parse_bool(value).unwrap_or(c.auto_update),
             _ => {}
         }
     }
@@ -310,6 +362,9 @@ pub fn apply_patch(config: &HostConfigView, patch: &ConfigPatch) -> Result<HostC
     if let Some(v) = patch.discoverable {
         next.discoverable = v;
     }
+    if let Some(v) = patch.auto_update {
+        next.auto_update = v;
+    }
     Ok(next)
 }
 
@@ -358,6 +413,10 @@ pub fn render_host_conf(c: &HostConfigView, previous: &str) -> String {
     extra(
         c.discoverable != d.discoverable,
         format!("discoverable={}", on_off(c.discoverable)),
+    );
+    extra(
+        c.auto_update != d.auto_update,
+        format!("auto_update={}", on_off(c.auto_update)),
     );
     for line in previous.lines() {
         let known = line
@@ -709,6 +768,80 @@ pub(crate) mod tests {
         assert_eq!(
             floor.min_bitrate_kbps, DEFAULT_MIN_BITRATE_KBPS,
             "a floor above the ceiling goes back"
+        );
+    }
+
+    #[test]
+    fn auto_update_patches_round_trip_and_omit_the_default() {
+        let dir = temp_dir("conf-auto-update");
+        let path = dir.join("host.conf");
+        let legacy = "web=on\nvirtual_display=off\nvirtual_size=1920x1080\n";
+        std::fs::write(&path, legacy).unwrap();
+        assert!(!read_host_conf(&path).unwrap().auto_update);
+        assert!(!parse_host_conf("auto_update=on\nauto_update=off\n").auto_update);
+
+        for (enabled, expected) in [
+            (true, format!("{legacy}auto_update=on\n")),
+            (false, legacy.into()),
+        ] {
+            let patch = ConfigPatch {
+                auto_update: Some(enabled),
+                ..ConfigPatch::default()
+            };
+            assert_eq!(
+                update_host_conf(&path, &patch).unwrap().auto_update,
+                enabled
+            );
+            assert_eq!(read_host_conf(&path).unwrap().auto_update, enabled);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_release_status_compares_versions_and_includes_release_details() {
+        let current = SemVer::parse(env!("CARGO_PKG_VERSION")).unwrap();
+        let newer = format!("{}.0.0", current.major + 1);
+        for (version, available, state) in [
+            (newer, true, "available"),
+            (current.to_string(), false, "up_to_date"),
+        ] {
+            let json = serde_json::json!({
+                "tag_name": format!("v{version}"),
+                "body": "Improved streaming",
+                "html_url": "https://example.org/release",
+                "assets": [],
+            });
+            let status = release_status(updater::parse_github_release_json(&json.to_string()));
+            assert_eq!(status.current_version, env!("CARGO_PKG_VERSION"));
+            assert_eq!(status.latest_version.as_deref(), Some(version.as_str()));
+            assert_eq!(status.update_available, available);
+            assert_eq!(status.state, state);
+            assert_eq!(status.source.as_deref(), Some("github"));
+            assert_eq!(status.release_notes.as_deref(), Some("Improved streaming"));
+            assert_eq!(
+                status.release_url.as_deref(),
+                Some("https://example.org/release")
+            );
+            assert!(!status.ota_client_ready);
+            assert_eq!(status.error, None);
+            assert!(status.last_checked_unix > 0);
+        }
+    }
+
+    #[test]
+    fn offline_release_failure_becomes_a_friendly_status() {
+        let status = release_status(Err(anyhow::anyhow!("network unreachable")));
+        assert_eq!(status.current_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(status.latest_version, None);
+        assert!(!status.update_available);
+        assert_eq!(status.state, "error");
+        assert_eq!(status.release_url.as_deref(), Some(RELEASES_URL));
+        assert!(
+            status
+                .error
+                .unwrap()
+                .contains("Check your internet connection")
         );
     }
 

@@ -19,6 +19,8 @@ pub enum UiRequest {
     UpdateConfig {
         patch: ConfigPatch,
     },
+    CheckUpdate {},
+    ApplyUpdate {},
     RenameDevice {
         kind: DeviceKindParam,
         id: String,
@@ -94,6 +96,8 @@ pub fn dispatch(backend: &Backend, req: UiRequest) -> anyhow::Result<serde_json:
     Ok(match req {
         UiRequest::Refresh {} => serde_json::to_value(backend.snapshot())?,
         UiRequest::UpdateConfig { patch } => serde_json::to_value(backend.update_config(&patch)?)?,
+        UiRequest::CheckUpdate {} => serde_json::to_value(backend.check_update()?)?,
+        UiRequest::ApplyUpdate {} => backend.apply_update()?,
         UiRequest::RenameDevice { kind, id, name } => {
             anyhow::ensure!(valid_device_id(&id), "not a device id");
             json!({ "renamed": backend.rename_device(kind, &id, &name)? })
@@ -222,6 +226,20 @@ mod tests {
                 .req
                 .changes_state()
         );
+        for (body, expected) in [
+            (
+                r#"{"id":8,"req":{"cmd":"check_update"}}"#,
+                UiRequest::CheckUpdate {},
+            ),
+            (
+                r#"{"id":9,"req":{"cmd":"apply_update"}}"#,
+                UiRequest::ApplyUpdate {},
+            ),
+        ] {
+            let request = ok(body).req;
+            assert_eq!(request, expected);
+            assert!(request.changes_state());
+        }
     }
 
     #[test]
@@ -231,6 +249,11 @@ mod tests {
             ("[]", 0),
             (r#"{"id":9,"req":{"cmd":"shell","line":"rm -rf /"}}"#, 9),
             (r#"{"id":9,"req":{"cmd":"refresh","x":1}}"#, 9),
+            (
+                r#"{"id":9,"req":{"cmd":"check_update","url":"https://example.org/"}}"#,
+                9,
+            ),
+            (r#"{"id":9,"req":{"cmd":"apply_update","force":true}}"#, 9),
             (r#"{"id":9,"req":{"cmd":"service","action":"reload"}}"#, 9),
             (
                 r#"{"id":9,"req":{"cmd":"update_config","patch":{"psk":"x"}}}"#,

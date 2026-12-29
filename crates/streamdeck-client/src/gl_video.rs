@@ -156,6 +156,46 @@ struct ComposeUniforms {
     noise_phase: Option<glow::UniformLocation>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Sharpness {
+    #[default]
+    Off,
+    Subtle,
+    Crisp,
+}
+
+impl Sharpness {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Subtle, Self::Crisp];
+
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.tag() == tag)
+    }
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Subtle => "subtle",
+            Self::Crisp => "crisp",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Subtle => "Subtle",
+            Self::Crisp => "Crisp",
+        }
+    }
+
+    pub fn strength(&self) -> f64 {
+        match self {
+            Self::Off => 0.0,
+            Self::Subtle => 0.15,
+            Self::Crisp => 0.28,
+        }
+    }
+}
+
 pub struct GlVideo {
     gl: glow::Context,
     #[cfg(target_os = "linux")]
@@ -168,12 +208,25 @@ pub struct GlVideo {
     fbo: glow::Framebuffer,
     source: Option<Source>,
     scaler: Option<Scaler>,
+    sharpness: Sharpness,
     half_is_stale: bool,
     frame: u32,
 }
 
 /// Row per output pixel: the first source index, then the weights.
 fn lanczos_kernel(from: u32, to: u32) -> (Vec<f32>, usize) {
+    build_lanczos_kernel(from, to, 0.0)
+}
+
+fn lanczos_kernel_with_sharpness(from: u32, to: u32, strength: f64) -> (Vec<f32>, usize) {
+    if strength <= 0.0 {
+        lanczos_kernel(from, to)
+    } else {
+        build_lanczos_kernel(from, to, strength)
+    }
+}
+
+fn build_lanczos_kernel(from: u32, to: u32, strength: f64) -> (Vec<f32>, usize) {
     let scale = from as f64 / to as f64;
     let stretch = scale.max(1.0);
     let support = LANCZOS_LOBES * stretch;
@@ -183,12 +236,25 @@ fn lanczos_kernel(from: u32, to: u32) -> (Vec<f32>, usize) {
     for x in 0..to {
         let center = (x as f64 + 0.5) * scale - 0.5;
         let first = (center - support).ceil();
-        let weights: Vec<f64> = (0..taps)
+        let mut weights: Vec<f64> = (0..taps)
             .map(|i| {
                 let d = (first + i as f64 - center) / stretch;
                 if d.abs() < LANCZOS_LOBES { sinc(d) * sinc(d / LANCZOS_LOBES) } else { 0.0 }
             })
             .collect();
+        if strength > 0.0 {
+            // Normalize the blur to the Lanczos DC gain before subtracting it.
+            let gaussian: Vec<_> = (0..taps)
+                .map(|i| {
+                    let d = (first + i as f64 - center) / stretch;
+                    if d.abs() < LANCZOS_LOBES { (-2.0 * d * d).exp() } else { 0.0 }
+                })
+                .collect();
+            let gain = weights.iter().sum::<f64>() / gaussian.iter().sum::<f64>();
+            for (weight, blur) in weights.iter_mut().zip(gaussian) {
+                *weight = (1.0 + strength) * *weight - strength * blur * gain;
+            }
+        }
         let sum: f64 = weights.iter().sum();
         rows.push(first as f32);
         rows.extend(weights.iter().map(|w| (w / sum) as f32));
@@ -197,6 +263,20 @@ fn lanczos_kernel(from: u32, to: u32) -> (Vec<f32>, usize) {
 }
 
 impl GlVideo {
+    pub fn set_sharpness(&mut self, sharpness: Sharpness) {
+        if self.sharpness != sharpness {
+            self.sharpness = sharpness;
+            if let Some(old) = self.scaler.take() {
+                // The SDL renderer owns this context and settings change on its thread.
+                unsafe {
+                    for texture in [old.kernel_x.0, old.kernel_y.0, old.half] {
+                        self.gl.delete_texture(texture);
+                    }
+                }
+            }
+        }
+    }
+
     /// Fails if SDL is not drawing with desktop OpenGL 3.3+; the caller then keeps using SDL textures.
     pub fn new(canvas: &WindowCanvas) -> Result<Self> {
         let renderer = canvas.info().name;
@@ -268,6 +348,7 @@ impl GlVideo {
                 fbo,
                 source: None,
                 scaler: None,
+                sharpness: Sharpness::Off,
                 half_is_stale: true,
                 frame: 0,
             })
@@ -485,8 +566,8 @@ impl GlVideo {
                         gl.delete_texture(t);
                     }
                 }
-                let kernel_x = kernel_texture(gl, src.size.0, to.0)?;
-                let kernel_y = match kernel_texture(gl, src.size.1, to.1) {
+                let kernel_x = kernel_texture(gl, src.size.0, to.0, self.sharpness)?;
+                let kernel_y = match kernel_texture(gl, src.size.1, to.1, self.sharpness) {
                     Ok(k) => k,
                     Err(e) => {
                         gl.delete_texture(kernel_x.0);
@@ -796,8 +877,8 @@ unsafe fn texture(gl: &glow::Context, format: u32, w: u32, h: u32) -> Result<glo
     }
 }
 
-unsafe fn kernel_texture(gl: &glow::Context, from: u32, to: u32) -> Result<(glow::Texture, i32)> {
-    let (rows, taps) = lanczos_kernel(from, to);
+unsafe fn kernel_texture(gl: &glow::Context, from: u32, to: u32, sharpness: Sharpness) -> Result<(glow::Texture, i32)> {
+    let (rows, taps) = lanczos_kernel_with_sharpness(from, to, sharpness.strength());
     let bytes: Vec<u8> = rows.iter().flat_map(|f| f.to_ne_bytes()).collect();
     unsafe {
         let tex = texture(gl, glow::R32F, taps as u32 + 1, to)?;
@@ -1065,4 +1146,27 @@ mod tests {
             assert!(rows.chunks_exact(taps + 1).all(|r| (r[1..].iter().sum::<f32>() - 1.0).abs() < 1e-5));
         }
     }
+    #[test]
+    fn sharpening_preserves_dc_and_increases_center_weight() {
+        for (from, to) in [(1280, 1280), (1280, 1920), (1920, 1280), (3840, 1280)] {
+            let (off, taps) = lanczos_kernel(from, to);
+            assert_eq!(lanczos_kernel_with_sharpness(from, to, Sharpness::Off.strength()), (off.clone(), taps));
+            let (subtle, subtle_taps) = lanczos_kernel_with_sharpness(from, to, Sharpness::Subtle.strength());
+            let (crisp, crisp_taps) = lanczos_kernel_with_sharpness(from, to, Sharpness::Crisp.strength());
+            assert_eq!((subtle_taps, crisp_taps), (taps, taps));
+            for ((off, subtle), crisp) in off.chunks_exact(taps + 1)
+                .zip(subtle.chunks_exact(taps + 1))
+                .zip(crisp.chunks_exact(taps + 1))
+            {
+                let peak = |row: &[f32]| row[1..].iter().copied().fold(0.0, f32::max);
+                assert!(peak(off) < peak(subtle) && peak(subtle) < peak(crisp));
+                assert!(peak(crisp) < 1.15);
+                assert!(crisp[1..].iter().all(|&weight| weight > -0.25));
+                for row in [off, subtle, crisp] {
+                    assert!((row[1..].iter().sum::<f32>() - 1.0).abs() < 1e-6);
+                }
+            }
+        }
+    }
+
 }

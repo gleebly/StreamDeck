@@ -1,13 +1,14 @@
 use crate::audio::{AudioOutput, AudioPackets, OpenFailed};
 use crate::decoder::{DecodedFrame, FrameMailbox, FrameOutput};
-use crate::gl_video::{GlVideo, Planes};
-use crate::hud::{draw_hud_pill_fitted, draw_progress_pill, fit_pill_text, hud_pill_size};
+use crate::gl_video::{GlVideo, Planes, Sharpness};
+use crate::hud::{draw_hud_pill_fitted, fit_pill_text, hud_pill_size};
 use crate::font::{FontCache, measure_text, truncate_text};
 use crate::net::{InputSender, TelemetryStats};
 use crate::pacing::Playout;
 use crate::pointer::{MouseMode, Pointer, TOUCH_MOUSE_ID, mouse_button_bit, normalize_wheel_y, should_place_wheel};
 use crate::settings::Settings;
-use crate::theme;
+use crate::theme::{self, UiMode, UiScale};
+use crate::updater::{ClientUpdateState, ClientUpdater};
 use anyhow::{Result, anyhow};
 use streamdeck_proto::packet::{GamepadState, HeldInput, InputEvent, buttons};
 use streamdeck_proto::wifi::WifiLink;
@@ -94,6 +95,7 @@ pub struct SdlApp {
     /// What to ask the decoder for; lowered for good if the renderer turns out not to cope.
     pub frame_output: FrameOutput,
     pub settings: Settings,
+    pub updater: ClientUpdater,
     audio_muted: Arc<AtomicBool>,
     pub sdl: sdl2::Sdl,
     pub canvas: Canvas<Window>,
@@ -194,10 +196,14 @@ impl SdlApp {
             oh
         );
 
-        let gl_video = GlVideo::new(&canvas)
+        let settings = Settings::load();
+        let mut gl_video = GlVideo::new(&canvas)
             .inspect_err(|e| log::warn!("Using basic 8-bit SDL video output: {e:#}"))
             .ok();
 
+        if let Some(video) = &mut gl_video {
+            video.set_sharpness(settings.sharpness.as_deref().and_then(Sharpness::from_tag).unwrap_or_default());
+        }
         let frame_output = match &gl_video {
             Some(gl) if gl.can_import() => FrameOutput::DmaBuf,
             Some(_) => FrameOutput::TenBit,
@@ -233,9 +239,36 @@ impl SdlApp {
             controllers,
             frame_output,
             gl_video,
-            settings: Settings::load(),
+            settings,
+            updater: ClientUpdater::default(),
             audio_muted: Arc::default(),
         })
+    }
+
+    pub fn ui_scale(&self, width: u32, height: u32) -> UiScale {
+        let mode = self.settings.ui_mode.as_deref().and_then(UiMode::from_str_tag).unwrap_or_default();
+        UiScale::compute(width, height, mode)
+    }
+
+    pub fn fullscreen(&self) -> bool {
+        self.canvas.window().fullscreen_state() != sdl2::video::FullscreenType::Off
+    }
+
+    pub fn set_fullscreen(&mut self, enabled: bool) -> Result<()> {
+        use sdl2::video::FullscreenType;
+        let mode = if enabled { FullscreenType::Desktop } else { FullscreenType::Off };
+        self.canvas.window_mut().set_fullscreen(mode).map_err(|error| anyhow!(error))?;
+        self.settings.fullscreen = Some(enabled);
+        self.settings.save();
+        Ok(())
+    }
+
+    pub fn set_sharpness(&mut self, sharpness: Sharpness) {
+        self.settings.sharpness = Some(sharpness.tag().into());
+        self.settings.save();
+        if let Some(video) = &mut self.gl_video {
+            video.set_sharpness(sharpness);
+        }
     }
 
     pub fn handle_controller_hotplug(&mut self, ev: &Event) {
@@ -266,11 +299,21 @@ impl SdlApp {
 
     /// Renders a sleek midnight OLED splash card (used while connecting or launching a game).
     pub fn show_status_splash(&mut self, headline: &str, detail: &str, accent: Color) {
+        self.status_splash(headline, detail, None, accent);
+    }
+
+    pub fn show_status_splash_with_cue(&mut self, headline: &str, detail: &str, cue: &str, accent: Color) {
+        self.status_splash(headline, detail, Some(cue), accent);
+    }
+
+    fn status_splash(&mut self, headline: &str, detail: &str, cue: Option<&str>, accent: Color) {
+        let (w, h) = self.canvas.output_size().unwrap_or((1280, 800));
+        let scale = self.ui_scale(w, h);
         let texture_creator = self.canvas.texture_creator();
         let mut fonts = FontCache::new(&texture_creator);
         self.canvas.set_draw_color(theme::BG_BASE);
         self.canvas.clear();
-        draw_status_card(&mut self.canvas, &mut fonts, headline, detail, None, accent);
+        draw_status_card(&mut self.canvas, &mut fonts, headline, detail, cue, accent, scale);
         self.canvas.present();
         self.event_pump.pump_events();
     }
@@ -306,27 +349,33 @@ fn centered_text(inner_x: i32, inner_w: i32, text: &str, px: u16, bold: bool) ->
     (inner_x + (inner_w - w).max(0) / 2, w)
 }
 
+#[cfg(test)]
 fn splash_card_layout(win_w: u32, win_h: u32, headline: &str, detail: &str) -> SplashLayout {
+    scaled_splash_card_layout(win_w, win_h, headline, detail, UiScale::ONE)
+}
+
+fn scaled_splash_card_layout(win_w: u32, win_h: u32, headline: &str, detail: &str, scale: UiScale) -> SplashLayout {
     let card_w = win_w
-        .saturating_sub(80)
-        .clamp(280, 860)
-        .min(win_w.saturating_sub(20).max(1));
-    let card_h = CARD_H.min(win_h.max(1));
+        .saturating_sub(scale.u32_px(80) + 2 * scale.safe_margin_x as u32)
+        .clamp(scale.u32_px(280), scale.u32_px(860))
+        .min(win_w.saturating_sub(scale.u32_px(20) + 2 * scale.safe_margin_x as u32).max(1));
+    let card_h = scale.u32_px(CARD_H).min(win_h.saturating_sub(2 * scale.safe_margin_y as u32).max(1));
     let x = i32::try_from(win_w.saturating_sub(card_w) / 2).unwrap_or(0);
     let y = i32::try_from(win_h.saturating_sub(card_h) / 2).unwrap_or(0);
     let card = Rect::new(x, y, card_w, card_h);
-    let inner_x = x + CARD_PAD_X;
-    let inner_w = (i32::try_from(card_w).unwrap_or(i32::MAX) - 2 * CARD_PAD_X).max(0);
+    let inner_x = x + scale.px(CARD_PAD_X);
+    let inner_w = (i32::try_from(card_w).unwrap_or(i32::MAX) - 2 * scale.px(CARD_PAD_X)).max(0);
     let pick = |text: &str, sizes: &[u16], bold: bool| {
-        let smallest = sizes.last().copied().unwrap_or(14);
-        sizes.iter().copied().find(|&px| measure_text(text, px, bold).0 <= inner_w).unwrap_or(smallest)
+        let smallest = scale.font_px(sizes.last().copied().unwrap_or(14));
+        sizes.iter().map(|&base| scale.font_px(base))
+            .find(|&px| measure_text(text, px, bold).0 <= inner_w).unwrap_or(smallest)
     };
     let headline_px = pick(headline, &HEADLINE_PX, true);
     let detail_px = pick(detail, &DETAIL_PX, false);
     // Each line is centered on its own row: the headline's 58 px down, the detail's 104 px, the cue's 146 px.
     let row = |text: &str, px: u16, bold: bool, mid: i32| {
         let (lx, lw) = centered_text(inner_x, inner_w, text, px, bold);
-        (lx, y + mid - measure_text("Ag", px, bold).1 / 2, lw)
+        (lx, y + scale.px(mid) - measure_text("Ag", px, bold).1 / 2, lw)
     };
     SplashLayout {
         card,
@@ -336,7 +385,7 @@ fn splash_card_layout(win_w: u32, win_h: u32, headline: &str, detail: &str) -> S
         headline: row(headline, headline_px, true, 58),
         detail_px,
         detail: row(detail, detail_px, false, 104),
-        cue_y: y + 146 - measure_text("Ag", CUE_PX, false).1 / 2,
+        cue_y: y + scale.px(146) - measure_text("Ag", scale.font_px(CUE_PX), false).1 / 2,
     }
 }
 
@@ -349,31 +398,35 @@ fn draw_status_card(
     detail: &str,
     cue: Option<&str>,
     accent: Color,
+    mut scale: UiScale,
 ) {
     let (w, h) = canvas.output_size().unwrap_or((1280, 800));
-    let l = splash_card_layout(w, h, headline, detail);
+    scale.scale = scale.scale.min((h as f32 - 2.0 * scale.safe_margin_y as f32).max(1.0) / CARD_H as f32);
+    let l = scaled_splash_card_layout(w, h, headline, detail, scale);
+    let radius = scale.px(CARD_RADIUS);
+    let cue_px = scale.font_px(CUE_PX);
 
     canvas.set_blend_mode(sdl2::render::BlendMode::Blend);
-    theme::draw_shadow(canvas, l.card, CARD_RADIUS, 200);
-    theme::fill_rounded_rect(canvas, l.card, CARD_RADIUS, Color::RGBA(18, 25, 39, 246));
+    theme::draw_shadow(canvas, l.card, radius, 200);
+    theme::fill_rounded_rect(canvas, l.card, radius, Color::RGBA(18, 25, 39, 246));
     // A glow of the accent just under the top edge, fading down.
-    let glow = Rect::new(l.card.x() + CARD_RADIUS, l.card.y() + 1, l.card.width().saturating_sub(2 * CARD_RADIUS as u32).max(1), 40);
+    let glow = Rect::new(l.card.x() + radius, l.card.y() + 1, l.card.width().saturating_sub(2 * radius as u32).max(1), scale.u32_px(40));
     theme::fill_vertical_gradient(canvas, glow, theme::with_alpha(accent, 40), theme::with_alpha(accent, 0));
     theme::fill_rounded_rect(
         canvas,
-        Rect::new(l.card.x() + l.card.width() as i32 / 2 - 28, l.card.y() + 14, 56, 4),
-        2,
+        Rect::new(l.card.x() + l.card.width() as i32 / 2 - scale.px(28), l.card.y() + scale.px(14), scale.u32_px(56), scale.u32_px(4)),
+        scale.px(2),
         accent,
     );
-    theme::draw_rounded_rect(canvas, l.card, CARD_RADIUS, theme::BORDER_SUBTLE);
+    theme::draw_rounded_rect(canvas, l.card, radius, theme::BORDER_SUBTLE);
 
     let (hx, hy, _) = l.headline;
     fonts.draw_text_truncated(canvas, hx, hy, headline, l.headline_px, true, l.inner_w, theme::TEXT_PRIMARY);
     let (dx, dy, _) = l.detail;
     fonts.draw_text_truncated(canvas, dx, dy, detail, l.detail_px, false, l.inner_w, accent);
     if let Some(cue) = cue {
-        let (cx, _) = centered_text(l.inner_x, l.inner_w, cue, CUE_PX, false);
-        fonts.draw_text_truncated(canvas, cx, l.cue_y, cue, CUE_PX, false, l.inner_w, theme::TEXT_MUTED);
+        let (cx, _) = centered_text(l.inner_x, l.inner_w, cue, cue_px, false);
+        fonts.draw_text_truncated(canvas, cx, l.cue_y, cue, cue_px, false, l.inner_w, theme::TEXT_MUTED);
     }
 }
 
@@ -421,9 +474,9 @@ fn help_bold(ink: HelpInk) -> bool {
 }
 
 /// Width and height of a Shortcuts Overlay line as drawn (a key chip includes its cap).
-fn help_item_size(px: u16, text: &str, ink: HelpInk) -> (i32, i32) {
+fn help_item_size(px: u16, text: &str, ink: HelpInk, scale: UiScale) -> (i32, i32) {
     let (w, h) = measure_text(text, px, help_bold(ink));
-    if ink == HelpInk::Keys { (w + 2 * KEY_CAP_PAD, h) } else { (w, h) }
+    if ink == HelpInk::Keys { (w + 2 * scale.px(KEY_CAP_PAD), h) } else { (w, h) }
 }
 
 /// Room each side of the text inside a key chip.
@@ -437,7 +490,12 @@ struct HelpOverlayLayout {
 }
 
 /// Lays the Shortcuts Overlay out at the largest text size that fits the window with a 10 px margin.
+#[cfg(test)]
 fn help_overlay_layout(win_w: u32, win_h: u32, has_launcher: bool) -> HelpOverlayLayout {
+    scaled_help_overlay_layout(win_w, win_h, has_launcher, UiScale::ONE)
+}
+
+fn scaled_help_overlay_layout(win_w: u32, win_h: u32, has_launcher: bool, scale: UiScale) -> HelpOverlayLayout {
     let w = i32::try_from(win_w).unwrap_or(i32::MAX);
     let h = i32::try_from(win_h).unwrap_or(i32::MAX);
     let sections: [(&'static str, Vec<(&'static str, &'static str)>); 2] = [
@@ -446,17 +504,18 @@ fn help_overlay_layout(win_w: u32, win_h: u32, has_launcher: bool) -> HelpOverla
     ];
     let mut layout = HelpOverlayLayout { card: Rect::new(0, 0, 1, 1), items: Vec::new() };
     for (title_px, px, small_px) in [(24u16, 17u16, 13u16), (20, 15, 12), (17, 13, 11), (15, 11, 10)] {
-        let pad = i32::from(px) + 8;
+        let (title_px, px, small_px) = (scale.font_px(title_px), scale.font_px(px), scale.font_px(small_px));
+        let pad = i32::from(px) + scale.px(8);
         let line_h = measure_text("Ag", px, false).1;
         let row_h = line_h + i32::from(px) / 2;
         let col_gap = i32::from(px);
         let title_h = measure_text("Ag", title_px, true).1;
         let small_h = measure_text("Ag", small_px, true).1;
         let rows = sections.iter().flat_map(|(_, rows)| rows.iter());
-        let key_w = rows.clone().map(|(k, _)| help_item_size(px, k, HelpInk::Keys).0).max().unwrap_or(0);
-        let action_w = rows.map(|(_, a)| help_item_size(px, a, HelpInk::Action).0).max().unwrap_or(0);
-        let hint_w = help_item_size(small_px, HELP_CLOSE_HINT, HelpInk::Hint).0;
-        let title_w = help_item_size(title_px, HELP_TITLE, HelpInk::Title).0 + 24 + hint_w;
+        let key_w = rows.clone().map(|(k, _)| help_item_size(px, k, HelpInk::Keys, scale).0).max().unwrap_or(0);
+        let action_w = rows.map(|(_, a)| help_item_size(px, a, HelpInk::Action, scale).0).max().unwrap_or(0);
+        let hint_w = help_item_size(small_px, HELP_CLOSE_HINT, HelpInk::Hint, scale).0;
+        let title_w = help_item_size(title_px, HELP_TITLE, HelpInk::Title, scale).0 + scale.px(24) + hint_w;
         let content_w = (key_w + col_gap + action_w).max(title_w);
         let card_w = content_w + 2 * pad;
 
@@ -471,7 +530,7 @@ fn help_overlay_layout(win_w: u32, win_h: u32, has_launcher: bool) -> HelpOverla
                 y += i32::from(px) / 2;
             }
             items.push((pad, y, small_px, *name, HelpInk::Section));
-            y += small_h + 6;
+            y += small_h + scale.px(6);
             for (keys, action) in rows {
                 items.push((pad, y, px, *keys, HelpInk::Keys));
                 items.push((pad + key_w + col_gap, y, px, *action, HelpInk::Action));
@@ -480,7 +539,8 @@ fn help_overlay_layout(win_w: u32, win_h: u32, has_launcher: bool) -> HelpOverla
         }
         let card_h = y - row_h + line_h + pad;
         layout = HelpOverlayLayout { card: Rect::new(0, 0, card_w.max(1) as u32, card_h.max(1) as u32), items };
-        if card_w <= w - 20 && card_h <= h - 20 {
+        if card_w <= w - 2 * (scale.safe_margin_x + scale.px(10))
+            && card_h <= h - 2 * (scale.safe_margin_y + scale.px(10)) {
             break;
         }
     }
@@ -495,15 +555,15 @@ fn help_overlay_layout(win_w: u32, win_h: u32, has_launcher: bool) -> HelpOverla
     layout
 }
 
-fn draw_help_overlay(canvas: &mut Canvas<Window>, fonts: &mut FontCache<'_>, has_launcher: bool) {
+fn draw_help_overlay(canvas: &mut Canvas<Window>, fonts: &mut FontCache<'_>, has_launcher: bool, scale: UiScale) {
     let (w, h) = canvas.output_size().unwrap_or((1280, 800));
-    let layout = help_overlay_layout(w, h, has_launcher);
+    let layout = scaled_help_overlay_layout(w, h, has_launcher, scale);
     canvas.set_blend_mode(sdl2::render::BlendMode::Blend);
     // Dim the picture so the card reads clearly over any game.
     canvas.set_draw_color(Color::RGBA(0, 0, 0, 150));
     let _ = canvas.fill_rect(Rect::new(0, 0, w, h));
-    theme::draw_shadow(canvas, layout.card, HELP_RADIUS, 200);
-    theme::draw_glass_panel(canvas, layout.card, HELP_RADIUS);
+    theme::draw_shadow(canvas, layout.card, scale.px(HELP_RADIUS), 200);
+    theme::draw_glass_panel(canvas, layout.card, scale.px(HELP_RADIUS));
     for (x, y, px, text, ink) in layout.items {
         let bold = help_bold(ink);
         let color = match ink {
@@ -514,13 +574,92 @@ fn draw_help_overlay(canvas: &mut Canvas<Window>, fonts: &mut FontCache<'_>, has
             HelpInk::Action => theme::TEXT_SECONDARY,
         };
         if ink == HelpInk::Keys {
-            let (cw, ch) = help_item_size(px, text, ink);
-            let chip = Rect::new(x, y - 2, cw.max(1) as u32, (ch + 4).max(1) as u32);
-            theme::fill_rounded_rect(canvas, chip, 6, Color::RGBA(255, 255, 255, 20));
-            theme::draw_rounded_rect(canvas, chip, 6, theme::BORDER_CONTROL);
-            fonts.draw_text(canvas, x + KEY_CAP_PAD, y, text, px, bold, color);
+            let (cw, ch) = help_item_size(px, text, ink, scale);
+            let chip = Rect::new(x, y - scale.px(2), cw.max(1) as u32, (ch + scale.px(4)).max(1) as u32);
+            theme::fill_rounded_rect(canvas, chip, scale.px(6), Color::RGBA(255, 255, 255, 20));
+            theme::draw_rounded_rect(canvas, chip, scale.px(6), theme::BORDER_CONTROL);
+            fonts.draw_text(canvas, x + scale.px(KEY_CAP_PAD), y, text, px, bold, color);
         } else {
             fonts.draw_text(canvas, x, y, text, px, bold, color);
+        }
+    }
+}
+
+fn telemetry_health(stats: &TelemetryStats) -> (&'static str, Color) {
+    if stats.loss_pct > 2.5 || stats.rtt_ms > 70.0 {
+        ("POOR", theme::ACCENT_CORAL)
+    } else if stats.loss_pct > 0.5 || stats.rtt_ms > 25.0 {
+        ("FAIR", theme::ACCENT_AMBER)
+    } else if stats.loss_pct > 0.1 || stats.rtt_ms > 12.0 {
+        ("GOOD", theme::ACCENT_SKY)
+    } else {
+        ("EXCELLENT", theme::ACCENT_EMERALD)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_telemetry(
+    canvas: &mut Canvas<Window>, fonts: &mut FontCache<'_>, x: i32, y: i32, max_width: i32,
+    stats: &TelemetryStats, compact: &str, detail: Option<&str>, scale: UiScale,
+) -> i32 {
+    let (health, accent) = telemetry_health(stats);
+    let font = scale.font_px(14);
+    let pad = scale.px(12);
+    let badge_width = measure_text(health, font, true).0 + scale.px(25);
+    let inner = measure_text(compact, font, false).0 + badge_width + pad;
+    let detail_width = detail.map_or(0, |line| measure_text(line, font, false).0);
+    let width = (inner.max(detail_width) + 2 * pad).min(max_width);
+    if width <= 2 * pad {
+        return 0;
+    }
+    let line_h = scale.px(28);
+    let height = line_h + detail.map_or(0, |_| scale.px(21));
+    let rect = Rect::new(x, y, width as u32, height as u32);
+    canvas.set_blend_mode(sdl2::render::BlendMode::Blend);
+    theme::fill_rounded_rect(canvas, rect, scale.px(14), theme::with_alpha(theme::BG_BASE, 234));
+    theme::draw_rounded_rect(canvas, rect, scale.px(14), theme::BORDER_CONTROL);
+
+    let badge = Rect::new(x + scale.px(5), y + scale.px(4), (badge_width - scale.px(4)).min(width - scale.px(10)) as u32, scale.u32_px(20));
+    theme::fill_rounded_rect(canvas, badge, scale.px(10), theme::mix(theme::BG_BASE, accent, 0.13));
+    theme::fill_circle(canvas, badge.x() + scale.px(9), badge.center().y(), scale.px(3), accent);
+    let (_, bold_h) = measure_text(health, font, true);
+    fonts.draw_text_truncated(canvas, badge.x() + scale.px(16), badge.center().y() - bold_h / 2,
+        health, font, true, badge.width() as i32 - scale.px(18), accent);
+
+    let (_, text_h) = measure_text("Ag", font, false);
+    let text_x = badge.right() + pad;
+    fonts.draw_text_truncated(canvas, text_x, y + (line_h - text_h) / 2, compact, font, false,
+        rect.right() - pad - text_x, theme::TEXT_PRIMARY);
+    if let Some(line) = detail {
+        fonts.draw_text_truncated(canvas, x + pad, y + line_h, line, font, false, width - 2 * pad, theme::TEXT_SECONDARY);
+    }
+    height
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_leave_progress(
+    canvas: &mut Canvas<Window>, fonts: &mut FontCache<'_>, center_x: i32, bottom_y: i32, max_width: i32,
+    label: &str, progress: f32, accent: Color, scale: UiScale,
+) {
+    let font = scale.font_px(16);
+    let width = (measure_text(label, font, true).0 + scale.px(32)).min(max_width);
+    if width <= scale.px(16) {
+        return;
+    }
+    let height = scale.px(44);
+    let panel = Rect::new(center_x - width / 2, bottom_y - height, width as u32, height as u32);
+    let radius = scale.px(15);
+    theme::fill_rounded_rect(canvas, panel, radius, theme::with_alpha(theme::BG_BASE, 242));
+    theme::draw_rounded_rect(canvas, panel, radius, theme::BORDER_CONTROL);
+    let text_room = Rect::new(panel.x() + scale.px(8), panel.y(), (width - scale.px(16)) as u32, scale.u32_px(32));
+    fonts.draw_text_centered(canvas, text_room, label, font, true, theme::TEXT_PRIMARY);
+    let bar_width = width - scale.px(20);
+    if bar_width > 0 {
+        let bar = Rect::new(panel.x() + scale.px(10), panel.bottom() - scale.px(10), bar_width as u32, scale.u32_px(4));
+        theme::fill_rounded_rect(canvas, bar, scale.px(2), theme::BG_ELEVATED);
+        let filled = (progress.clamp(0.0, 1.0) * bar_width as f32).round() as u32;
+        if filled > 0 {
+            theme::fill_rounded_rect(canvas, Rect::new(bar.x(), bar.y(), filled, bar.height()), scale.px(2), accent);
         }
     }
 }
@@ -1213,7 +1352,6 @@ pub fn run_ui_session(
         }
     });
     let mut audio_recovery = AudioRecovery::new(Instant::now());
-    let mut is_fullscreen = app.canvas.window().fullscreen_state() != sdl2::video::FullscreenType::Off;
     let mut last_path_label = String::new();
 
     let texture_creator = app.canvas.texture_creator();
@@ -1285,8 +1423,26 @@ pub fn run_ui_session(
     let mut events: Vec<Event> = Vec::with_capacity(16);
     let mut last_resync: Option<Instant> = None;
     let mut stall_request = None;
+    let mut last_update_state = ClientUpdateState::Idle;
+    let mut last_update_poll = Instant::now();
 
     let result: Result<UiExitReason> = (|| loop {
+        if has_launcher && last_update_poll.elapsed() >= Duration::from_millis(250) {
+            last_update_poll = Instant::now();
+            let state = app.updater.state();
+            if state != last_update_state {
+                let message = match &state {
+                    ClientUpdateState::Available { version, .. } => Some(format!("UPDATE V{version} AVAILABLE IN LAUNCHER")),
+                    ClientUpdateState::ReadyToRestart { version, .. } => Some(format!("V{version} INSTALLED · RESTART FROM LAUNCHER")),
+                    _ => None,
+                };
+                if let Some(message) = message {
+                    toast = Some((message, Instant::now(), Duration::from_secs(4)));
+                    force_redraw = true;
+                }
+                last_update_state = state;
+            }
+        }
         let (connected, wifi, decoder_failed, action, bitrate_cap_ack, cur_rtt_ms, cur_path_label) = {
             let mut st = stats.lock().unwrap();
             if st.host_disconnected {
@@ -1415,17 +1571,10 @@ pub fn run_ui_session(
                             sdl2::keyboard::Mod::LSHIFTMOD | sdl2::keyboard::Mod::RSHIFTMOD,
                         );
                     if sc == Scancode::F11 || (sc == Scancode::F && ctrl_shift) {
-                        is_fullscreen = !is_fullscreen;
-                        let target_fs = if is_fullscreen {
-                            sdl2::video::FullscreenType::Desktop
-                        } else {
-                            sdl2::video::FullscreenType::Off
-                        };
-                        if app.canvas.window_mut().set_fullscreen(target_fs).is_ok() {
-                            app.settings.fullscreen = Some(is_fullscreen);
-                            app.settings.save();
+                        let fullscreen = !app.fullscreen();
+                        if app.set_fullscreen(fullscreen).is_ok() {
                             toast = Some((
-                                if is_fullscreen { "FULLSCREEN ON" } else { "FULLSCREEN OFF" }.to_string(),
+                                if fullscreen { "FULLSCREEN ON" } else { "FULLSCREEN OFF" }.to_string(),
                                 Instant::now(),
                                 Duration::from_secs(2),
                             ));
@@ -1930,13 +2079,13 @@ pub fn run_ui_session(
             let present_started = Instant::now();
             last_present = Some(present_started);
             let (out_w, out_h) = app.canvas.output_size().unwrap_or((1280, 800));
-            let (out_w, out_h) = (i32::try_from(out_w).unwrap_or(i32::MAX), i32::try_from(out_h).unwrap_or(i32::MAX));
-            // Pills never run past the window's right edge: 12 px margin each side.
-            let pill_max_w = out_w.saturating_sub(24);
-            // Where the next pill down the top-left corner goes; the toast sits right under the last HUD line.
-            let mut hud_bottom_y = 12;
-            // Pills along the bottom edge stack upward from here.
-            let mut bottom_y = out_h.saturating_sub(18);
+            let scale = app.ui_scale(out_w, out_h);
+            let (out_w, out_h) = (out_w as i32, out_h as i32);
+            let x_inset = scale.safe_margin_x + scale.px(12);
+            let y_inset = scale.safe_margin_y + scale.px(12);
+            let pill_max_w = out_w.saturating_sub(2 * x_inset);
+            let mut hud_bottom_y = y_inset;
+            let mut bottom_y = out_h.saturating_sub(scale.safe_margin_y + scale.px(18));
 
             if has_video {
                 app.canvas.set_draw_color(Color::RGB(0, 0, 0));
@@ -1948,52 +2097,28 @@ pub fn run_ui_session(
 
                 let hud_stats = (hud_mode != HudMode::Off).then(|| stats.lock().unwrap().clone());
                 if let Some(st) = &hud_stats {
-                    let accent = if st.loss_pct > 2.5 || st.rtt_ms > 70.0 {
-                        Color::RGB(255, 105, 97)
-                    } else if st.loss_pct > 0.5 || st.rtt_ms > 25.0 {
-                        Color::RGB(255, 195, 75)
-                    } else {
-                        Color::RGB(72, 232, 152)
-                    };
-                    let game = st.game_fps.map_or(String::new(), |fps| format!("GAME {fps}FPS | "));
-                    let rel = if mouse_mode == MouseMode::Relative { " | REL" } else { "" };
-                    let muted = if audio_muted.load(Ordering::Relaxed) { " | MUTED" } else { "" };
+                    let game = st.game_fps.map_or(String::new(), |fps| format!(" · Game {fps} FPS"));
+                    let rel = if mouse_mode == MouseMode::Relative { " · Rel mouse" } else { "" };
+                    let muted = if audio_muted.load(Ordering::Relaxed) { " · Muted" } else { "" };
                     let compact_line = format!(
-                        "{game}{} {:.0}FPS | {:.1}MBPS | {:.1}MS | LOSS {:.1}% | {}{rel}{muted}",
+                        "{} {:.0} FPS · {:.1} Mbps · {:.1} ms · Loss {:.1}% · {}{game}{rel}{muted}",
                         st.codec, st.fps, st.bitrate_mbps, st.rtt_ms, st.loss_pct, st.path_label
                     );
-                    let (_, ph) = draw_hud_pill_fitted(&mut app.canvas, 12, hud_bottom_y, 1, pill_max_w, &compact_line, accent);
-                    hud_bottom_y += ph + 6;
-
-                    if hud_mode == HudMode::Detailed {
+                    let detail_line = (hud_mode == HudMode::Detailed).then(|| {
                         let cap_mbps = BITRATE_PRESETS_KBPS[preset_idx] / 1000;
-                        let mode_lbl = pacing_mode.hud_tag();
                         let est_ms = st.rtt_ms * 0.5 + st.decode_ms + st.render_ms + st.present_ms;
-                        let detail_line = format!(
-                            "EST~{:.1}MS | DEC {:.1}MS | DRAW {:.1}MS | PRES {:.1}MS | JIT {:.1}MS | FEC {} NACK {} | CAP {}M | {}",
-                            est_ms,
-                            st.decode_ms,
-                            st.render_ms,
-                            st.present_ms,
-                            st.jitter_ms,
-                            st.fec_recovered_total,
-                            st.nack_sent_total,
-                            cap_mbps,
-                            mode_lbl
-                        );
-                        let sky = Color::RGB(130, 190, 255);
-                        let (_, ph) = draw_hud_pill_fitted(&mut app.canvas, 12, hud_bottom_y, 1, pill_max_w, &detail_line, sky);
-                        hud_bottom_y += ph + 6;
-                        if let Some(w) = st.wifi {
-                            let line = format!(
-                                "WI-FI {} {} DBM | RX {:.0}M TX {:.0}M",
-                                w.band().to_ascii_uppercase(), w.signal_dbm, w.rx_mbps, w.tx_mbps
-                            );
-                            let color = if w.is_weak() { Color::RGB(255, 105, 97) } else { Color::RGB(130, 190, 255) };
-                            let (_, ph) = draw_hud_pill_fitted(&mut app.canvas, 12, hud_bottom_y, 1, pill_max_w, &line, color);
-                            hud_bottom_y += ph + 6;
-                        }
-                    }
+                        let wifi = st.wifi.map_or(String::new(), |link| {
+                            format!(" · Wi-Fi {} {} dBm ↓{:.0} ↑{:.0} Mbps",
+                                link.band(), link.signal_dbm, link.rx_mbps, link.tx_mbps)
+                        });
+                        format!(
+                            "Est. {est_ms:.1} ms · Decode {:.1} · Draw {:.1} · Present {:.1} · Jitter {:.1} · FEC {} · NACK {} · Cap {cap_mbps} Mbps · {}{wifi}",
+                            st.decode_ms, st.render_ms, st.present_ms, st.jitter_ms,
+                            st.fec_recovered_total, st.nack_sent_total, pacing_mode.hud_tag()
+                        )
+                    });
+                    hud_bottom_y += draw_telemetry(&mut app.canvas, &mut fonts, x_inset, y_inset,
+                        pill_max_w, st, &compact_line, detail_line.as_deref(), scale) + scale.px(6);
                 }
                 let notice = match &hud_stats {
                     Some(st) => stall_notice(last_new_frame_at.elapsed(), st),
@@ -2004,13 +2129,13 @@ pub fn run_ui_session(
                     let pill = "REL MOUSE · Ctrl+Shift+M";
                     let (scale, fitted) = fit_pill_text(pill, 1, pill_max_w);
                     let (pw, _) = hud_pill_size(&fitted, scale);
-                    let x = out_w.saturating_sub(pw + 12).max(12);
-                    draw_hud_pill_fitted(&mut app.canvas, x, 12, scale, pill_max_w, &fitted, Color::RGB(255, 195, 75));
+                    let x = out_w.saturating_sub(pw + x_inset).max(x_inset);
+                    draw_hud_pill_fitted(&mut app.canvas, x, y_inset, scale, pill_max_w, &fitted, Color::RGB(255, 195, 75));
                 }
                 if let Some(notice) = notice {
                     let (scale, fitted) = fit_pill_text(&notice, 2, pill_max_w);
                     let y = bottom_y.saturating_sub(hud_pill_size(&fitted, scale).1);
-                    let (_, ph) = draw_hud_pill_fitted(&mut app.canvas, 12, y, scale, pill_max_w, &fitted, Color::RGB(255, 195, 75));
+                    let (_, ph) = draw_hud_pill_fitted(&mut app.canvas, x_inset, y, scale, pill_max_w, &fitted, Color::RGB(255, 195, 75));
                     if ph > 0 {
                         bottom_y = y - 8;
                     }
@@ -2036,29 +2161,26 @@ pub fn run_ui_session(
                 } else {
                     "Hold LB+RB+View+Menu or Ctrl+Shift+Q to quit"
                 };
-                draw_status_card(&mut app.canvas, &mut fonts, headline, &detail, Some(cue), accent);
+                draw_status_card(&mut app.canvas, &mut fonts, headline, &detail, Some(cue), accent, scale);
             }
 
             if let Some((ref msg, ts, dur)) = toast {
                 if ts.elapsed() < dur {
                     let tscale = if msg.chars().count() > 36 { 1 } else { 2 };
-                    draw_hud_pill_fitted(&mut app.canvas, 12, hud_bottom_y, tscale, pill_max_w, msg, Color::RGB(90, 195, 255));
+                    draw_hud_pill_fitted(&mut app.canvas, x_inset, hud_bottom_y, tscale, pill_max_w, msg, Color::RGB(90, 195, 255));
                 } else {
                     toast = None;
                 }
             }
 
             if help_open {
-                draw_help_overlay(&mut app.canvas, &mut fonts, has_launcher);
+                draw_help_overlay(&mut app.canvas, &mut fonts, has_launcher, scale);
             }
 
             if let Some((reason, since)) = leaving {
                 let (label, accent) = leave_hold_label(reason);
                 let progress = since.elapsed().as_secs_f32() / LEAVE_HOLD.as_secs_f32();
-                let (scale, fitted) = fit_pill_text(label, 2, pill_max_w);
-                let (pw, ph) = hud_pill_size(&fitted, scale);
-                let at = ((out_w - pw).max(0) / 2, bottom_y.saturating_sub(ph));
-                draw_progress_pill(&mut app.canvas, at, scale, pill_max_w, &fitted, progress, accent);
+                draw_leave_progress(&mut app.canvas, &mut fonts, out_w / 2, bottom_y, pill_max_w, label, progress, accent, scale);
             }
 
             let drawn = present_started.elapsed();
@@ -2506,7 +2628,7 @@ mod tests {
                 let (left, right) = (card.x(), card.x() + card.width() as i32);
                 let (top, bottom) = (card.y(), card.y() + card.height() as i32);
                 assert!(left >= 10 && right <= w as i32 - 10 && top >= 10 && bottom <= h as i32 - 10, "{card:?} in {w}x{h}");
-                let size = |i: &HelpItem| help_item_size(i.2, i.3, i.4);
+                let size = |i: &HelpItem| help_item_size(i.2, i.3, i.4, UiScale::ONE);
                 for item in &l.items {
                     let (x, y, _, text, _) = *item;
                     let (iw, ih) = size(item);

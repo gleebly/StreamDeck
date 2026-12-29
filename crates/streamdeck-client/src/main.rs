@@ -4,7 +4,7 @@ mod decoder;
 mod font;
 mod gl_video;
 mod hosts;
-mod hud;
+pub mod hud;
 mod instance;
 mod launcher;
 mod net;
@@ -13,8 +13,9 @@ mod pacing;
 mod pointer;
 mod recovery;
 mod settings;
-mod theme;
+pub mod theme;
 mod ui;
+mod updater;
 
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
@@ -27,6 +28,7 @@ use sdl2::event::{Event, WindowEvent};
 use sdl2::keyboard::{Mod, Scancode};
 use sdl2::pixels::Color;
 use std::net::SocketAddr;
+use updater::{ClientUpdateState, HostUpdateCtx};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -125,12 +127,15 @@ enum SplashChoice {
     Wait,
     Quit,
     SwitchHost,
+    Update,
+    Retry,
 }
 
 /// Follows the buttons across the polls of one splash: Y on its press, View on its release and only when pressed
 /// on its own (it is part of the quit chord).
 struct SplashKeys {
     y_armed: bool,
+    x_armed: bool,
     view: launcher::CleanTap,
 }
 
@@ -138,12 +143,12 @@ impl SplashKeys {
     /// Buttons already held when the splash appears count only once let go.
     fn new(app: &ui::SdlApp) -> Self {
         let held = ui::read_merged_controllers(&app.controllers).map_or(0, |g| g.buttons);
-        Self { y_armed: held & buttons::Y == 0, view: launcher::CleanTap::default() }
+        Self { y_armed: held & buttons::Y == 0, x_armed: held & buttons::X == 0, view: launcher::CleanTap::default() }
     }
 
     /// Checks for Quit (window close, Esc, the quit chord) and, when `can_switch`, for Switch or Pair PC (Y, View,
     /// Tab, P).
-    fn poll(&mut self, app: &mut ui::SdlApp, can_switch: bool) -> SplashChoice {
+    fn poll(&mut self, app: &mut ui::SdlApp, can_switch: bool, can_update: bool) -> SplashChoice {
         let mut choice = SplashChoice::Wait;
         let events: Vec<Event> = app.event_pump.poll_iter().collect();
         for ev in events {
@@ -153,6 +158,12 @@ impl SplashKeys {
                     app.handle_controller_hotplug(&ev);
                 }
                 Event::KeyDown { scancode: Some(Scancode::Escape), .. } => return SplashChoice::Quit,
+                Event::KeyDown { scancode: Some(Scancode::U), repeat: false, .. } if can_update => {
+                    choice = SplashChoice::Update;
+                }
+                Event::KeyDown { scancode: Some(Scancode::R | Scancode::F5), repeat: false, .. } if can_update => {
+                    choice = SplashChoice::Retry;
+                }
                 Event::KeyDown { scancode: Some(Scancode::Tab | Scancode::P | Scancode::Y), repeat: false, .. }
                     if can_switch =>
                 {
@@ -170,6 +181,11 @@ impl SplashKeys {
             let y_down = gp.buttons & buttons::Y != 0;
             let y_pressed = y_down && self.y_armed;
             self.y_armed = !y_down;
+            let x_down = gp.buttons & buttons::X != 0;
+            if can_update && x_down && self.x_armed {
+                choice = SplashChoice::Update;
+            }
+            self.x_armed = !x_down;
             if can_switch && (view_tapped || y_pressed) {
                 choice = SplashChoice::SwitchHost;
             }
@@ -182,12 +198,58 @@ impl SplashKeys {
 fn wait_on_splash(app: &mut ui::SdlApp, can_switch: bool) -> SplashChoice {
     let mut keys = SplashKeys::new(app);
     for _ in 0..12 {
-        match keys.poll(app, can_switch) {
+        match keys.poll(app, can_switch, false) {
             SplashChoice::Wait => std::thread::sleep(Duration::from_millis(100)),
             other => return other,
         }
     }
     SplashChoice::Wait
+}
+
+/// Keeps the mismatch screen responsive while checking, downloading or waiting for a restart.
+fn wait_on_build_mismatch(
+    app: &mut ui::SdlApp, host: Option<HostUpdateCtx>, protocol: u8, can_switch: bool,
+) -> Result<SplashChoice> {
+    let mut keys = SplashKeys::new(app);
+    let mut last_state = None;
+    let mut redraw_at = Instant::now();
+    loop {
+        let state = app.updater.state();
+        let can_update = matches!(state, ClientUpdateState::Available { .. }
+            | ClientUpdateState::ReadyToRestart { .. } | ClientUpdateState::Error(_) | ClientUpdateState::UpToDate { .. });
+        if last_state.as_ref() != Some(&state) || redraw_at.elapsed() >= Duration::from_millis(500) {
+            let detail = match &state {
+                ClientUpdateState::Available { version, source, .. } => format!("v{version} available from {} · U / X to update", source.label()),
+                ClientUpdateState::Downloading { version, .. } => format!("Downloading v{version}…"),
+                ClientUpdateState::ReadyToRestart { version, .. } => format!("v{version} installed · U / X to restart"),
+                ClientUpdateState::Error(_) => "Update check or download failed · U / X to retry".into(),
+                ClientUpdateState::UpToDate { .. } => "No compatible update found · U / X to check again".into(),
+                _ => "Checking for a compatible client update…".into(),
+            };
+            let mut cue = if can_switch { "Esc to quit · Y / View to switch PC" } else { "Esc to quit" }.to_owned();
+            if can_update {
+                cue.push_str(" · R to reconnect");
+            }
+            app.show_status_splash_with_cue("Your PC runs another StreamDeck build", &detail, &cue, theme::ACCENT_AMBER);
+            last_state = Some(state.clone());
+            redraw_at = Instant::now();
+        }
+        match keys.poll(app, can_switch, can_update) {
+            SplashChoice::Update => match state {
+                ClientUpdateState::ReadyToRestart { .. } => {
+                    updater::reexec_self()?;
+                    return Ok(SplashChoice::Quit);
+                }
+                ClientUpdateState::Available { .. } => app.updater.start_download(),
+                _ => {
+                    app.updater.check_for_protocol(host.clone(), app.settings.auto_update.unwrap_or(false), Some(protocol));
+                }
+            },
+            SplashChoice::Wait => {}
+            choice => return Ok(choice),
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
 }
 
 enum SplashWork<T> {
@@ -272,6 +334,12 @@ struct Target {
 }
 
 impl Target {
+    fn update_context(&self, peer: SocketAddr) -> Option<HostUpdateCtx> {
+        let host = self.host.as_ref()?;
+        Some(HostUpdateCtx { peer, psk: self.psk.clone(), device_id: host.device_id.clone() })
+    }
+
+
     fn saved(host: SavedHost) -> Self {
         Self { candidates: host.endpoint_addrs(), psk: host.device_key.clone(), host: Some(host) }
     }
@@ -953,6 +1021,9 @@ fn main() -> Result<()> {
         }
         return Ok(());
     };
+    if let Err(error) = updater::prepare() {
+        log::warn!("Could not initialize the client updater: {error:#}");
+    }
     // The command line's profile; a paired PC's remembered quality goes on top of it.
     let base_profile = StreamProfile {
         width: args.width,
@@ -990,6 +1061,7 @@ fn main() -> Result<()> {
     let mut launcher_catalog = None;
     let mut next_req_id: u64 = 1;
     let mut switch_host = false;
+    let mut checked_update_peer = None;
 
     loop {
         if std::mem::take(&mut switch_host) {
@@ -998,6 +1070,7 @@ fn main() -> Result<()> {
                     log::info!("Switching to {} ({})", host.host_name, host.host_id);
                     profile = profile_for(&host, base_profile, profile.max_bitrate_kbps);
                     target = Target::saved(host);
+                    checked_update_peer = None;
                     last_selected_app_id = None;
                     pending_library_notice = None;
                     launcher_catalog = None;
@@ -1098,22 +1171,22 @@ fn main() -> Result<()> {
                     }
                     Err(e) => {
                         log::warn!("{e} — retrying in 1.2s...");
-                        let (title, line) = if e.downcast_ref::<net::OtherBuild>().is_some() {
-                            (
-                                "Your PC runs another StreamDeck build",
-                                format!("Update this device so both match · Esc or LB+RB+View+Menu to quit{switch_hint}"),
-                            )
+                        let choice = if let Some(other) = e.downcast_ref::<net::OtherBuild>() {
+                            let host = target.update_context(other.1);
+                            sdl_app.updater.check_for_protocol(host.clone(), sdl_app.settings.auto_update.unwrap_or(false), Some(other.0));
+                            wait_on_build_mismatch(&mut sdl_app, host, other.0, can_switch)?
                         } else {
-                            (
+                            sdl_app.show_status_splash(
                                 "Can't reach your PC",
-                                format!("Retrying… · Esc or LB+RB+View+Menu to quit{switch_hint}"),
-                            )
+                                &format!("Retrying… · Esc or LB+RB+View+Menu to quit{switch_hint}"),
+                                theme::ACCENT_AMBER,
+                            );
+                            wait_on_splash(&mut sdl_app, can_switch)
                         };
-                        sdl_app.show_status_splash(title, &line, Color::RGB(251, 191, 36));
-                        match wait_on_splash(&mut sdl_app, can_switch) {
+                        match choice {
                             SplashChoice::Quit => return Ok(()),
                             SplashChoice::SwitchHost => switch_host = true,
-                            SplashChoice::Wait => {}
+                            SplashChoice::Wait | SplashChoice::Update | SplashChoice::Retry => {}
                         }
                         continue;
                     }
@@ -1126,6 +1199,13 @@ fn main() -> Result<()> {
             "Selected fastest host path: {peer} [{path_label}] (probe RTT {:.2} ms)",
             probe_rtt.as_secs_f64() * 1000.0
         );
+
+        let update_host = target.update_context(peer);
+        if checked_update_peer != Some(peer)
+            && sdl_app.updater.check(update_host.clone(), sdl_app.settings.auto_update.unwrap_or(false))
+        {
+            checked_update_peer = Some(peer);
+        }
 
         // 2. Moonlight-style Steam Game Launcher mode
         if matches!(mode, AppMode::Launcher) {
@@ -1181,7 +1261,7 @@ fn main() -> Result<()> {
 
             let LauncherExit { outcome, profile: chosen_profile, keep } = launcher::run_launcher(
                 &mut sdl_app,
-                &socket,
+                update_host,
                 peer,
                 probe_rtt,
                 &target.psk,
@@ -1203,6 +1283,7 @@ fn main() -> Result<()> {
                 log::warn!("Could not save the quality for this PC: {e:#}");
             }
             match outcome {
+                LauncherOutcome::RestartForUpdate => return updater::reexec_self(),
                 LauncherOutcome::Quit => {
                     log::info!("StreamDeck launcher exited cleanly.");
                     return Ok(());
@@ -1315,7 +1396,7 @@ fn main() -> Result<()> {
                 match wait_on_splash(&mut sdl_app, can_switch) {
                     SplashChoice::Quit => return Ok(()),
                     SplashChoice::SwitchHost => switch_host = true,
-                    SplashChoice::Wait => {}
+                    SplashChoice::Wait | SplashChoice::Update | SplashChoice::Retry => {}
                 }
                 continue;
             }
@@ -1330,7 +1411,7 @@ fn main() -> Result<()> {
                 match wait_on_splash(&mut sdl_app, can_switch) {
                     SplashChoice::Quit => return Ok(()),
                     SplashChoice::SwitchHost => switch_host = true,
-                    SplashChoice::Wait => {}
+                    SplashChoice::Wait | SplashChoice::Update | SplashChoice::Retry => {}
                 }
                 continue;
             }
