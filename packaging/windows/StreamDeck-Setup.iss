@@ -15,7 +15,7 @@
   #define InstallMode "full"
 #endif
 
-#if CompareText(InstallMode, "host") == 0
+#if InstallMode == "host"
   #define HostOnly 1
   #define ClientOnly 0
   #define HostBundled 1
@@ -24,7 +24,7 @@
   #define MainExe "streamdeck-desktop.exe"
   #define OutputName "StreamDeck-Host-Setup-x64-beta"
   #define ProcessFilter "streamdeck-desktop.exe,streamdeck-host.exe"
-#elif CompareText(InstallMode, "client") == 0
+#elif InstallMode == "client"
   #define HostOnly 0
   #define ClientOnly 1
   #define HostBundled 0
