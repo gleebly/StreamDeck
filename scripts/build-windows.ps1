@@ -4,7 +4,7 @@
 .DESCRIPTION
     Builds streamdeck-client.exe, streamdeck-host.exe, and streamdeck-desktop.exe natively
     on Windows using MSVC, assuming Rust MSVC toolchain, GStreamer MSVC x64 (Runtime + Devel),
-    and SDL2 VC dev are installed. Optionally compiles the Inno Setup installer when
+    and SDL2 VC dev are installed. Optionally compiles the full, Host, and Client Inno Setup installers when
     -BuildInstaller is passed.
 .EXAMPLE
     .\scripts\build-windows.ps1 -GstRoot "C:\gstreamer\1.0\msvc_x86_64" -Sdl2Root "C:\SDL2-2.32.4"
@@ -89,6 +89,164 @@ function Get-PeImports {
     return $dlls
 }
 
+function Stage-StreamDeckBundle {
+    param(
+        [string]$BundleDir,
+        [string[]]$Executables,
+        [string[]]$Plugins,
+        [ValidateSet("full", "host", "client")]
+        [string]$Mode
+    )
+
+    $IncludeHost = $Mode -ne "client"
+    $IncludeClient = $Mode -ne "host"
+    $PluginsOutDir = Join-Path $BundleDir "gst-plugins"
+    if (Test-Path $BundleDir) { Remove-Item -LiteralPath $BundleDir -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $BundleDir, $PluginsOutDir | Out-Null
+
+    foreach ($Executable in $Executables) {
+        Copy-Item "target\release\$Executable" $BundleDir -Force
+    }
+    Copy-Item "assets\streamdeck.ico" $BundleDir -Force
+    if ($IncludeHost) {
+        Copy-Item "scripts\install-windows.ps1" $BundleDir -Force
+    }
+
+    if ($IncludeClient -and $Sdl2Root -and (Test-Path "$Sdl2Root\lib\x64\SDL2.dll")) {
+        Copy-Item "$Sdl2Root\lib\x64\SDL2.dll" $BundleDir -Force
+    }
+
+    $GstBin = Join-Path $GstRoot "bin"
+    $GstPluginsSrc = Join-Path $GstRoot "lib\gstreamer-1.0"
+    $OpusDll = Join-Path $GstBin "opus-0.dll"
+    if (Test-Path $OpusDll) {
+        Copy-Item $OpusDll $BundleDir -Force
+    }
+
+    foreach ($p in $Plugins) {
+        $pluginPath = Join-Path $GstPluginsSrc $p
+        if (Test-Path $pluginPath) {
+            Copy-Item $pluginPath $PluginsOutDir -Force
+        } else {
+            Write-Warning "GStreamer plugin not found: $p"
+        }
+    }
+
+    # Resolve transitive GStreamer/GLib DLLs into $BundleDir
+    $GstDllMap = @{}
+    if (Test-Path $GstBin) {
+        Get-ChildItem -LiteralPath $GstBin -Filter "*.dll" -File | ForEach-Object {
+            $GstDllMap[$_.Name.ToLowerInvariant()] = $_.FullName
+        }
+    }
+
+    $Queue = New-Object System.Collections.Generic.Queue[string]
+    $Seen = New-Object System.Collections.Generic.HashSet[string]
+    Get-ChildItem -LiteralPath $BundleDir -Recurse -File | Where-Object {
+        $_.Extension -in @(".exe", ".dll")
+    } | ForEach-Object {
+        $Queue.Enqueue($_.FullName)
+        [void]$Seen.Add($_.Name.ToLowerInvariant())
+    }
+
+    $CopiedDlls = 0
+    while ($Queue.Count -gt 0) {
+        $cur = $Queue.Dequeue()
+        foreach ($imp in (Get-PeImports -FilePath $cur)) {
+            $low = $imp.ToLowerInvariant()
+            if ($Seen.Contains($low)) { continue }
+            if ($GstDllMap.ContainsKey($low)) {
+                $src = $GstDllMap[$low]
+                $dst = Join-Path $BundleDir ([System.IO.Path]::GetFileName($src))
+                Copy-Item -LiteralPath $src -Destination $dst -Force
+                [void]$Seen.Add($low)
+                $Queue.Enqueue($dst)
+                $CopiedDlls++
+            }
+        }
+    }
+    Write-Host "Copied $CopiedDlls transitive GStreamer/GLib DLLs into $BundleDir." -ForegroundColor Cyan
+
+    if ($IncludeClient) {
+        @'
+@echo off
+setlocal
+set "APP_DIR=%~dp0"
+set "PATH=%APP_DIR%;%PATH%"
+set "GST_PLUGIN_SYSTEM_PATH="
+set "GST_PLUGIN_PATH=%APP_DIR%gst-plugins"
+set "GST_REGISTRY_1_0=%APP_DIR%gst-registry.bin"
+set "RUST_LOG=info"
+
+"%APP_DIR%streamdeck-client.exe" --fullscreen
+if errorlevel 1 pause
+'@ | Set-Content -Path (Join-Path $BundleDir "Start-StreamDeck-Client.bat") -Encoding Ascii
+
+        @'
+@echo off
+setlocal
+set "APP_DIR=%~dp0"
+set "PATH=%APP_DIR%;%PATH%"
+set "GST_PLUGIN_SYSTEM_PATH="
+set "GST_PLUGIN_PATH=%APP_DIR%gst-plugins"
+set "GST_REGISTRY_1_0=%APP_DIR%gst-registry.bin"
+set "RUST_LOG=info"
+
+"%APP_DIR%streamdeck-client.exe"
+if errorlevel 1 pause
+'@ | Set-Content -Path (Join-Path $BundleDir "Start-StreamDeck-Client-Windowed.bat") -Encoding Ascii
+    }
+
+    if ($IncludeHost) {
+        @'
+@echo off
+setlocal
+set "APP_DIR=%~dp0"
+set "PATH=%APP_DIR%;%PATH%"
+set "GST_PLUGIN_SYSTEM_PATH="
+set "GST_PLUGIN_PATH=%APP_DIR%gst-plugins"
+set "GST_REGISTRY_1_0=%APP_DIR%gst-registry-host.bin"
+set "RUST_LOG=info"
+
+echo Starting StreamDeck Windows Host (DXGI + WASAPI2 + Steam Launcher)...
+"%APP_DIR%streamdeck-host.exe"
+pause
+'@ | Set-Content -Path (Join-Path $BundleDir "Start-StreamDeck-Host.bat") -Encoding Ascii
+    }
+
+    if ($Mode -eq "full") {
+        @'
+StreamDeck -- Windows x64 Beta (Companion + Client + Host)
+==========================================================
+
+Install shortcuts, Add/Remove Programs entry, optional Host autostart, and firewall rules:
+  powershell -ExecutionPolicy Bypass -File .\install-windows.ps1
+
+Or run portable binaries directly:
+  - streamdeck-desktop.exe          : StreamDeck Companion App (requires WebView2 Runtime)
+  - Start-StreamDeck-Client.bat     : StreamDeck Client (Fullscreen)
+  - Start-StreamDeck-Host.bat       : StreamDeck Windows Host (DXGI + WASAPI2)
+'@ | Set-Content -Path (Join-Path $BundleDir "README-WINDOWS.txt") -Encoding Ascii
+    } elseif ($Mode -eq "host") {
+        @'
+StreamDeck Host -- Windows x64 Beta
+
+Open streamdeck-desktop.exe for the Companion App (requires WebView2 Runtime),
+or run Start-StreamDeck-Host.bat to start hosting directly.
+
+To install shortcuts and configure optional Host autostart and firewall rules:
+  powershell -ExecutionPolicy Bypass -File .\install-windows.ps1
+'@ | Set-Content -Path (Join-Path $BundleDir "README-WINDOWS-HOST.txt") -Encoding Ascii
+    } else {
+        @'
+StreamDeck Client -- Windows x64 Beta
+
+Run Start-StreamDeck-Client.bat for fullscreen mode
+or Start-StreamDeck-Client-Windowed.bat for windowed mode.
+'@ | Set-Content -Path (Join-Path $BundleDir "README-WINDOWS-CLIENT.txt") -Encoding Ascii
+    }
+}
+
 Push-Location $RepoRoot
 try {
     Write-Host "Building StreamDeck Windows x64 release binaries..." -ForegroundColor Cyan
@@ -97,26 +255,8 @@ try {
 
     $DistDir = Join-Path $RepoRoot "dist"
     $OutDir = Join-Path $DistDir "streamdeck-windows-x64"
-    $PluginsOutDir = Join-Path $OutDir "gst-plugins"
-    if (Test-Path $OutDir) { Remove-Item -LiteralPath $OutDir -Recurse -Force }
-    New-Item -ItemType Directory -Force -Path $OutDir, $PluginsOutDir | Out-Null
-
-    Copy-Item "target\release\streamdeck-client.exe" $OutDir -Force
-    Copy-Item "target\release\streamdeck-host.exe" $OutDir -Force
-    Copy-Item "target\release\streamdeck-desktop.exe" $OutDir -Force
-    Copy-Item "assets\streamdeck.ico" (Join-Path $OutDir "streamdeck.ico") -Force
-    Copy-Item "scripts\install-windows.ps1" (Join-Path $OutDir "install-windows.ps1") -Force
-
-    if ($Sdl2Root -and (Test-Path "$Sdl2Root\lib\x64\SDL2.dll")) {
-        Copy-Item "$Sdl2Root\lib\x64\SDL2.dll" $OutDir -Force
-    }
-
-    $GstBin = Join-Path $GstRoot "bin"
-    $GstPluginsSrc = Join-Path $GstRoot "lib\gstreamer-1.0"
-    $OpusDll = Join-Path $GstBin "opus-0.dll"
-    if (Test-Path $OpusDll) {
-        Copy-Item $OpusDll $OutDir -Force
-    }
+    $HostOutDir = Join-Path $DistDir "streamdeck-windows-host-x64"
+    $ClientOutDir = Join-Path $DistDir "streamdeck-windows-client-x64"
 
     $Plugins = @(
         "gstcoreelements.dll",
@@ -139,106 +279,14 @@ try {
         "gstvideotestsrc.dll",
         "gstaudiotestsrc.dll"
     )
-    foreach ($p in $Plugins) {
-        $pluginPath = Join-Path $GstPluginsSrc $p
-        if (Test-Path $pluginPath) {
-            Copy-Item $pluginPath $PluginsOutDir -Force
-        } else {
-            Write-Warning "GStreamer plugin not found: $p"
-        }
-    }
+    $HostPlugins = $Plugins | Where-Object { $_ -notin @("gstdav1d.dll", "gstplayback.dll") }
+    $ClientPlugins = $Plugins | Where-Object { $_ -ne "gstwinscreencap.dll" }
+    $HostExecutables = @("streamdeck-host.exe", "streamdeck-desktop.exe")
+    $ClientExecutables = @("streamdeck-client.exe")
 
-    # Resolve transitive GStreamer/GLib DLLs into $OutDir
-    $GstDllMap = @{}
-    if (Test-Path $GstBin) {
-        Get-ChildItem -LiteralPath $GstBin -Filter "*.dll" -File | ForEach-Object {
-            $GstDllMap[$_.Name.ToLowerInvariant()] = $_.FullName
-        }
-    }
-
-    $Queue = New-Object System.Collections.Generic.Queue[string]
-    $Seen = New-Object System.Collections.Generic.HashSet[string]
-    Get-ChildItem -LiteralPath $OutDir -Recurse -File | Where-Object {
-        $_.Extension -in @(".exe", ".dll")
-    } | ForEach-Object {
-        $Queue.Enqueue($_.FullName)
-        [void]$Seen.Add($_.Name.ToLowerInvariant())
-    }
-
-    $CopiedDlls = 0
-    while ($Queue.Count -gt 0) {
-        $cur = $Queue.Dequeue()
-        foreach ($imp in (Get-PeImports -FilePath $cur)) {
-            $low = $imp.ToLowerInvariant()
-            if ($Seen.Contains($low)) { continue }
-            if ($GstDllMap.ContainsKey($low)) {
-                $src = $GstDllMap[$low]
-                $dst = Join-Path $OutDir ([System.IO.Path]::GetFileName($src))
-                Copy-Item -LiteralPath $src -Destination $dst -Force
-                [void]$Seen.Add($low)
-                $Queue.Enqueue($dst)
-                $CopiedDlls++
-            }
-        }
-    }
-    Write-Host "Copied $CopiedDlls transitive GStreamer/GLib DLLs into $OutDir." -ForegroundColor Cyan
-
-    # Generate convenience batch launchers and README
-    @'
-@echo off
-setlocal
-set "APP_DIR=%~dp0"
-set "PATH=%APP_DIR%;%PATH%"
-set "GST_PLUGIN_SYSTEM_PATH="
-set "GST_PLUGIN_PATH=%APP_DIR%gst-plugins"
-set "GST_REGISTRY_1_0=%APP_DIR%gst-registry.bin"
-set "RUST_LOG=info"
-
-"%APP_DIR%streamdeck-client.exe" --fullscreen
-if errorlevel 1 pause
-'@ | Set-Content -Path (Join-Path $OutDir "Start-StreamDeck-Client.bat") -Encoding Ascii
-
-    @'
-@echo off
-setlocal
-set "APP_DIR=%~dp0"
-set "PATH=%APP_DIR%;%PATH%"
-set "GST_PLUGIN_SYSTEM_PATH="
-set "GST_PLUGIN_PATH=%APP_DIR%gst-plugins"
-set "GST_REGISTRY_1_0=%APP_DIR%gst-registry.bin"
-set "RUST_LOG=info"
-
-"%APP_DIR%streamdeck-client.exe"
-if errorlevel 1 pause
-'@ | Set-Content -Path (Join-Path $OutDir "Start-StreamDeck-Client-Windowed.bat") -Encoding Ascii
-
-    @'
-@echo off
-setlocal
-set "APP_DIR=%~dp0"
-set "PATH=%APP_DIR%;%PATH%"
-set "GST_PLUGIN_SYSTEM_PATH="
-set "GST_PLUGIN_PATH=%APP_DIR%gst-plugins"
-set "GST_REGISTRY_1_0=%APP_DIR%gst-registry-host.bin"
-set "RUST_LOG=info"
-
-echo Starting StreamDeck Windows Host (DXGI + WASAPI2 + Steam Launcher)...
-"%APP_DIR%streamdeck-host.exe"
-pause
-'@ | Set-Content -Path (Join-Path $OutDir "Start-StreamDeck-Host.bat") -Encoding Ascii
-
-    @'
-StreamDeck -- Windows x64 Beta (Companion + Client + Host)
-==========================================================
-
-Install shortcuts, Add/Remove Programs entry, optional Host autostart, and firewall rules:
-  powershell -ExecutionPolicy Bypass -File .\install-windows.ps1
-
-Or run portable binaries directly:
-  - streamdeck-desktop.exe          : StreamDeck Companion App (requires WebView2 Runtime)
-  - Start-StreamDeck-Client.bat     : StreamDeck Client (Fullscreen)
-  - Start-StreamDeck-Host.bat       : StreamDeck Windows Host (DXGI + WASAPI2)
-'@ | Set-Content -Path (Join-Path $OutDir "README-WINDOWS.txt") -Encoding Ascii
+    Stage-StreamDeckBundle -BundleDir $OutDir -Executables ($ClientExecutables + $HostExecutables) -Plugins $Plugins -Mode full
+    Stage-StreamDeckBundle -BundleDir $HostOutDir -Executables $HostExecutables -Plugins $HostPlugins -Mode host
+    Stage-StreamDeckBundle -BundleDir $ClientOutDir -Executables $ClientExecutables -Plugins $ClientPlugins -Mode client
 
     $ZipPath = Join-Path $DistDir "streamdeck-windows-x64.zip"
     if (Test-Path $ZipPath) { Remove-Item -LiteralPath $ZipPath -Force }
@@ -266,15 +314,24 @@ Or run portable binaries directly:
         }
 
         $IssPath = Join-Path $RepoRoot "packaging\windows\StreamDeck-Setup.iss"
-        Write-Host "Compiling Inno Setup installer via $IsccExe..." -ForegroundColor Cyan
-        & $IsccExe "/DSourceDir=$OutDir" "/DOutputDir=$DistDir" "/DAppVersion=$AppVersion" $IssPath
-        if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE" }
+        $Installers = @(
+            @{ Mode = "host"; SourceDir = $HostOutDir; Filename = "StreamDeck-Host-Setup-x64-beta.exe" },
+            @{ Mode = "client"; SourceDir = $ClientOutDir; Filename = "StreamDeck-Client-Setup-x64-beta.exe" },
+            @{ Mode = "full"; SourceDir = $OutDir; Filename = "StreamDeck-Setup-x64.exe" }
+        )
+        foreach ($Installer in $Installers) {
+            Write-Host "Compiling $($Installer.Filename) via $IsccExe..." -ForegroundColor Cyan
+            & $IsccExe "/DInstallMode=$($Installer.Mode)" "/DSourceDir=$($Installer.SourceDir)" "/DOutputDir=$DistDir" "/DAppVersion=$AppVersion" $IssPath
+            if ($LASTEXITCODE -ne 0) {
+                throw "ISCC.exe failed for $($Installer.Filename) with exit code $LASTEXITCODE"
+            }
 
-        $InstallerExe = Join-Path $DistDir "StreamDeck-Setup-x64.exe"
-        if (-not (Test-Path $InstallerExe)) {
-            throw "Expected installer output not found at $InstallerExe"
+            $InstallerExe = Join-Path $DistDir $Installer.Filename
+            if (-not (Test-Path -LiteralPath $InstallerExe -PathType Leaf)) {
+                throw "Expected installer output not found at $InstallerExe"
+            }
+            Write-Host "Installer built successfully: $InstallerExe" -ForegroundColor Green
         }
-        Write-Host "Installer built successfully: $InstallerExe" -ForegroundColor Green
     }
 } finally {
     Pop-Location

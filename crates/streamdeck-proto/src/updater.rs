@@ -787,7 +787,7 @@ fn curl_report(metadata: &[u8]) -> Result<(u16, &str)> {
     let (status, certs) = report
         .split_once('\n')
         .context("invalid curl transfer status")?;
-    Ok((status.parse()?, certs))
+    Ok((status.trim_end_matches('\r').parse()?, certs))
 }
 
 fn probe_peer_key(url: &str, pin: [u8; 32]) -> Result<String> {
@@ -1321,6 +1321,18 @@ mod tests {
     const EXECUTABLE: &[u8] = b"\x7fELF test executable";
     #[cfg(windows)]
     const EXECUTABLE: &[u8] = b"MZ\x00\x00 test executable";
+
+    #[test]
+    fn curl_report_accepts_lf_and_crlf() {
+        assert_eq!(
+            curl_report(b"\nstreamdeck-http-status:000\n").unwrap(),
+            (0, "")
+        );
+
+        let metadata = b"\r\nstreamdeck-http-status:200\r\n-----BEGIN CERTIFICATE-----\r\nexample\r\n-----END CERTIFICATE-----\r\n";
+        let certs = "-----BEGIN CERTIFICATE-----\r\nexample\r\n-----END CERTIFICATE-----\r\n";
+        assert_eq!(curl_report(metadata).unwrap(), (200, certs));
+    }
 
     struct TempDir(PathBuf);
 

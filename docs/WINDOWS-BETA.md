@@ -1,6 +1,6 @@
 # StreamDeck Windows Beta Guide
 
-StreamDeck **Windows Beta** brings the **Desktop Companion App**, **Windows Host**, and **Windows Client** to Windows 10/11 (x64) via a native installer (`StreamDeck-Setup-x64.exe`), a portable ZIP bundle (`streamdeck-windows-x64.zip`), and a standalone PowerShell installer (`scripts/install-windows.ps1`).
+StreamDeck **Windows Beta** brings the **Desktop Companion App**, **Windows Host**, and **Windows Client** to Windows 10/11 (x64) via separate Host + Companion and Client installers, the all-in-one installer (`StreamDeck-Setup-x64.exe`), a portable ZIP bundle (`streamdeck-windows-x64.zip`), and a standalone PowerShell installer (`scripts/install-windows.ps1`).
 
 ---
 
@@ -12,6 +12,8 @@ StreamDeck **Windows Beta** brings the **Desktop Companion App**, **Windows Host
 | **Windows Host** | `streamdeck-host.exe` | Stream this Windows PC to a Steam Deck or another PC using DXGI Desktop Duplication, GPU hardware encoding (AMD AMF / NVIDIA NVENC / Intel QSV / Media Foundation), WASAPI2 loopback audio, and Steam library/shortcut discovery. |
 | **Windows Client** | `streamdeck-client.exe` | Stream games from a Linux or Windows host to this Windows PC with the built-in Steam Game Launcher. |
 | **Windows Installer** | `StreamDeck-Setup-x64.exe` | Inno Setup 6 installer with Start Menu/Desktop shortcuts, optional Host login autostart, optional Windows Firewall rules, and WebView2 check. |
+| **Windows Beta Host Installer** | `StreamDeck-Host-Setup-x64-beta.exe` | Installs the Windows Host and Companion App. |
+| **Windows Beta Client Installer** | `StreamDeck-Client-Setup-x64-beta.exe` | Installs the Windows Client with fullscreen and windowed Start Menu shortcuts. |
 | **PowerShell Installer** | `scripts/install-windows.ps1` | Scripted install & uninstall for portable or CI-staged bundles. |
 
 ---
@@ -27,14 +29,17 @@ StreamDeck **Windows Beta** brings the **Desktop Companion App**, **Windows Host
 
 ## Installation & Removal
 
-### Option 1 — Graphical Installer (`StreamDeck-Setup-x64.exe`)
+### Option 1 — Graphical Installers
 
-1. Download and run `StreamDeck-Setup-x64.exe` (installs per-user under `%LOCALAPPDATA%\Programs\StreamDeck` without requiring admin rights unless adding firewall rules).
-2. Choose optional tasks:
-   - **Create a desktop shortcut**
-   - **Start StreamDeck Host when I sign in to Windows** (adds `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\StreamDeckHost` when `streamdeck-host.exe` is included)
-   - **Add Windows Defender Firewall rules** (`UDP 47998`, `TCP 47990`, `UDP 47991-47995`)
-3. Uninstall anytime from **Windows Settings → Apps → Installed apps** (`StreamDeck (Windows Beta)`).
+Download the installer for your PC from GitHub Releases. Each installs per user under `%LOCALAPPDATA%\Programs`.
+
+| Installer | Install folder and entry under **Windows Settings → Apps → Installed apps** |
+| :--- | :--- |
+| `StreamDeck-Setup-x64.exe` | `StreamDeck` · **StreamDeck (Windows Beta)** |
+| `StreamDeck-Host-Setup-x64-beta.exe` | `StreamDeck Host` · **StreamDeck Host (Windows Beta)** |
+| `StreamDeck-Client-Setup-x64-beta.exe` | `StreamDeck Client` · **StreamDeck Client (Windows Beta)** |
+
+The separate Host and Client installers can coexist. All installers offer a desktop shortcut. The Host and all-in-one installers also offer Host login autostart and optional Windows Defender Firewall rules, which require elevation.
 
 ### Option 2 — PowerShell Installer (`scripts/install-windows.ps1`)
 
@@ -89,7 +94,7 @@ Prerequisites: Rust (`x86_64-pc-windows-msvc`), GStreamer MSVC x64 (Runtime + De
 # Build portable bundle (dist\streamdeck-windows-x64 and dist\streamdeck-windows-x64.zip)
 .\scripts\build-windows.ps1 -GstRoot "C:\gstreamer\1.0\msvc_x86_64" -Sdl2Root "C:\SDL2-2.32.4"
 
-# Also compile StreamDeck-Setup-x64.exe via Inno Setup 6
+# Also compile the Host, Client, and all-in-one installers via Inno Setup 6
 .\scripts\build-windows.ps1 -GstRoot "C:\gstreamer\1.0\msvc_x86_64" -Sdl2Root "C:\SDL2-2.32.4" -BuildInstaller
 ```
 

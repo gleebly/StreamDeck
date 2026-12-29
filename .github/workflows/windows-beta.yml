@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -116,12 +116,31 @@ jobs:
             choco install innosetup -y --no-progress
           }
 
-      - name: Stage portable bundle & compile Inno Setup installer
+      - name: Stage portable bundle & compile Inno Setup installers
         run: .\scripts\build-windows.ps1 -GstRoot "$env:GST_ROOT" -Sdl2Root "$env:SDL2_ROOT" -BuildInstaller
 
       - name: Verify build artifacts
         run: |
-          Get-Item dist\StreamDeck-Setup-x64.exe, dist\streamdeck-windows-x64.zip | Format-Table Name, Length
+          Get-Item -LiteralPath @(
+            'dist\StreamDeck-Host-Setup-x64-beta.exe'
+            'dist\StreamDeck-Client-Setup-x64-beta.exe'
+            'dist\StreamDeck-Setup-x64.exe'
+            'dist\streamdeck-windows-x64.zip'
+          ) -ErrorAction Stop | Format-Table Name, Length
+
+      - name: Upload StreamDeck-Host-Setup-x64-beta.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: StreamDeck-Host-Setup-x64-beta
+          path: dist/StreamDeck-Host-Setup-x64-beta.exe
+          if-no-files-found: error
+
+      - name: Upload StreamDeck-Client-Setup-x64-beta.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: StreamDeck-Client-Setup-x64-beta
+          path: dist/StreamDeck-Client-Setup-x64-beta.exe
+          if-no-files-found: error
 
       - name: Upload StreamDeck-Setup-x64.exe
         uses: actions/upload-artifact@v4
@@ -136,3 +155,25 @@ jobs:
           name: streamdeck-windows-x64
           path: dist/streamdeck-windows-x64.zip
           if-no-files-found: error
+
+      - name: Publish Windows Beta installers to GitHub Release
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $releaseTag = gh release list --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName'
+          if ($LASTEXITCODE -ne 0) {
+            throw "GitHub Release lookup failed with exit code $LASTEXITCODE"
+          }
+          $tag = ([string]$releaseTag).Trim()
+          if (-not $tag) { $tag = "v0.1.0" }
+
+          gh release view -- "$tag" | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not find GitHub Release for tag '$tag'"
+          }
+
+          gh release upload "$tag" dist\StreamDeck-Host-Setup-x64-beta.exe dist\StreamDeck-Client-Setup-x64-beta.exe dist\StreamDeck-Setup-x64.exe dist\streamdeck-windows-x64.zip --clobber
+          if ($LASTEXITCODE -ne 0) {
+            throw "GitHub Release upload for '$tag' failed with exit code $LASTEXITCODE"
+          }
