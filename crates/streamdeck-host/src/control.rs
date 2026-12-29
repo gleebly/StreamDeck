@@ -107,6 +107,8 @@ pub enum DisconnectTarget {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum JsonControlReq {
     GetState {},
+    CheckUpdate {},
+    ApplyUpdate {},
     UpdateConfig { patch: ConfigPatch },
     ListDevices {},
     RenameDevice { kind: DeviceKindParam, id: String, name: String },
@@ -766,6 +768,8 @@ mod tests {
         use JsonControlReq::*;
         let parse = |s: &str| serde_json::from_str::<JsonControlReq>(s);
         assert_eq!(parse(r#"{"op":"get_state"}"#).unwrap(), GetState {});
+        assert_eq!(parse(r#"{"op":"check_update"}"#).unwrap(), CheckUpdate {});
+        assert_eq!(parse(r#"{"op":"apply_update"}"#).unwrap(), ApplyUpdate {});
         assert_eq!(parse(r#"{"op":"list_devices"}"#).unwrap(), ListDevices {});
         assert_eq!(parse(r#"{"op":"shutdown"}"#).unwrap(), Shutdown {});
         assert_eq!(
@@ -799,6 +803,9 @@ mod tests {
             r#"{"op":"reboot"}"#,
             r#"{"op":"GetState"}"#,
             r#"{"op":"get_state","extra":1}"#,
+            r#"{"op":"shutdown","extra":1}"#,
+            r#"{"op":"check_update","extra":1}"#,
+            r#"{"op":"apply_update","extra":1}"#,
             r#"{"op":"shutdown","extra":1}"#,
             r#"{"op":"list_devices","kind":"native"}"#,
             r#"{"op":"remove_device","kind":"usb","id":"cd"}"#,

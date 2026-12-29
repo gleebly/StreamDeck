@@ -447,3 +447,42 @@ input[type="range"] { width: 100%; max-width: 520px; accent-color: var(--accent)
   .switch { border: 2px solid CanvasText; }
   .switch:checked { background: Highlight; }
 }
+
+/* Compact shell and update/telemetry surfaces. */
+:root { --bg: #070b14; --bg-2: #0b0f1a; --accent-ink: #041322; }
+.tab, .pairing-alerts, main > .banner { max-width: 1160px; margin-left: auto; margin-right: auto; }
+.telemetry, .stream-version { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.tag-warn { color: var(--warn); background: rgba(251, 191, 36, 0.12); border-color: rgba(251, 191, 36, 0.4); }
+.banner-update { background: rgba(56, 189, 248, 0.1); border-color: rgba(56, 189, 248, 0.45); }
+.banner-update > .icon { color: var(--accent); }
+.banner-body { min-width: 0; }
+.update-notes { overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; color: var(--text-2); }
+.qc-tabs { margin-bottom: 0; }
+input[type="search"] { min-height: 42px; padding: 8px 12px; border-radius: var(--radius-small); background: var(--bg-2); border: 1px solid var(--control-border); color: var(--text); max-width: 420px; width: 100%; }
+body { font-variant-numeric: tabular-nums; }
+@media (max-width: 980px) {
+  .shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .sidebar { display: grid; grid-template-columns: 1fr auto; gap: 8px; padding: 10px 16px; border-right: 0; border-bottom: 1px solid var(--border); min-width: 0; }
+  .brand { padding: 0 4px; }
+  .host-pill { grid-column: 2; grid-row: 1; margin: 0; padding: 6px 10px; }
+  .sidebar nav { grid-column: 1 / -1; min-width: 0; overflow-x: auto; overscroll-behavior: contain; }
+  .nav-list { flex-direction: row; flex-wrap: nowrap; width: max-content; }
+  .nav-item { width: auto; white-space: nowrap; }
+  .grid, .check-list { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 639px) {
+  .sidebar { padding: 8px 12px; }
+  .brand-name { font-size: 16px; }
+  .host-pill { font-size: 12px; }
+  .nav-list li { flex: none; }
+  main { min-width: 0; }
+  .btn, .btn-small { min-height: 44px; }
+  .actions > .btn, .device-actions > .btn, .dialog-actions > .btn { flex: 1 1 100%; }
+  .dialog-actions { flex-wrap: wrap; }
+  .save-bar { bottom: 0; }
+  .save-bar .btn { flex: 1; }
+  .qc-tabs { flex-wrap: nowrap; overflow-x: auto; overscroll-behavior: contain; }
+  .qc-tabs .tab-btn { flex: 0 0 auto; padding: 0 12px; }
+  input[type="search"], input[type="text"], input[type="number"], select { font-size: 16px; }
+  .banner-update .btn { flex: 1 1 auto; }
+}

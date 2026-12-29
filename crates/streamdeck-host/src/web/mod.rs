@@ -21,6 +21,7 @@ mod tls;
 pub use auth::{BrowserDevice, Clients, PendingWebPairing};
 pub use session::WebSource;
 
+use crate::updater::{HostUpdater, cert_sha256};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use session::{StreamParams, WebSession};
@@ -30,6 +31,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use streamdeck_proto::{
+    PROTOCOL_VERSION,
+    crypto::derive_key,
+    updater::{hex_decode, hex_encode, verify_device_auth_header},
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -56,6 +62,42 @@ const CLIENT_DEADLINE: Duration = Duration::from_secs(15);
 /// take it.
 const ANSWER_DEADLINE: Duration = Duration::from_secs(30);
 const SEND_DEADLINE: Duration = Duration::from_secs(5);
+const OTA_SEND_DEADLINE: Duration = Duration::from_secs(60);
+
+pub struct DeviceKeys {
+    devices_file: PathBuf,
+    legacy_key: Option<[u8; 32]>,
+}
+
+impl DeviceKeys {
+    pub fn new(devices_file: PathBuf, psk: &str) -> Self {
+        let legacy_key = (!psk.is_empty()).then(|| {
+            Self::decode_key(psk).unwrap_or_else(|| derive_key(psk, "streamdeck-ota-auth-v1"))
+        });
+        Self { devices_file, legacy_key }
+    }
+
+    fn decode_key(key: &str) -> Option<[u8; 32]> {
+        hex_decode(key).ok()?.try_into().ok()
+    }
+
+    fn authorizes(&self, header: &str, now: u64) -> bool {
+        let Some((id, _)) = header.strip_prefix("Device ").and_then(|fields| fields.split_once(':')) else {
+            return false;
+        };
+        if id == "legacy" || id == "psk" {
+            return verify_device_auth_header(header, now, |_| self.legacy_key).is_some();
+        }
+        // The store validates the file and gives native pairing and revocation immediate effect.
+        if id.len() != 16 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return false;
+        }
+        let devices = crate::devices::DeviceStore::load_from(self.devices_file.clone());
+        devices.authenticate("", |key| {
+            verify_device_auth_header(header, now, |_| Self::decode_key(key)).is_some()
+        }).is_some_and(|auth| auth.device_id.as_deref() == Some(id))
+    }
+}
 
 pub struct WebOptions {
     pub port: u16,
@@ -66,10 +108,13 @@ pub struct WebOptions {
     pub input: bool,
     /// Configured friendly host name (shared with the launcher); `None` falls back to the system hostname.
     pub host_name: Arc<Mutex<Option<String>>>,
+    pub updater: Option<Arc<HostUpdater>>,
+    pub device_keys: Option<Arc<DeviceKeys>>,
 }
 
 struct Server {
     tls: tokio_rustls::TlsAcceptor,
+    cert_sha256: Option<[u8; 32]>,
     connections: Arc<ConnectionLimits>,
     pairing: Mutex<auth::Pairing>,
     clients: auth::Clients,
@@ -81,7 +126,7 @@ struct Server {
 }
 
 /// The browser stream that runs, for the local control socket.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ActiveWebSessionInfo {
     pub session_id: u64,
     /// The paired browser's id (the first 16 characters of `client_hash`).
@@ -95,6 +140,9 @@ pub struct ActiveWebSessionInfo {
     pub fps: u32,
     pub codec: String,
     pub kbps: u32,
+    pub applied_kbps: u32,
+    pub rtt_ms: f32,
+    pub loss_pct: f32,
 }
 
 /// How long stopping the server waits for work already handed to blocking threads (a stream starting).
@@ -119,10 +167,10 @@ impl WebServer {
         let session = self.server.session.lock().unwrap_or_else(|e| e.into_inner());
         let active = session.as_ref().filter(|s| !s.has_ended())?;
         let id = active.id;
-        let kbps = active.live_kbps();
         let info = self.server.session_info.lock().unwrap_or_else(|e| e.into_inner());
         info.as_ref().filter(|i| i.session_id == id).cloned().map(|mut i| {
-            i.kbps = kbps;
+            i.kbps = active.live_kbps();
+            (i.applied_kbps, i.rtt_ms, i.loss_pct) = active.live_telemetry();
             i
         })
     }
@@ -166,6 +214,10 @@ impl WebServer {
 
     pub fn port(&self) -> u16 {
         self.server.opts.port
+    }
+
+    pub fn ota_cert_sha256(&self) -> Option<[u8; 32]> {
+        self.server.cert_sha256
     }
 }
 
@@ -242,11 +294,13 @@ pub fn start(opts: WebOptions) -> Result<WebServer> {
 }
 
 /// `start`, with the certificate and the paired browsers kept in `dir`.
-fn start_in(opts: WebOptions, dir: &std::path::Path) -> Result<WebServer> {
+fn start_in(mut opts: WebOptions, dir: &std::path::Path) -> Result<WebServer> {
     let tls = tls::acceptor(dir)?;
     let listener = bind(opts.port, opts.local_only)?;
+    opts.port = listener.local_addr()?.port();
     let server = Arc::new(Server {
         tls,
+        cert_sha256: cert_sha256(dir),
         connections: Arc::new(ConnectionLimits::new(MAX_CONNECTIONS, MAX_CONNECTIONS_PER_PEER)),
         pairing: Mutex::default(),
         clients: auth::Clients::new(dir.join("web-clients")),
@@ -428,7 +482,7 @@ struct Request {
     host: Option<String>,
     origin: Option<String>,
     content_type: Option<String>,
-    bearer: Option<String>,
+    authorization: Option<String>,
     body: Vec<u8>,
 }
 
@@ -467,7 +521,7 @@ async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Option<Req
             host: header("host"),
             origin: header("origin"),
             content_type: header("content-type"),
-            bearer: header("authorization").and_then(|v| v.strip_prefix("Bearer ").map(|t| t.trim().to_string())),
+            authorization: header("authorization"),
             body: buf[head_len..].to_vec(),
         };
         while request.body.len() < length {
@@ -485,18 +539,25 @@ struct Response {
     content_type: &'static str,
     body: Vec<u8>,
     location: Option<String>,
+    download: Option<Download>,
+}
+
+struct Download {
+    file: tokio::fs::File,
+    size: u64,
+    blake3: String,
 }
 
 impl Response {
     fn json(status: u16, value: serde_json::Value) -> Self {
-        Self { status, content_type: "application/json", body: value.to_string().into_bytes(), location: None }
+        Self { status, content_type: "application/json", body: value.to_string().into_bytes(), location: None, download: None }
     }
 
     fn error(status: u16, message: impl std::fmt::Display) -> Self {
         Self::json(status, serde_json::json!({ "error": message.to_string() }))
     }
 
-    fn bytes(&self) -> Vec<u8> {
+    fn head(&self) -> String {
         let reason = match self.status {
             200 => "OK",
             204 => "No Content",
@@ -510,6 +571,7 @@ impl Response {
             429 => "Too Many Requests",
             _ => "Error",
         };
+        let length = self.download.as_ref().map_or(self.body.len() as u64, |download| download.size);
         let mut head = format!(
             "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\
              Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
@@ -517,15 +579,28 @@ impl Response {
              media-src 'self' blob:; frame-ancestors 'none'\r\n",
             self.status,
             self.content_type,
-            self.body.len()
+            length,
         );
         if let Some(location) = &self.location {
             head.push_str(&format!("Location: {location}\r\n"));
         }
+        if let Some(download) = &self.download {
+            head.push_str(&format!("X-StreamDeck-Blake3: {}\r\n", download.blake3));
+        }
         head.push_str("\r\n");
-        let mut out = head.into_bytes();
-        out.extend_from_slice(&self.body);
-        out
+        head
+    }
+
+    async fn send<S: AsyncWrite + Unpin>(self, mut stream: S) -> Result<()> {
+        stream.write_all(self.head().as_bytes()).await?;
+        if let Some(download) = self.download {
+            let sent = tokio::io::copy(&mut download.file.take(download.size), &mut stream).await?;
+            anyhow::ensure!(sent == download.size, "OTA client binary was truncated during transfer");
+        } else {
+            stream.write_all(&self.body).await?;
+        }
+        stream.shutdown().await?;
+        Ok(())
     }
 }
 
@@ -544,10 +619,9 @@ async fn redirect_to_https(mut stream: TcpStream, port: u16) -> Result<()> {
         content_type: "text/plain",
         body: b"StreamDeck needs https\n".to_vec(),
         location: Some(format!("https://{host}:{port}/")),
+        download: None,
     };
-    stream.write_all(&response.bytes()).await?;
-    let _ = stream.shutdown().await;
-    Ok(())
+    response.send(stream).await
 }
 
 /// `example:47990` -> `example`, `[fe80::1]:47990` -> `[fe80::1]`.
@@ -561,13 +635,10 @@ fn host_without_port(host: &str) -> &str {
     }
 }
 
-async fn answer<S: AsyncWrite + Unpin>(server: &Arc<Server>, mut stream: S, request: Request, peer: SocketAddr) {
+async fn answer<S: AsyncWrite + Unpin>(server: &Arc<Server>, stream: S, request: Request, peer: SocketAddr) {
     let Ok(response) = tokio::time::timeout(ANSWER_DEADLINE, route(server, request, peer)).await else { return };
-    let send = async {
-        stream.write_all(&response.bytes()).await?;
-        stream.shutdown().await
-    };
-    let _ = tokio::time::timeout(SEND_DEADLINE, send).await;
+    let deadline = if response.download.is_some() { OTA_SEND_DEADLINE } else { SEND_DEADLINE };
+    let _ = tokio::time::timeout(deadline, response.send(stream)).await;
 }
 
 /// A page from any other site can make the browser send requests here too. Those whose `Origin` is not this page are
@@ -653,7 +724,9 @@ async fn route(server: &Arc<Server>, request: Request, peer: SocketAddr) -> Resp
         log::debug!("Browser server: refused {} {} from {peer}", request.method, request.path);
         return refused;
     }
-    let client = request.bearer.as_deref().and_then(|t| server.clients.identify(t));
+    let client = request.authorization.as_deref()
+        .and_then(|header| header.strip_prefix("Bearer "))
+        .and_then(|token| server.clients.identify(token.trim()));
     let paired = client.is_some();
     let path = request.path.split('?').next().unwrap_or("/");
     match (request.method.as_str(), path) {
@@ -662,15 +735,17 @@ async fn route(server: &Arc<Server>, request: Request, peer: SocketAddr) -> Resp
             content_type: "text/html; charset=utf-8",
             body: INDEX_HTML.as_bytes().to_vec(),
             location: None,
+            download: None,
         },
         ("GET", "/app.js") => Response {
             status: 200,
             content_type: "text/javascript; charset=utf-8",
             body: APP_JS.as_bytes().to_vec(),
             location: None,
+            download: None,
         },
         ("GET", "/favicon.ico") => {
-            Response { status: 204, content_type: "text/plain", body: Vec::new(), location: None }
+            Response { status: 204, content_type: "text/plain", body: Vec::new(), location: None, download: None }
         }
         ("GET", "/api/status") => {
             let host = server
@@ -681,6 +756,7 @@ async fn route(server: &Arc<Server>, request: Request, peer: SocketAddr) -> Resp
                 .clone()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(hostname);
+            let update = server.opts.updater.as_ref().map(|updater| updater.release_status()).unwrap_or_default();
             Response::json(
                 200,
                 serde_json::json!({
@@ -689,8 +765,14 @@ async fn route(server: &Arc<Server>, request: Request, peer: SocketAddr) -> Resp
                     "input": server.opts.input,
                     "audio": server.opts.audio,
                     "av1": session::can_send_av1(),
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "update_available": update.update_available,
+                    "latest_version": update.latest_version,
                 }),
             )
+        }
+        ("GET", "/api/update/manifest" | "/api/update/client") => {
+            ota_response(server, request.authorization.as_deref(), path == "/api/update/client").await
         }
         ("POST", "/api/pair/request") => request_code(server, peer).await,
         ("POST", "/api/pair") => {
@@ -772,6 +854,54 @@ async fn route(server: &Arc<Server>, request: Request, peer: SocketAddr) -> Resp
         }
         _ => Response::error(404, "Not found"),
     }
+}
+
+async fn ota_response(server: &Arc<Server>, header: Option<&str>, download: bool) -> Response {
+    let (Some(header), Some(keys)) = (header, &server.opts.device_keys) else {
+        return Response::error(401, "A valid Device authorization header is required");
+    };
+    let header = header.to_owned();
+    let keys = Arc::clone(keys);
+    let updater = server.opts.updater.clone();
+    tokio::task::spawn_blocking(move || {
+        if !keys.authorizes(&header, crate::now_unix()) {
+            return Response::error(401, "A valid Device authorization header is required");
+        }
+        let client = updater.and_then(|updater| updater.open_ota_client());
+        if !download {
+            return Response::json(200, match client {
+                Some((info, _)) => serde_json::json!({
+                    "version": info.version,
+                    "protocol": PROTOCOL_VERSION,
+                    "size": info.size,
+                    "blake3": hex_encode(&info.blake3),
+                    "available": true,
+                }),
+                None => serde_json::json!({
+                    "version": null,
+                    "protocol": PROTOCOL_VERSION,
+                    "size": 0,
+                    "blake3": null,
+                    "available": false,
+                }),
+            });
+        }
+        let Some((info, file)) = client else {
+            return Response::error(404, "No client update binary is available");
+        };
+        log::debug!("Serving the LAN OTA binary from {}", info.path.display());
+        Response {
+            status: 200,
+            content_type: "application/octet-stream",
+            body: Vec::new(),
+            location: None,
+            download: Some(Download {
+                file: tokio::fs::File::from_std(file),
+                size: info.size,
+                blake3: hex_encode(&info.blake3),
+            }),
+        }
+    }).await.unwrap_or_else(|_| Response::error(500, "The PC failed"))
 }
 
 async fn request_code(server: &Arc<Server>, peer: SocketAddr) -> Response {
@@ -862,18 +992,27 @@ async fn start_session(
     let input = body.input && server.opts.input;
     let server = Arc::clone(server);
     tokio::task::spawn_blocking(move || {
+        let update_stream = match &server.opts.updater {
+            Some(updater) => match updater.begin_stream() {
+                Some(permit) => Some(permit),
+                None => return Response::error(409, "The host is applying an update"),
+            },
+            None => None,
+        };
         // One browser stream at a time: a new one (say, after a reload) replaces the old.
         let old = server.session.lock().unwrap_or_else(|e| e.into_inner()).take();
         drop(old);
         let id = server.next_id.fetch_add(1, Ordering::Relaxed);
         log::info!("Browser stream {id} for {peer}, which decodes {codecs}");
         match WebSession::start(id, &server.opts.source, params, input) {
-            Ok((session, sdp)) => {
+            Ok((mut session, sdp)) => {
+                session.update_stream = update_stream;
                 let video = session.video.clone();
                 let width = session.width;
                 let height = session.height;
                 let fps = session.fps;
                 let kbps = session.live_kbps();
+                let (applied_kbps, rtt_ms, loss_pct) = session.live_telemetry();
                 let info = ActiveWebSessionInfo {
                     session_id: id,
                     client_id: client_hash.get(..16).unwrap_or(&client_hash).to_string(),
@@ -888,6 +1027,9 @@ async fn start_session(
                     fps: u32::from(fps),
                     codec: video.clone(),
                     kbps,
+                    applied_kbps,
+                    rtt_ms,
+                    loss_pct,
                 };
                 let mut slot = server.session.lock().unwrap_or_else(|e| e.into_inner());
                 *slot = Some(session);
@@ -989,7 +1131,7 @@ mod tests {
         let mut reader: &[u8] = raw;
         let r = read_request(&mut reader).await.unwrap().unwrap();
         assert_eq!((r.method.as_str(), r.path.as_str()), ("POST", "/api/pair"));
-        assert_eq!(r.bearer.as_deref(), Some("abc"));
+        assert_eq!(r.authorization.as_deref(), Some("Bearer abc"));
         assert_eq!(r.host.as_deref(), Some("pc:47990"));
         assert_eq!(r.body, b"hello");
     }
@@ -1001,7 +1143,7 @@ mod tests {
             host: host.map(str::to_owned),
             origin: origin.map(str::to_owned),
             content_type: content_type.map(str::to_owned),
-            bearer: None,
+            authorization: None,
             body: Vec::new(),
         }
     }
@@ -1086,6 +1228,8 @@ mod tests {
             audio: false,
             input: false,
             host_name: Arc::default(),
+            updater: None,
+            device_keys: None,
         };
         let first = start_in(opts(), &dir).unwrap();
         // It is serving: plain HTTP is sent on to HTTPS.
@@ -1122,6 +1266,9 @@ mod tests {
             fps: 60,
             codec: "H.264".into(),
             kbps: 20_000,
+            applied_kbps: 19_000,
+            rtt_ms: 4.2,
+            loss_pct: 0.5,
         }
     }
 
@@ -1158,6 +1305,9 @@ mod tests {
         let json = serde_json::to_value(info(3, &"ef".repeat(32))).unwrap();
         assert_eq!(json["client_id"], "efefefefefefefef");
         assert_eq!((json["width"].as_u64(), json["codec"].as_str()), (Some(1920), Some("H.264")));
+        assert_eq!(json["applied_kbps"], 19_000);
+        assert_eq!(json["rtt_ms"], serde_json::json!(4.2_f32));
+        assert_eq!(json["loss_pct"], 0.5);
     }
 
     #[tokio::test]
@@ -1166,6 +1316,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let server = Arc::new(Server {
             tls: tls::acceptor(&dir).unwrap(),
+            cert_sha256: cert_sha256(&dir),
             connections: Arc::new(ConnectionLimits::new(MAX_CONNECTIONS, MAX_CONNECTIONS_PER_PEER)),
             pairing: Mutex::default(),
             clients: auth::Clients::new(dir.join("web-clients")),
@@ -1179,6 +1330,8 @@ mod tests {
                 audio: false,
                 input: false,
                 host_name: Arc::default(),
+                updater: None,
+                device_keys: None,
             },
         });
         let peer: SocketAddr = "192.168.5.30:50000".parse().unwrap();
@@ -1203,6 +1356,10 @@ mod tests {
         status.path = "/api/status".into();
         let body = String::from_utf8(route(&server, status, peer).await.body).unwrap();
         assert!(!body.contains(&code), "{body}");
+        let status: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(status["update_available"], false);
+        assert!(status.get("latest_version").unwrap().is_null());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1213,6 +1370,7 @@ mod tests {
         let host_name = Arc::new(Mutex::new(None));
         let server = Arc::new(Server {
             tls: tls::acceptor(&dir).unwrap(),
+            cert_sha256: cert_sha256(&dir),
             connections: Arc::new(ConnectionLimits::new(MAX_CONNECTIONS, MAX_CONNECTIONS_PER_PEER)),
             pairing: Mutex::default(),
             clients: auth::Clients::new(dir.join("web-clients")),
@@ -1226,6 +1384,8 @@ mod tests {
                 audio: false,
                 input: false,
                 host_name: Arc::clone(&host_name),
+                updater: None,
+                device_keys: None,
             },
         });
         let peer: SocketAddr = "192.168.5.30:50000".parse().unwrap();
@@ -1250,5 +1410,102 @@ mod tests {
         *host_name.lock().unwrap() = None;
         assert_eq!(fetch_host().await, fallback);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn status_reflects_a_checked_release_and_ota_routes_require_the_paired_key() {
+        use crate::devices::{DeviceKind, DeviceStore};
+        use streamdeck_proto::updater::make_device_auth_header;
+
+        let dir = std::env::temp_dir().join(format!("streamdeck-web-ota-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("updates")).unwrap();
+        let release = dir.join("release.json");
+        std::fs::write(&release, r#"{"tag_name":"v99.0.0","assets":[]}"#).unwrap();
+        let binary = b"\x7fELF update test";
+        let path = dir.join("updates/streamdeck-client");
+        std::fs::write(&path, binary).unwrap();
+        std::fs::write(path.with_extension("version"), "99.0.0").unwrap();
+        let updater = Arc::new(HostUpdater::test_at(&dir, Some(&release)));
+        let devices_file = dir.join("devices.json");
+        let mut devices = DeviceStore::load_from(devices_file.clone());
+        let (deck, key) = devices.add_device("Deck", DeviceKind::SteamDeck, None).unwrap();
+        let (other, _) = devices.add_device("Other", DeviceKind::SteamDeck, None).unwrap();
+        let key = DeviceKeys::decode_key(&key).unwrap();
+        let psk = "test legacy PSK";
+        let web = start_in(WebOptions {
+            port: 0,
+            local_only: true,
+            source: WebSource::Fixed(crate::video::VideoSource::TestPattern),
+            audio: false,
+            input: false,
+            host_name: Arc::default(),
+            updater: Some(Arc::clone(&updater)),
+            device_keys: Some(Arc::new(DeviceKeys::new(devices_file, psk))),
+        }, &dir).unwrap();
+        let peer: SocketAddr = "192.168.5.30:50000".parse().unwrap();
+        let get = |path: &str, authorization| Request {
+            path: path.into(),
+            authorization,
+            ..request("GET", Some("pc:47990"), None, None)
+        };
+
+        updater.check_now();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while updater.release_status().state == "checking" {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let status = route(&web.server, get("/api/status", None), peer).await;
+        assert_eq!(status.status, 200);
+        let status: serde_json::Value = serde_json::from_slice(&status.body).unwrap();
+        assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(status["update_available"], true);
+        assert_eq!(status["latest_version"], "99.0.0");
+
+        let now = crate::now_unix();
+        let auth = make_device_auth_header(&deck.id, &key, now);
+        for route_path in ["/api/update/manifest", "/api/update/client"] {
+            for unauthorized in [
+                None,
+                Some("Bearer browser_token".into()),
+                Some(make_device_auth_header(&deck.id, &key, now - 301)),
+                Some(make_device_auth_header(&other.id, &key, now)),
+                Some(make_device_auth_header(&deck.id, &[7; 32], now)),
+            ] {
+                let response = route(&web.server, get(route_path, unauthorized), peer).await;
+                assert_eq!(response.status, 401, "{route_path}");
+                assert!(response.download.is_none());
+            }
+        }
+
+        let hash = blake3::hash(binary).to_hex().to_string();
+        let manifest = route(&web.server, get("/api/update/manifest", Some(auth.clone())), peer).await;
+        assert_eq!(manifest.status, 200);
+        let manifest: serde_json::Value = serde_json::from_slice(&manifest.body).unwrap();
+        assert_eq!(manifest, serde_json::json!({
+            "available": true, "version": "99.0.0", "protocol": PROTOCOL_VERSION,
+            "size": binary.len(), "blake3": hash,
+        }));
+
+        let download = route(&web.server, get("/api/update/client", Some(auth.clone())), peer).await;
+        assert_eq!(download.status, 200);
+        let (stream, mut reader) = tokio::io::duplex(256);
+        let send = tokio::spawn(download.send(stream));
+        let mut raw = Vec::new();
+        reader.read_to_end(&mut raw).await.unwrap();
+        send.await.unwrap().unwrap();
+        let head_end = raw.windows(4).position(|part| part == b"\r\n\r\n").unwrap() + 4;
+        let head = std::str::from_utf8(&raw[..head_end]).unwrap();
+        assert!(head.contains("Content-Type: application/octet-stream\r\n"));
+        assert!(head.contains(&format!("X-StreamDeck-Blake3: {hash}\r\n")));
+        assert_eq!(&raw[head_end..], binary);
+
+        let legacy_auth = make_device_auth_header("legacy", &derive_key(psk, "streamdeck-ota-auth-v1"), now);
+        assert_eq!(route(&web.server, get("/api/update/manifest", Some(legacy_auth)), peer).await.status, 200);
+        assert!(devices.remove_device(&deck.id).unwrap());
+        assert_eq!(route(&web.server, get("/api/update/client", Some(auth)), peer).await.status, 401);
+        drop(web);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

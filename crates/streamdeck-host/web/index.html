@@ -34,8 +34,8 @@
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
-  @media (min-aspect-ratio: 4/3) and (min-height: 480px) { html { font-size: 2.5vh; } }
-  @media (min-aspect-ratio: 4/3) and (min-height: 1760px) { html { font-size: 44px; } }
+  @media (min-height: 480px) { html[data-device="tv"] { font-size: 2.5vh; } }
+  @media (min-height: 1760px) { html[data-device="tv"] { font-size: 44px; } }
   html, body { margin: 0; width: 100%; height: 100%; background: #000; color: var(--text); overflow: hidden; }
   body { font: 400 1rem/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
 
@@ -434,6 +434,57 @@
     button.big { font-size: 1.05rem; min-height: 2.75rem; }
     .drawer .list > button { padding: 0.36rem 0.6rem; }
   }
+  html[data-device="desktop"] { font-size: 16px; --focus: #38bdf8; }
+  html[data-device="mobile"] { font-size: 16px; --focus: #38bdf8; }
+  html, body { height: 100%; height: 100dvh; }
+  body.fit-stretch video { object-fit: fill; }
+  html[data-device="mobile"] .screen { padding: 12px; padding-top: calc(12px + env(safe-area-inset-top, 0px)); padding-right: calc(12px + env(safe-area-inset-right, 0px)); padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px)); padding-left: calc(12px + env(safe-area-inset-left, 0px)); }
+  html[data-device="mobile"] button { min-height: 44px; }
+  html[data-device="mobile"] #menuButton { top: 12px; top: calc(12px + env(safe-area-inset-top, 0px)); right: 12px; right: calc(12px + env(safe-area-inset-right, 0px)); opacity: .9; pointer-events: auto; }
+  html[data-device="mobile"] #stats { top: 12px; top: calc(12px + env(safe-area-inset-top, 0px)); left: 12px; left: calc(12px + env(safe-area-inset-left, 0px)); }
+  #pairCodeInput { width: 100%; font-size: 16px; padding: 12px; margin: 8px 0; background: var(--panel-2); color: var(--text); border: 1px solid var(--border-ui); border-radius: 8px; }
+  #pairCodeInput:focus { outline: 3px solid var(--focus); outline-offset: 2px; }
+  html[data-device="tv"] .pair-direct { display: none; }
+  .desktop-only, .tv-only, .mobile-only { display: none; }
+  html[data-device="desktop"] .desktop-only, html[data-device="tv"] .tv-only, html[data-device="mobile"] .mobile-only { display: block; }
+  #stats[data-mode="compact"] .stats-metrics, #stats[data-mode="compact"] .stats-pad, #stats[data-mode="compact"] svg { display: none; }
+  #statsSpark { width: 120px; height: 24px; color: var(--accent); }
+  #oskButton { position: fixed; top: 12px; top: calc(12px + env(safe-area-inset-top, 0px)); right: 100px; margin-right: env(safe-area-inset-right, 0px); min-height: 44px; }
+  #oskInput { position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; opacity: .01; font-size: 16px; }
+  #virtualPad { position: fixed; top: 0; right: 0; bottom: 0; left: 0; top: env(safe-area-inset-top, 0px); right: env(safe-area-inset-right, 0px); bottom: env(safe-area-inset-bottom, 0px); left: env(safe-area-inset-left, 0px); pointer-events: none; touch-action: none; }
+  #virtualPad button, #virtualPad .stick { pointer-events: auto; position: absolute; touch-action: none; box-sizing: border-box; background: rgba(20, 30, 46, .86); border: 1px solid rgba(190, 211, 231, .55); box-shadow: inset 0 1px 1px rgba(255,255,255,.2), 0 4px 12px rgba(0,0,0,.35); color: #f8fafc; }
+  #virtualPad button { width: 44px; height: 44px; min-width: 44px; min-height: 44px; padding: 0; border-radius: 50%; font-weight: 700; line-height: 1; }
+  #virtualPad button.pressed { background: rgba(115, 151, 177, .95); color: #041322; box-shadow: inset 0 2px 7px rgba(0,0,0,.55), 0 0 0 2px rgba(255,255,255,.35); }
+  #virtualPad .stick { width: 76px; height: 76px; border: 2px solid #94a3b8; border-radius: 50%; }
+  #virtualPad .stick-nub { position: absolute; left: 50%; top: 50%; width: 32px; height: 32px; margin: -16px; border-radius: 50%; pointer-events: none; background: radial-gradient(circle at 35% 30%, #8296ab, #34455b 70%); box-shadow: 0 2px 5px #000a; }
+  #virtualPad .leftstick { left: 40px; bottom: 12px; } #virtualPad .rightstick { right: 40px; bottom: 12px; }
+  #virtualPad [data-pad="UP"] { left: 56px; bottom: 200px; } #virtualPad [data-pad="DOWN"] { left: 56px; bottom: 112px; }
+  #virtualPad [data-pad="LEFT"] { left: 12px; bottom: 156px; } #virtualPad [data-pad="RIGHT"] { left: 100px; bottom: 156px; }
+  #virtualPad [data-pad="Y"] { right: 56px; bottom: 200px; } #virtualPad [data-pad="A"] { right: 56px; bottom: 112px; }
+  #virtualPad [data-pad="X"] { right: 100px; bottom: 156px; } #virtualPad [data-pad="B"] { right: 12px; bottom: 156px; }
+  #virtualPad [data-pad="A"] { border-color: #34d399; } #virtualPad [data-pad="B"] { border-color: #fb7185; }
+  #virtualPad [data-pad="X"] { border-color: #38bdf8; } #virtualPad [data-pad="Y"] { border-color: #fbbf24; }
+  #virtualPad [data-pad="LB"], #virtualPad [data-pad="LT"], #virtualPad [data-pad="RB"], #virtualPad [data-pad="RT"], #virtualPad [data-pad="BACK"], #virtualPad [data-pad="START"] { top: 68px; border-radius: 16px; }
+  #virtualPad [data-pad="LB"] { left: 12px; } #virtualPad [data-pad="LT"] { left: 60px; }
+  #virtualPad [data-pad="RB"] { right: 60px; } #virtualPad [data-pad="RT"] { right: 12px; }
+  #virtualPad [data-pad="BACK"], #virtualPad [data-pad="START"] { width: 54px; font-size: 12px; }
+  #virtualPad [data-pad="BACK"] { left: calc(50% - 57px); } #virtualPad [data-pad="START"] { left: calc(50% + 3px); }
+  @media (orientation: landscape) {
+    #virtualPad .leftstick { left: 12px; } #virtualPad .rightstick { right: 12px; }
+    #virtualPad [data-pad="UP"] { left: 154px; bottom: 100px; } #virtualPad [data-pad="DOWN"] { left: 154px; bottom: 12px; }
+    #virtualPad [data-pad="LEFT"] { left: 110px; bottom: 56px; } #virtualPad [data-pad="RIGHT"] { left: 198px; bottom: 56px; }
+    #virtualPad [data-pad="Y"] { right: 154px; bottom: 100px; } #virtualPad [data-pad="A"] { right: 154px; bottom: 12px; }
+    #virtualPad [data-pad="X"] { right: 198px; bottom: 56px; } #virtualPad [data-pad="B"] { right: 110px; bottom: 56px; }
+  }
+  @media (max-width: 640px) {
+    html[data-device="mobile"] #menu { padding: 0; align-items: flex-end; }
+    html[data-device="mobile"] .drawer { max-height: 85%; border-radius: 16px 16px 0 0; padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px)); }
+  }
+  @media (max-width: 640px) and (prefers-reduced-motion: no-preference) {
+    html[data-device="mobile"] .drawer { animation: sheet-in 180ms ease-out; }
+    @keyframes sheet-in { from { transform: translateY(100%); } to { transform: translateY(0); } }
+  }
+  @media (prefers-reduced-motion: reduce) { #statsSpark { display: none; } * { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; } }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -482,6 +533,7 @@
         <p class="note">The code appears in the StreamDeck app and as a notification on the PC (or over the Steam Deck picture while it streams).</p>
       </div>
       <div>
+        <div class="pair-direct"><label for="pairCodeInput">Pairing code</label><input id="pairCodeInput" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" disabled></div>
         <div class="boxes" id="codeBoxes" aria-label="Code">
           <span></span><span></span><span></span><span></span><span></span><span></span>
         </div>
@@ -501,7 +553,9 @@
         </div>
       </div>
     </div>
-    <div class="legend" aria-hidden="true">
+    <p class="note desktop-only">Keyboard: Ctrl+Shift+M menu · F3 statistics · F11 full screen · Esc release mouse</p>
+    <p class="note mobile-only">Tap the keypad to enter your pairing code.</p>
+    <div class="legend tv-only" aria-hidden="true">
       <span class="legend-item"><span class="keycap">0–9</span>Type</span>
       <span class="legend-item"><span class="keycap">↑ ↓ ← →</span>Move</span>
       <span class="legend-item"><span class="keycap">OK</span>Select</span>
@@ -525,7 +579,7 @@
           <span class="badge accent" id="av1Badge" hidden>AV1 supported</span>
         </div>
         <p class="lead">Stream games and desktop from <span class="host"></span> to this screen.</p>
-        <div class="summary-chips" id="homeSummary" aria-label="Current stream settings"></div>
+        <p id="updateBadge" class="badge warn" hidden></p><div class="summary-chips" id="homeSummary" aria-label="Current stream settings"></div>
         <div class="home-actions">
           <button id="start" class="primary big" type="button">
             <svg class="btn-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6,4 20,12 6,20"/></svg>
@@ -560,6 +614,27 @@
           <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span>
         </button>
         <div class="section-label">Sound &amp; controls</div>
+        <button type="button" class="setting" data-setting="deviceMode">
+          <span class="name">
+            <span class="name-copy">Device mode<small>Choose a layout for this screen</small></span>
+          </span>
+          <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span>
+        </button>
+        <button type="button" class="setting" data-setting="touchMode">
+          <span class="name">
+            <span class="name-copy">Touch controls<small>Choose touchpad or gamepad</small></span>
+          </span>
+          <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span>
+        </button>
+
+        <button type="button" class="setting" data-setting="touchOpacity">
+          <span class="name"><span class="name-copy">Control opacity<small>Adjust virtual controller visibility</small></span></span>
+          <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span>
+        </button>
+        <button type="button" class="setting" data-setting="volume">
+          <span class="name"><span class="name-copy">Volume<small>Adjust playback volume</small></span></span>
+          <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span>
+        </button>
         <button type="button" class="setting" data-setting="audio">
           <span class="name"><span class="name-copy">Sound on this screen</span></span>
           <span class="value"><span class="text"></span></span>
@@ -574,7 +649,7 @@
         </button>
       </div>
     </div>
-    <div class="legend" aria-hidden="true">
+    <div class="legend tv-only" aria-hidden="true">
       <span class="legend-item"><span class="keycap">↑ ↓</span>Move</span>
       <span class="legend-item"><span class="keycap">← →</span>Change</span>
       <span class="legend-item"><span class="keycap">OK</span>Select</span>
@@ -589,9 +664,13 @@
     <span id="statsMain"></span>
   </div>
   <div class="stats-metrics" id="statsMetrics"></div>
-  <div class="stats-pad" id="statsPad"></div>
+  <div class="stats-pad" id="statsPad"></div><svg id="statsSpark" viewBox="0 0 120 24" aria-label="Recent round trip time"></svg>
 </div>
 
+<button id="oskButton" type="button" hidden>Keyboard</button><input id="oskInput" tabindex="-1" aria-label="On-screen keyboard" autocomplete="off" autocapitalize="off">
+<div id="virtualPad" hidden aria-label="Virtual controller">
+<div class="stick leftstick" data-stick="left" aria-label="Left stick"><span class="stick-nub"></span></div><div class="stick rightstick" data-stick="right" aria-label="Right stick"><span class="stick-nub"></span></div>
+<button type="button" data-pad="UP">↑</button><button type="button" data-pad="DOWN">↓</button><button type="button" data-pad="LEFT">←</button><button type="button" data-pad="RIGHT">→</button><button type="button" data-pad="A">A</button><button type="button" data-pad="B">B</button><button type="button" data-pad="X">X</button><button type="button" data-pad="Y">Y</button><button type="button" data-pad="LB">LB</button><button type="button" data-pad="LT">LT</button><button type="button" data-pad="RB">RB</button><button type="button" data-pad="RT">RT</button><button type="button" data-pad="BACK">View</button><button type="button" data-pad="START">Start</button></div>
 <button id="menuButton" type="button" tabindex="-1" hidden>
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>
   Menu
@@ -638,6 +717,34 @@
           <span class="name">
             <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
             <span class="name-copy">Screen fit</span>
+          </span>
+          <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span>
+        </button>
+        <button type="button" class="setting" data-setting="deviceMode">
+          <span class="name">
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg>
+            <span class="name-copy">Device mode<small>Choose a layout for this screen</small></span>
+          </span>
+          <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span>
+        </button>
+        <button type="button" class="setting" data-setting="touchMode">
+          <span class="name">
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 12V5a2 2 0 0 1 4 0v5m0-1a2 2 0 0 1 4 0v2m0-1a2 2 0 0 1 4 0v4c0 4-2 7-6 7h-2c-3 0-5-2-7-5l-2-3a2 2 0 0 1 3-2l2 2"/></svg>
+            <span class="name-copy">Touch controls<small>Choose touchpad or gamepad</small></span>
+          </span>
+          <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span>
+        </button>
+        <button type="button" class="setting" data-setting="touchOpacity">
+          <span class="name">
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3v18a9 9 0 0 0 0-18Z"/></svg>
+            <span class="name-copy">Control opacity<small>Adjust virtual controller visibility</small></span>
+          </span>
+          <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span>
+        </button>
+        <button type="button" class="setting" data-setting="volume">
+          <span class="name">
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4V5Zm4 4a4 4 0 0 1 0 6m3-9a8 8 0 0 1 0 12"/></svg>
+            <span class="name-copy">Volume<small>Adjust playback volume</small></span>
           </span>
           <span class="value"><span class="arrow" data-step="-1">‹</span><span class="text"></span><span class="arrow" data-step="1">›</span></span>
         </button>
@@ -721,7 +828,7 @@
       </div>
     </div>
     <div class="drawer-foot">
-      <div class="legend" aria-hidden="true">
+      <div class="legend tv-only" aria-hidden="true">
         <span class="legend-item"><span class="keycap">↑ ↓</span>Move</span>
         <span class="legend-item"><span class="keycap">← →</span>Change</span>
         <span class="legend-item"><span class="keycap">OK</span>Select</span>

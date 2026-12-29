@@ -36,6 +36,32 @@ pub enum LinkClass {
     RemoteWan,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LinkQualityGrade {
+    Excellent,
+    Good,
+    Fair,
+    Poor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BottleneckReason {
+    Clean,
+    WifiQueue,
+    PacketLoss,
+    RemoteLatency,
+    UplinkCap,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LinkQualitySummary {
+    pub grade: LinkQualityGrade,
+    pub reason: BottleneckReason,
+    pub standing_queue_ms: f32,
+    pub loss_pct: f32,
+    pub rtt_ms: f32,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct AbrDecision {
     /// Encoder target: the wire budget minus parity and packet headers.
@@ -116,6 +142,8 @@ pub struct AbrController {
     queue_limit_ms: f32,
     /// Since when the queue has been non-trivial without a break.
     queued_since: Option<Instant>,
+    /// Since when feedback has shown low loss and no standing queue.
+    clean_since: Option<Instant>,
     futile_cuts: u8,
     futile_loss_cuts: u8,
     has_cut: bool,
@@ -161,6 +189,7 @@ impl AbrController {
             unacked: VecDeque::new(),
             queue_limit_ms: QUEUE_BASE_MS,
             queued_since: None,
+            clean_since: None,
             futile_cuts: 0,
             futile_loss_cuts: 0,
             has_cut: false,
@@ -211,6 +240,47 @@ impl AbrController {
         self.wire_kbps as u32
     }
 
+    fn standing_queue_ms(&self) -> f32 {
+        self.queue_ms.iter().copied().fold(f32::MAX, f32::min)
+    }
+
+    /// Reports the strongest current impairment, with queueing winning ties over loss and RTT.
+    pub fn quality_summary(&self) -> LinkQualitySummary {
+        use BottleneckReason::*;
+        use LinkQualityGrade::*;
+
+        let standing_queue_ms = self.standing_queue_ms();
+        let loss_pct = self.loss_fast * 100.0;
+        let rtt_ms = self.current_rtt_ms();
+        let classify = |sample: f32, good, fair, poor| {
+            if sample >= poor {
+                Poor
+            } else if sample >= fair {
+                Fair
+            } else if sample >= good {
+                Good
+            } else {
+                Excellent
+            }
+        };
+        let capped = self.ceiling_kbps.is_some_and(|cap| {
+            cap > 0.0 && cap < self.max_kbps && self.wire_kbps >= cap * 0.8
+        });
+        let mut grade = Excellent;
+        let mut reason = Clean;
+        for (signal, bottleneck) in [
+            (classify(standing_queue_ms, 3.0, 9.0, 20.0), WifiQueue),
+            (classify(loss_pct, 0.5, 2.0, 5.0), PacketLoss),
+            (classify(rtt_ms, 35.0, 80.0, 150.0), RemoteLatency),
+            (if capped { Good } else { Excellent }, UplinkCap),
+        ] {
+            if signal > grade {
+                (grade, reason) = (signal, bottleneck);
+            }
+        }
+        LinkQualitySummary { grade, reason, standing_queue_ms, loss_pct, rtt_ms }
+    }
+
     /// Initialize link classification and the flight window from a pre-stream RTT probe.
     pub fn seed_initial_rtt_us(&mut self, rtt_us: u32, now: Instant) {
         let clamped = rtt_us.clamp(500, 500_000);
@@ -226,6 +296,7 @@ impl AbrController {
         self.queue_ms = [0.0; QUEUE_WINDOWS];
         self.queue_limit_ms = if self.remote_peer { 14.0 } else { QUEUE_BASE_MS };
         self.queued_since = None;
+        self.clean_since = None;
         self.futile_cuts = 0;
         self.futile_loss_cuts = 0;
         self.has_cut = false;
@@ -336,6 +407,7 @@ impl AbrController {
                 self.queue_ms.rotate_left(1);
                 self.queue_ms[QUEUE_WINDOWS - 1] = 0.0;
             }
+            self.clean_since = None;
             self.state = CongestionState::Hold;
             return self.decision(now);
         };
@@ -357,7 +429,7 @@ impl AbrController {
 
         let prev_queue_ms = self.queue_ms[QUEUE_WINDOWS - 2];
         let latest_queue_ms = self.queue_ms[QUEUE_WINDOWS - 1];
-        let standing = self.queue_ms.iter().copied().fold(f32::MAX, f32::min);
+        let standing = self.standing_queue_ms();
         let draining = latest_queue_ms < self.queue_ms[0] * 0.75;
         let queued_for = if standing < self.queue_limit_ms * 0.5 {
             self.queued_since = None;
@@ -371,6 +443,11 @@ impl AbrController {
         let base_limit = self.remote_queue_base_ms();
         let congested = !draining
             && (standing > self.queue_limit_ms || queued_for > Duration::from_millis(350));
+        if standing >= 3.0 || self.loss_fast >= 0.005 || congested {
+            self.clean_since = None;
+        } else {
+            self.clean_since.get_or_insert(now);
+        }
         self.queue_limit_ms += (base_limit - self.queue_limit_ms) * dt / 15.0;
 
         // Best stretch of the recent past on LAN; on RemoteWan (which may be a TCP DERP relay whose bursty
@@ -486,7 +563,7 @@ impl AbrController {
             self.futile_cuts = 0;
             self.last_cut_queue_ms = f32::MAX;
             self.wire_kbps =
-                (self.wire_kbps * (1.0 + self.growth_per_s() * dt)).clamp(self.min_kbps, self.max_kbps);
+                (self.wire_kbps * (1.0 + self.growth_per_s(dt) * dt)).clamp(self.min_kbps, self.max_kbps);
         }
         self.decision(now)
     }
@@ -501,11 +578,12 @@ impl AbrController {
         self.wire_kbps = next.clamp(self.min_kbps, self.max_kbps);
         self.last_cut_at = now;
         self.has_cut = true;
+        self.clean_since = None;
     }
 
     /// Fraction per second. Fast while far below the last ceiling, gentle around it, then fast again once
     /// the link has evidently improved.
-    fn growth_per_s(&mut self) -> f32 {
+    fn growth_per_s(&mut self, dt: f32) -> f32 {
         const FAST: f32 = 0.8;
         const GENTLE: f32 = 0.06;
         let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t.clamp(0.0, 1.0);
@@ -516,7 +594,18 @@ impl AbrController {
         if x > 1.25 {
             self.ceiling_kbps = None;
         }
-        if x < 0.95 { lerp(FAST, GENTLE, (x - 0.65) / 0.2) } else { lerp(GENTLE, 0.5, (x - 1.03) / 0.2) }
+        let base = if x < 0.95 {
+            lerp(FAST, GENTLE, (x - 0.65) / 0.2)
+        } else {
+            lerp(GENTLE, 0.5, (x - 1.03) / 0.2)
+        };
+        if x < 1.0 && let Some(since) = self.clean_since {
+            let clean_s = self.last_feedback_at.saturating_duration_since(since).as_secs_f32();
+            let recovery = lerp(GENTLE, 0.25, (clean_s - 3.0) / 4.5);
+            // The recovery boost can reach the measured ceiling. The ordinary probe governs crossing it.
+            return base.max(recovery.min((ceiling / self.wire_kbps - 1.0) / dt));
+        }
+        base
     }
 
     pub fn set_max_bitrate_kbps(&mut self, max_kbps: u32) {
@@ -598,6 +687,64 @@ impl AbrController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn link_quality_tracks_grade_reason_and_measurements() {
+        use BottleneckReason::*;
+        use LinkQualityGrade::*;
+        let mut abr = AbrController::new(24_000, 2_500, 120_000, 90);
+        assert_eq!(abr.quality_summary(), LinkQualitySummary {
+            grade: Excellent, reason: Clean, standing_queue_ms: 0.0, loss_pct: 0.0, rtt_ms: 20.0,
+        });
+        abr.ceiling_kbps = Some(25_000.0);
+        let pair = |abr: &AbrController| {
+            let summary = abr.quality_summary();
+            (summary.grade, summary.reason)
+        };
+        assert_eq!(pair(&abr), (Good, UplinkCap));
+        abr.smoothed_rtt_us = 90_000;
+        assert_eq!(pair(&abr), (Fair, RemoteLatency));
+        abr.loss_fast = 0.06;
+        assert_eq!(pair(&abr), (Poor, PacketLoss));
+        abr.queue_ms = [21.0; QUEUE_WINDOWS];
+        abr.queue_ms[0] = 35.0;
+        assert_eq!(pair(&abr), (Poor, WifiQueue));
+        let summary = abr.quality_summary();
+        assert_eq!(summary.standing_queue_ms, 21.0);
+        assert!((summary.loss_pct - 6.0).abs() < 0.001);
+        assert_eq!(summary.rtt_ms, 90.0);
+    }
+
+    #[test]
+    fn clean_recovery_ramps_up_and_leaves_crossing_the_ceiling_to_the_probe() {
+        let mut abr = AbrController::new(24_000, 2_500, 120_000, 90);
+        abr.ceiling_kbps = Some(27_500.0);
+        let start = abr.last_feedback_at;
+        abr.clean_since = Some(start);
+        abr.last_feedback_at = start + Duration::from_secs(3);
+        assert!((abr.growth_per_s(0.2) - 0.06).abs() < 0.001);
+        abr.last_feedback_at = start + Duration::from_secs(5);
+        assert!(abr.growth_per_s(0.2) > 0.13);
+        abr.last_feedback_at = start + Duration::from_millis(7_500);
+        assert!((abr.growth_per_s(0.2) - 0.25).abs() < 0.001);
+        abr.wire_kbps = 27_000.0;
+        let next = abr.wire_kbps * (1.0 + abr.growth_per_s(0.2) * 0.2);
+        assert!((next - 27_500.0).abs() < 0.01);
+        let now = abr.last_feedback_at + Duration::from_millis(100);
+        let mut fb = FeedbackPayload { queue_min_us: Some(0), loss_permille: 60, ..Default::default() };
+        abr.on_feedback(&fb, now);
+        assert_eq!(abr.clean_since, None);
+        abr.on_route_change(now, None);
+        fb.loss_permille = 0;
+        let clean = now + Duration::from_millis(20);
+        abr.on_feedback(&fb, clean);
+        assert_eq!(abr.clean_since, Some(clean));
+        abr.cut_to(10_000.0, clean, 0.0, 10_000.0);
+        assert_eq!(abr.clean_since, None);
+        abr.clean_since = Some(clean);
+        abr.on_route_change(clean, None);
+        assert_eq!(abr.clean_since, None);
+    }
 
     /// Fluid model of one bottleneck queue, in virtual time.
     struct Sim {

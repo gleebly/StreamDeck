@@ -6,6 +6,16 @@
 
 STREAMDECK_INSTALLED_HOST="$HOME/.local/lib/streamdeck/streamdeck-host"
 STREAMDECK_HOST_LOG="${XDG_STATE_HOME:-$HOME/.local/state}/streamdeck/host.log"
+STREAMDECK_OTA_CLIENT="${XDG_DATA_HOME:-$HOME/.local/share}/streamdeck/updates/streamdeck-client"
+
+# stage_ota_client <built client>: atomically installs the client binary for LAN OTA distribution.
+stage_ota_client() {
+  local dst="$STREAMDECK_OTA_CLIENT"
+  mkdir -p "$(dirname "$dst")"
+  cp "$1" "$dst.new"
+  chmod 755 "$dst.new"
+  mv -f "$dst.new" "$dst"
+}
 
 # install_host <built host>: replaces the installed copy in one step, so that a host starting meanwhile gets the old
 # or the new one, never half of one. The running host keeps its own until it restarts.
@@ -15,6 +25,12 @@ install_host() {
   cp "$1" "$dst.new"
   chmod 755 "$dst.new"
   mv -f "$dst.new" "$dst"
+
+  local sibling_client
+  sibling_client="$(dirname "$1")/streamdeck-client"
+  if [[ -x "$sibling_client" ]]; then
+    stage_ota_client "$sibling_client"
+  fi
 }
 
 # Whether a Deck is streaming now: the host writes a quality line every five seconds while it does.

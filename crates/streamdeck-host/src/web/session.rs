@@ -9,7 +9,7 @@ use super::h264::{self, H264Choice};
 use super::protocol::{self, BrowserMessage};
 use super::quality::{self, HostStats, QualityLog};
 use super::red;
-use super::rate::{BrowserLoss, BrowserRate, DeckLink, PropertyRate};
+use super::rate::{BrowserFreezeTracker, BrowserLoss, BrowserRate, BrowserRttQueue, DeckLink, Pressure, PropertyRate};
 use crate::input::{PointerArea, VirtualInput};
 use crate::kwin_capture::{self, KwinCapture};
 use crate::rate_gate::RateGate;
@@ -63,7 +63,7 @@ impl StreamParams {
             width: even(width, 320, 3840),
             height: even(height, 240, 2160),
             fps: fps.clamp(24, 120) as u16,
-            kbps: kbps.clamp(2_000, 100_000),
+            kbps: kbps.clamp(1_000, 100_000),
             h264,
             av1: false,
             audio,
@@ -96,7 +96,7 @@ const RELEASE_AFTER: Duration = Duration::from_millis(700);
 const TICK: Duration = Duration::from_millis(4);
 /// How often `host.log` gets a `quality:` line for a connected browser, like the Deck's.
 const QUALITY_EVERY: Duration = Duration::from_secs(5);
-/// How often the browser's rate follows the Deck's link and the browser's loss.
+/// How often the browser's rate follows link pressure and reports telemetry.
 const RATE_EVERY: Duration = Duration::from_secs(1);
 /// Minimum wait between browser-requested keyframes.
 const KEYFRAME_COOLDOWN: Duration = Duration::from_millis(500);
@@ -141,6 +141,13 @@ impl InputFreshness {
 /// webrtcbin's newest statistics and when they came.
 type StatsSlot = Arc<Mutex<Option<(Instant, HostStats)>>>;
 
+#[derive(Default)]
+struct LiveTelemetry {
+    applied_kbps: AtomicU32,
+    rtt_ms_x10: AtomicU32,
+    loss_permille_x10: AtomicU32,
+}
+
 pub struct WebSession {
     pub id: u64,
     /// The codec in use, as the page shows it: AV1 falls back to H.264 when it cannot start.
@@ -149,6 +156,8 @@ pub struct WebSession {
     pub height: u16,
     pub fps: u16,
     live_kbps: Arc<AtomicU32>,
+    telemetry: Arc<LiveTelemetry>,
+    pub(super) update_stream: Option<crate::updater::StreamPermit>,
     pipeline: gst::Pipeline,
     webrtc: gst::Element,
     stop: Arc<AtomicBool>,
@@ -227,6 +236,10 @@ impl WebSession {
         ice.set_property("max-rtp-port", u32::from(*super::WEBRTC_UDP_PORTS.end()));
         ice.set_property("ice-tcp", false);
         let live_kbps = Arc::new(AtomicU32::new(params.kbps));
+        let telemetry = Arc::new(LiveTelemetry {
+            applied_kbps: AtomicU32::new(params.kbps),
+            ..LiveTelemetry::default()
+        });
         // From here on, dropping `session` (an error included) tears the pipeline down again.
         let mut session = Self {
             id,
@@ -235,6 +248,8 @@ impl WebSession {
             height: params.height,
             fps: params.fps,
             live_kbps: Arc::clone(&live_kbps),
+            telemetry: Arc::clone(&telemetry),
+            update_stream: None,
             pipeline: pipeline.clone(),
             webrtc: webrtc.clone(),
             stop: Arc::new(AtomicBool::new(false)),
@@ -318,6 +333,7 @@ impl WebSession {
             webrtc,
             gate,
             live_kbps,
+            telemetry,
             msg_rx,
             opened,
             closed,
@@ -390,6 +406,14 @@ impl WebSession {
     /// The user-selected bitrate ceiling currently in effect for this session.
     pub fn live_kbps(&self) -> u32 {
         self.live_kbps.load(Ordering::Relaxed)
+    }
+
+    pub fn live_telemetry(&self) -> (u32, f32, f32) {
+        (
+            self.telemetry.applied_kbps.load(Ordering::Relaxed),
+            self.telemetry.rtt_ms_x10.load(Ordering::Relaxed) as f32 / 10.0,
+            self.telemetry.loss_permille_x10.load(Ordering::Relaxed) as f32 / 100.0,
+        )
     }
 }
 
@@ -471,7 +495,7 @@ fn build_pipeline(
     }
     // Tighter two-frame VBV/CPB keeps keyframes from causing large single-frame Wi-Fi bursts while leaving room
     // for crisp 1080p/1440p/4K detail.
-    let cpb_kb = (kbps * 2 / u32::from(fps.max(30))).clamp(600, 2_000);
+    let cpb_kb = (kbps * 2 / u32::from(fps.max(30))).clamp(300, 3_500);
     // Long GOP avoids periodic unrequested IDR spikes over Wi-Fi; lost packets are resent, and WebRTC PLI/FIR or
     // manual Refresh Picture triggers an immediate keyframe on demand.
     let key_int = (u32::from(fps) * 30).max(1024);
@@ -589,7 +613,7 @@ fn sound_branch(device: &str) -> String {
 fn opus_rtp() -> String {
     let opus = red::OPUS_PT;
     format!(
-        "opusenc bitrate=128000 frame-size=10 audio-type=restricted-lowdelay inband-fec=true ! \
+        "opusenc bitrate=160000 frame-size=10 audio-type=restricted-lowdelay ! \
          rtpopuspay name=apay pt={opus} ! \
          application/x-rtp,media=audio,encoding-name=OPUS,payload={opus},clock-rate=48000"
     )
@@ -824,6 +848,7 @@ struct Worker {
     webrtc: gst::Element,
     gate: Arc<Mutex<RateGate>>,
     live_kbps: Arc<AtomicU32>,
+    telemetry: Arc<LiveTelemetry>,
     msg_rx: Receiver<Vec<u8>>,
     opened: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
@@ -864,11 +889,14 @@ impl Worker {
         let mut freshness = InputFreshness::new(started);
         let mut quality = QualityLog::default();
         let mut browser_stats = None;
+        let mut freeze_burst = false;
         let host_stats = StatsSlot::default();
         let mut stats_at: Option<Instant> = None;
         let mut logged_at: Option<Instant> = None;
         let mut newest_stats: Option<(Instant, HostStats)> = None;
         let mut loss = BrowserLoss::default();
+        let mut rtt_queue = BrowserRttQueue::default();
+        let mut freezes = BrowserFreezeTracker::default();
         let mut rate = BrowserRate::new(self.max_kbps);
         let mut encoder = EncoderRate::new(self.id, self.pipeline.by_name("venc"), self.max_kbps);
         let mut deck = DeckLink::new();
@@ -907,10 +935,11 @@ impl Worker {
                         BrowserMessage::Event(event) => event,
                         BrowserMessage::Stats(stats) => {
                             browser_stats = Some(stats);
+                            freeze_burst |= freezes.observe(Some(stats));
                             continue;
                         }
                         BrowserMessage::SetBitrate(kbps) => {
-                            let bounded = kbps.clamp(2_000, 100_000);
+                            let bounded = kbps.clamp(1_000, 100_000);
                             let changed = rate.set_max_kbps(bounded, now);
                             self.live_kbps.store(rate.max_kbps(), Ordering::Relaxed);
                             let scale = self.gate.lock().unwrap_or_else(|e| e.into_inner()).bits_per_frame_scale();
@@ -921,6 +950,7 @@ impl Worker {
                                 scale,
                             );
                             let report = (applied, rate.max_kbps());
+                            self.telemetry.applied_kbps.store(applied, Ordering::Relaxed);
                             self.send(&protocol::encode_rate_status(report.0, report.1));
                             last_reported_rate = Some(report);
                             log::info!("Browser stream {}: live bitrate set to {} kbps", self.id, bounded);
@@ -986,10 +1016,27 @@ impl Worker {
                     // The reply to the previous request, read once.
                     let reply = host_stats.lock().unwrap_or_else(|e| e.into_inner()).take();
                     newest_stats = reply.or(newest_stats);
-                    let pressure = BrowserRate::pressure(deck.congested_share(), loss.take(now, reply));
+                    let rtt_ms = BrowserRttQueue::rtt_ms(now, reply);
+                    let loss = loss.take(now, reply);
+                    let pressure = BrowserRate::pressure_extended(
+                        deck.congested_share(),
+                        loss,
+                        rtt_queue.observe(now, rtt_ms),
+                        std::mem::take(&mut freeze_burst),
+                    );
                     gave_way += u32::from(pressure.is_some());
                     let scale = self.gate.lock().unwrap_or_else(|e| e.into_inner()).bits_per_frame_scale();
                     let applied = encoder.apply_scaled(now, rate.update(now, pressure), rate.kbps(), scale);
+                    let rtt_ms_x10 = (rtt_ms.unwrap_or_default() * 10.0).round() as u16;
+                    let loss_permille_x10 = (loss.unwrap_or_default() * 10_000.0).round() as u32;
+                    self.telemetry.applied_kbps.store(applied, Ordering::Relaxed);
+                    self.telemetry.rtt_ms_x10.store(u32::from(rtt_ms_x10), Ordering::Relaxed);
+                    self.telemetry.loss_permille_x10.store(loss_permille_x10, Ordering::Relaxed);
+                    self.send(&protocol::encode_link_telemetry(
+                        rtt_ms_x10,
+                        ((loss_permille_x10 + 5) / 10) as u16,
+                        pressure.map_or(0, Pressure::code),
+                    ));
                     let report = (applied, rate.max_kbps());
                     if last_reported_rate != Some(report) {
                         self.send(&protocol::encode_rate_status(report.0, report.1));
@@ -1681,7 +1728,7 @@ mod tests {
     #[test]
     fn requests_are_bounded() {
         let p = StreamParams::bounded(99_999, 1, 1_000, 1, H264Choice::default(), false);
-        assert_eq!((p.width, p.height, p.fps, p.kbps), (3840, 240, 120, 2_000));
+        assert_eq!((p.width, p.height, p.fps, p.kbps), (3840, 240, 120, 1_000));
         let p = StreamParams::bounded(1921, 1081, 60, 20_000, H264Choice::default(), true);
         assert_eq!((p.width, p.height), (1920, 1080), "sizes stay even");
     }

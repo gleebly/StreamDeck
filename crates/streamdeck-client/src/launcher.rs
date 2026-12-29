@@ -1,8 +1,10 @@
 use crate::decoder;
 use crate::font::{FontCache, measure_text};
+use crate::gl_video::Sharpness;
 use crate::net::{self, DecodedCover, SettingsEvent};
 use crate::pointer::normalize_wheel_y;
-use crate::theme::{self, Icon, PillStyle};
+use crate::theme::{self, Icon, PillStyle, UiMode, UiScale};
+use crate::updater::{ClientUpdateState, HostUpdateCtx};
 use crate::ui::{HudMode, PacingMode, SdlApp, read_merged_controllers};
 use anyhow::Result;
 use streamdeck_proto::packet::{LauncherApp, LauncherAppList, SettingsAction, VideoCodec, buttons};
@@ -14,7 +16,7 @@ use sdl2::rect::Rect;
 use sdl2::render::{BlendMode, Canvas, Texture, TextureCreator};
 use sdl2::video::{Window, WindowContext};
 use std::collections::HashMap;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -60,6 +62,7 @@ pub enum LauncherOutcome {
     Refresh,
     /// Pick another PC, or pair with a new one.
     SwitchHost,
+    RestartForUpdate,
     Quit,
 }
 
@@ -71,6 +74,9 @@ const QUALITY_PRESETS: &[(u16, u16, u16, &str)] = &[
     (1920, 1080, 120, "1080p · 120 Hz"),
     (2560, 1440, 60, "1440p · 60 Hz"),
     (1280, 720, 60, "720p · 60 Hz"),
+    (2560, 1440, 90, "1440p · 90 Hz"),
+    (2560, 1440, 120, "1440p · 120 Hz"),
+    (3840, 2160, 60, "4K · 60 Hz"),
 ];
 
 /// The bitrate caps the settings drawer steps through, in Mbps.
@@ -221,17 +227,18 @@ fn draw_placeholder_art(
     rect: Rect,
     radius: i32,
     app: &LauncherApp,
+    scale: UiScale,
 ) {
     let acc = card_accent_color(app.app_id);
     let top = Color::RGB(acc.r / 3 + 10, acc.g / 3 + 12, acc.b / 3 + 20);
     theme::fill_rounded_vertical_gradient(canvas, rect, radius, top, Color::RGB(12, 16, 26), true, true);
     let mono = app_monogram(&app.name);
-    let px = (rect.width() as i32 / 3).clamp(28, 96) as u16;
+    let px = (rect.width() as i32 / 3).clamp(scale.px(28), scale.px(96)) as u16;
     let area = Rect::new(rect.x(), rect.y() + rect.height() as i32 / 5, rect.width(), rect.height() / 3);
     fonts.draw_text_centered(canvas, area, &mono, px, true, Color::RGBA(acc.r, acc.g, acc.b, 230));
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct GridLayout {
     cols: usize,
     card_w: i32,
@@ -242,46 +249,59 @@ struct GridLayout {
     origin_y: i32,
     viewport_top: i32,
     viewport_bottom: i32,
+    scale: UiScale,
 }
 
 /// Height of the top bar and the footer.
 const HEADER_H: i32 = 72;
 const FOOTER_H: i32 = 64;
 
+#[cfg(test)]
 fn compute_grid_layout(win_w: u32, win_h: u32) -> GridLayout {
+    grid_layout(win_w, win_h, UiScale::compute(win_w, win_h, UiMode::Auto), false, false)
+}
+
+fn grid_layout(win_w: u32, win_h: u32, scale: UiScale, search: bool, update: bool) -> GridLayout {
     let w = win_w as i32;
     let h = win_h as i32;
-    let pad_x = 34;
-    let gap_x = 22;
-    let gap_y = 26;
-
-    let cols: usize = if w >= 1650 {
-        6
-    } else if w >= 1100 {
-        5
-    } else if w >= 820 {
-        4
-    } else {
-        3
+    let gap_x = scale.px(22);
+    let gap_y = scale.px(26);
+    let inner_w = (w - 2 * scale.safe_margin_x).max(1);
+    let cols = match scale.mode {
+        UiMode::Tv => if inner_w >= scale.px(1060) { 4 } else { 3 },
+        UiMode::Handheld if inner_w < 1100 => 4,
+        UiMode::Handheld => 5,
+        _ if inner_w < 820 => 3,
+        _ if inner_w < 1100 => 4,
+        _ if inner_w < 1650 => 5,
+        _ if inner_w >= scale.px(1750) && scale.mode == UiMode::Desktop => 7,
+        _ => 6,
     };
-
-    let avail_w = (w - pad_x * 2 - gap_x * (cols as i32 - 1)).max(300);
-    let card_w = (avail_w / cols as i32).clamp(150, 250);
-    let card_h = ((card_w as f32) * 1.46).round() as i32; // classic Steam 2:3 vertical poster card
+    let avail_w = inner_w - scale.px(68) - gap_x * (cols as i32 - 1);
+    let card_w = (avail_w / cols as i32).clamp(1, scale.px(250));
+    let card_h = (card_w as f32 * 1.46).round() as i32;
     let total_row_w = cols as i32 * card_w + (cols as i32 - 1) * gap_x;
-    let origin_x = ((w - total_row_w) / 2).max(16);
+    let top = library_header_bottom(win_w, scale)
+        + if search { scale.px(46) } else { 0 }
+        + if update { scale.px(58) } else { 0 };
 
     GridLayout {
-        cols,
-        card_w,
-        card_h,
-        gap_x,
-        gap_y,
-        origin_x,
-        origin_y: HEADER_H + 24,
-        viewport_top: HEADER_H,
-        viewport_bottom: h - FOOTER_H,
+        cols, card_w, card_h, gap_x, gap_y,
+        origin_x: (w - total_row_w) / 2,
+        origin_y: top + scale.px(24),
+        viewport_top: top,
+        viewport_bottom: (h - scale.safe_margin_y - scale.px(FOOTER_H)).max(top + 1),
+        scale,
     }
+}
+
+fn filters_on_second_row(win_w: u32, scale: UiScale) -> bool {
+    win_w as i32 - 2 * scale.safe_margin_x < scale.px(500)
+}
+
+fn library_header_bottom(win_w: u32, scale: UiScale) -> i32 {
+    scale.safe_margin_y + scale.px(HEADER_H)
+        + if filters_on_second_row(win_w, scale) { scale.px(38) } else { 0 }
 }
 
 /// Rows a page jump (PageUp/PageDown, LT/RT) moves the selection.
@@ -348,9 +368,9 @@ const FOOTER_HINTS_KB: [&[(&str, &str)]; 4] = [
     &[("Enter", "Play"), ("Esc", "Quit")],
 ];
 
-fn hints_width(hints: &[(&str, &str)]) -> i32 {
+fn hints_width(hints: &[(&str, &str)], scale: UiScale) -> i32 {
     let n = i32::try_from(hints.len()).unwrap_or(0);
-    hints.iter().map(|(k, l)| theme::key_hint_width(k, l)).sum::<i32>() + HINT_GAP * (n - 1).max(0)
+    hints.iter().map(|(k, l)| theme::key_hint_width_scaled(k, l, scale)).sum::<i32>() + scale.px(HINT_GAP) * (n - 1).max(0)
 }
 
 /// Maps a mouse position from SDL's logical window coordinates to the canvas output pixels the launcher lays itself
@@ -434,6 +454,9 @@ enum HeaderAction {
     Filter(LibraryFilter),
     Settings,
     Refresh,
+    Search,
+    Fullscreen,
+    Update,
 }
 
 /// The host settings the launcher can switch: the PC's browser client, and monitors-off streaming (the host's
@@ -576,24 +599,40 @@ struct ChromeLayout {
     filter_rects: [Rect; 3],
     settings_rect: Rect,
     refresh_rect: Rect,
+    search_rect: Rect,
+    fullscreen_rect: Option<Rect>,
+    search_field: Option<Rect>,
+    banner: Option<UpdateBanner>,
+    hit_slop_y: i32,
     hints: &'static [(&'static str, &'static str)],
     hints_x: i32,
     footer_title_max_w: i32,
     footer_h: u32,
 }
 
-fn pill_at(x: i32, width: i32) -> Rect {
-    Rect::new(x, (HEADER_H - theme::PILL_H) / 2, width.max(1) as u32, theme::PILL_H as u32)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UpdateBanner {
+    panel: Rect,
+    button: Option<Rect>,
 }
 
-fn icon_button_at(x: i32) -> Rect {
-    Rect::new(x, (HEADER_H - ICON_BUTTON) / 2, ICON_BUTTON as u32, ICON_BUTTON as u32)
+fn banner_label(state: &ClientUpdateState) -> Option<&'static str> {
+    match state {
+        ClientUpdateState::Available { .. } => Some("Update"),
+        ClientUpdateState::ReadyToRestart { .. } => Some("Restart"),
+        _ => None,
+    }
 }
 
-/// `pc_label` is what the Active PC pill says (PC name, path and round trip).
+fn update_visible(state: &ClientUpdateState) -> bool {
+    matches!(state, ClientUpdateState::Available { .. } | ClientUpdateState::Downloading { .. }
+        | ClientUpdateState::ReadyToRestart { .. })
+}
+
+/// Test layout with the standard library header and footer.
 #[cfg(test)]
 fn compute_chrome_layout(win_w: u32, win_h: u32, layout: &GridLayout, pc_label: &str) -> ChromeLayout {
-    compute_chrome_layout_for(win_w, win_h, layout, pc_label, true)
+    compute_chrome_layout_for(win_w, win_h, layout, pc_label, true, false, &ClientUpdateState::Idle)
 }
 
 fn compute_chrome_layout_for(
@@ -602,70 +641,111 @@ fn compute_chrome_layout_for(
     layout: &GridLayout,
     pc_label: &str,
     gamepad_hints: bool,
+    search_visible: bool,
+    update: &ClientUpdateState,
 ) -> ChromeLayout {
-    let w = i32::try_from(win_w).unwrap_or(i32::MAX);
-    let h = i32::try_from(win_h).unwrap_or(i32::MAX);
+    let w = win_w as i32;
+    let h = win_h as i32;
+    let scale = layout.scale;
+    let px = |n| scale.px(n);
+    let left = scale.safe_margin_x;
+    let top = scale.safe_margin_y;
+    let header_right = w - left - px(HEADER_MARGIN_R);
+    let pill_at = |x, width: i32| Rect::new(x, top + px(HEADER_H - theme::PILL_H) / 2, width.max(1) as u32, scale.u32_px(theme::PILL_H as u32));
+    let icon_button = |right| Rect::new(right - px(ICON_BUTTON), top + px(HEADER_H - ICON_BUTTON) / 2, scale.u32_px(ICON_BUTTON as u32), scale.u32_px(ICON_BUTTON as u32));
 
-    // From the right edge: Refresh, Settings, then the filter tabs.
-    let refresh_rect = icon_button_at(w.saturating_sub(HEADER_MARGIN_R + ICON_BUTTON));
-    let settings_rect = icon_button_at(refresh_rect.x() - 10 - ICON_BUTTON);
-    let mut right = settings_rect.x() - HEADER_CLEARANCE;
+    let refresh_rect = icon_button(header_right);
+    let settings_rect = icon_button(refresh_rect.x() - px(10));
+    let search_rect = icon_button(settings_rect.x() - px(10));
+    let fullscreen_rect = (w - 2 * left >= px(650) && matches!(scale.mode, UiMode::Auto | UiMode::Desktop))
+        .then(|| icon_button(search_rect.x() - px(10)));
+    let inline_right = fullscreen_rect.unwrap_or(search_rect).x() - px(HEADER_CLEARANCE);
+    let stacked = filters_on_second_row(win_w, scale);
+    let filter_widths = FILTERS.map(|filter| theme::pill_width_scaled(filter.label(), false, scale));
+    let filter_span = filter_widths.iter().sum::<i32>() + px(FILTER_GAP) * 2;
+    let mut right = if stacked { (w + filter_span) / 2 } else { inline_right };
     let mut filter_rects = [Rect::new(0, 0, 1, 1); 3];
-    for (i, f) in FILTERS.iter().enumerate().rev() {
-        let fw = theme::pill_width(f.label(), false);
-        let x = right - fw;
-        filter_rects[i] = pill_at(x, fw);
-        right = x - FILTER_GAP;
+    for (i, &width) in filter_widths.iter().enumerate().rev() {
+        let x = right - width;
+        let mut rect = pill_at(x, width);
+        if stacked {
+            rect.set_y(top + px(HEADER_H - 6));
+        }
+        filter_rects[i] = rect;
+        right = x - px(FILTER_GAP);
     }
-    let controls_left = filter_rects[0].x();
+    let controls_left = if stacked { inline_right } else { filter_rects[0].x() };
 
-    // The brand at the largest size that still leaves the PC pill readable, then without its name.
-    let pc_want = theme::pill_width(pc_label, true);
-    let mut chosen = (0u16, BRAND_X - 6, None);
-    for brand_px in [26u16, 22, 0] {
-        let brand_right = if brand_px == 0 { BRAND_X - 6 } else { BRAND_X + measure_text(BRAND_TEXT, brand_px, true).0 };
-        let pc_x = brand_right + HEADER_CLEARANCE;
-        let room = controls_left - HEADER_CLEARANCE - pc_x;
-        let pc_rect = (room >= PC_PILL_MIN_W).then(|| pill_at(pc_x, pc_want.min(room)));
+    let brand_x = left + px(BRAND_X);
+    let pc_want = theme::pill_width_scaled(pc_label, true, scale);
+    let mut chosen = (0u16, brand_x - px(6), None);
+    for base_px in [26u16, 22, 0] {
+        let brand_px = scale.font_px(base_px);
+        let brand_right = if brand_px == 0 { brand_x - px(6) } else { brand_x + measure_text(BRAND_TEXT, brand_px, true).0 };
+        let pc_x = brand_right + px(HEADER_CLEARANCE);
+        let room = controls_left - px(HEADER_CLEARANCE) - pc_x;
+        let pc_rect = (room >= px(PC_PILL_MIN_W)).then(|| pill_at(pc_x, pc_want.min(room)));
         chosen = (brand_px, brand_right, pc_rect);
-        if pc_rect.is_some() {
+        if pc_rect.is_some() || (stacked && brand_px > 0 && brand_right < controls_left) {
             break;
         }
     }
     let (brand_px, brand_right, pc_rect) = chosen;
 
-    // Footer: the most hints that still leave the selected title a readable width.
+    let mut next_y = library_header_bottom(win_w, scale);
+    let search_field = search_visible.then(|| {
+        let width = (header_right - left - px(24)).clamp(1, px(540));
+        let field = Rect::new((w - width) / 2, next_y + px(2), width as u32, scale.u32_px(36));
+        next_y += px(46);
+        field
+    });
+    let banner = update_visible(update).then(|| {
+        let panel = Rect::new(left + px(24), next_y + px(3), (header_right - left - px(24)).max(1) as u32, scale.u32_px(48));
+        let button = banner_label(update).map(|label| {
+            let width = theme::pill_width_scaled(&format!("{label} · U/X"), false, scale) + px(4);
+            Rect::new(panel.right() - px(8) - width, panel.y() + px(7), width as u32, scale.u32_px(34))
+        });
+        UpdateBanner { panel, button }
+    });
+
     let hint_sets = if gamepad_hints { &FOOTER_HINTS } else { &FOOTER_HINTS_KB };
     let mut footer = None;
     for &hints in hint_sets {
-        let hints_x = w.saturating_sub(hints_width(hints)).saturating_sub(FOOTER_MARGIN_R);
-        let title_max_w = hints_x.saturating_sub(FOOTER_CLEARANCE).saturating_sub(FOOTER_TITLE_X);
+        // X is advertised beside the update action while it owns the shortcut.
+        if gamepad_hints && banner_label(update).is_some() && hints.iter().any(|&(key, _)| key == "X") {
+            continue;
+        }
+        let hints_x = w - left - hints_width(hints, scale) - px(FOOTER_MARGIN_R);
+        let title_max_w = hints_x - px(FOOTER_CLEARANCE) - left - px(FOOTER_TITLE_X);
         footer = Some((hints, hints_x, title_max_w));
-        if title_max_w >= FOOTER_TITLE_MIN_W {
+        if title_max_w >= px(FOOTER_TITLE_MIN_W) {
             break;
         }
     }
     let (hints, hints_x, title_max_w) = footer.unwrap_or((&[], w, 0));
-
     ChromeLayout {
-        brand_px,
-        brand_right,
-        pc_rect,
-        filter_rects,
-        settings_rect,
-        refresh_rect,
-        hints,
-        hints_x,
+        brand_px, brand_right, pc_rect, filter_rects, settings_rect, refresh_rect, search_rect,
+        fullscreen_rect, search_field, banner, hit_slop_y: px(PILL_HIT_SLOP_Y), hints, hints_x,
         footer_title_max_w: title_max_w.max(0),
-        footer_h: h.saturating_sub(layout.viewport_bottom).max(40) as u32,
+        footer_h: h.saturating_sub(layout.viewport_bottom).max(1) as u32,
     }
 }
 
-/// The top-bar control under `(x, y)`.
+/// The chrome control under `(x, y)`.
 fn header_action_at(chrome: &ChromeLayout, x: i32, y: i32) -> Option<HeaderAction> {
     let hit = |r: Rect| {
-        Rect::new(r.x(), r.y() - PILL_HIT_SLOP_Y, r.width(), r.height() + (PILL_HIT_SLOP_Y * 2) as u32).contains_point((x, y))
+        let slop = chrome.hit_slop_y;
+        Rect::new(r.x(), r.y() - slop, r.width(), r.height() + (2 * slop) as u32).contains_point((x, y))
     };
+    if chrome.banner.and_then(|banner| banner.button).is_some_and(|r| r.contains_point((x, y))) {
+        return Some(HeaderAction::Update);
+    }
+    if hit(chrome.search_rect) || chrome.search_field.is_some_and(|r| r.contains_point((x, y))) {
+        return Some(HeaderAction::Search);
+    }
+    if chrome.fullscreen_rect.is_some_and(hit) {
+        return Some(HeaderAction::Fullscreen);
+    }
     if hit(chrome.refresh_rect) {
         return Some(HeaderAction::Refresh);
     }
@@ -708,8 +788,11 @@ fn card_at(x: i32, y: i32, layout: &GridLayout, scroll_y: f32, total_apps: usize
 }
 
 fn max_scroll_for(total_apps: usize, layout: &GridLayout) -> f32 {
-    let total_rows = total_apps.div_ceil(layout.cols.max(1)).max(1) as i32;
-    let content_h = layout.origin_y + total_rows * (layout.card_h + layout.gap_y) + 16;
+    if total_apps == 0 {
+        return 0.0;
+    }
+    let total_rows = total_apps.div_ceil(layout.cols.max(1)) as i32;
+    let content_h = layout.origin_y + total_rows * (layout.card_h + layout.gap_y) + layout.scale.px(16);
     (content_h - layout.viewport_bottom).max(0) as f32
 }
 
@@ -720,8 +803,8 @@ fn scroll_to_show(selected: usize, layout: &GridLayout, current_scroll: f32, max
         .origin_y
         .saturating_add(row.saturating_mul(layout.card_h + layout.gap_y));
     let sel_bot = sel_top.saturating_add(layout.card_h);
-    let visible_top = layout.viewport_top + 18;
-    let visible_bot = layout.viewport_bottom - 18;
+    let visible_top = layout.viewport_top + layout.scale.px(18);
+    let visible_bot = layout.viewport_bottom - layout.scale.px(18);
     let scroll = if (sel_top as f32 - current_scroll) < visible_top as f32 {
         // The first row goes all the way back to the top, padding included.
         if row == 0 { 0.0 } else { (sel_top - visible_top) as f32 }
@@ -736,15 +819,15 @@ fn scroll_to_show(selected: usize, layout: &GridLayout, current_scroll: f32, max
 /// The scrollbar track's top and height.
 fn scrollbar_track(layout: &GridLayout) -> (i32, i32) {
     (
-        layout.viewport_top + 12,
-        (layout.viewport_bottom - layout.viewport_top - 24).max(40),
+        layout.viewport_top + layout.scale.px(12),
+        (layout.viewport_bottom - layout.viewport_top - layout.scale.px(24)).max(layout.scale.px(40)),
     )
 }
 
 fn scrollbar_thumb_h(layout: &GridLayout, max_scroll: f32) -> i32 {
     let (_, track_h) = scrollbar_track(layout);
     let track = track_h as f32;
-    (track * (track / (track + max_scroll.max(0.0)))).clamp(28.0, track) as i32
+    (track * (track / (track + max_scroll.max(0.0)))).clamp(layout.scale.px(28) as f32, track) as i32
 }
 
 /// The scroll offset that centres the scrollbar thumb on pointer row `y`, for clicking and dragging the scrollbar.
@@ -764,6 +847,7 @@ enum DragState {
     None,
     Scrollbar,
     /// Pressed in the card grid: a tap until it travels `DRAG_THRESHOLD_PX`, then a 1:1 scroll drag.
+    Drawer { start_y: i32, scroll: i32, pressed: Option<DrawerHit>, dragging: bool },
     Viewport {
         start_y: i32,
         last_y: i32,
@@ -792,18 +876,28 @@ enum DrawerRow {
     Bitrate,
     Pacing,
     Hud,
+    UiMode,
+    Sharpness,
+    Fullscreen,
+    AutoUpdate,
+    CheckUpdate,
     Browser,
     MonitorsOff,
     SwitchPc,
     Refresh,
 }
 
-const DRAWER_ROWS: [DrawerRow; 9] = [
+const DRAWER_ROWS: [DrawerRow; 14] = [
     DrawerRow::Quality,
     DrawerRow::Codec,
     DrawerRow::Bitrate,
     DrawerRow::Pacing,
     DrawerRow::Hud,
+    DrawerRow::UiMode,
+    DrawerRow::Sharpness,
+    DrawerRow::Fullscreen,
+    DrawerRow::AutoUpdate,
+    DrawerRow::CheckUpdate,
     DrawerRow::Browser,
     DrawerRow::MonitorsOff,
     DrawerRow::SwitchPc,
@@ -818,6 +912,11 @@ impl DrawerRow {
             Self::Bitrate => "Max Bitrate",
             Self::Pacing => "Frame Pacing",
             Self::Hud => "Performance HUD",
+            Self::UiMode => "UI Scale / Mode",
+            Self::Sharpness => "Image Sharpness",
+            Self::Fullscreen => "Full Screen",
+            Self::AutoUpdate => "Auto-Update",
+            Self::CheckUpdate => "Software Update",
             Self::Browser => "Browser / TV Client",
             Self::MonitorsOff => "Monitors-Off Streaming",
             Self::SwitchPc => "Switch or Pair Desktop PC",
@@ -832,6 +931,10 @@ impl DrawerRow {
             Self::Bitrate => Icon::Gauge,
             Self::Pacing => Icon::Timer,
             Self::Hud => Icon::Activity,
+            Self::UiMode => Icon::Resolution,
+            Self::Sharpness => Icon::Sparkles,
+            Self::Fullscreen => Icon::Fullscreen,
+            Self::AutoUpdate | Self::CheckUpdate => Icon::Download,
             Self::Browser => Icon::Wifi,
             Self::MonitorsOff => Icon::Monitor,
             Self::SwitchPc => Icon::Controller,
@@ -877,6 +980,10 @@ struct LauncherPrefs {
     codecs: Vec<VideoCodec>,
     pacing: PacingMode,
     hud: HudMode,
+    ui_mode: UiMode,
+    sharpness: Sharpness,
+    fullscreen: bool,
+    auto_update: bool,
     keep: KeptChoice,
 }
 
@@ -886,6 +993,7 @@ enum DrawerEffect {
     Nothing,
     /// A choice changed; persisted ones are saved by the caller.
     Changed(DrawerRow),
+    CheckUpdate,
     Host(HostSetting),
     SwitchHost,
     Refresh,
@@ -1002,6 +1110,28 @@ impl LauncherPrefs {
                 self.hud = HUD_ORDER[cycle(cur, HUD_ORDER.len(), dir)];
                 DrawerEffect::Changed(row)
             }
+            DrawerRow::UiMode => {
+                self.ui_mode = self.ui_mode.next();
+                if dir < 0 {
+                    self.ui_mode = self.ui_mode.next().next();
+                }
+                DrawerEffect::Changed(row)
+            }
+            DrawerRow::Sharpness => {
+                let current = Sharpness::ALL.iter().position(|&value| value == self.sharpness).unwrap_or(0);
+                self.sharpness = Sharpness::ALL[cycle(current, Sharpness::ALL.len(), dir)];
+                DrawerEffect::Changed(row)
+            }
+            DrawerRow::Fullscreen | DrawerRow::AutoUpdate => {
+                let value = if row == DrawerRow::Fullscreen { &mut self.fullscreen } else { &mut self.auto_update };
+                *value = match dir {
+                    0 => !*value,
+                    d => d > 0,
+                };
+                DrawerEffect::Changed(row)
+            }
+            DrawerRow::CheckUpdate if dir == 0 => DrawerEffect::CheckUpdate,
+            DrawerRow::CheckUpdate => DrawerEffect::Nothing,
             DrawerRow::Browser | DrawerRow::MonitorsOff => {
                 row.host_setting().map_or(DrawerEffect::Nothing, DrawerEffect::Host)
             }
@@ -1022,6 +1152,9 @@ impl LauncherPrefs {
             DrawerRow::Bitrate => format!("{} Mbps", self.profile.max_bitrate_kbps / 1000),
             DrawerRow::Pacing => pacing_name(self.pacing).to_string(),
             DrawerRow::Hud => hud_name(self.hud).to_string(),
+            DrawerRow::UiMode => self.ui_mode.label().to_string(),
+            DrawerRow::Sharpness => self.sharpness.label().to_string(),
+            DrawerRow::Fullscreen | DrawerRow::AutoUpdate | DrawerRow::CheckUpdate => String::new(),
             DrawerRow::Browser | DrawerRow::MonitorsOff => {
                 let setting = row.host_setting().unwrap_or(HostSetting::Browser);
                 host_value_label(host.get(setting), host.pending == Some(setting)).to_string()
@@ -1037,11 +1170,12 @@ struct Drawer {
     open: bool,
     focus: usize,
     anim: f32,
+    scroll: i32,
 }
 
 impl Drawer {
     fn closed() -> Self {
-        Self { open: false, focus: 0, anim: 0.0 }
+        Self { open: false, focus: 0, anim: 0.0, scroll: 0 }
     }
 
     fn toggle(&mut self) {
@@ -1077,7 +1211,10 @@ struct DrawerLayout {
     close: Rect,
     section_labels: Vec<(i32, &'static str)>,
     rows: Vec<Rect>,
+    viewport: Rect,
+    max_scroll: i32,
     show_hint_bar: bool,
+    header_h: i32,
 }
 
 const DRAWER_HEADER_H: i32 = 68;
@@ -1086,50 +1223,58 @@ const DRAWER_SECTION_GAP: i32 = 8;
 const DRAWER_HINT_BAR_H: i32 = 34;
 
 fn drawer_section_start(i: usize) -> Option<&'static str> {
-    match i {
-        0 => Some("STREAM"),
-        5 => Some("HOST PC"),
-        7 => Some("ACTIONS"),
+    match DRAWER_ROWS[i] {
+        DrawerRow::Quality => Some("STREAM"),
+        DrawerRow::UiMode => Some("DEVICE"),
+        DrawerRow::Browser => Some("HOST PC"),
+        DrawerRow::SwitchPc => Some("ACTIONS"),
         _ => None,
     }
 }
 
+#[cfg(test)]
 fn drawer_layout(win_w: u32, win_h: u32) -> DrawerLayout {
-    let w = i32::try_from(win_w).unwrap_or(i32::MAX);
-    let h = i32::try_from(win_h).unwrap_or(i32::MAX);
-    let panel_w = (w * 36 / 100).clamp(340, 460).min(w - 24).max(200);
-    let panel = Rect::new(w - panel_w, 0, panel_w as u32, h.max(1) as u32);
-    let close = Rect::new(
-        panel.right() - 20 - ICON_BUTTON,
-        (DRAWER_HEADER_H - ICON_BUTTON) / 2,
-        ICON_BUTTON as u32,
-        ICON_BUTTON as u32,
-    );
-    let n = DRAWER_ROWS.len() as i32;
-    let gap = 4;
-    let show_sections = h >= 620;
-    let show_hint_bar = h >= 620;
-    let extra_h = if show_sections {
-        3 * DRAWER_SECTION_H + 2 * DRAWER_SECTION_GAP + DRAWER_HINT_BAR_H + 12
-    } else {
-        16
-    };
-    let row_h = ((h - DRAWER_HEADER_H - extra_h) / n - gap).clamp(36, 56);
-    let mut y = DRAWER_HEADER_H;
+    scaled_drawer_layout(win_w, win_h, UiScale::compute(win_w, win_h, UiMode::Auto))
+}
+
+fn scaled_drawer_layout(win_w: u32, win_h: u32, scale: UiScale) -> DrawerLayout {
+    let w = win_w as i32;
+    let h = win_h as i32;
+    let px = |n| scale.px(n);
+    let side = scale.safe_margin_x;
+    let top = scale.safe_margin_y;
+    let panel_w = (w * 36 / 100).clamp(px(340), px(460)).min(w - 2 * side - px(24)).max(1);
+    let panel = Rect::new(w - side - panel_w, top, panel_w as u32, (h - 2 * top).max(1) as u32);
+    let header_h = px(DRAWER_HEADER_H);
+    let close = Rect::new(panel.right() - px(20 + ICON_BUTTON), top + (header_h - px(ICON_BUTTON)) / 2,
+        px(ICON_BUTTON) as u32, px(ICON_BUTTON) as u32);
+    let show_hint_bar = panel.height() as i32 >= px(460);
+    let bottom = panel.bottom() - if show_hint_bar { px(DRAWER_HINT_BAR_H) } else { px(8) };
+    let mut y = top + header_h;
+    let viewport = Rect::new(panel.x(), y, panel.width(), (bottom - y).max(1) as u32);
     let mut section_labels = Vec::new();
     let mut rows = Vec::with_capacity(DRAWER_ROWS.len());
     for i in 0..DRAWER_ROWS.len() {
-        if show_sections && let Some(title) = drawer_section_start(i) {
+        if let Some(title) = drawer_section_start(i) {
             if i > 0 {
-                y += DRAWER_SECTION_GAP;
+                y += px(DRAWER_SECTION_GAP);
             }
             section_labels.push((y, title));
-            y += DRAWER_SECTION_H;
+            y += px(DRAWER_SECTION_H);
         }
-        rows.push(Rect::new(panel.x() + 12, y, (panel_w - 24).max(1) as u32, row_h as u32));
-        y += row_h + gap;
+        rows.push(Rect::new(panel.x() + px(12), y, (panel_w - px(24)).max(1) as u32, px(46) as u32));
+        y += px(46) + px(4);
     }
-    DrawerLayout { panel, close, section_labels, rows, show_hint_bar }
+    let max_scroll = (y + px(4) - viewport.bottom()).max(0);
+    DrawerLayout { panel, close, section_labels, rows, viewport, max_scroll, show_hint_bar, header_h }
+}
+
+impl DrawerLayout {
+    fn scroll_to_row(&self, row: usize, scroll: i32) -> i32 {
+        let rect = self.rows[row];
+        scroll.max(rect.bottom() - self.viewport.bottom()).min(rect.y() - self.viewport.y())
+            .clamp(0, self.max_scroll)
+    }
 }
 
 /// How far right the drawer is drawn for slide progress `anim`, eased.
@@ -1147,12 +1292,15 @@ enum DrawerHit {
     Close,
 }
 
-fn drawer_hit(layout: &DrawerLayout, offset: i32, x: i32, y: i32) -> Option<DrawerHit> {
+fn drawer_hit(layout: &DrawerLayout, offset: i32, scroll: i32, x: i32, y: i32) -> Option<DrawerHit> {
     let x = x - offset;
     if !layout.panel.contains_point((x, y)) || layout.close.contains_point((x, y)) {
         return Some(DrawerHit::Close);
     }
-    layout.rows.iter().position(|r| r.contains_point((x, y))).map(DrawerHit::Row)
+    if !layout.viewport.contains_point((x, y)) {
+        return None;
+    }
+    layout.rows.iter().position(|r| r.contains_point((x, y + scroll))).map(DrawerHit::Row)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1164,94 +1312,136 @@ fn draw_drawer(
     prefs: &LauncherPrefs,
     host: &HostSettings,
     host_name: &str,
+    update: &ClientUpdateState,
+    scale: UiScale,
     hovered: Option<DrawerHit>,
     gamepad_hints: bool,
 ) {
     let (w, h) = canvas.output_size().unwrap_or((1280, 800));
-    let l = drawer_layout(w, h);
+    let l = scaled_drawer_layout(w, h, scale);
+    let scroll = drawer.scroll.min(l.max_scroll);
     let off = drawer_offset(&l, drawer.anim);
-    let shift = |r: Rect| Rect::new(r.x() + off, r.y(), r.width(), r.height());
-    // Dim the library behind it as it slides in.
+    let px = |n| scale.px(n);
+    let shift = |mut r: Rect| { r.offset(off, 0); r };
     canvas.set_blend_mode(BlendMode::Blend);
     canvas.set_draw_color(Color::RGBA(0, 0, 0, (170.0 * drawer.anim.clamp(0.0, 1.0)) as u8));
     let _ = canvas.fill_rect(Rect::new(0, 0, w, h));
     let panel = shift(l.panel);
-    theme::fill_vertical_gradient(canvas, panel, Color::RGB(16, 22, 34), Color::RGB(10, 14, 22));
-    canvas.set_draw_color(theme::BORDER_SUBTLE);
-    let _ = canvas.fill_rect(Rect::new(panel.x(), 0, 1, h));
-    let (_, th) = measure_text("Settings", 22, true);
-    fonts.draw_text(canvas, panel.x() + 24, (DRAWER_HEADER_H - th) / 2 - 8, "Settings", 22, true, theme::TEXT_PRIMARY);
+    theme::fill_vertical_gradient(canvas, panel, Color::RGB(16, 22, 34), theme::BG_BASE);
+    theme::draw_rounded_rect(canvas, panel, 0, theme::BORDER_CONTROL);
+    let title_px = scale.font_px(22);
+    let (_, th) = measure_text("Settings", title_px, true);
+    fonts.draw_text(canvas, panel.x() + px(24), panel.y() + (l.header_h - th) / 2 - px(8),
+        "Settings", title_px, true, theme::TEXT_PRIMARY);
     let sub = format!("Streaming from {host_name}");
-    fonts.draw_text_truncated(canvas, panel.x() + 24, DRAWER_HEADER_H / 2 + 6, &sub, 13, false, panel.width() as i32 - 100, theme::TEXT_MUTED);
+    fonts.draw_text_truncated(canvas, panel.x() + px(24), panel.y() + l.header_h / 2 + px(6),
+        &sub, scale.font_px(13), false, panel.width() as i32 - px(100), theme::TEXT_MUTED);
     theme::draw_icon_button(canvas, icons, shift(l.close), Icon::Close, false, hovered == Some(DrawerHit::Close));
+    canvas.set_clip_rect(Some(shift(l.viewport)));
     for &(sy, label) in &l.section_labels {
-        fonts.draw_text(canvas, panel.x() + 22, sy + 4, label, 11, true, theme::TEXT_MUTED);
+        fonts.draw_text(canvas, panel.x() + px(22), sy + px(4) - scroll, label, scale.font_px(11), true, theme::TEXT_MUTED);
     }
     for (i, (&row, &rect)) in DRAWER_ROWS.iter().zip(&l.rows).enumerate() {
-        let r = shift(rect);
+        let mut r = shift(rect);
+        r.offset(0, -scroll);
+        if !r.has_intersection(shift(l.viewport)) {
+            continue;
+        }
         let focused = drawer.focus == i;
         let hover = hovered == Some(DrawerHit::Row(i));
-        if focused {
-            theme::fill_rounded_rect(canvas, r, 12, Color::RGBA(56, 189, 248, 36));
-            theme::draw_rounded_stroke(canvas, r, 12, 1.5, theme::with_alpha(theme::BORDER_FOCUS, 220));
-        } else if hover {
-            theme::fill_rounded_rect(canvas, r, 12, Color::RGBA(255, 255, 255, 14));
+        if focused || hover {
+            let fill = if focused { Color::RGBA(56, 189, 248, 36) } else { Color::RGBA(255, 255, 255, 14) };
+            theme::fill_rounded_rect(canvas, r, px(12), fill);
+            if focused {
+                theme::draw_rounded_stroke(canvas, r, px(12), 1.5 * scale.scale, theme::BORDER_FOCUS);
+            }
         }
-        let mid = r.y() + r.height() as i32 / 2;
-        let action_row = matches!(row, DrawerRow::SwitchPc | DrawerRow::Refresh);
+        let mid = r.center().y();
+        let action_row = matches!(row, DrawerRow::SwitchPc | DrawerRow::Refresh | DrawerRow::CheckUpdate);
         let icon_color = if focused || action_row { theme::ACCENT_SKY } else { theme::TEXT_SECONDARY };
-        theme::draw_icon(canvas, icons, row.icon(), r.x() + 22, mid, 19, icon_color);
-        let title_px = if r.height() >= 46 { 15 } else { 14 };
+        theme::draw_icon(canvas, icons, row.icon(), r.x() + px(22), mid, px(19), icon_color);
+        let title_px = scale.font_px(15);
+        let value_px = scale.font_px(14);
         let (_, tth) = measure_text(row.title(), title_px, true);
-        let value = prefs.value(row, host);
-        let right_w = match row.host_setting() {
-            Some(_) => theme::TOGGLE_W + 12,
-            None if value.is_empty() => 26,
-            None => measure_text(&value, 14, false).0 + 48,
+        let value = if row == DrawerRow::CheckUpdate { update.action_label() } else { prefs.value(row, host) };
+        let toggle = match row {
+            DrawerRow::AutoUpdate => Some(Some(prefs.auto_update)),
+            DrawerRow::Fullscreen => Some(Some(prefs.fullscreen)),
+            _ => row.host_setting().map(|setting| {
+                if host.pending == Some(setting) { None } else { host.get(setting) }
+            }),
         };
-        let title_w = r.width() as i32 - 44 - right_w - 12;
-        fonts.draw_text_truncated(canvas, r.x() + 44, mid - tth / 2, row.title(), title_px, true, title_w, theme::TEXT_PRIMARY);
-        match row.host_setting() {
-            Some(setting) => {
-                let on = if host.pending == Some(setting) { None } else { host.get(setting) };
-                theme::draw_toggle_switch(canvas, r.right() - 12 - theme::TOGGLE_W, mid - theme::TOGGLE_H / 2, on, false);
+        let (vw, vh) = measure_text(&value, value_px, false);
+        let value_w = vw.min(r.width() as i32 / 2 - px(24)).max(0);
+        let right_w = if toggle.is_some() { px(theme::TOGGLE_W + 12) } else { value_w + px(46) };
+        let title_w = r.width() as i32 - px(50) - right_w;
+        fonts.draw_text_truncated(canvas, r.x() + px(44), mid - tth / 2, row.title(), title_px, true, title_w, theme::TEXT_PRIMARY);
+        if let Some(on) = toggle {
+            theme::draw_toggle_switch_scaled(canvas, r.right() - px(12 + theme::TOGGLE_W),
+                mid - px(theme::TOGGLE_H) / 2, on, false, scale);
+        } else {
+            let vx = r.right() - px(32) - value_w;
+            if !action_row {
+                theme::draw_icon(canvas, icons, Icon::ArrowLeft, vx - px(12), mid, px(13), theme::TEXT_MUTED);
             }
-            None if action_row => {
-                let arrow_c = if focused { theme::TEXT_PRIMARY } else { theme::TEXT_SECONDARY };
-                theme::draw_icon(canvas, icons, Icon::ArrowRight, r.right() - 20, mid, 15, arrow_c);
-            }
-            None => {
-                let vw = measure_text(&value, 14, false).0;
-                let vx = r.right() - 32 - vw;
-                let (_, vh) = measure_text(&value, 14, false);
-                let arrow_c = if focused { theme::TEXT_PRIMARY } else { theme::with_alpha(theme::TEXT_MUTED, 165) };
-                theme::draw_icon(canvas, icons, Icon::ArrowLeft, vx - 14, mid, 13, arrow_c);
-                fonts.draw_text(canvas, vx, mid - vh / 2, &value, 14, false, theme::ACCENT_SKY);
-                theme::draw_icon(canvas, icons, Icon::ArrowRight, r.right() - 18, mid, 13, arrow_c);
-            }
+            fonts.draw_text_truncated(canvas, vx, mid - vh / 2, &value, value_px, false, value_w, theme::ACCENT_SKY);
+            theme::draw_icon(canvas, icons, Icon::ArrowRight, r.right() - px(18), mid, px(13), theme::TEXT_MUTED);
         }
     }
-    if l.show_hint_bar {
-        let bar_y = h as i32 - DRAWER_HINT_BAR_H;
-        canvas.set_draw_color(theme::BORDER_SUBTLE);
-        let _ = canvas.fill_rect(Rect::new(panel.x() + 16, bar_y, panel.width().saturating_sub(32), 1));
-        let hint = if gamepad_hints {
-            "A / D-Pad Change  ·  B Close"
-        } else {
-            "Enter / Arrows Change  ·  Esc Close"
-        };
-        let (_, hh) = measure_text(hint, 12, false);
-        fonts.draw_text_truncated(
-            canvas,
-            panel.x() + 22,
-            bar_y + (DRAWER_HINT_BAR_H - hh) / 2,
-            hint,
-            12,
-            false,
-            panel.width() as i32 - 44,
-            theme::TEXT_MUTED,
-        );
+    if l.max_scroll > 0 {
+        let track = shift(l.viewport);
+        let track_h = track.height() as i32;
+        let thumb_h = (track_h * track_h / (track_h + l.max_scroll)).max(px(24)).min(track_h);
+        let y = track.y() + (track_h - thumb_h) * scroll / l.max_scroll;
+        theme::fill_rounded_rect(canvas, Rect::new(track.right() - px(6), y, px(3) as u32, thumb_h as u32),
+            px(2), theme::TEXT_MUTED);
     }
+    canvas.set_clip_rect(None);
+    if l.show_hint_bar {
+        let bar_y = panel.bottom() - px(DRAWER_HINT_BAR_H);
+        canvas.set_draw_color(theme::BORDER_SUBTLE);
+        let _ = canvas.fill_rect(Rect::new(panel.x() + px(16), bar_y, panel.width().saturating_sub(scale.u32_px(32)), 1));
+        let hint = if gamepad_hints { "A / D-Pad Change  ·  B Close" } else { "Enter / Arrows Change  ·  Esc Close" };
+        let font = scale.font_px(12);
+        let (_, hh) = measure_text(hint, font, false);
+        fonts.draw_text_truncated(canvas, panel.x() + px(22), bar_y + (px(DRAWER_HINT_BAR_H) - hh) / 2,
+            hint, font, false, panel.width() as i32 - px(44), theme::TEXT_MUTED);
+    }
+
+}
+
+fn draw_update_banner(
+    canvas: &mut Canvas<Window>,
+    fonts: &mut FontCache<'_>,
+    icons: &mut theme::IconCache<'_>,
+    banner: UpdateBanner,
+    state: &ClientUpdateState,
+    scale: UiScale,
+    focused: bool,
+) {
+    let panel = banner.panel;
+    let radius = scale.px(14);
+    theme::draw_glass_panel(canvas, panel, radius);
+    let center = panel.center().y();
+    theme::draw_icon(canvas, icons, Icon::Download, panel.x() + scale.px(24), center, scale.px(20), theme::ACCENT_SKY);
+    let detail = match state {
+        ClientUpdateState::Available { version, source, .. } => format!("Update v{version} available · {}", source.label()),
+        ClientUpdateState::Downloading { version, source } => format!("Downloading v{version}… · {}", source.label()),
+        ClientUpdateState::ReadyToRestart { version, source } => format!("v{version} installed · {}", source.label()),
+        _ => return,
+    };
+    let x = panel.x() + scale.px(44);
+    let font = scale.font_px(15);
+    let (_, height) = measure_text(&detail, font, true);
+    let mut right = panel.right() - scale.px(12);
+    if let Some(button) = banner.button
+        && let Some(label) = banner_label(state)
+    {
+        let label = format!("{label} · U/X");
+        theme::draw_pill_scaled(canvas, fonts, button, &label, theme::ACCENT_SKY, false, PillStyle::Active, focused, scale);
+        right = button.x() - scale.px(12);
+    }
+    fonts.draw_text_truncated(canvas, x, center - height / 2, &detail, font, true, right - x, theme::TEXT_PRIMARY);
 }
 
 /// Interactive Steam Deck game launcher (Desktop + installed Steam games sorted by Last Played) with filter tabs and
@@ -1260,7 +1450,7 @@ fn draw_drawer(
 #[allow(clippy::too_many_arguments)]
 pub fn run_launcher(
     app: &mut SdlApp,
-    _socket: &UdpSocket,
+    update_host: Option<HostUpdateCtx>,
     peer: SocketAddr,
     probe_rtt: Duration,
     psk: &str,
@@ -1303,7 +1493,9 @@ pub fn run_launcher(
 
     // Scroll the initially selected game card into view (e.g., when returning from a game further down the grid).
     let mut last_size = app.canvas.output_size().unwrap_or((1280, 800));
-    let mut last_layout = compute_grid_layout(last_size.0, last_size.1);
+    let mut update_state = app.updater.state();
+    let mut last_layout = grid_layout(last_size.0, last_size.1, app.ui_scale(last_size.0, last_size.1),
+        false, update_visible(&update_state));
     let init_scroll = if view.is_empty() {
         0.0
     } else {
@@ -1345,11 +1537,20 @@ pub fn run_launcher(
         codecs: supported_codecs,
         pacing: app.settings.pacing.as_deref().and_then(PacingMode::from_tag).unwrap_or(PacingMode::AdaptiveSmooth),
         hud: app.settings.hud.as_deref().and_then(HudMode::from_label).unwrap_or(HudMode::Compact),
+        ui_mode: last_layout.scale.mode,
+        sharpness: app.settings.sharpness.as_deref().and_then(Sharpness::from_tag).unwrap_or_default(),
+        fullscreen: app.fullscreen(),
+        auto_update: app.settings.auto_update.unwrap_or(false),
         keep: KeptChoice::default(),
     };
     let mut drawer = Drawer::closed();
+    let mut banner_focused = false;
 
-    let mut toast: Option<(String, Instant, Duration, Color)> = library_notice.map(|msg| {
+    let update_error = match &update_state {
+        ClientUpdateState::Error(error) => Some(error.as_str()),
+        _ => None,
+    };
+    let mut toast = library_notice.or(update_error).map(|msg| {
         (msg.to_string(), Instant::now(), LIBRARY_NOTICE_TOAST, theme::ACCENT_AMBER)
     });
     let now_unix = SystemTime::now()
@@ -1413,17 +1614,33 @@ pub fn run_launcher(
 
         let (win_w, win_h) = app.canvas.output_size().unwrap_or((1280, 800));
         let logical_size = app.canvas.window().size();
-        let layout = compute_grid_layout(win_w, win_h);
+        let current_update = app.updater.state();
+        if current_update != update_state {
+            if let ClientUpdateState::Error(error) = &current_update {
+                toast = Some(settings_toast(error.clone(), true));
+            }
+            update_state = current_update;
+            banner_focused &= banner_label(&update_state).is_some();
+            needs_redraw = true;
+        }
+        let scale = app.ui_scale(win_w, win_h);
+        let px = |n| scale.px(n);
+        let search_visible = search_active || !search_query.is_empty();
+        let layout = grid_layout(win_w, win_h, scale, search_visible, update_visible(&update_state));
         let total_apps = view.len();
         let max_scroll = max_scroll_for(total_apps, &layout);
         let thumb_h = scrollbar_thumb_h(&layout, max_scroll);
-        let chrome = compute_chrome_layout_for(win_w, win_h, &layout, &pc_label, last_input_gamepad);
-        let dlayout = drawer_layout(win_w, win_h);
+        let chrome = compute_chrome_layout_for(win_w, win_h, &layout, &pc_label, last_input_gamepad, search_visible, &update_state);
+        let dlayout = scaled_drawer_layout(win_w, win_h, scale);
+        drawer.scroll = drawer.scroll.min(dlayout.max_scroll);
         let doffset = drawer_offset(&dlayout, drawer.anim);
 
         // After a resize the grid reflows: keep the selected card in view.
-        if (win_w, win_h) != last_size {
+        if (win_w, win_h) != last_size || layout != last_layout {
             needs_redraw = true;
+            if drawer.open && (win_w, win_h) != last_size {
+                drawer.scroll = dlayout.scroll_to_row(drawer.focus, drawer.scroll);
+            }
             if layout != last_layout && total_apps > 0 {
                 target_scroll_y = scroll_to_show(selected, &layout, target_scroll_y.min(max_scroll), max_scroll);
                 scroll_y = target_scroll_y;
@@ -1445,9 +1662,11 @@ pub fn run_launcher(
         let mut quick_row: Option<DrawerRow> = None;
         let mut set_filter: Option<LibraryFilter> = None;
         let mut trigger_quit = false;
+        let mut trigger_update = false;
+        let mut trigger_fullscreen = false;
         let in_viewport = |y: i32| (layout.viewport_top..=layout.viewport_bottom).contains(&y);
         let on_scrollbar = |x: i32, y: i32| {
-            max_scroll > 1.0 && in_viewport(y) && x >= (win_w as i32).saturating_sub(SCROLLBAR_HIT_W)
+            max_scroll > 1.0 && in_viewport(y) && x >= win_w as i32 - scale.safe_margin_x - px(SCROLLBAR_HIT_W)
         };
 
         let events: Vec<Event> = app.event_pump.poll_iter().collect();
@@ -1567,6 +1786,8 @@ pub fn run_launcher(
                             Scancode::End => jump_to = Some(total_apps.saturating_sub(1)),
                             Scancode::Return | Scancode::KpEnter | Scancode::Space => trigger_launch = true,
                             Scancode::R | Scancode::F5 => trigger_refresh = true,
+                            Scancode::F11 => trigger_fullscreen = true,
+                            Scancode::U if banner_label(&update_state).is_some() => trigger_update = true,
                             Scancode::Y => quick_row = Some(DrawerRow::Quality),
                             Scancode::C => quick_row = Some(DrawerRow::Codec),
                             Scancode::Tab => set_filter = Some(filter.step(if shift { -1 } else { 1 })),
@@ -1589,9 +1810,14 @@ pub fn run_launcher(
                         }
                     }
                 }
-                Event::MouseWheel { y, direction, .. } if !drawer.open => {
+                Event::MouseWheel { y, direction, .. } if drawer.open => {
+                    let wheel_y = i32::from(normalize_wheel_y(y, direction == MouseWheelDirection::Flipped));
+                    drawer.scroll = (drawer.scroll - wheel_y * px(84)).clamp(0, dlayout.max_scroll);
+                    needs_redraw = true;
+                }
+                Event::MouseWheel { y, direction, .. } => {
                     let wheel_y = normalize_wheel_y(y, direction == MouseWheelDirection::Flipped);
-                    target_scroll_y = (target_scroll_y - f32::from(wheel_y) * 90.0).clamp(0.0, max_scroll);
+                    target_scroll_y = (target_scroll_y - f32::from(wheel_y) * px(90) as f32).clamp(0.0, max_scroll);
                     needs_redraw = true;
                 }
                 Event::MouseMotion { x, y, .. } => {
@@ -1609,7 +1835,7 @@ pub fn run_launcher(
                             dragging,
                             ..
                         } => {
-                            if !*dragging && y.saturating_sub(*start_y).saturating_abs() >= DRAG_THRESHOLD_PX {
+                            if !*dragging && y.saturating_sub(*start_y).saturating_abs() >= px(DRAG_THRESHOLD_PX) {
                                 *dragging = true;
                             }
                             if *dragging {
@@ -1618,6 +1844,14 @@ pub fn run_launcher(
                                     .clamp(0.0, max_scroll);
                                 scroll_y = target_scroll_y;
                                 *last_y = y;
+                                needs_redraw = true;
+                            }
+                        }
+                        DragState::Drawer { start_y, scroll, dragging, .. } => {
+                            let dy = y - *start_y;
+                            *dragging |= dy.abs() >= px(DRAG_THRESHOLD_PX);
+                            if *dragging {
+                                drawer.scroll = (*scroll - dy).clamp(0, dlayout.max_scroll);
                                 needs_redraw = true;
                             }
                         }
@@ -1634,17 +1868,21 @@ pub fn run_launcher(
                     last_pointer = Some((x, y));
                     needs_redraw = true;
                     if drawer.open {
-                        match drawer_hit(&dlayout, doffset, x, y) {
-                            Some(DrawerHit::Close) => close_drawer = true,
-                            Some(DrawerHit::Row(i)) => drawer_press = Some((i, 0)),
-                            None => {}
-                        }
+                        drag = DragState::Drawer {
+                            start_y: y,
+                            scroll: drawer.scroll,
+                            pressed: drawer_hit(&dlayout, doffset, drawer.scroll, x, y),
+                            dragging: false,
+                        };
                     } else if y < layout.viewport_top {
                         match header_action_at(&chrome, x, y) {
                             Some(HeaderAction::Refresh) => trigger_refresh = true,
                             Some(HeaderAction::Settings) => trigger_drawer = true,
                             Some(HeaderAction::SwitchHost) => trigger_switch_host = true,
                             Some(HeaderAction::Filter(f)) => set_filter = Some(f),
+                            Some(HeaderAction::Search) => search_active = true,
+                            Some(HeaderAction::Fullscreen) => trigger_fullscreen = true,
+                            Some(HeaderAction::Update) => trigger_update = true,
                             None => {}
                         }
                     } else if on_scrollbar(x, y) {
@@ -1676,6 +1914,14 @@ pub fn run_launcher(
                         && card_at(x, y, &layout, scroll_y, total_apps) == Some(idx)
                     {
                         tapped_card = Some(idx);
+                    }
+                    if let DragState::Drawer { pressed: Some(pressed), dragging: false, .. } = drag
+                        && drawer_hit(&dlayout, doffset, drawer.scroll, x, y) == Some(pressed)
+                    {
+                        match pressed {
+                            DrawerHit::Close => close_drawer = true,
+                            DrawerHit::Row(i) => drawer_press = Some((i, 0)),
+                        }
                     }
                     drag = DragState::None;
                     needs_redraw = true;
@@ -1809,7 +2055,11 @@ pub fn run_launcher(
                     if x_armed {
                         x_armed = false;
                         if !drawer.open {
-                            trigger_refresh = true;
+                            if banner_label(&update_state).is_some() {
+                                trigger_update = true;
+                            } else {
+                                trigger_refresh = true;
+                            }
                         }
                     }
                 } else {
@@ -1861,6 +2111,7 @@ pub fn run_launcher(
             break LauncherOutcome::SwitchHost;
         }
         if trigger_drawer {
+            banner_focused = false;
             drawer.toggle();
             move_delta = None;
             dir_repeat.ignore_held();
@@ -1871,12 +2122,13 @@ pub fn run_launcher(
             needs_redraw = true;
         }
 
-        // With the drawer open, up/down move between its rows and left/right change the focused one.
+        // Up/down move drawer focus, and left/right change the focused row.
         if drawer.open
             && let Some((dx, dy)) = move_delta.take()
         {
             if dy != 0 {
                 drawer.move_focus(dy.signum());
+                drawer.scroll = dlayout.scroll_to_row(drawer.focus, drawer.scroll);
             } else if dx != 0 {
                 drawer_press = Some((drawer.focus, dx.signum()));
             }
@@ -1893,6 +2145,7 @@ pub fn run_launcher(
             needs_redraw = true;
             match effect {
                 DrawerEffect::Nothing => {}
+                DrawerEffect::CheckUpdate => trigger_update = true,
                 DrawerEffect::SwitchHost => break LauncherOutcome::SwitchHost,
                 DrawerEffect::Refresh => break LauncherOutcome::Refresh,
                 DrawerEffect::Host(setting) => {
@@ -1909,9 +2162,21 @@ pub fn run_launcher(
                         DrawerRow::Bitrate => app.settings.max_bitrate_kbps = Some(prefs.profile.max_bitrate_kbps),
                         DrawerRow::Pacing => app.settings.pacing = Some(prefs.pacing.hud_tag().to_string()),
                         DrawerRow::Hud => app.settings.hud = Some(prefs.hud.label().to_string()),
+                        DrawerRow::UiMode => {
+                            app.settings.ui_mode = Some(prefs.ui_mode.tag().to_owned());
+                            drawer.scroll = scaled_drawer_layout(win_w, win_h, app.ui_scale(win_w, win_h))
+                                .scroll_to_row(drawer.focus, drawer.scroll);
+                        }
+                        DrawerRow::Sharpness => app.set_sharpness(prefs.sharpness),
+                        DrawerRow::Fullscreen => trigger_fullscreen = prefs.fullscreen != app.fullscreen(),
+                        DrawerRow::AutoUpdate => {
+                            app.settings.auto_update = Some(prefs.auto_update);
+                            app.updater.set_auto_update(prefs.auto_update);
+                        }
                         _ => {}
                     }
-                    if matches!(row, DrawerRow::Bitrate | DrawerRow::Pacing | DrawerRow::Hud) {
+                    if matches!(row, DrawerRow::Bitrate | DrawerRow::Pacing | DrawerRow::Hud
+                        | DrawerRow::UiMode | DrawerRow::AutoUpdate) {
                         app.settings.save();
                     }
                     if !drawer.open {
@@ -1924,6 +2189,44 @@ pub fn run_launcher(
                         ));
                     }
                 }
+            }
+        }
+
+        if trigger_fullscreen {
+            if let Err(error) = app.set_fullscreen(!app.fullscreen()) {
+                toast = Some(settings_toast(format!("Could not change full screen: {error}"), true));
+            }
+            prefs.fullscreen = app.fullscreen();
+            needs_redraw = true;
+        }
+        if tapped_card.is_some() || search_active || set_filter.is_some() {
+            banner_focused = false;
+        }
+        if !drawer.open && !search_active && banner_label(&update_state).is_some() {
+            if banner_focused && trigger_launch {
+                trigger_update = true;
+                trigger_launch = false;
+            }
+            if let Some((_, dy)) = move_delta {
+                if banner_focused {
+                    if dy > 0 {
+                        banner_focused = false;
+                    }
+                    move_delta = None;
+                    needs_redraw = true;
+                } else if dy == -1 && selected < layout.cols {
+                    banner_focused = true;
+                    move_delta = None;
+                    needs_redraw = true;
+                }
+            }
+        }
+        if trigger_update {
+            match update_state {
+                ClientUpdateState::ReadyToRestart { .. } => break LauncherOutcome::RestartForUpdate,
+                ClientUpdateState::Available { .. } => app.updater.start_download(),
+                ClientUpdateState::Checking | ClientUpdateState::Downloading { .. } => {}
+                _ => { app.updater.check(update_host.clone(), prefs.auto_update); }
             }
         }
 
@@ -2004,7 +2307,7 @@ pub fn run_launcher(
             (Some((x, y)), _) if drawer.visible() => {
                 // The backdrop closes the drawer too, but only the close button lights up for it.
                 let on_close = dlayout.close.contains_point((x - doffset, y));
-                let hit = drawer_hit(&dlayout, doffset, x, y).filter(|h| *h != DrawerHit::Close || on_close);
+                let hit = drawer_hit(&dlayout, doffset, drawer.scroll, x, y).filter(|h| *h != DrawerHit::Close || on_close);
                 (None, None, false, hit)
             }
             (_, DragState::Viewport { dragging: true, .. }) => (None, None, false, None),
@@ -2056,7 +2359,7 @@ pub fn run_launcher(
         canvas.clear();
         theme::fill_vertical_gradient(
             canvas,
-            Rect::new(0, layout.viewport_top, win_w, 260),
+            Rect::new(0, layout.viewport_top, win_w, scale.u32_px(260)),
             Color::RGB(14, 26, 46),
             theme::BG_BASE,
         );
@@ -2069,18 +2372,18 @@ pub fn run_launcher(
             (layout.viewport_bottom - layout.viewport_top).max(1) as u32,
         )));
 
-        let card_radius = (layout.card_w / 14).clamp(10, 16);
+        let card_radius = (layout.card_w / 14).clamp(px(10), px(16));
         if view.is_empty() {
-            let cw = (win_w as i32 - 80).clamp(260, 520);
-            let ch = 160;
+            let cw = (win_w as i32 - 2 * scale.safe_margin_x - px(80)).clamp(1, px(520));
+            let ch = px(160);
             let box_r = Rect::new(
                 (win_w as i32 - cw) / 2,
                 layout.viewport_top + (layout.viewport_bottom - layout.viewport_top - ch) / 2,
                 cw as u32,
                 ch as u32,
             );
-            theme::draw_glass_panel(canvas, box_r, 18);
-            theme::draw_icon(canvas, &mut icons, Icon::Search, box_r.center().x(), box_r.y() + 44, 30, theme::ACCENT_SKY);
+            theme::draw_glass_panel(canvas, box_r, px(18));
+            theme::draw_icon(canvas, &mut icons, Icon::Search, box_r.center().x(), box_r.y() + px(44), px(30), theme::ACCENT_SKY);
             let heading = if search_query.is_empty() {
                 "No games to show".to_string()
             } else {
@@ -2088,9 +2391,9 @@ pub fn run_launcher(
             };
             fonts.draw_text_centered(
                 canvas,
-                Rect::new(box_r.x() + 20, box_r.y() + 72, box_r.width().saturating_sub(40), 28),
+                Rect::new(box_r.x() + px(20), box_r.y() + px(72), box_r.width().saturating_sub(scale.u32_px(40)), scale.u32_px(28)),
                 &heading,
-                18,
+                scale.font_px(18),
                 true,
                 theme::TEXT_PRIMARY,
             );
@@ -2101,16 +2404,16 @@ pub fn run_launcher(
             };
             fonts.draw_text_centered(
                 canvas,
-                Rect::new(box_r.x() + 20, box_r.y() + 106, box_r.width().saturating_sub(40), 24),
+                Rect::new(box_r.x() + px(20), box_r.y() + px(106), box_r.width().saturating_sub(scale.u32_px(40)), scale.u32_px(24)),
                 hint,
-                14,
+                scale.font_px(14),
                 false,
                 theme::TEXT_SECONDARY,
             );
         }
         for (idx, &app_idx) in view.iter().enumerate() {
             let Some(item) = catalog.apps.get(app_idx) else { continue };
-            let is_sel = idx == selected && !drawer.open;
+            let is_sel = idx == selected && !drawer.open && !banner_focused;
             let is_hover = !is_sel && hovered_card == Some(idx);
             let mut r = card_rect(idx, &layout, scroll_y);
             if r.y + r.h < layout.viewport_top - 20 || r.y > layout.viewport_bottom + 20 {
@@ -2118,7 +2421,7 @@ pub fn run_launcher(
             }
             if is_sel {
                 // The focused card lifts cleanly inside the viewport margin.
-                r.y -= 5;
+                r.y -= px(5);
             }
 
             theme::draw_shadow(canvas, r, card_radius, if is_sel { 215 } else { 120 });
@@ -2132,16 +2435,16 @@ pub fn run_launcher(
             } else if let Some(tex) = cover_textures.get(&item.app_id) {
                 let _ = canvas.copy(tex, None, Some(r));
             } else {
-                draw_placeholder_art(canvas, &mut fonts, r, card_radius, item);
+                draw_placeholder_art(canvas, &mut fonts, r, card_radius, item, scale);
             }
 
             // Smooth alpha-rounded bottom caption scrim (ease-in curve keeps titles crisp over bright art).
-            let scrim_h = 96.min(r.h);
+            let scrim_h = px(96).min(r.h);
             theme::fill_rounded_scrim(
                 canvas,
                 Rect::new(r.x, r.y + r.h - scrim_h, r.w as u32, scrim_h as u32),
                 card_radius,
-                Color::RGBA(6, 9, 15, 242),
+                theme::with_alpha(theme::BG_BASE, 242),
             );
             if is_sel {
                 theme::draw_card_selection_frame(canvas, r, card_radius);
@@ -2153,9 +2456,9 @@ pub fn run_launcher(
 
             // Card title + subtitle
             let title_color = if is_sel || is_hover { theme::TEXT_PRIMARY } else { Color::RGB(222, 230, 242) };
-            let title_px = if r.w >= 210 { 17 } else { 15 };
-            let max_w = r.w - 24;
-            fonts.draw_text_truncated(canvas, r.x + 12, r.y + r.h - 50, &item.name, title_px, true, max_w, title_color);
+            let title_px = scale.font_px(if r.w >= px(210) { 17 } else { 15 });
+            let max_w = r.w - px(24);
+            fonts.draw_text_truncated(canvas, r.x + px(12), r.y + r.h - px(50), &item.name, title_px, true, max_w, title_color);
             let sub = if item.app_id == 0 {
                 "Stream your PC desktop".to_string()
             } else if item.is_running {
@@ -2170,13 +2473,13 @@ pub fn run_launcher(
             } else {
                 theme::TEXT_MUTED
             };
-            fonts.draw_text_truncated(canvas, r.x + 12, r.y + r.h - 26, &sub, 13, false, max_w, sub_color);
+            fonts.draw_text_truncated(canvas, r.x + px(12), r.y + r.h - px(26), &sub, scale.font_px(13), false, max_w, sub_color);
 
             // Live "Running" badge on top-left if currently running on PC
             if item.is_running {
-                let bw = theme::pill_width("Running", true);
-                let badge = Rect::new(r.x + 10, r.y + 10, bw.min(r.w - 20).max(1) as u32, 28);
-                theme::draw_pill(canvas, &mut fonts, badge, "Running", theme::ACCENT_EMERALD, true, PillStyle::Glass, false);
+                let bw = theme::pill_width_scaled("Running", true, scale);
+                let badge = Rect::new(r.x + px(10), r.y + px(10), bw.min(r.w - px(20)).max(1) as u32, scale.u32_px(28));
+                theme::draw_pill_scaled(canvas, &mut fonts, badge, "Running", theme::ACCENT_EMERALD, true, PillStyle::Glass, false, scale);
             }
         }
 
@@ -2189,7 +2492,8 @@ pub fn run_launcher(
             } else {
                 (4, 10, 26, 190)
             };
-            let bar_x = win_w as i32 - bar_inset;
+            let bar_x = win_w as i32 - scale.safe_margin_x - px(bar_inset);
+            let bar_w = scale.u32_px(bar_w);
             theme::fill_rounded_rect(canvas, Rect::new(bar_x, track_top, bar_w, track_h as u32), bar_w as i32 / 2, Color::RGBA(255, 255, 255, track_alpha));
             theme::fill_rounded_rect(canvas, Rect::new(bar_x, thumb_y, bar_w, thumb_h as u32), bar_w as i32 / 2, theme::with_alpha(theme::ACCENT_SKY, thumb_alpha));
         }
@@ -2198,19 +2502,20 @@ pub fn run_launcher(
         canvas.set_clip_rect(None);
 
         // --- TOP BAR ---
-        theme::fill_vertical_gradient(canvas, Rect::new(0, 0, win_w, HEADER_H as u32), Color::RGBA(16, 22, 35, 250), Color::RGBA(10, 14, 23, 250));
+        let header_mid = scale.safe_margin_y + px(HEADER_H) / 2;
+        theme::fill_vertical_gradient(canvas, Rect::new(0, 0, win_w, layout.viewport_top as u32), Color::RGBA(16, 22, 35, 250), Color::RGBA(10, 14, 23, 250));
         canvas.set_draw_color(theme::BORDER_SUBTLE);
-        let _ = canvas.fill_rect(Rect::new(0, HEADER_H - 1, win_w, 1));
-        theme::fill_rounded_rect(canvas, Rect::new(24, HEADER_H / 2 - 15, 6, 30), 3, theme::ACCENT_SKY);
+        let _ = canvas.fill_rect(Rect::new(0, layout.viewport_top - 1, win_w, 1));
+        theme::fill_rounded_rect(canvas, Rect::new(scale.safe_margin_x + px(24), header_mid - px(15), scale.u32_px(6), scale.u32_px(30)), px(3), theme::ACCENT_SKY);
         if chrome.brand_px > 0 {
             let (_, bh) = measure_text(BRAND_TEXT, chrome.brand_px, true);
-            fonts.draw_text(canvas, BRAND_X, (HEADER_H - bh) / 2, BRAND_TEXT, chrome.brand_px, true, theme::TEXT_PRIMARY);
+            fonts.draw_text(canvas, scale.safe_margin_x + px(BRAND_X), header_mid - bh / 2, BRAND_TEXT, chrome.brand_px, true, theme::TEXT_PRIMARY);
         }
         if let Some(r) = chrome.pc_rect {
             let hover = hovered_action == Some(HeaderAction::SwitchHost);
-            theme::draw_pill(canvas, &mut fonts, r, &pc_label, conn_accent, true, PillStyle::Glass, hover);
+            theme::draw_pill_scaled(canvas, &mut fonts, r, &pc_label, conn_accent, true, PillStyle::Glass, hover, scale);
         }
-        let seg_pad = 3;
+        let seg_pad = px(3);
         let seg_left = chrome.filter_rects[0].x() - seg_pad;
         let seg_right = chrome.filter_rects[2].right() + seg_pad;
         let seg_top = chrome.filter_rects[0].y() - seg_pad;
@@ -2223,10 +2528,40 @@ pub fn run_launcher(
             let f = FILTERS[i];
             let style = if f == filter { PillStyle::Active } else { PillStyle::Segment };
             let hover = hovered_action == Some(HeaderAction::Filter(f));
-            theme::draw_pill(canvas, &mut fonts, *r, f.label(), theme::ACCENT_SKY, false, style, hover);
+            theme::draw_pill_scaled(canvas, &mut fonts, *r, f.label(), theme::ACCENT_SKY, false, style, hover, scale);
         }
         theme::draw_icon_button(canvas, &mut icons, chrome.settings_rect, Icon::Gear, drawer.open, hovered_action == Some(HeaderAction::Settings));
         theme::draw_icon_button(canvas, &mut icons, chrome.refresh_rect, Icon::Refresh, false, hovered_action == Some(HeaderAction::Refresh));
+
+        theme::draw_icon_button(canvas, &mut icons, chrome.search_rect, Icon::Search, search_active,
+            hovered_action == Some(HeaderAction::Search));
+        if let Some(rect) = chrome.fullscreen_rect {
+            theme::draw_icon_button(canvas, &mut icons, rect, Icon::Fullscreen, prefs.fullscreen,
+                hovered_action == Some(HeaderAction::Fullscreen));
+        }
+        if let Some(rect) = chrome.search_field {
+            let label = if search_query.is_empty() {
+                "Search games…".to_owned()
+            } else if search_active {
+                format!("{search_query}_")
+            } else {
+                search_query.clone()
+            };
+            let radius = rect.height() as i32 / 2;
+            theme::fill_rounded_rect(canvas, rect, radius, theme::BG_SURFACE);
+            let border = if search_active { theme::BORDER_FOCUS } else { theme::BORDER_CONTROL };
+            theme::draw_rounded_stroke(canvas, rect, radius, 1.5 * scale.scale, border);
+            theme::draw_icon(canvas, &mut icons, Icon::Search, rect.x() + px(20), rect.center().y(), px(16), theme::ACCENT_SKY);
+            let text_rect = Rect::new(rect.x() + px(36), rect.y(), rect.width().saturating_sub(scale.u32_px(50)), rect.height());
+            let font = scale.font_px(theme::PILL_PX);
+            let (_, th) = measure_text(&label, font, false);
+            let ink = if search_query.is_empty() { theme::TEXT_MUTED } else { theme::TEXT_PRIMARY };
+            fonts.draw_text_truncated(canvas, text_rect.x(), text_rect.center().y() - th / 2, &label, font, false, text_rect.width() as i32, ink);
+        }
+        if let Some(banner) = chrome.banner {
+            draw_update_banner(canvas, &mut fonts, &mut icons, banner, &update_state, scale,
+                banner_focused || hovered_action == Some(HeaderAction::Update));
+        }
 
         // --- FOOTER ---
         canvas.set_draw_color(Color::RGBA(10, 14, 23, 248));
@@ -2239,10 +2574,10 @@ pub fn run_launcher(
         {
             fonts.draw_text_truncated(
                 canvas,
-                FOOTER_TITLE_X,
-                layout.viewport_bottom + 9,
+                scale.safe_margin_x + px(FOOTER_TITLE_X),
+                layout.viewport_bottom + px(9),
                 &sel_app.name,
-                19,
+                scale.font_px(19),
                 true,
                 chrome.footer_title_max_w,
                 theme::TEXT_PRIMARY,
@@ -2260,11 +2595,11 @@ pub fn run_launcher(
             // The quality it will stream at comes first: the end is what a narrow window cuts off.
             let status_txt = format!("{} · {status_txt}", prefs.profile.short_label());
             let color = if sel_app.is_running { theme::ACCENT_EMERALD } else { theme::TEXT_MUTED };
-            fonts.draw_text_truncated(canvas, FOOTER_TITLE_X, layout.viewport_bottom + 36, &status_txt, 13, false, chrome.footer_title_max_w, color);
+            fonts.draw_text_truncated(canvas, scale.safe_margin_x + px(FOOTER_TITLE_X), layout.viewport_bottom + px(36), &status_txt, scale.font_px(13), false, chrome.footer_title_max_w, color);
         }
         let mut hx = chrome.hints_x;
         for (key, label) in chrome.hints {
-            hx += theme::draw_key_hint(canvas, &mut fonts, hx, layout.viewport_bottom + (FOOTER_H - 22) / 2, key, label) + HINT_GAP;
+            hx += theme::draw_key_hint_scaled(canvas, &mut fonts, hx, layout.viewport_bottom + px(FOOTER_H - 22) / 2, key, label, scale) + px(HINT_GAP);
         }
 
         if drawer.visible() {
@@ -2276,47 +2611,19 @@ pub fn run_launcher(
                 &prefs,
                 &host,
                 &catalog.host_name,
+                &update_state,
+                scale,
                 hovered_drawer,
                 last_input_gamepad,
             );
         }
 
-        // Optional toast pill (or live search bar when typing `/` or `Ctrl+F`).
-        if search_active || !search_query.is_empty() {
-            let label = if search_active {
-                if search_query.is_empty() {
-                    "Type to search…".to_string()
-                } else {
-                    format!("{search_query}_")
-                }
-            } else {
-                format!("{search_query}  (Esc to clear)")
-            };
-            let room = (win_w as i32).saturating_sub(40);
-            let tw = (measure_text(&label, theme::PILL_PX, false).0 + 56).max(260).min(room);
-            let rect = Rect::new(((win_w as i32 - tw) / 2).max(20), layout.viewport_top + 14, tw.max(1) as u32, theme::PILL_H as u32);
-            let r = rect.height() as i32 / 2;
-            theme::fill_rounded_rect(canvas, rect, r, Color::RGBA(14, 19, 29, 245));
-            if search_active {
-                theme::draw_rounded_stroke(canvas, rect, r, 1.5, theme::BORDER_FOCUS);
-            } else {
-                theme::draw_rounded_rect(canvas, rect, r, theme::BORDER_CONTROL);
-            }
-            theme::draw_icon(canvas, &mut icons, Icon::Search, rect.x() + 20, rect.center().y(), 16, theme::ACCENT_SKY);
-            let tx = rect.x() + 36;
-            let (_, th) = measure_text(&label, theme::PILL_PX, false);
-            let ty = rect.y() + (rect.height() as i32 - th) / 2 + crate::font::visual_center_offset(theme::PILL_PX, false);
-            let ink = if search_active && search_query.is_empty() {
-                theme::TEXT_MUTED
-            } else {
-                theme::TEXT_PRIMARY
-            };
-            fonts.draw_text_truncated(canvas, tx, ty, &label, theme::PILL_PX, false, rect.right() - tx - 14, ink);
-        } else if let Some((ref msg, _, _, accent)) = toast {
-            let room = (win_w as i32).saturating_sub(40);
-            let tw = theme::pill_width(msg, true).min(room);
-            let rect = Rect::new(((win_w as i32 - tw) / 2).max(20), layout.viewport_top + 14, tw.max(1) as u32, theme::PILL_H as u32);
-            theme::draw_pill(canvas, &mut fonts, rect, msg, accent, true, PillStyle::Glass, false);
+        if let Some((ref msg, _, _, accent)) = toast {
+            let room = win_w as i32 - 2 * scale.safe_margin_x - px(40);
+            let width = theme::pill_width_scaled(msg, true, scale).min(room).max(1);
+            let rect = Rect::new((win_w as i32 - width) / 2, layout.viewport_top + px(10),
+                width as u32, scale.u32_px(theme::PILL_H as u32));
+            theme::draw_pill_scaled(canvas, &mut fonts, rect, msg, accent, true, PillStyle::Glass, false, scale);
         }
 
         canvas.present();
@@ -2402,17 +2709,18 @@ mod tests {
         let layout = compute_grid_layout(w, h);
         let c = compute_chrome_layout(w, h, &layout, pc_label);
         let ctx = format!("{w}x{h} pc={pc_label:?}");
-        let brand = (BRAND_X, c.brand_right);
-        let mut controls = vec![span(c.refresh_rect), span(c.settings_rect)];
+        let brand = (layout.scale.px(BRAND_X), c.brand_right);
+        let mut controls = vec![span(c.refresh_rect), span(c.settings_rect), span(c.search_rect)];
+        controls.extend(c.fullscreen_rect.map(span));
         controls.extend(c.filter_rects.iter().map(|r| span(*r)));
         // Each filter tab is as wide as its label.
         for (r, f) in c.filter_rects.iter().zip(FILTERS) {
-            assert_eq!(r.width() as i32, theme::pill_width(f.label(), false), "{ctx}");
+            assert_eq!(r.width() as i32, theme::pill_width_scaled(f.label(), false, layout.scale), "{ctx}");
         }
         if let Some(pc) = c.pc_rect {
-            assert!(pc.width() as i32 >= PC_PILL_MIN_W, "{ctx}: unreadable PC pill");
-            assert!(pc.width() as i32 <= theme::pill_width(pc_label, true), "{ctx}: PC pill wider than its label");
-            assert!(pc.x() >= c.brand_right + HEADER_CLEARANCE, "{ctx}: brand runs into the PC pill");
+            assert!(pc.width() as i32 >= layout.scale.px(PC_PILL_MIN_W), "{ctx}: unreadable PC pill");
+            assert!(pc.width() as i32 <= theme::pill_width_scaled(pc_label, true, layout.scale), "{ctx}: PC pill wider than its label");
+            assert!(pc.x() >= c.brand_right + layout.scale.px(HEADER_CLEARANCE), "{ctx}: brand runs into the PC pill");
             controls.push(span(pc));
         }
         for (i, p) in controls.iter().enumerate() {
@@ -2426,14 +2734,14 @@ mod tests {
         }
         // Every control sits inside the top bar.
         for r in [c.refresh_rect, c.settings_rect, c.filter_rects[0]] {
-            assert!(r.y() >= 0 && r.bottom() <= HEADER_H, "{ctx}");
+            assert!(r.y() >= 0 && r.bottom() <= layout.viewport_top, "{ctx}");
         }
 
         // Footer: the title column ends before the hints start, and the hints stay inside the window.
         assert!(!c.hints.is_empty(), "{ctx}");
         assert!(c.footer_title_max_w > 0, "{ctx}: no room for the title");
-        assert!(FOOTER_TITLE_X + c.footer_title_max_w < c.hints_x, "{ctx}: footer title overlaps hints");
-        assert!(c.hints_x + hints_width(c.hints) <= w as i32, "{ctx}: hints leave the window");
+        assert!(layout.scale.px(FOOTER_TITLE_X) + c.footer_title_max_w < c.hints_x, "{ctx}: footer title overlaps hints");
+        assert!(c.hints_x + hints_width(c.hints, layout.scale) <= w as i32, "{ctx}: hints leave the window");
     }
 
     #[test]
@@ -2457,8 +2765,9 @@ mod tests {
     fn chrome_uses_the_roomy_tier_on_wide_windows_and_compacts_on_narrow_ones() {
         let label = "Den PC · LAN 1.2 ms";
         let wide = compute_chrome_layout(1920, 1080, &compute_grid_layout(1920, 1080), label);
-        assert_eq!(wide.brand_px, 26);
-        assert_eq!(wide.pc_rect.unwrap().width() as i32, theme::pill_width(label, true), "the whole label fits");
+        let wide_scale = UiScale::compute(1920, 1080, UiMode::Auto);
+        assert_eq!(wide.brand_px, wide_scale.font_px(26));
+        assert_eq!(wide.pc_rect.unwrap().width() as i32, theme::pill_width_scaled(label, true, wide_scale), "the whole label fits");
         assert_eq!(wide.hints, FOOTER_HINTS[0]);
 
         let deck = compute_chrome_layout(1280, 800, &compute_grid_layout(1280, 800), label);
@@ -2472,7 +2781,7 @@ mod tests {
         let cramped = compute_chrome_layout(640, 480, &compute_grid_layout(640, 480), long);
         let pill = cramped.pc_rect.expect("the PC pill stays at 640 px");
         assert!((pill.width() as i32) < theme::pill_width(long, true));
-        assert!(pill.right() + HEADER_CLEARANCE <= cramped.filter_rects[0].x());
+        assert!(pill.right() + UiScale::compute(640, 480, UiMode::Auto).px(HEADER_CLEARANCE) <= cramped.filter_rects[0].x());
     }
 
     #[test]
@@ -2510,6 +2819,45 @@ mod tests {
                 assert_eq!(header_action_at(&c, x, y), Some(want), "{w}");
             }
         }
+    }
+
+    #[test]
+    fn search_and_update_banner_hits_follow_scaled_chrome() {
+        use crate::updater::ClientUpdateSource;
+        for (w, h, mode) in [(320, 240, UiMode::Auto), (640, 480, UiMode::Auto),
+            (1280, 800, UiMode::Handheld), (3840, 2160, UiMode::Tv)]
+        {
+            let scale = UiScale::compute(w, h, mode);
+            let layout = grid_layout(w, h, scale, true, true);
+            let state = ClientUpdateState::Available {
+                version: "1.0.0".into(), source: ClientUpdateSource::HostOta, notes: None,
+            };
+            let chrome = compute_chrome_layout_for(w, h, &layout, "PC", false, true, &state);
+            let cases = [
+                (chrome.search_rect, HeaderAction::Search),
+                (chrome.search_field.unwrap(), HeaderAction::Search),
+                (chrome.banner.unwrap().button.unwrap(), HeaderAction::Update),
+            ];
+            for (rect, action) in cases {
+                let point = rect.center();
+                assert!(rect.bottom() <= layout.viewport_top);
+                assert_eq!(header_action_at(&chrome, point.x(), point.y()), Some(action));
+            }
+        }
+    }
+
+    #[test]
+    fn device_drawer_rows_cycle_and_trigger_update() {
+        let mut prefs = prefs();
+        for row in [DrawerRow::UiMode, DrawerRow::Sharpness, DrawerRow::Fullscreen, DrawerRow::AutoUpdate] {
+            assert!(DRAWER_ROWS.contains(&row));
+            assert_eq!(prefs.activate_in_drawer(row, 0), DrawerEffect::Changed(row));
+        }
+        assert_eq!(prefs.ui_mode, UiMode::Handheld);
+        assert_eq!(prefs.sharpness, Sharpness::Subtle);
+        assert!(prefs.fullscreen && prefs.auto_update);
+        assert!(DRAWER_ROWS.contains(&DrawerRow::CheckUpdate));
+        assert_eq!(prefs.activate_in_drawer(DrawerRow::CheckUpdate, 0), DrawerEffect::CheckUpdate);
     }
 
     #[test]
@@ -2575,6 +2923,10 @@ mod tests {
             codecs: vec![VideoCodec::Hevc10, VideoCodec::Hevc, VideoCodec::H264],
             pacing: PacingMode::AdaptiveSmooth,
             hud: HudMode::Compact,
+            ui_mode: UiMode::Auto,
+            sharpness: Sharpness::Off,
+            fullscreen: false,
+            auto_update: false,
             keep: KeptChoice::default(),
         }
     }
@@ -2642,7 +2994,7 @@ mod tests {
         assert_eq!(p.value(DrawerRow::Quality, &host), "800p · 90 Hz");
         p.activate(DrawerRow::Quality, -1);
         p.activate(DrawerRow::Quality, -1);
-        assert_eq!(p.value(DrawerRow::Quality, &host), "720p · 60 Hz", "left wraps to the last preset");
+        assert_eq!(p.value(DrawerRow::Quality, &host), "4K · 60 Hz", "left wraps to the last preset");
 
         p.activate(DrawerRow::Codec, 1);
         assert_eq!(p.profile.codec, VideoCodec::Hevc);
@@ -2735,18 +3087,20 @@ mod tests {
             for h in [480, 600, 800, 1080, 2160] {
                 let l = drawer_layout(w, h);
                 assert!(l.panel.x() >= 24 - 1 && l.panel.right() == w as i32, "{w}x{h}: {:?}", l.panel);
-                let mut prev_bottom = DRAWER_HEADER_H - 1;
+                let mut prev_bottom = l.viewport.y() - 1;
                 for (i, r) in l.rows.iter().enumerate() {
-                    assert!(r.y() > prev_bottom && r.bottom() <= h as i32, "{w}x{h}: row {i} {r:?}");
+                    assert!(r.y() > prev_bottom, "{w}x{h}: row {i} {r:?}");
                     assert!(r.x() >= l.panel.x() && r.right() <= l.panel.right());
                     prev_bottom = r.bottom();
+                    let scroll = l.scroll_to_row(i, 0);
                     let c = r.center();
-                    assert_eq!(drawer_hit(&l, 0, c.x(), c.y()), Some(DrawerHit::Row(i)));
+                    assert!(r.y() - scroll >= l.viewport.y() && r.bottom() - scroll <= l.viewport.bottom());
+                    assert_eq!(drawer_hit(&l, 0, scroll, c.x(), c.y() - scroll), Some(DrawerHit::Row(i)));
                 }
                 // The backdrop and the close button close it; the panel's header does not.
-                assert_eq!(drawer_hit(&l, 0, l.panel.x() - 5, 200), Some(DrawerHit::Close));
-                assert_eq!(drawer_hit(&l, 0, l.close.center().x(), l.close.center().y()), Some(DrawerHit::Close));
-                assert_eq!(drawer_hit(&l, 0, l.panel.x() + 30, 20), None);
+                assert_eq!(drawer_hit(&l, 0, 0, l.panel.x() - 5, 200), Some(DrawerHit::Close));
+                assert_eq!(drawer_hit(&l, 0, 0, l.close.center().x(), l.close.center().y()), Some(DrawerHit::Close));
+                assert_eq!(drawer_hit(&l, 0, 0, l.panel.x() + 30, 20), None);
             }
         }
         // While it slides, hits follow it.
@@ -2754,7 +3108,7 @@ mod tests {
         let off = drawer_offset(&l, 0.5);
         assert!(off > 0 && off < l.panel.width() as i32);
         let r = l.rows[2];
-        assert_eq!(drawer_hit(&l, off, r.x() + off + 5, r.center().y()), Some(DrawerHit::Row(2)));
+        assert_eq!(drawer_hit(&l, off, 0, r.x() + off + 5, r.center().y()), Some(DrawerHit::Row(2)));
         assert_eq!(drawer_offset(&l, 1.0), 0);
         assert_eq!(drawer_offset(&l, 0.0), l.panel.width() as i32);
     }
@@ -3040,7 +3394,7 @@ mod tests {
             canvas.clear();
             let layout = compute_grid_layout(win_w, win_h);
             let pc_label = "Gaming PC · LAN 1.8 ms";
-            let chrome = compute_chrome_layout_for(win_w, win_h, &layout, pc_label, true);
+            let chrome = compute_chrome_layout(win_w, win_h, &layout, pc_label);
             theme::fill_vertical_gradient(
                 &mut canvas,
                 Rect::new(0, layout.viewport_top, win_w, 260),

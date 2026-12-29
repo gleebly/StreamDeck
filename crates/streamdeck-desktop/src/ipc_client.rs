@@ -7,7 +7,7 @@
 use crate::diagnostics::{self, DiagInput, DiagnosticsSummary};
 use crate::model::{
     ConfigPatch, DEFAULT_UDP_PORT, DeviceKindParam, DeviceList, HostConfigView, HostState,
-    RuntimeView,
+    RuntimeView, UpdateStatusView,
 };
 use crate::net::{self, LocalAddrs};
 use crate::offline::{self, ConfigFiles};
@@ -56,6 +56,8 @@ pub enum HostRequest {
     UpdateConfig {
         patch: ConfigPatch,
     },
+    CheckUpdate {},
+    ApplyUpdate {},
     ListDevices {},
     RenameDevice {
         kind: DeviceKindParam,
@@ -452,6 +454,25 @@ impl Backend {
         }
     }
 
+    pub fn check_update(&self) -> Result<UpdateStatusView> {
+        match self.ask(&HostRequest::CheckUpdate {})? {
+            Route::Online(data) => {
+                serde_json::from_value(data).context("reading the host's update status")
+            }
+            Route::Offline => Ok(offline::check_update_offline()),
+        }
+    }
+
+    pub fn apply_update(&self) -> Result<serde_json::Value> {
+        match self.ask(&HostRequest::ApplyUpdate {})? {
+            Route::Online(data) => Ok(data),
+            Route::Offline => bail!(
+                "Start the StreamDeck host to apply the update, or download it from {}",
+                offline::RELEASES_URL
+            ),
+        }
+    }
+
     pub fn list_devices(&self) -> Result<DeviceList> {
         match self.ask(&HostRequest::ListDevices {})? {
             Route::Online(data) => {
@@ -826,6 +847,13 @@ mod tests {
             "remove_device" => serde_json::json!({"removed": true, "disconnected": true}),
             "disconnect_session" => serde_json::json!({"deck": true, "browser": false}),
             "cancel_pairing" => serde_json::json!({"cancelled": true}),
+            "check_update" => serde_json::json!({
+                "current_version": "0.1.0",
+                "latest_version": "0.2.0",
+                "update_available": true,
+                "state": "available"
+            }),
+            "apply_update" => serde_json::json!({"state": "applying"}),
             _ => return "{\"ok\":false,\"error\":\"bad request\"}\n".into(),
         };
         format!("{}\n", serde_json::json!({"ok": true, "data": data}))
@@ -948,6 +976,46 @@ mod tests {
         ] {
             assert!(!text.contains(secret), "{secret} leaked: {text}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_update_commands_round_trip_through_the_host_socket() {
+        use crate::app::{UiRequest, dispatch};
+
+        let dir = temp_dir("ipc-update");
+        let host = MockHost::start(&dir, host_answer);
+        let backend =
+            Backend::new(IpcClient::new(host.path.clone()), files(&dir)).with_host_running(running);
+
+        let status = dispatch(&backend, UiRequest::CheckUpdate {}).unwrap();
+        assert_eq!(status["current_version"], "0.1.0");
+        assert_eq!(status["latest_version"], "0.2.0");
+        assert_eq!(status["update_available"], true);
+        assert_eq!(status["state"], "available");
+        assert_eq!(status["error"], serde_json::Value::Null);
+        let applied = dispatch(&backend, UiRequest::ApplyUpdate {}).unwrap();
+        assert_eq!(applied["state"], "applying");
+        assert_eq!(
+            *host.seen.lock().unwrap(),
+            [
+                r#"json {"op":"check_update"}"#,
+                r#"json {"op":"apply_update"}"#
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn applying_offline_points_to_host_startup_and_manual_download() {
+        let dir = temp_dir("ipc-update-offline");
+        let backend = Backend::new(IpcClient::new(dir.join("absent.sock")), files(&dir))
+            .with_host_running(not_running);
+        let error = crate::app::dispatch(&backend, crate::app::UiRequest::ApplyUpdate {})
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Start the StreamDeck host"));
+        assert!(error.contains(offline::RELEASES_URL));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

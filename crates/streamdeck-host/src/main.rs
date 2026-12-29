@@ -18,6 +18,7 @@ mod rate_gate;
 #[cfg(any(target_os = "linux", not(test)))]
 mod remote_settings;
 mod steam;
+mod updater;
 #[cfg(target_os = "linux")]
 mod va_live;
 mod video;
@@ -289,6 +290,10 @@ fn load_or_create_psk(cli_psk: Option<String>) -> Result<String> {
 }
 
 fn bind_dual_stack_udp(port: u16, local_only: bool) -> Result<UdpSocket> {
+    #[cfg(target_os = "linux")]
+    let stop_hint = "close its terminal or run systemctl --user stop streamdeck-host";
+    #[cfg(not(target_os = "linux"))]
+    let stop_hint = "stop the host where you started it";
     let sock = match Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)) {
         Ok(s) => {
             s.set_only_v6(false)?;
@@ -310,8 +315,7 @@ fn bind_dual_stack_udp(port: u16, local_only: bool) -> Result<UdpSocket> {
             match s.bind(&addr.into()) {
                 Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => bail!(
                     "StreamDeck is already running (port {port} is taken), so the Deck can connect as it is.\n\
-                     To start it anew, first close the other one: the terminal it runs in, or\n  \
-                     systemctl --user stop streamdeck-host"
+                     To start it anew, {stop_hint}."
                 ),
                 result => result.with_context(|| {
                     format!("Failed to bind dual-stack UDP socket on port {port}")
@@ -334,8 +338,7 @@ fn bind_dual_stack_udp(port: u16, local_only: bool) -> Result<UdpSocket> {
             match s.bind(&addr.into()) {
                 Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => bail!(
                     "StreamDeck is already running (port {port} is taken), so the Deck can connect as it is.\n\
-                     To start it anew, first close the other one: the terminal it runs in, or\n  \
-                     systemctl --user stop streamdeck-host"
+                     To start it anew, {stop_hint}."
                 ),
                 result => result
                     .with_context(|| format!("Failed to bind IPv4 UDP socket on port {port}"))?,
@@ -975,6 +978,8 @@ struct ActiveSession {
     session_id: u32,
     /// The paired device the session is for; `None`: a client on the shared PSK.
     device_id: Option<String>,
+    client_version: Option<String>,
+    _update_stream: updater::StreamPermit,
     device_name: String,
     started_at_unix: u64,
     app_name: Option<String>,
@@ -1770,6 +1775,8 @@ fn start_web_server(
     port: u16,
     source: web::WebSource,
     host_name: Arc<Mutex<Option<String>>>,
+    updater: &Arc<updater::HostUpdater>,
+    device_keys: &Arc<web::DeviceKeys>,
 ) -> Result<web::WebServer> {
     match web::start(web::WebOptions {
         port,
@@ -1778,6 +1785,8 @@ fn start_web_server(
         audio: run.audio,
         input: run.input,
         host_name,
+        updater: Some(Arc::clone(updater)),
+        device_keys: Some(Arc::clone(device_keys)),
     }) {
         Ok(server) => {
             log::info!("Browser client     : https://<this PC>:{port} (TCP)");
@@ -1973,10 +1982,12 @@ fn show_pairing_notice(notice: pairing::Notice) {
 }
 
 /// The Deck's session as the control socket shows it.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
 struct DeckSessionInfo {
     device_id: Option<String>,
     device_name: String,
+    #[serde(default)]
+    pub client_version: Option<String>,
     peer: String,
     width: u16,
     height: u16,
@@ -1998,6 +2009,7 @@ impl ActiveSession {
         DeckSessionInfo {
             device_id: self.device_id.clone(),
             device_name: self.device_name.clone(),
+            client_version: self.client_version.clone(),
             peer: self.client_addr.lock().unwrap_or_else(|e| e.into_inner()).to_string(),
             width: self.width,
             height: self.height,
@@ -2056,6 +2068,7 @@ struct JsonContext<'a> {
     native_pairing: &'a mut pairing::NativePairing,
     run: &'a RunSettings,
     facts: &'a RuntimeFacts,
+    updater: &'a updater::HostUpdater,
 }
 
 impl JsonContext<'_> {
@@ -2104,6 +2117,7 @@ impl JsonContext<'_> {
                 "deck_session": self.deck_session(),
                 "web_session": web_session,
                 "pending_pairings": self.pending_pairings(),
+                "update": self.updater.status(),
             },
         })
     }
@@ -2152,6 +2166,16 @@ fn handle_json_control(
         JsonControlReq::Shutdown {} => {
             effects.shutdown = true;
             json_ok(serde_json::json!({"stopping": true}))
+        }
+        JsonControlReq::CheckUpdate {} => json_ok(serde_json::json!(ctx.updater.check_now())),
+        JsonControlReq::ApplyUpdate {} => {
+            let streaming = ctx.facts.deck_session.is_some();
+            #[cfg(target_os = "linux")]
+            let streaming = streaming || ctx.web_server.as_ref().is_some_and(web::WebServer::is_streaming);
+            match ctx.updater.apply_now(streaming) {
+                Ok(status) => json_ok(serde_json::json!(status)),
+                Err(error) => json_err(error),
+            }
         }
         JsonControlReq::UpdateConfig { patch } => match update_config(&patch, ctx, #[cfg(target_os = "linux")] start_web) {
             Ok((restart_required, cli_overridden)) => {
@@ -2344,6 +2368,7 @@ fn update_config(
     ];
     let cli_overridden = given.iter().filter(|(pinned, _)| *pinned).map(|&(_, name)| name).collect();
     log::info!("Host settings changed from the control socket");
+    ctx.updater.set_auto_update(next.auto_update);
     *ctx.config = next;
     Ok((restart_required, cli_overridden))
 }
@@ -2426,6 +2451,9 @@ async fn run_host() -> Result<()> {
     // Each paired device's own key; clients on the shared PSK keep working.
     let mut device_store = devices::DeviceStore::load();
     let identity = devices::HostIdentity::load_or_create()?;
+    let updater = Arc::new(updater::HostUpdater::new(host_config.auto_update, !matches!(args.source, SourceMode::Test))?);
+    #[cfg(target_os = "linux")]
+    let device_keys = Arc::new(web::DeviceKeys::new(devices::config_dir().join("devices.json"), &psk));
 
     log::info!("=== StreamDeck Host ===");
     log::info!(
@@ -2552,7 +2580,7 @@ async fn run_host() -> Result<()> {
         None
     } else {
         let source = web_source(kwin_source, &monitors_off.web_monitor, &video_source);
-        start_web_server(&args, &run, run.web_port, source, Arc::clone(&launcher_host_name)).ok()
+        start_web_server(&args, &run, run.web_port, source, Arc::clone(&launcher_host_name), &updater, &device_keys).ok()
     };
     // Paired browsers, also while the browser server is off.
     #[cfg(target_os = "linux")]
@@ -2600,6 +2628,7 @@ async fn run_host() -> Result<()> {
     // A game's force feedback upload waits for this poll in ioctl(EVIOCSFF), on the game's own thread.
     let mut rumble_poll = Every::new(Duration::from_millis(2), epoch);
     let mut watchdog = Every::new(Duration::from_millis(200), epoch);
+    let mut update_poll = Every::new(Duration::from_secs(2), epoch);
     let mut recv_buf = vec![0u8; 65536];
     let mut session: Option<ActiveSession> = None;
     let mut hevc10_unavailable = false;
@@ -2637,7 +2666,7 @@ async fn run_host() -> Result<()> {
                     &mut web_server,
                     &mut web_stopping,
                     fallback_status(kwin_source, kwin_guard.as_ref()),
-                    || start_web_server(&args, &run, run.web_port, web_source, Arc::clone(&launcher_host_name)),
+                    || start_web_server(&args, &run, run.web_port, web_source, Arc::clone(&launcher_host_name), &updater, &device_keys),
                 );
                 #[cfg(not(target_os = "linux"))]
                 let answer = handle_control(command, &mut host_config);
@@ -2685,9 +2714,10 @@ async fn run_host() -> Result<()> {
                         native_pairing: &mut lan_pairing.native,
                         run: &run,
                         facts: &facts,
+                        updater: &updater,
                     },
                     #[cfg(target_os = "linux")]
-                    &mut |port| start_web_server(&args, &run, port, source.clone(), Arc::clone(&launcher_host_name)),
+                    &mut |port| start_web_server(&args, &run, port, source.clone(), Arc::clone(&launcher_host_name), &updater, &device_keys),
                 );
                 if effects.kick_deck
                     && let Some(ended) = session.take()
@@ -2725,6 +2755,15 @@ async fn run_host() -> Result<()> {
                     SHUTDOWN.store(true, Ordering::Relaxed);
                     break 'host;
                 }
+            }
+        }
+
+        if host_config.auto_update && update_poll.due(Instant::now()) {
+            let streaming = session.is_some();
+            #[cfg(target_os = "linux")]
+            let streaming = streaming || web_server.as_ref().is_some_and(web::WebServer::is_streaming);
+            if !streaming {
+                updater.maybe_auto_apply(false);
             }
         }
 
@@ -3040,6 +3079,44 @@ async fn run_host() -> Result<()> {
                 }
             }
 
+            PacketType::UpdateInfoReq if pkt_sid == 0 => {
+                let Some(auth) = device_store.authenticate(&psk, |key| decode_update_info_req(key, body).is_ok()) else {
+                    continue;
+                };
+                let Ok(req) = decode_update_info_req(&auth.key, body) else { continue };
+                if let Some(session) = &mut session
+                    && session.auth_key == auth.key
+                    && *session.client_addr.lock().unwrap() == peer
+                {
+                    session.client_version = Some(req.client_version);
+                }
+                #[cfg(target_os = "linux")]
+                let ota_port = web_server.as_ref().map_or(0, web::WebServer::port);
+                #[cfg(target_os = "linux")]
+                let ota_cert = web_server.as_ref().and_then(web::WebServer::ota_cert_sha256);
+                #[cfg(not(target_os = "linux"))]
+                let (ota_port, ota_cert) = (0, None);
+                let ota_client = ota_cert
+                    .filter(|_| streamdeck_proto::updater::UpdateTarget::current()
+                        .is_some_and(|target| target.as_str() == req.target))
+                    .and_then(|_| updater.ota_client_info());
+                let reply = UpdateInfoReplyPayload {
+                    host_version: env!("CARGO_PKG_VERSION").into(),
+                    host_protocol: streamdeck_proto::PROTOCOL_VERSION,
+                    latest_version: updater.release_status().latest_version.filter(|version| version.len() <= 32),
+                    ota_available: ota_client.is_some(),
+                    ota_port,
+                    ota_size: ota_client.as_ref().map_or(0, |info| info.size),
+                    ota_blake3: ota_client.map_or([0; 32], |info| info.blake3),
+                    ota_cert_sha256: ota_cert.unwrap_or_default(),
+                    nonce: req.nonce,
+                    auth_tag: [0; 16],
+                };
+                if let Ok(packet) = encode_update_info_reply(&auth.key, &reply) {
+                    let _ = socket.send_to(&packet, peer);
+                }
+            }
+
             PacketType::Hello => {
                 let (hello, probe_rtt_us, hello_caps) = match decode_hello_ex(body) {
                     Ok(h) => h,
@@ -3074,6 +3151,9 @@ async fn run_host() -> Result<()> {
                     log::warn!("Rejected a replayed Hello from {peer}: its nonce already started a session");
                     continue;
                 }
+                let Some(update_stream) = updater.begin_stream() else {
+                    continue;
+                };
                 // Remembered before anything is torn down, so that a copy can never end a session either.
                 seen_hello_nonces.insert(hello.nonce);
 
@@ -3464,6 +3544,8 @@ async fn run_host() -> Result<()> {
                 session = Some(ActiveSession {
                     session_id,
                     device_id: auth.device_id,
+                    client_version: None,
+                    _update_stream: update_stream,
                     device_name: auth.device_name,
                     started_at_unix: now_unix(),
                     app_name: launched_app.map(|app| app.name),
@@ -3716,7 +3798,7 @@ async fn run_host() -> Result<()> {
                             &mut web_server,
                             &mut web_stopping,
                             fallback_status(kwin_source, kwin_guard.as_ref()),
-                            || start_web_server(&args, &run, run.web_port, web_source, Arc::clone(&launcher_host_name)),
+                            || start_web_server(&args, &run, run.web_port, web_source, Arc::clone(&launcher_host_name), &updater, &device_keys),
                         );
                         #[cfg(not(target_os = "linux"))]
                         let answer = handle_control(command, &mut host_config);
@@ -4654,6 +4736,7 @@ mod tests {
         DeckSessionInfo {
             device_id: device_id.map(str::to_owned),
             device_name: "Deck".into(),
+            client_version: None,
             peer: "[::ffff:192.168.5.20]:40000".into(),
             width: 1280,
             height: 800,
@@ -4693,6 +4776,7 @@ mod tests {
         identity: devices::HostIdentity,
         lan: crate::pairing::LanPairing,
         run: RunSettings,
+        updater: crate::updater::HostUpdater,
     }
 
     impl Fixture {
@@ -4714,6 +4798,7 @@ mod tests {
                 lan: crate::pairing::LanPairing::new(Instant::now()),
                 devices: devices::DeviceStore::load_from(dir.join("devices.json")),
                 clients: crate::web::Clients::new(dir.join("web-clients")),
+                updater: crate::updater::HostUpdater::test_at(&dir, None),
                 dir,
                 config,
                 web: None,
@@ -4737,6 +4822,7 @@ mod tests {
                     native_pairing: &mut self.lan.native,
                     run: &self.run,
                     facts,
+                    updater: &self.updater,
                 },
                 &mut never,
             );
@@ -4756,7 +4842,9 @@ mod tests {
         let mut f = Fixture::new("state");
         let (_, key) = f.devices.add_device("Deck", devices::DeviceKind::SteamDeck, None).unwrap();
         let id = f.devices.list_devices()[0].id.clone();
-        let (state, effects) = f.ask(r#"{"op":"get_state"}"#, &facts(Some(deck_session(Some(&id)))));
+        let mut deck = deck_session(Some(&id));
+        deck.client_version = Some("0.1.0".into());
+        let (state, effects) = f.ask(r#"{"op":"get_state"}"#, &facts(Some(deck)));
         assert_eq!(effects, JsonEffects::default());
         assert_eq!(state["ok"], true);
         let data = &state["data"];
@@ -4764,6 +4852,7 @@ mod tests {
         assert_eq!(data["host_name"], serde_json::Value::Null);
         assert_eq!(data["effective_host_name"], crate::steam::read_hostname().as_str());
         assert_eq!(data["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(data["runtime"]["update"]["current_version"], env!("CARGO_PKG_VERSION"));
         assert_eq!((data["uptime_secs"].as_u64(), data["udp_port"].as_u64()), (Some(42), Some(47989)));
         assert_eq!(data["config"]["web_port"], 47990);
         let runtime = &data["runtime"];
@@ -4773,6 +4862,7 @@ mod tests {
         assert_eq!(runtime["virtual_fallback_active"], false);
         assert_eq!(runtime["deck_session"]["device_id"], id.as_str());
         assert_eq!(runtime["deck_session"]["device_name"], "Deck");
+        assert_eq!(runtime["deck_session"]["client_version"], "0.1.0");
         assert_eq!(runtime["deck_session"]["capture_mode"], "desktop");
         assert!(runtime["deck_session"].get("app_name").is_none());
         assert_eq!(runtime["deck_session"]["window_attached"], false);
@@ -4788,13 +4878,14 @@ mod tests {
         let mut f = Fixture::new("update");
         let file = f.dir.join("host.conf");
         let (answer, effects) = f.ask(
-            r#"{"op":"update_config","patch":{"host_name":"Den PC","monitor":"HDMI-A-1","max_bitrate_kbps":80000,"min_bitrate_kbps":4000,"virtual_display":false,"web_port":48000}}"#,
+            r#"{"op":"update_config","patch":{"host_name":"Den PC","monitor":"HDMI-A-1","max_bitrate_kbps":80000,"min_bitrate_kbps":4000,"virtual_display":false,"web_port":48000,"auto_update":true}}"#,
             &facts(None),
         );
         assert_eq!(answer["ok"], true, "{answer}");
         assert!(effects.config_changed && !effects.kick_deck);
         assert_eq!(answer["data"]["restart_required_fields"], serde_json::json!([]));
         assert_eq!(answer["data"]["state"]["effective_host_name"], "Den PC");
+        assert_eq!(answer["data"]["state"]["config"]["auto_update"], true);
         assert_eq!(f.config.monitor.as_deref(), Some("HDMI-A-1"));
         let saved = std::fs::read_to_string(&file).unwrap();
         assert_eq!(config::HostConfig::load_from(file.clone()), f.config, "saved as applied: {saved}");
@@ -4859,6 +4950,7 @@ mod tests {
                 native_pairing: &mut f.lan.native,
                 run: &f.run,
                 facts: &facts,
+                updater: &f.updater,
             },
             &mut fails,
         );

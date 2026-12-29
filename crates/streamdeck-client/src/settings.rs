@@ -18,6 +18,9 @@ pub struct Settings {
     pub pacing: Option<String>,
     pub max_bitrate_kbps: Option<u32>,
     pub fullscreen: Option<bool>,
+    pub ui_mode: Option<String>,
+    pub sharpness: Option<String>,
+    pub auto_update: Option<bool>,
     file: Option<PathBuf>,
 }
 
@@ -63,6 +66,17 @@ impl Settings {
                         _ => None,
                     };
                 }
+                "ui_mode" if crate::theme::UiMode::from_str_tag(value).is_some() => {
+                    s.ui_mode = Some(value.to_owned());
+                }
+                "sharpness" if crate::gl_video::Sharpness::from_tag(value).is_some() => {
+                    s.sharpness = Some(value.to_owned());
+                }
+                "auto_update" => {
+                    if let Ok(value) = value.parse() {
+                        s.auto_update = Some(value);
+                    }
+                }
                 _ => {}
             }
         }
@@ -73,11 +87,15 @@ impl Settings {
         let mut text = String::new();
         let bitrate = self.max_bitrate_kbps.map(|b| b.to_string());
         let fullscreen = self.fullscreen.map(|f| if f { "true" } else { "false" }.to_string());
+        let auto_update = self.auto_update.map(|value| value.to_string());
         for (key, value) in [
             ("hud", &self.hud),
             ("pacing", &self.pacing),
             ("max_bitrate_kbps", &bitrate),
             ("fullscreen", &fullscreen),
+            ("ui_mode", &self.ui_mode),
+            ("sharpness", &self.sharpness),
+            ("auto_update", &auto_update),
         ] {
             if let Some(value) = value {
                 text += &format!("{key}={value}\n");
@@ -123,6 +141,28 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_and_update_preferences_round_trip() {
+        for (mode, sharpness, auto) in [
+            ("auto", "off", false),
+            ("handheld", "subtle", true),
+            ("desktop", "crisp", false),
+            ("tv", "off", true),
+        ] {
+            let settings = Settings::parse(&format!(
+                "ui_mode={mode}\nsharpness={sharpness}\nauto_update={auto}\n"
+            ));
+            assert_eq!(settings.ui_mode.as_deref(), Some(mode));
+            assert_eq!(settings.sharpness.as_deref(), Some(sharpness));
+            assert_eq!(settings.auto_update, Some(auto));
+            assert_eq!(Settings::parse(&settings.to_text()), settings);
+        }
+        assert_eq!(
+            Settings::parse("ui_mode=phone\nsharpness=high\nauto_update=1"),
+            Settings::default()
+        );
+    }
 
     #[test]
     fn survives_a_round_trip_and_ignores_junk() {

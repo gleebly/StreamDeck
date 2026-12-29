@@ -9,13 +9,13 @@ use sdl2::video::{Window, WindowContext};
 use std::collections::HashMap;
 use std::f32::consts::TAU;
 
-pub const BG_BASE: Color = Color::RGB(6, 9, 15);
+pub const BG_BASE: Color = Color::RGB(7, 11, 20);
 pub const BG_SURFACE: Color = Color::RGB(14, 19, 29);
 pub const BG_ELEVATED: Color = Color::RGB(22, 29, 43);
 pub const BG_GLASS: Color = Color::RGBA(20, 27, 41, 222);
 pub const BORDER_SUBTLE: Color = Color::RGBA(255, 255, 255, 26);
-pub const BORDER_CONTROL: Color = Color::RGBA(255, 255, 255, 48);
-pub const BORDER_FOCUS: Color = Color::RGB(96, 205, 255);
+pub const BORDER_CONTROL: Color = Color::RGB(134, 151, 177);
+pub const BORDER_FOCUS: Color = Color::RGB(56, 189, 248);
 pub const ACCENT_SKY: Color = Color::RGB(56, 189, 248);
 pub const ACCENT_EMERALD: Color = Color::RGB(52, 211, 153);
 pub const ACCENT_VIOLET: Color = Color::RGB(167, 139, 250);
@@ -24,6 +24,100 @@ pub const ACCENT_CORAL: Color = Color::RGB(251, 113, 133);
 pub const TEXT_PRIMARY: Color = Color::RGB(241, 245, 251);
 pub const TEXT_SECONDARY: Color = Color::RGB(176, 188, 206);
 pub const TEXT_MUTED: Color = Color::RGB(142, 156, 178);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiMode {
+    #[default]
+    Auto,
+    Handheld,
+    Desktop,
+    Tv,
+}
+
+impl UiMode {
+    pub fn from_str_tag(tag: &str) -> Option<Self> {
+        [Self::Auto, Self::Handheld, Self::Desktop, Self::Tv]
+            .into_iter()
+            .find(|mode| mode.tag() == tag)
+    }
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Handheld => "handheld",
+            Self::Desktop => "desktop",
+            Self::Tv => "tv",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Handheld => "Handheld",
+            Self::Desktop => "Desktop",
+            Self::Tv => "TV",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Handheld,
+            Self::Handheld => Self::Desktop,
+            Self::Desktop => Self::Tv,
+            Self::Tv => Self::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UiScale {
+    pub scale: f32,
+    pub safe_margin_x: i32,
+    pub safe_margin_y: i32,
+    pub mode: UiMode,
+}
+
+impl UiScale {
+    pub const ONE: Self = Self { scale: 1.0, safe_margin_x: 0, safe_margin_y: 0, mode: UiMode::Auto };
+
+    pub fn compute(win_w: u32, win_h: u32, mode: UiMode) -> Self {
+        let interpolate = |value: u32, sizes: [u32; 5]| {
+            let scales = [0.85, 1.0, 1.18, 1.48, 2.0];
+            for i in 1..sizes.len() {
+                if value <= sizes[i] {
+                    let t = value.saturating_sub(sizes[i - 1]) as f32 / (sizes[i] - sizes[i - 1]) as f32;
+                    return scales[i - 1] + t * (scales[i] - scales[i - 1]);
+                }
+            }
+            2.0
+        };
+        let base = interpolate(win_w, [960, 1280, 1920, 2560, 3840])
+            .min(interpolate(win_h, [640, 800, 1080, 1440, 2160]));
+        let (scale, safe_margin_x, safe_margin_y) = match mode {
+            UiMode::Auto => (base, 0, 0),
+            UiMode::Handheld => (base.clamp(0.9_f32, 1.25), 0, 0),
+            UiMode::Desktop => ((0.92 * base).clamp(0.85, 1.85), 0, 0),
+            UiMode::Tv => (
+                (1.22 * base).clamp(1.15, 2.4),
+                (win_w as f32 * 0.035) as i32,
+                (win_h as f32 * 0.035) as i32,
+            ),
+        };
+        Self { scale, safe_margin_x, safe_margin_y, mode }
+    }
+
+    pub fn px(self, base: i32) -> i32 {
+        (base as f32 * self.scale).round() as i32
+    }
+
+    pub fn u32_px(self, base: u32) -> u32 {
+        (base as f32 * self.scale).round() as u32
+    }
+
+    pub fn font_px(self, base: u16) -> u16 {
+        (f32::from(base) * self.scale).round() as u16
+    }
+}
 
 /// `c` with alpha `a`.
 pub const fn with_alpha(c: Color, a: u8) -> Color {
@@ -393,21 +487,29 @@ pub const TOGGLE_H: i32 = 26;
 /// An iOS-style switch with its top-left corner at (`x`, `y`): emerald and knob right when on, bordered dark slate
 /// with knob left when off (meeting WCAG 1.4.11 3:1 boundary contrast). `on == None` draws amber with knob centered.
 pub fn draw_toggle_switch<R: RenderTarget>(canvas: &mut Canvas<R>, x: i32, y: i32, on: Option<bool>, focused: bool) -> Rect {
-    let track = Rect::new(x, y, TOGGLE_W as u32, TOGGLE_H as u32);
+    draw_toggle_switch_scaled(canvas, x, y, on, focused, UiScale::ONE)
+}
+
+pub fn draw_toggle_switch_scaled<R: RenderTarget>(
+    canvas: &mut Canvas<R>, x: i32, y: i32, on: Option<bool>, focused: bool, scale: UiScale,
+) -> Rect {
+    let width = scale.px(TOGGLE_W);
+    let height = scale.px(TOGGLE_H);
+    let track = Rect::new(x, y, width as u32, height as u32);
     let (fill, border, knob_x) = match on {
-        Some(true) => (ACCENT_EMERALD, None, x + TOGGLE_W - TOGGLE_H / 2),
-        Some(false) => (Color::RGB(46, 56, 74), Some(Color::RGB(122, 138, 162)), x + TOGGLE_H / 2),
-        None => (with_alpha(ACCENT_AMBER, 175), None, x + TOGGLE_W / 2),
+        Some(true) => (ACCENT_EMERALD, None, x + width - height / 2),
+        Some(false) => (Color::RGB(46, 56, 74), Some(Color::RGB(122, 138, 162)), x + height / 2),
+        None => (with_alpha(ACCENT_AMBER, 175), None, x + width / 2),
     };
     if focused {
-        draw_focus_ring(canvas, track, TOGGLE_H / 2);
+        draw_focus_ring(canvas, track, height / 2);
     }
-    fill_rounded_rect(canvas, track, TOGGLE_H / 2, fill);
+    fill_rounded_rect(canvas, track, height / 2, fill);
     if let Some(bc) = border {
-        draw_rounded_rect(canvas, track, TOGGLE_H / 2, bc);
+        draw_rounded_rect(canvas, track, height / 2, bc);
     }
-    fill_circle(canvas, knob_x, y + TOGGLE_H / 2 + 1, TOGGLE_H / 2 - 3, Color::RGBA(0, 0, 0, 70));
-    fill_circle(canvas, knob_x, y + TOGGLE_H / 2, TOGGLE_H / 2 - 3, TEXT_PRIMARY);
+    fill_circle(canvas, knob_x, y + height / 2 + 1, height / 2 - scale.px(3), Color::RGBA(0, 0, 0, 70));
+    fill_circle(canvas, knob_x, y + height / 2, height / 2 - scale.px(3), TEXT_PRIMARY);
     track
 }
 
@@ -419,8 +521,12 @@ const PILL_DOT: i32 = 8;
 
 /// Width of the pill `draw_pill` draws for `label`, with or without a status dot.
 pub fn pill_width(label: &str, dot: bool) -> i32 {
-    let dot_w = if dot { PILL_DOT + 8 } else { 0 };
-    measure_text(label, PILL_PX, true).0 + 2 * PILL_PAD_X + dot_w
+    pill_width_scaled(label, dot, UiScale::ONE)
+}
+
+pub fn pill_width_scaled(label: &str, dot: bool, scale: UiScale) -> i32 {
+    let dot_w = if dot { scale.px(PILL_DOT) + scale.px(8) } else { 0 };
+    measure_text(label, scale.font_px(PILL_PX), true).0 + 2 * scale.px(PILL_PAD_X) + dot_w
 }
 
 /// How a pill is drawn.
@@ -447,6 +553,24 @@ pub fn draw_pill(
     style: PillStyle,
     focused: bool,
 ) {
+    draw_pill_scaled(canvas, fonts, rect, label, accent, dot, style, focused, UiScale::ONE);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_pill_scaled(
+    canvas: &mut Canvas<Window>,
+    fonts: &mut FontCache<'_>,
+    rect: Rect,
+    label: &str,
+    accent: Color,
+    dot: bool,
+    style: PillStyle,
+    focused: bool,
+    scale: UiScale,
+) {
+    let pad = scale.px(PILL_PAD_X);
+    let dot_size = scale.px(PILL_DOT);
+    let font = scale.font_px(PILL_PX);
     let radius = rect.height() as i32 / 2;
     if focused && style != PillStyle::Segment {
         draw_focus_ring(canvas, rect, radius);
@@ -467,43 +591,55 @@ pub fn draw_pill(
     if let Some(bc) = border {
         draw_rounded_rect(canvas, rect, radius, bc);
     }
-    let mut tx = rect.x() + PILL_PAD_X;
+    let mut tx = rect.x() + pad;
     if dot {
-        fill_circle(canvas, tx + PILL_DOT / 2, rect.y() + rect.height() as i32 / 2, PILL_DOT / 2, accent);
-        tx += PILL_DOT + 8;
+        fill_circle(canvas, tx + dot_size / 2, rect.y() + rect.height() as i32 / 2, dot_size / 2, accent);
+        tx += dot_size + scale.px(8);
     }
-    let max_w = rect.x() + rect.width() as i32 - PILL_PAD_X - tx;
-    let (_, th) = measure_text(label, PILL_PX, true);
-    let ty = rect.y() + (rect.height() as i32 - th) / 2 + visual_center_offset(PILL_PX, true);
-    fonts.draw_text_truncated(canvas, tx, ty, label, PILL_PX, true, max_w, text);
+    let max_w = rect.x() + rect.width() as i32 - pad - tx;
+    let (_, th) = measure_text(label, font, true);
+    let ty = rect.y() + (rect.height() as i32 - th) / 2 + visual_center_offset(font, true);
+    fonts.draw_text_truncated(canvas, tx, ty, label, font, true, max_w, text);
 }
 
 /// A key cap (`A`, `Y`, `Menu`) and what it does, as the footers show controls.
 pub fn key_hint_width(key: &str, label: &str) -> i32 {
-    key_cap_width(key) + 6 + measure_text(label, 14, false).0
+    key_hint_width_scaled(key, label, UiScale::ONE)
 }
 
-fn key_cap_width(key: &str) -> i32 {
-    (measure_text(key, 12, true).0 + 12).max(22)
+pub fn key_hint_width_scaled(key: &str, label: &str, scale: UiScale) -> i32 {
+    key_cap_width(key, scale) + scale.px(6) + measure_text(label, scale.font_px(14), false).0
+}
+
+fn key_cap_width(key: &str, scale: UiScale) -> i32 {
+    (measure_text(key, scale.font_px(12), true).0 + scale.px(12)).max(scale.px(22))
 }
 
 /// Draws a key hint at (`x`, `y`) (22 px tall) and returns its width.
 pub fn draw_key_hint(canvas: &mut Canvas<Window>, fonts: &mut FontCache<'_>, x: i32, y: i32, key: &str, label: &str) -> i32 {
-    let cap = Rect::new(x, y, key_cap_width(key) as u32, 22);
-    fill_rounded_rect(canvas, cap, 11, Color::RGB(40, 50, 68));
-    draw_rounded_rect(canvas, cap, 11, BORDER_CONTROL);
-    fonts.draw_text_centered(canvas, cap, key, 12, true, TEXT_PRIMARY);
-    let (_, lh) = measure_text(label, 14, false);
+    draw_key_hint_scaled(canvas, fonts, x, y, key, label, UiScale::ONE)
+}
+
+pub fn draw_key_hint_scaled(
+    canvas: &mut Canvas<Window>, fonts: &mut FontCache<'_>, x: i32, y: i32,
+    key: &str, label: &str, scale: UiScale,
+) -> i32 {
+    let cap = Rect::new(x, y, key_cap_width(key, scale) as u32, scale.u32_px(22));
+    fill_rounded_rect(canvas, cap, scale.px(11), Color::RGB(40, 50, 68));
+    draw_rounded_rect(canvas, cap, scale.px(11), BORDER_CONTROL);
+    fonts.draw_text_centered(canvas, cap, key, scale.font_px(12), true, TEXT_PRIMARY);
+    let label_px = scale.font_px(14);
+    let (_, lh) = measure_text(label, label_px, false);
     fonts.draw_text(
         canvas,
-        cap.right() + 6,
-        y + (22 - lh) / 2 + visual_center_offset(14, false),
+        cap.right() + scale.px(6),
+        y + (scale.px(22) - lh) / 2 + visual_center_offset(label_px, false),
         label,
-        14,
+        label_px,
         false,
         TEXT_SECONDARY,
     );
-    key_hint_width(key, label)
+    key_hint_width_scaled(key, label, scale)
 }
 
 /// Analytical SDF icons rasterized with 2×2 subpixel supersampling.
@@ -526,10 +662,13 @@ pub enum Icon {
     Timer,
     Activity,
     Search,
+    Download,
+    Fullscreen,
+    Sparkles,
 }
 
 #[cfg(test)]
-pub const ALL_ICONS: [Icon; 17] = [
+pub const ALL_ICONS: [Icon; 20] = [
     Icon::Monitor,
     Icon::Controller,
     Icon::Wifi,
@@ -547,6 +686,9 @@ pub const ALL_ICONS: [Icon; 17] = [
     Icon::Timer,
     Icon::Activity,
     Icon::Search,
+    Icon::Download,
+    Icon::Fullscreen,
+    Icon::Sparkles,
 ];
 
 // ============================================================================
@@ -789,6 +931,27 @@ fn icon_sdf(icon: Icon, u: f32, v: f32, hw: f32) -> f32 {
             }
             d
         }
+        Icon::Download => {
+            let shaft = sd_segment(u, v, 0.0, -0.7, 0.0, 0.25);
+            let arrow = sd_segment(u.abs(), v, 0.0, 0.28, 0.35, -0.08);
+            let tray = sd_segment(u, v, -0.58, 0.62, 0.58, 0.62)
+                .min(sd_segment(u.abs(), v, 0.58, 0.62, 0.58, 0.33));
+            shaft.min(arrow).min(tray) - hw
+        }
+        Icon::Fullscreen => {
+            let (x, y) = (u.abs(), v.abs());
+            sd_segment(x, y, 0.31, 0.67, 0.67, 0.67)
+                .min(sd_segment(x, y, 0.67, 0.31, 0.67, 0.67)) - hw
+        }
+        Icon::Sparkles => {
+            // Four pointed stars with open space between each silhouette.
+            let star = |x: f32, y: f32, size: f32| {
+                let (x, y) = (x.abs(), y.abs());
+                sd_triangle(x, y, (0.0, 0.0), (size, 0.0), (size * 0.25, size * 0.25))
+                    .min(sd_triangle(x, y, (0.0, 0.0), (size * 0.25, size * 0.25), (0.0, size)))
+            };
+            star(u + 0.18, v + 0.08, 0.60).min(star(u - 0.51, v - 0.43, 0.26)) - hw * 0.35
+        }
         Icon::Search => {
             let ring = sd_circle(u, v, -0.14, -0.14, 0.42).abs() - hw;
             let handle = sd_segment(u, v, 0.17, 0.17, 0.62, 0.62) - hw * 1.15;
@@ -921,6 +1084,47 @@ pub fn draw_icon_button<R: RenderTarget>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_and_control_outlines_meet_aa_contrast() {
+        fn luminance(color: Color) -> f64 {
+            let linear = |channel| {
+                let srgb = f64::from(channel) / 255.0;
+                if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+        }
+        let contrast = |a, b| {
+            let (a, b) = (luminance(a), luminance(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        };
+        for backdrop in [BG_BASE, BG_SURFACE, BG_ELEVATED, BG_GLASS] {
+            for text in [TEXT_PRIMARY, TEXT_SECONDARY, TEXT_MUTED] {
+                assert!(contrast(text, backdrop) >= 4.5);
+            }
+            assert!(contrast(BORDER_CONTROL, backdrop) >= 3.0);
+        }
+        assert!(contrast(BORDER_CONTROL, Color::RGB(56, 70, 98)) >= 3.0);
+        for accent in [ACCENT_SKY, ACCENT_EMERALD, ACCENT_AMBER, ACCENT_CORAL] {
+            assert!(contrast(BG_BASE, accent) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn viewport_scale_preserves_deck_and_tracks_larger_displays() {
+        for (w, h, expected) in [(960, 640, 0.85), (1280, 800, 1.0), (1920, 1080, 1.18),
+            (2560, 1440, 1.48), (3840, 2160, 2.0)]
+        {
+            let scale = UiScale::compute(w, h, UiMode::Auto);
+            assert!((scale.scale - expected).abs() < 1e-6);
+            assert_eq!((scale.safe_margin_x, scale.safe_margin_y), (0, 0));
+        }
+        assert_eq!(UiScale::compute(1280, 800, UiMode::Auto), UiScale::ONE);
+        let tv = UiScale::compute(3840, 2160, UiMode::Tv);
+        assert_eq!((tv.scale, tv.safe_margin_x, tv.safe_margin_y), (2.4, 134, 75));
+        assert_eq!(UiScale::compute(3840, 2160, UiMode::Handheld).scale, 1.25);
+        assert!((UiScale::compute(3840, 2160, UiMode::Desktop).scale - 1.84).abs() < 1e-6);
+    }
 
     #[test]
     fn corners_curve_inward_smoothly() {
