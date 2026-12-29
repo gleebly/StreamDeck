@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 
 /// The longest answer read from the host; a full `get_state` is a few KiB.
 pub const MAX_RESPONSE: usize = 256 * 1024;
+#[cfg(any(target_os = "windows", test))]
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Sending a request.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Waiting for the answer: the host gives its main loop up to 5 s (`REPLY_TIMEOUT` there) before answering itself.
@@ -226,13 +228,21 @@ fn connection_error(e: std::io::Error) -> IpcError {
 }
 
 #[cfg(any(target_os = "windows", test))]
+fn loopback_connect_error(e: std::io::Error) -> IpcError {
+    match e.kind() {
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused | ErrorKind::TimedOut => IpcError::Offline,
+        _ => IpcError::Io(e),
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
 fn send_loopback_request(
     addr: SocketAddrV4,
     token: &str,
     body: &str,
 ) -> Result<serde_json::Value, IpcError> {
     let stream =
-        TcpStream::connect_timeout(&addr.into(), WRITE_TIMEOUT).map_err(connection_error)?;
+        TcpStream::connect_timeout(&addr.into(), CONNECT_TIMEOUT).map_err(loopback_connect_error)?;
     stream
         .set_write_timeout(Some(WRITE_TIMEOUT))
         .map_err(IpcError::Io)?;
@@ -711,10 +721,11 @@ mod loopback_tests {
         let data = send_loopback_request(addr, &metadata.token, &request).unwrap();
         server.join().unwrap();
         assert_eq!(data, serde_json::json!({"stopping": true}));
-        assert!(matches!(
-            send_loopback_request(addr, &metadata.token, &request),
-            Err(IpcError::Offline)
-        ));
+        let result = send_loopback_request(addr, &metadata.token, &request);
+        assert!(
+            matches!(result, Err(IpcError::Offline)),
+            "expected Offline, got {result:?}"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

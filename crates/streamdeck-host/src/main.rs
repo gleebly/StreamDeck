@@ -3095,7 +3095,7 @@ async fn run_host() -> Result<()> {
                 #[cfg(target_os = "linux")]
                 let ota_cert = web_server.as_ref().and_then(web::WebServer::ota_cert_sha256);
                 #[cfg(not(target_os = "linux"))]
-                let (ota_port, ota_cert) = (0, None);
+                let (ota_port, ota_cert): (u16, Option<[u8; 32]>) = (0, None);
                 let ota_client = ota_cert
                     .filter(|_| streamdeck_proto::updater::UpdateTarget::current()
                         .is_some_and(|target| target.as_str() == req.target))

@@ -69,7 +69,7 @@ impl Default for HostUpdateStatus {
 #[derive(Debug, Clone)]
 pub struct OtaClientInfo {
     pub version: String,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     pub path: PathBuf,
     pub size: u64,
     pub blake3: [u8; 32],
@@ -132,7 +132,7 @@ impl OtaCache {
             return Some((
                 OtaClientInfo {
                     version,
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", test))]
                     path: path.clone(),
                     size,
                     blake3,
@@ -250,6 +250,25 @@ pub struct HostUpdater {
     shared: Arc<Shared>,
 }
 
+#[cfg(test)]
+fn file_url(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('\\', "/");
+    let mut url = String::from(if path.starts_with('/') {
+        "file://"
+    } else {
+        "file:///"
+    });
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"/:-._~".contains(&b) {
+            url.push(char::from(b));
+        } else {
+            url.push('%');
+            url.push_str(&streamdeck_proto::updater::hex_encode(&[b]));
+        }
+    }
+    url
+}
+
 impl HostUpdater {
     pub fn new(auto_update: bool, live: bool) -> Result<Self> {
         let exe = std::env::current_exe().ok();
@@ -290,7 +309,7 @@ impl HostUpdater {
         Self::start(
             false,
             Worker {
-                release_url: release_file.map(|path| format!("file://{}", path.display())),
+                release_url: release_file.map(file_url),
                 exe: Some(dir.join("streamdeck-host")),
                 desktop: None,
                 updates: Some(dir.join("updates")),
@@ -806,8 +825,14 @@ fn cache_client(target: &Path, staged: &Path, version: &str) -> Result<()> {
 
 fn restore_binary(target: &Path) -> Result<()> {
     let mut backup = target.as_os_str().to_os_string();
-    backup.push(".prev");
-    fs::rename(backup, target)?;
+    backup.push(if cfg!(windows) { ".old" } else { ".prev" });
+    #[cfg(windows)]
+    match fs::remove_file(target) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    fs::rename(&backup, target)?;
     Ok(())
 }
 
@@ -916,6 +941,15 @@ mod tests {
     #[cfg(target_os = "linux")]
     use streamdeck_proto::updater::hex_encode;
 
+    #[cfg(windows)]
+    const TEST_MAGIC: &[u8] = b"MZ\x00\x00";
+    #[cfg(not(windows))]
+    const TEST_MAGIC: &[u8] = b"\x7fELF";
+
+    fn fake_exe(label: &[u8]) -> Vec<u8> {
+        [TEST_MAGIC, label].concat()
+    }
+
     #[test]
     fn ota_prefers_the_cache_then_uses_the_sibling_and_reuses_hashes() {
         let stage = StageDir::new(&std::env::temp_dir()).unwrap();
@@ -924,23 +958,24 @@ mod tests {
         let cached = stage.0.join("updates/streamdeck-client");
         fs::create_dir(cached.parent().unwrap()).unwrap();
         assert!(updater.ota_client_info().is_none());
-        fs::write(&sibling, b"\x7fELF sibling").unwrap();
+        let sibling_bytes = fake_exe(b" sibling");
+        fs::write(&sibling, &sibling_bytes).unwrap();
         fs::write(&cached, b"invalid cached file").unwrap();
         let info = updater.ota_client_info().unwrap();
         assert_eq!(info.path, sibling);
         assert_eq!(info.version, VERSION);
-        assert_eq!(info.size, 12);
+        assert_eq!(info.size, sibling_bytes.len() as u64);
 
-        let first = b"\x7fELF cached";
-        fs::write(&cached, first).unwrap();
+        let first = fake_exe(b" cached");
+        fs::write(&cached, &first).unwrap();
         fs::write(cached.with_extension("version"), "2.1.0\n").unwrap();
         let info = updater.ota_client_info().unwrap();
         assert_eq!(info.path, cached);
         assert_eq!(info.version, "2.1.0");
-        assert_eq!(info.blake3, *blake3::hash(first).as_bytes());
+        assert_eq!(info.blake3, *blake3::hash(&first).as_bytes());
         let modified = cached.metadata().unwrap().modified().unwrap();
-        let second = b"\x7fELF change";
-        fs::write(&cached, second).unwrap();
+        let second = fake_exe(b" change");
+        fs::write(&cached, &second).unwrap();
         let file = File::options().write(true).open(&cached).unwrap();
         // An unchanged cache key reuses its fingerprint, even if bytes were edited in place.
         file.set_modified(modified).unwrap();
@@ -949,9 +984,10 @@ mod tests {
             .unwrap();
         assert_eq!(
             updater.ota_client_info().unwrap().blake3,
-            *blake3::hash(second).as_bytes()
+            *blake3::hash(&second).as_bytes()
         );
         file.set_len(MAX_OTA_BYTES + 1).unwrap();
+        drop(file);
         assert_eq!(updater.ota_client_info().unwrap().path, sibling);
     }
 
@@ -1004,10 +1040,12 @@ mod tests {
         let dir = StageDir::new(&std::env::temp_dir()).unwrap();
         let updater = HostUpdater::test_at(&dir.0, None);
         let host = dir.0.join("streamdeck-host");
-        fs::write(&host, b"\x7fELF old host").unwrap();
+        let host_bytes = fake_exe(b" old host");
+        fs::write(&host, &host_bytes).unwrap();
         let stage = StageDir::new(&dir.0).unwrap();
         let new_host = stage.0.join("streamdeck-host");
-        fs::write(&new_host, b"\x7fELF new host").unwrap();
+        let new_host_bytes = fake_exe(b" new host");
+        fs::write(&new_host, &new_host_bytes).unwrap();
         {
             let mut state = updater.shared.state();
             state.staged = Some(StagedUpdate {
@@ -1023,7 +1061,7 @@ mod tests {
         assert!(!updater.apply_if_ready(false).unwrap());
         drop(deck);
         assert!(!updater.apply_if_ready(false).unwrap());
-        assert_eq!(fs::read(&host).unwrap(), b"\x7fELF old host");
+        assert_eq!(fs::read(&host).unwrap(), host_bytes);
         drop(browser);
         assert!(updater.apply_if_ready(false).unwrap());
 
@@ -1039,11 +1077,13 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(fs::read(&host).unwrap(), b"\x7fELF new host");
-        assert_eq!(
-            fs::read(dir.0.join("streamdeck-host.prev")).unwrap(),
-            b"\x7fELF old host"
-        );
+        assert_eq!(fs::read(&host).unwrap(), new_host_bytes);
+        let backup = dir.0.join(if cfg!(windows) {
+            "streamdeck-host.old"
+        } else {
+            "streamdeck-host.prev"
+        });
+        assert_eq!(fs::read(backup).unwrap(), host_bytes);
     }
 
     #[test]
