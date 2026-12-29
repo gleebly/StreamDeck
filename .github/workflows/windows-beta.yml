@@ -89,15 +89,33 @@ jobs:
 
       - name: Configure GStreamer & SDL2 environment
         run: |
-          $gstRoot = "C:\streamdeck-win-sdk\gst\PFiles64\gstreamer\1.0\msvc_x86_64"
-          $sdl2Root = "C:\streamdeck-win-sdk\sdl2\SDL2-$($env:SDL2_VERSION)"
-          if (-not (Test-Path "$gstRoot\lib\pkgconfig")) { throw "GStreamer pkgconfig missing at $gstRoot" }
-          if (-not (Test-Path "$sdl2Root\lib\x64\SDL2.lib")) { throw "SDL2.lib missing at $sdl2Root" }
+          $pcFile = Get-ChildItem -Path "C:\streamdeck-win-sdk\gst" -Filter "gstreamer-1.0.pc" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $pcFile) {
+            Write-Host "Directory listing under C:\streamdeck-win-sdk\gst:"
+            Get-ChildItem -Path "C:\streamdeck-win-sdk\gst" -Depth 4 -ErrorAction SilentlyContinue | Format-Table FullName
+            throw "gstreamer-1.0.pc not found under C:\streamdeck-win-sdk\gst"
+          }
+          $gstRoot = Split-Path -Parent (Split-Path -Parent $pcFile.DirectoryName)
+          $sdl2Lib = Get-ChildItem -Path "C:\streamdeck-win-sdk\sdl2" -Filter "SDL2.lib" -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1
+          if (-not $sdl2Lib) {
+            Write-Host "Directory listing under C:\streamdeck-win-sdk\sdl2:"
+            Get-ChildItem -Path "C:\streamdeck-win-sdk\sdl2" -Depth 4 -ErrorAction SilentlyContinue | Format-Table FullName
+            throw "x64 SDL2.lib not found under C:\streamdeck-win-sdk\sdl2"
+          }
+          $sdl2Root = Split-Path -Parent (Split-Path -Parent $sdl2Lib.DirectoryName)
+          Write-Host "Detected GST_ROOT=$gstRoot"
+          Write-Host "Detected SDL2_ROOT=$sdl2Root"
 
           "GST_ROOT=$gstRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "GSTREAMER_1_0_ROOT_MSVC_X86_64=$gstRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "GST_PLUGIN_PATH=$gstRoot\lib\gstreamer-1.0" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "SDL2_ROOT=$sdl2Root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "PKG_CONFIG_PATH=$gstRoot\lib\pkgconfig" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "LIB=$sdl2Root\lib\x64;$env:LIB" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if (Test-Path "$gstRoot\bin\pkg-config.exe") {
+            "PKG_CONFIG=$gstRoot\bin\pkg-config.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+          "LIB=$sdl2Root\lib\x64;$gstRoot\lib;$env:LIB" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "INCLUDE=$sdl2Root\include;$gstRoot\include;$env:INCLUDE" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "$gstRoot\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           "$sdl2Root\lib\x64" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
