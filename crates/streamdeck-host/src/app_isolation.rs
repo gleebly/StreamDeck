@@ -2,6 +2,8 @@ use crate::steam::AppLaunchInfo;
 #[cfg(any(target_os = "linux", test))]
 use std::collections::{HashMap, HashSet};
 #[cfg(target_os = "linux")]
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::process::Command;
 use std::sync::mpsc;
 #[cfg(target_os = "linux")]
@@ -446,8 +448,21 @@ fn run_cmd(prog: &str, args: &[&str]) -> anyhow::Result<String> {
 }
 
 #[cfg(target_os = "linux")]
+fn pactl(args: &[&str]) -> anyhow::Result<String> {
+    run_cmd("pactl", args)
+}
+
+#[cfg(target_os = "linux")]
+type Pactl = fn(&[&str]) -> anyhow::Result<String>;
+
+#[cfg(target_os = "linux")]
 pub(crate) fn get_default_sink() -> Option<String> {
-    let name = run_cmd("pactl", &["get-default-sink"]).ok()?;
+    default_sink(pactl)
+}
+
+#[cfg(target_os = "linux")]
+fn default_sink(run: Pactl) -> Option<String> {
+    let name = run(&["get-default-sink"]).ok()?;
     let name = name.trim();
     (!name.is_empty()).then(|| name.to_owned())
 }
@@ -472,10 +487,10 @@ fn move_sink_input(index: u32, sink_name: &str) -> bool {
 static SINK_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(target_os = "linux")]
-fn app_modules() -> anyhow::Result<Vec<u32>> {
+fn app_modules(run: Pactl) -> anyhow::Result<Vec<u32>> {
     // PipeWire's JSON module list can omit the index. The short format always starts
     // with the numeric ID, followed by the module name and its arguments.
-    parse_app_modules(&run_cmd("pactl", &["list", "short", "modules"])?)
+    parse_app_modules(&run(&["list", "short", "modules"])?)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -493,30 +508,93 @@ fn parse_app_modules(list: &str) -> anyhow::Result<Vec<u32>> {
 }
 
 #[cfg(target_os = "linux")]
-fn restore_streams(original: &HashMap<u32, String>) -> anyhow::Result<()> {
-    let sinks = list_pactl_sinks()?;
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct OriginalSink {
+    object_id: Option<u32>,
+    process_id: Option<u32>,
+    app_name: String,
+    name: String,
+}
+
+#[cfg(target_os = "linux")]
+impl OriginalSink {
+    fn new(input: &PactlSinkInput, name: &str) -> Self {
+        Self {
+            object_id: input.object_id,
+            process_id: input.process_id,
+            app_name: input.app_name.clone(),
+            name: name.to_owned(),
+        }
+    }
+
+    fn matches(&self, input: &PactlSinkInput) -> bool {
+        self.object_id == input.object_id && self.process_id == input.process_id && self.app_name == input.app_name
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct AudioLease {
+    module_id: u32,
+    original_sinks: HashMap<u32, OriginalSink>,
+}
+
+#[cfg(target_os = "linux")]
+impl AudioLease {
+    fn persist(&self, path: &Path) -> anyhow::Result<()> {
+        crate::devices::write_private_atomic(path, &serde_json::to_vec(self)?)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn audio_lease_path() -> PathBuf {
+    let directory = |key| std::env::var_os(key).map(PathBuf::from).filter(|p| p.is_absolute());
+    directory("XDG_RUNTIME_DIR")
+        .or_else(|| directory("XDG_STATE_HOME"))
+        .or_else(|| directory("HOME").map(|home| home.join(".local/state")))
+        .map(|dir| dir.join("streamdeck"))
+        .unwrap_or_else(crate::devices::config_dir)
+        .join("isolated-audio-lease.json")
+}
+
+#[cfg(target_os = "linux")]
+fn remove_audio_lease(path: &Path) -> anyhow::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn restore_streams(run: Pactl, original: Option<&AudioLease>) -> anyhow::Result<()> {
+    let sinks = parse_pactl_sinks(&run(&["-f", "json", "list", "sinks"])?)?;
     let Some((&app_idx, _)) = sinks.iter().find(|(_, name)| name.as_str() == APP_AUDIO_SINK_NAME) else {
         return Ok(());
     };
     let valid = |name: &String| name != APP_AUDIO_SINK_NAME && sinks.values().any(|n| n == name);
-    let fallback = get_default_sink().filter(valid).or_else(|| sinks.values().find(|n| valid(n)).cloned());
+    let fallback = default_sink(run)
+        .filter(valid)
+        .or_else(|| sinks.values().find(|n| valid(n)).cloned());
+    let inputs = || parse_pactl_sink_inputs(&run(&["-f", "json", "list", "sink-inputs"])?);
     let mut moved = false;
-    for input in list_pactl_sink_inputs()?.iter().filter(|i| i.sink == app_idx) {
+    for input in inputs()?.iter().filter(|i| i.sink == app_idx) {
         let dest = original
-            .get(&input.index)
+            .and_then(|lease| lease.original_sinks.get(&input.index))
+            .filter(|saved| saved.matches(input))
+            .map(|saved| &saved.name)
             .filter(|n| valid(n))
             .or(fallback.as_ref())
             .ok_or_else(|| anyhow::anyhow!("no output available for restoration"))?;
-        if move_sink_input(input.index, dest) {
-            log::info!("Moved isolated sink-input {} back to {dest}", input.index);
-        } else {
-            log::warn!("Failed to move isolated sink-input {} to {dest}", input.index);
+        match run(&["move-sink-input", &input.index.to_string(), dest]) {
+            Ok(_) => log::info!("Moved isolated sink-input {} back to {dest}", input.index),
+            Err(e) => log::warn!("Failed to move isolated sink-input {} to {dest}: {e:#}", input.index),
         }
         moved = true;
     }
     if moved {
         anyhow::ensure!(
-            !list_pactl_sink_inputs()?.iter().any(|i| i.sink == app_idx),
+            !inputs()?.iter().any(|i| i.sink == app_idx),
             "streams remain on isolated sink"
         );
     }
@@ -524,27 +602,21 @@ fn restore_streams(original: &HashMap<u32, String>) -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn cleanup_module(id: u32, original: &HashMap<u32, String>) -> anyhow::Result<()> {
+fn cleanup_module(run: Pactl, id: u32, original: Option<&AudioLease>) -> anyhow::Result<()> {
     for attempt in 1..=3 {
-        match restore_streams(original) {
-            Ok(()) => break,
-            Err(e) => log::warn!("Isolated audio restoration attempt {attempt} failed: {e:#}"),
-        }
-        std::thread::sleep(Duration::from_millis(80));
-    }
-    for attempt in 1..=3 {
-        // IDs may have been reused after a PipeWire restart. Verify the module before unloading.
-        match app_modules() {
-            Ok(ids) if !ids.contains(&id) => return Ok(()),
-            Ok(_) => match run_cmd("pactl", &["unload-module", &id.to_string()]) {
-                Ok(_) if app_modules().is_ok_and(|ids| !ids.contains(&id)) => {
-                    log::info!("Unloaded isolated audio module {id}");
-                    return Ok(());
-                }
-                Ok(_) => log::warn!("Could not verify unloading isolated audio module {id}"),
-                Err(e) => log::warn!("Unload of isolated audio module {id} failed: {e:#}"),
-            },
-            Err(e) => log::warn!("Query for isolated audio module {id} failed: {e:#}"),
+        // IDs may have been reused after a PipeWire restart. Verify before restoring and unloading.
+        let result = (|| {
+            if !app_modules(run)?.contains(&id) {
+                return Ok(());
+            }
+            restore_streams(run, original)?;
+            run(&["unload-module", &id.to_string()])?;
+            anyhow::ensure!(!app_modules(run)?.contains(&id), "module still loaded");
+            Ok(())
+        })();
+        match result {
+            Ok(()) => return Ok(()),
+            Err(e) => log::warn!("Isolated audio cleanup attempt {attempt} for module {id} failed: {e:#}"),
         }
         std::thread::sleep(Duration::from_millis(80 * attempt));
     }
@@ -552,27 +624,46 @@ fn cleanup_module(id: u32, original: &HashMap<u32, String>) -> anyhow::Result<()
 }
 
 #[cfg(target_os = "linux")]
-fn cleanup_stale_locked() -> anyhow::Result<()> {
-    for id in app_modules()? {
-        cleanup_module(id, &HashMap::new())?;
+fn cleanup_stale_locked(path: &Path, run: Pactl) -> anyhow::Result<()> {
+    let modules = app_modules(run)?;
+    if !modules.is_empty() {
+        let original: Option<AudioLease> = match std::fs::read(path) {
+            Ok(bytes) => Some(serde_json::from_slice(&bytes)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        // Restore the recorded routes before cleaning up any untracked modules.
+        let leased_module = original.as_ref().filter(|lease| modules.contains(&lease.module_id));
+        if let Some(lease) = leased_module {
+            cleanup_module(run, lease.module_id, Some(lease))?;
+        }
+        for id in modules {
+            if leased_module.is_none_or(|lease| lease.module_id != id) {
+                cleanup_module(run, id, None)?;
+            }
+        }
     }
-    Ok(())
+    remove_audio_lease(path)
 }
 
 #[cfg(target_os = "linux")]
 pub fn cleanup_stale_app_sinks() {
     let _guard = SINK_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    if let Err(e) = cleanup_stale_locked() {
+    if let Err(e) = cleanup_stale_locked(&audio_lease_path(), pactl) {
         log::warn!("Could not clean up stale isolated audio: {e:#}");
     }
 }
 
-/// Manages a temporary per-session null sink (`streamdeck_app_audio`) and moves only the selected
-/// app's PipeWire playback streams onto it, restoring everything cleanly on drop.
+/// Routes the selected app's playback to a temporary null sink. The isolated Deck
+/// captures that sink's monitor while concurrent desktop audio can capture the
+/// desktop output's monitor as usual. Other apps keep their existing output routes.
+/// The lease records each original output before moving its stream so teardown
+/// or host startup can restore the route.
 #[cfg(target_os = "linux")]
 pub struct AppAudioRouter {
     _lease: MutexGuard<'static, ()>,
-    module_id: u32,
+    lease_path: PathBuf,
+    pactl: Pactl,
     last_checked: Instant,
     streams: RoutedStreams,
     last_target_pids: HashSet<u32>,
@@ -581,16 +672,18 @@ pub struct AppAudioRouter {
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 struct RoutedStreams {
-    original_sinks: HashMap<u32, String>,
+    lease: AudioLease,
     checked_non_matching: HashSet<u32>,
 }
 
 #[cfg(target_os = "linux")]
 impl AppAudioRouter {
     pub fn start() -> anyhow::Result<Self> {
-        let lease =
-            SINK_LOCK.try_lock().map_err(|_| anyhow::anyhow!("previous isolated audio session still closing"))?;
-        cleanup_stale_locked()?;
+        let lease = SINK_LOCK
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("previous isolated audio session still closing"))?;
+        let lease_path = audio_lease_path();
+        cleanup_stale_locked(&lease_path, pactl)?;
         let prev_default = get_default_sink();
         let sink_arg = format!("sink_name={APP_AUDIO_SINK_NAME}");
         let out = run_cmd(
@@ -602,14 +695,23 @@ impl AppAudioRouter {
                 "sink_properties=device.description=StreamDeck_Game_Audio,priority.session=0",
             ],
         )?;
-        let module_id =
-            out.trim().parse::<u32>().map_err(|e| anyhow::anyhow!("Unexpected pactl module id output: {e}"))?;
+        let module_id = out
+            .trim()
+            .parse::<u32>()
+            .map_err(|e| anyhow::anyhow!("Unexpected pactl module id output: {e}"))?;
 
         let router = Self {
             _lease: lease,
-            module_id,
+            lease_path,
+            pactl,
             last_checked: Instant::now(),
-            streams: RoutedStreams::default(),
+            streams: RoutedStreams {
+                lease: AudioLease {
+                    module_id,
+                    ..AudioLease::default()
+                },
+                ..RoutedStreams::default()
+            },
             last_target_pids: HashSet::new(),
         };
         // Do not publish a monitor that may be receiving the entire desktop. On error the
@@ -619,9 +721,13 @@ impl AppAudioRouter {
                 .filter(|s| s != APP_AUDIO_SINK_NAME)
                 .ok_or_else(|| anyhow::anyhow!("no previous desktop audio sink"))?;
             run_cmd("pactl", &["set-default-sink", &prev])?;
-            anyhow::ensure!(get_default_sink().as_ref() == Some(&prev), "could not restore desktop output");
+            anyhow::ensure!(
+                get_default_sink().as_ref() == Some(&prev),
+                "could not restore desktop output"
+            );
             log::info!("Restored host default audio sink to '{prev}'");
         }
+        router.streams.lease.persist(&router.lease_path)?;
         log::info!("Created isolated app audio sink '{APP_AUDIO_SINK_NAME}' (module_id={module_id})");
         Ok(router)
     }
@@ -633,8 +739,15 @@ impl AppAudioRouter {
             return Ok(false);
         };
         let default = get_default_sink().ok_or_else(|| anyhow::anyhow!("could not verify default sink"))?;
-        anyhow::ensure!(default != APP_AUDIO_SINK_NAME, "isolated sink became the default output");
+        anyhow::ensure!(
+            default != APP_AUDIO_SINK_NAME,
+            "isolated sink became the default output"
+        );
+        let previous_count = self.streams.lease.original_sinks.len();
         let sink_inputs = self.streams.refresh_inputs(list_pactl_sink_inputs())?;
+        if self.streams.lease.original_sinks.len() != previous_count {
+            self.streams.lease.persist(&self.lease_path)?;
+        }
         if self.last_checked.elapsed() >= Duration::from_secs(5) || self.last_target_pids != *target_pids {
             self.streams.checked_non_matching.clear();
             self.last_checked = Instant::now();
@@ -654,12 +767,22 @@ impl AppAudioRouter {
         let matched = match_app_audio_streams(&sink_inputs, &pw_nodes, Some(app_sink_idx), target_pids);
         let matched_indices: HashSet<u32> = matched.iter().map(|(idx, _, _)| *idx).collect();
         for (idx, pid, app_name) in matched {
-            if let Some(orig_name) = sink_inputs.iter().find(|si| si.index == idx).and_then(|si| sinks.get(&si.sink))
-                && move_sink_input(idx, APP_AUDIO_SINK_NAME)
+            if let Some(input) = sink_inputs.iter().find(|si| si.index == idx)
+                && let Some(name) = sinks.get(&input.sink)
             {
-                self.streams.original_sinks.entry(idx).or_insert_with(|| orig_name.clone());
-                log::info!("Isolated audio stream '{app_name}' (sink-input {idx}, pid={pid}) -> {APP_AUDIO_SINK_NAME}");
-                self.streams.checked_non_matching.remove(&idx);
+                // A failed or interrupted move can still have reached the audio server.
+                // Keep the saved route and only move once it is on disk.
+                self.streams
+                    .lease
+                    .original_sinks
+                    .insert(idx, OriginalSink::new(input, name));
+                self.streams.lease.persist(&self.lease_path)?;
+                if move_sink_input(idx, APP_AUDIO_SINK_NAME) {
+                    log::info!(
+                        "Isolated audio stream '{app_name}' (sink-input {idx}, pid={pid}) -> {APP_AUDIO_SINK_NAME}"
+                    );
+                    self.streams.checked_non_matching.remove(&idx);
+                }
             }
         }
         for si in &sink_inputs {
@@ -676,7 +799,11 @@ impl RoutedStreams {
     fn refresh_inputs(&mut self, query: anyhow::Result<Vec<PactlSinkInput>>) -> anyhow::Result<Vec<PactlSinkInput>> {
         let sink_inputs = query?;
         let live_indices: HashSet<u32> = sink_inputs.iter().map(|si| si.index).collect();
-        self.original_sinks.retain(|idx, _| live_indices.contains(idx));
+        self.lease.original_sinks.retain(|idx, original| {
+            sink_inputs
+                .iter()
+                .any(|input| input.index == *idx && original.matches(input))
+        });
         self.checked_non_matching.retain(|idx| live_indices.contains(idx));
         Ok(sink_inputs)
     }
@@ -685,7 +812,10 @@ impl RoutedStreams {
 #[cfg(target_os = "linux")]
 impl Drop for AppAudioRouter {
     fn drop(&mut self) {
-        if let Err(e) = cleanup_module(self.module_id, &self.streams.original_sinks) {
+        let lease = &self.streams.lease;
+        if let Err(e) =
+            cleanup_module(self.pactl, lease.module_id, Some(lease)).and_then(|()| remove_audio_lease(&self.lease_path))
+        {
             log::warn!("Isolated audio cleanup failed: {e:#}");
         }
     }
@@ -1205,18 +1335,158 @@ mod tests {
     #[test]
     fn router_preserves_original_sinks_until_a_successful_query() {
         let mut streams = RoutedStreams::default();
-        streams.original_sinks.insert(22, "speakers".into());
+        let input = PactlSinkInput {
+            index: 22,
+            sink: 1,
+            object_id: None,
+            process_id: None,
+            app_name: "Game".into(),
+            is_virtual: false,
+        };
+        streams
+            .lease
+            .original_sinks
+            .insert(22, OriginalSink::new(&input, "speakers"));
         streams.checked_non_matching.insert(99);
-        for query in
-            [Err(anyhow::anyhow!("timeout")), parse_pactl_sink_inputs("broken"), parse_pactl_sink_inputs("[{}]")]
-        {
+        for query in [
+            Err(anyhow::anyhow!("timeout")),
+            parse_pactl_sink_inputs("broken"),
+            parse_pactl_sink_inputs("[{}]"),
+        ] {
             assert!(streams.refresh_inputs(query).is_err());
-            assert_eq!(streams.original_sinks[&22], "speakers");
+            assert_eq!(streams.lease.original_sinks[&22].name, "speakers");
             assert!(streams.checked_non_matching.contains(&99));
         }
         streams.refresh_inputs(parse_pactl_sink_inputs("[]")).unwrap();
-        assert!(streams.original_sinks.is_empty());
+        assert!(streams.lease.original_sinks.is_empty());
         assert!(streams.checked_non_matching.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn test_audio_lease(test: &str) -> (PathBuf, AudioLease) {
+        let directory = std::env::temp_dir().join(format!("ds-audio-{}-{test}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let path = directory.join("isolated-audio-lease.json");
+        let lease = AudioLease {
+            module_id: 123,
+            original_sinks: [(
+                22,
+                OriginalSink {
+                    object_id: Some(41),
+                    process_id: Some(5555),
+                    app_name: "Game".into(),
+                    name: "headphones".into(),
+                },
+            )]
+            .into(),
+        };
+        lease.persist(&path).unwrap();
+        (path, lease)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn persists_private_audio_lease() {
+        use std::os::unix::fs::PermissionsExt;
+        let (path, lease) = test_audio_lease("persist");
+        let saved: AudioLease = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.module_id, lease.module_id);
+        assert_eq!(saved.original_sinks, lease.original_sinks);
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[derive(Default)]
+    struct TestPulse {
+        game_restored: bool,
+        unloaded: bool,
+    }
+
+    #[cfg(target_os = "linux")]
+    thread_local! {
+        static TEST_PULSE: std::cell::RefCell<TestPulse> = Default::default();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn test_pactl(args: &[&str]) -> anyhow::Result<String> {
+        TEST_PULSE.with(|state| {
+            let mut state = state.borrow_mut();
+            let output = match args {
+                ["list", "short", "modules"] if state.unloaded => "",
+                ["list", "short", "modules"] => {
+                    "123	module-null-sink	sink_name=streamdeck_app_audio
+"
+                }
+                ["-f", "json", "list", "sinks"] => {
+                    r#"[
+                    {"index": 1, "name": "speakers"},
+                    {"index": 2, "name": "headphones"},
+                    {"index": 3, "name": "streamdeck_app_audio"}
+                ]"#
+                }
+                ["get-default-sink"] => "speakers",
+                ["-f", "json", "list", "sink-inputs"] => {
+                    let game_sink = if state.game_restored { 2 } else { 3 };
+                    return Ok(serde_json::json!([
+                        {"index": 22, "sink": game_sink, "properties": {
+                            "object.id": 41, "application.process.id": 5555, "application.name": "Game"
+                        }},
+                        {"index": 33, "sink": 1, "properties": {"application.name": "Browser"}}
+                    ])
+                    .to_string());
+                }
+                ["move-sink-input", "22", "headphones"] => {
+                    state.game_restored = true;
+                    ""
+                }
+                ["unload-module", "123"] => {
+                    assert!(state.game_restored);
+                    state.unloaded = true;
+                    ""
+                }
+                _ => panic!("unexpected pactl command: {args:?}"),
+            };
+            Ok(output.into())
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_audio_cleaned(path: &Path) {
+        TEST_PULSE.with(|state| {
+            let state = state.borrow();
+            assert!(state.game_restored);
+            assert!(state.unloaded);
+        });
+        assert!(!path.exists());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn crash_recovery_restores_non_default_sink_from_lease() {
+        let (path, _) = test_audio_lease("recover");
+        cleanup_stale_locked(&path, test_pactl).unwrap();
+        assert_audio_cleaned(&path);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn router_drop_removes_audio_lease() {
+        let (path, lease) = test_audio_lease("drop");
+        let router = AppAudioRouter {
+            _lease: SINK_LOCK.lock().unwrap(),
+            lease_path: path.clone(),
+            pactl: test_pactl,
+            last_checked: Instant::now(),
+            streams: RoutedStreams {
+                lease,
+                ..RoutedStreams::default()
+            },
+            last_target_pids: HashSet::new(),
+        };
+        drop(router);
+        assert_audio_cleaned(&path);
     }
 
     /// Live non-destructive check against this PC's KWin Wayland compositor and PipeWire server.

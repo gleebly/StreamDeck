@@ -96,6 +96,14 @@ for req in streamdeck-host streamdeck-client; do
   fi
 done
 
+STAGING_CLEANUP=()
+cleanup_staging() {
+  for f in "${STAGING_CLEANUP[@]}"; do
+    rm -f -- "$f"
+  done
+}
+trap cleanup_staging EXIT
+
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 
@@ -105,6 +113,7 @@ stage_binary() {
   local src="$RELEASE_DIR/$bin_name"
   local dst_name="${bin_name}-${TARGET}"
   local dst="$OUT_DIR/$dst_name"
+  STAGING_CLEANUP+=("$dst.new")
   cp "$src" "$dst.new"
   chmod 755 "$dst.new"
   mv -f "$dst.new" "$dst"
@@ -119,6 +128,7 @@ else
   echo "Note: $RELEASE_DIR/streamdeck-desktop not found; skipping streamdeck-desktop-${TARGET}."
 fi
 
+STAGING_CLEANUP+=("$OUT_DIR/SHA256SUMS.tmp")
 (
   cd "$OUT_DIR"
   sha256sum "${STAGED_FILES[@]}" > SHA256SUMS.tmp
@@ -127,6 +137,7 @@ fi
 
 HAS_BLAKE3=0
 if command -v b3sum >/dev/null 2>&1; then
+  STAGING_CLEANUP+=("$OUT_DIR/BLAKE3SUMS.tmp")
   (
     cd "$OUT_DIR"
     b3sum "${STAGED_FILES[@]}" > BLAKE3SUMS.tmp
@@ -137,6 +148,7 @@ else
   echo "Note: b3sum not installed; skipping BLAKE3SUMS."
 fi
 
+STAGING_CLEANUP+=("$OUT_DIR/manifest.json.tmp")
 {
   printf '{\n'
   printf '  "version": "%s",\n' "$VERSION"
@@ -165,6 +177,7 @@ OTA_CLIENT="${XDG_DATA_HOME:-$HOME/.local/share}/streamdeck/updates/streamdeck-c
 OTA_VERSION="${OTA_CLIENT}.version"
 if [[ "$STAGE_OTA" -eq 1 ]]; then
   mkdir -p "$(dirname "$OTA_CLIENT")"
+  STAGING_CLEANUP+=("$OTA_CLIENT.new" "$OTA_VERSION.new")
   cp "$RELEASE_DIR/streamdeck-client" "$OTA_CLIENT.new"
   chmod 755 "$OTA_CLIENT.new"
   mv -f "$OTA_CLIENT.new" "$OTA_CLIENT"

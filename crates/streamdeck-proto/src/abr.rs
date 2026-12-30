@@ -47,10 +47,10 @@ pub enum LinkQualityGrade {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BottleneckReason {
     Clean,
-    WifiQueue,
+    LinkQueue,
     PacketLoss,
-    RemoteLatency,
-    UplinkCap,
+    HighLatency,
+    RateCap,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -268,11 +268,16 @@ impl AbrController {
         });
         let mut grade = Excellent;
         let mut reason = Clean;
+        let rtt_signal = if self.smoothed_rtt_us == u32::MAX {
+            Excellent
+        } else {
+            classify(rtt_ms, 35.0, 80.0, 150.0)
+        };
         for (signal, bottleneck) in [
-            (classify(standing_queue_ms, 3.0, 9.0, 20.0), WifiQueue),
+            (classify(standing_queue_ms, 3.0, 9.0, 20.0), LinkQueue),
             (classify(loss_pct, 0.5, 2.0, 5.0), PacketLoss),
-            (classify(rtt_ms, 35.0, 80.0, 150.0), RemoteLatency),
-            (if capped { Good } else { Excellent }, UplinkCap),
+            (rtt_signal, HighLatency),
+            (if capped { Good } else { Excellent }, RateCap),
         ] {
             if signal > grade {
                 (grade, reason) = (signal, bottleneck);
@@ -290,6 +295,16 @@ impl AbrController {
 
     /// Clear measurements from the old route while keeping the negotiated bitrate limits.
     pub fn on_route_change(&mut self, now: Instant, initial_rtt_us: Option<u32>) {
+        self.reset_route(self.remote_peer, now, initial_rtt_us);
+    }
+
+    /// Reset route measurements using the new peer's queue thresholds.
+    pub fn on_route_change_for(&mut self, remote_peer: bool) {
+        self.reset_route(remote_peer, Instant::now(), None);
+    }
+
+    fn reset_route(&mut self, remote_peer: bool, now: Instant, initial_rtt_us: Option<u32>) {
+        self.remote_peer = remote_peer;
         self.min_rtt_win = MinWindow::new(now);
         self.min_rtt_us = u32::MAX;
         self.smoothed_rtt_us = u32::MAX;
@@ -689,30 +704,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn remote_to_lan_route_change_uses_lan_threshold_immediately() {
+        let mut abr = AbrController::new(20_000, 5_000, 40_000, 60);
+        abr.on_route_change_for(true);
+        assert_eq!(abr.queue_limit_ms, 14.0);
+        abr.on_route_change_for(false);
+        assert!(!abr.remote_peer);
+        assert_eq!(abr.queue_limit_ms, 9.0);
+    }
+
+
+    #[test]
     fn link_quality_tracks_grade_reason_and_measurements() {
         use BottleneckReason::*;
         use LinkQualityGrade::*;
         let mut abr = AbrController::new(24_000, 2_500, 120_000, 90);
-        assert_eq!(abr.quality_summary(), LinkQualitySummary {
-            grade: Excellent, reason: Clean, standing_queue_ms: 0.0, loss_pct: 0.0, rtt_ms: 20.0,
-        });
-        abr.ceiling_kbps = Some(25_000.0);
         let pair = |abr: &AbrController| {
             let summary = abr.quality_summary();
             (summary.grade, summary.reason)
         };
-        assert_eq!(pair(&abr), (Good, UplinkCap));
+        assert_eq!(abr.quality_summary(), LinkQualitySummary {
+            grade: Excellent, reason: Clean, standing_queue_ms: 0.0, loss_pct: 0.0, rtt_ms: 20.0,
+        });
+
+        // Unmeasured remote route uses an 80 ms pacing default internally, which must not report HighLatency.
+        abr.set_remote_peer(true);
+        assert_eq!(abr.link_class(), LinkClass::RemoteWan);
+        assert_eq!(abr.quality_summary(), LinkQualitySummary {
+            grade: Excellent, reason: Clean, standing_queue_ms: 0.0, loss_pct: 0.0, rtt_ms: 80.0,
+        });
+
+        // Queued remote route reports LinkQueue even without an RTT measurement.
+        abr.queue_ms = [21.0; QUEUE_WINDOWS];
+        assert_eq!(pair(&abr), (Poor, LinkQueue));
+
+        // Wired/LAN route with clean queue and real low RTT stays Clean, then tracks RateCap / HighLatency / PacketLoss / LinkQueue.
+        abr.set_remote_peer(false);
+        abr.min_rtt_us = 1_000;
+        abr.smoothed_rtt_us = 1_000;
+        abr.queue_ms = [0.0; QUEUE_WINDOWS];
+        assert_eq!(abr.link_class(), LinkClass::Wired);
+        assert_eq!(pair(&abr), (Excellent, Clean));
+
+        abr.ceiling_kbps = Some(25_000.0);
+        assert_eq!(pair(&abr), (Good, RateCap));
         abr.smoothed_rtt_us = 90_000;
-        assert_eq!(pair(&abr), (Fair, RemoteLatency));
+        assert_eq!(pair(&abr), (Fair, HighLatency));
         abr.loss_fast = 0.06;
         assert_eq!(pair(&abr), (Poor, PacketLoss));
         abr.queue_ms = [21.0; QUEUE_WINDOWS];
         abr.queue_ms[0] = 35.0;
-        assert_eq!(pair(&abr), (Poor, WifiQueue));
+        assert_eq!(pair(&abr), (Poor, LinkQueue));
         let summary = abr.quality_summary();
         assert_eq!(summary.standing_queue_ms, 21.0);
         assert!((summary.loss_pct - 6.0).abs() < 0.001);
         assert_eq!(summary.rtt_ms, 90.0);
+
+        // Queued remote route with measured RTT and loss still prioritizes LinkQueue.
+        abr.set_remote_peer(true);
+        assert_eq!(abr.link_class(), LinkClass::RemoteWan);
+        assert_eq!(pair(&abr), (Poor, LinkQueue));
     }
 
     #[test]

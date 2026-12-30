@@ -372,16 +372,29 @@ fn install(shared: &Mutex<Update>, candidate: Candidate) {
     shared.lock().unwrap().finish_download(candidate, result);
 }
 
-fn install_candidate(candidate: &Candidate) -> Result<()> {
-    let exe = executable_path()?;
+fn unique_stage_path(exe: &Path) -> Result<PathBuf> {
     let mut stage_name = exe
         .file_name()
         .context("Missing executable filename")?
         .to_os_string();
-    stage_name.push(".update.tmp");
-    let staged = exe.with_file_name(stage_name);
-    download(candidate, &staged)?;
-    let result = apply_binary_update(exe, &staged);
+    stage_name.push(format!(
+        ".update.{}.{:016x}.tmp",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    Ok(exe.with_file_name(stage_name))
+}
+
+fn install_candidate(candidate: &Candidate) -> Result<()> {
+    install_candidate_with(executable_path()?, |staged| download(candidate, staged))
+}
+
+fn install_candidate_with(
+    exe: &Path,
+    download_fn: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let staged = unique_stage_path(exe)?;
+    let result = download_fn(&staged).and_then(|()| apply_binary_update(exe, &staged));
     if result.is_err() {
         let _ = std::fs::remove_file(&staged);
     }
@@ -602,5 +615,74 @@ mod tests {
                 (name == id).then_some([0xab; 32])
             });
         assert_eq!(verified.as_deref(), Some(id.as_str()));
+    }
+
+    #[test]
+    fn retry_succeeds_with_abandoned_stage_files_and_startup_cleanup_removes_them() {
+        #[cfg(unix)]
+        const OLD_EXE: &[u8] = b"\x7fELF old client";
+        #[cfg(unix)]
+        const NEW_EXE: &[u8] = b"\x7fELF new client";
+        #[cfg(windows)]
+        const OLD_EXE: &[u8] = b"MZ\x00\x00 old client";
+        #[cfg(windows)]
+        const NEW_EXE: &[u8] = b"MZ\x00\x00 new client";
+
+        let dir = std::env::temp_dir().join(format!(
+            "streamdeck-client-updater-retry-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let exe = dir.join("streamdeck-client");
+        let abandoned_legacy = dir.join("streamdeck-client.update.tmp");
+        let abandoned_unique = dir.join("streamdeck-client.update.99999.0000000000000001.tmp");
+        std::fs::write(&exe, OLD_EXE).unwrap();
+        std::fs::write(&abandoned_legacy, b"abandoned legacy").unwrap();
+        std::fs::write(&abandoned_unique, b"abandoned unique").unwrap();
+
+        // First attempt creates a unique stage file, fails, and removes only its own stage file.
+        let mut failed_stage = None;
+        assert!(
+            install_candidate_with(&exe, |staged| {
+                use std::io::Write;
+                let mut f = std::fs::File::options()
+                    .write(true)
+                    .create_new(true)
+                    .open(staged)?;
+                f.write_all(b"partial")?;
+                failed_stage = Some(staged.to_path_buf());
+                anyhow::bail!("simulated download failure")
+            })
+            .is_err()
+        );
+        let failed_stage = failed_stage.unwrap();
+        assert_ne!(failed_stage, abandoned_legacy);
+        assert_ne!(failed_stage, abandoned_unique);
+        assert!(!failed_stage.exists());
+        assert_eq!(std::fs::read(&exe).unwrap(), OLD_EXE);
+
+        // Retry succeeds with `create_new` despite abandoned legacy and unique stage files still present.
+        install_candidate_with(&exe, |staged| {
+            use std::io::Write;
+            let mut f = std::fs::File::options()
+                .write(true)
+                .create_new(true)
+                .open(staged)?;
+            f.write_all(NEW_EXE)?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), NEW_EXE);
+
+        // Startup cleanup removes both legacy and unique abandoned stage files (plus backup).
+        cleanup_stale_update_files(&exe);
+        assert!(!abandoned_legacy.exists());
+        assert!(!abandoned_unique.exists());
+        assert!(!dir.join("streamdeck-client.prev").exists());
+        assert!(!dir.join("streamdeck-client.old").exists());
+        assert_eq!(std::fs::read(&exe).unwrap(), NEW_EXE);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

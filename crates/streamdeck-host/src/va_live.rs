@@ -6,7 +6,7 @@
 //! so this module defines `vaCreateBuffer` / `vaEndPicture` in the host executable. The dynamic linker
 //! resolves libgstva's calls to these first (see build.rs, which exports them); both forward to libva.
 //!
-//! If interposition does not take effect for any reason, `set_bitrate` returns false and the caller falls
+//! If interposition does not take effect for any reason, `set_bitrate_of` returns false and the caller falls
 //! back to the GStreamer property.
 
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
@@ -79,16 +79,47 @@ pub enum Encoder {
     Browser(u64),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Instance {
+    role: Encoder,
+    id: u64,
+}
+
+impl From<Encoder> for Instance {
+    fn from(role: Encoder) -> Self {
+        // Browser sessions already carry a unique session number.
+        Self { role, id: 0 }
+    }
+}
+
+/// Also cleans up a pipeline that fails during startup after producing VA buffers.
+pub struct DeckSlot(pub Instance);
+
+impl DeckSlot {
+    pub fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(Instance { role: Encoder::Deck, id: NEXT.fetch_add(1, Ordering::Relaxed) })
+    }
+}
+
+impl Drop for DeckSlot {
+    fn drop(&mut self) {
+        forget(self.0);
+    }
+}
+
 #[derive(Default)]
 struct LiveRate {
-    owner: Encoder,
+    owner: Instance,
     /// The encoder's own rate-control buffer, replayed with a new bitrate.
     template: Vec<u8>,
     dpy: usize,
     context: c_uint,
     /// Overrides every rate GStreamer sends (it re-sends its stale property value with each keyframe).
     kbps: Option<u32>,
-    dirty: bool,
+    pending_rev: u64,
+    applied_rev: u64,
 }
 
 /// One entry per encoder that has sent a rate-control buffer: VA contexts are per encoder, so a buffer and the
@@ -97,7 +128,7 @@ static LIVE: Mutex<Vec<LiveRate>> = Mutex::new(Vec::new());
 
 thread_local! {
     /// The encoder fed by this thread.
-    static ENCODER: std::cell::Cell<Encoder> = const { std::cell::Cell::new(Encoder::Deck) };
+    static ENCODER: std::cell::Cell<Option<Instance>> = const { std::cell::Cell::new(None) };
 }
 
 fn live() -> std::sync::MutexGuard<'static, Vec<LiveRate>> {
@@ -108,34 +139,27 @@ fn live() -> std::sync::MutexGuard<'static, Vec<LiveRate>> {
 /// thread that pushes the frame, so a pad probe on each encoder's sink pad calls this for every frame: streaming
 /// threads come from a pool, and a thread that fed the browser's encoder may feed the Deck's next. Without it one
 /// encoder would take another's rate.
-pub fn set_thread_encoder(encoder: Encoder) {
-    ENCODER.with(|e| e.set(encoder));
+pub fn set_thread_encoder(encoder: impl Into<Instance>) {
+    ENCODER.with(|e| e.set(Some(encoder.into())));
 }
 
-/// Forget an encoder. Call before starting a new one in its place, and when it is gone.
-pub fn forget(encoder: Encoder) {
-    live().retain(|l| l.owner != encoder);
-}
-
-/// Forget the Deck's previous encoder. Call before starting a new one.
-pub fn reset() {
-    forget(Encoder::Deck);
-}
-
-/// Retargets the Deck's running encoder from its next frame on. Returns false if that is not possible (yet).
-pub fn set_bitrate(kbps: u32) -> bool {
-    set_bitrate_of(Encoder::Deck, kbps)
+pub fn forget(encoder: impl Into<Instance>) {
+    let owner = encoder.into();
+    live().retain(|l| l.owner != owner);
 }
 
 /// Retargets a running encoder from its next frame on. Returns false if that is not possible (yet): it has not
 /// encoded a frame, or interposition did not take effect.
-pub fn set_bitrate_of(encoder: Encoder, kbps: u32) -> bool {
+pub fn set_bitrate_of(encoder: impl Into<Instance>, kbps: u32) -> bool {
+    let encoder = encoder.into();
     let mut live = live();
     let Some(entry) = live.iter_mut().find(|l| l.owner == encoder) else {
         return false;
     };
-    entry.dirty |= entry.kbps != Some(kbps);
-    entry.kbps = Some(kbps);
+    if entry.kbps != Some(kbps) {
+        entry.pending_rev += 1;
+        entry.kbps = Some(kbps);
+    }
     true
 }
 
@@ -171,7 +195,11 @@ pub unsafe extern "C" fn vaCreateBuffer(
                         | DISABLE_BIT_STUFFING;
                     field.copy_from_slice(&flags.to_ne_bytes());
                 }
-                let owner = ENCODER.with(std::cell::Cell::get);
+                let Some(owner) = ENCODER.with(std::cell::Cell::get) else {
+                    return unsafe {
+                        (va.create_buffer)(dpy, context, buf_type, size, num, copy.as_mut_ptr().cast(), buf_id)
+                    };
+                };
                 let mut live = live();
                 let index = match live.iter().position(|l| l.owner == owner) {
                     Some(i) => i,
@@ -186,7 +214,6 @@ pub unsafe extern "C" fn vaCreateBuffer(
                 entry.context = context;
                 if let Some(kbps) = entry.kbps {
                     patch_first_field(&mut copy, kbps.saturating_mul(1000));
-                    entry.dirty = false;
                 }
             }
             MISC_QUALITY_LEVEL if is_mesa(va, dpy) => {
@@ -206,20 +233,12 @@ pub unsafe extern "C" fn vaCreateBuffer(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vaEndPicture(dpy: VaDisplay, context: c_uint) -> c_int {
     let Some(va) = libva() else { return VA_STATUS_ERROR_OPERATION_FAILED };
-    let pending = {
-        let mut live = live();
-        live.iter_mut()
-            .find(|l| l.dirty && l.dpy == dpy as usize && l.context == context)
-            .and_then(|l| {
-                l.dirty = false;
-                let kbps = l.kbps?;
-                let mut buf = l.template.clone();
-                patch_first_field(&mut buf, kbps.saturating_mul(1000));
-                Some(buf)
-            })
-    };
+    let pending = live().iter()
+        .find(|l| l.dpy == dpy as usize && l.context == context)
+        .and_then(LiveRate::pending);
+    let mut rendered = None;
     let mut created_id: Option<c_uint> = None;
-    if let Some(mut buf) = pending {
+    if let Some((owner, rev, mut buf)) = pending {
         let mut id: c_uint = 0;
         let submitted = unsafe {
             let len = buf.len() as c_uint;
@@ -233,13 +252,18 @@ pub unsafe extern "C" fn vaEndPicture(dpy: VaDisplay, context: c_uint) -> c_int 
                 false
             }
         };
-        if !submitted
-            && let Some(l) = live().iter_mut().find(|l| l.dpy == dpy as usize && l.context == context)
-        {
-            l.dirty = true;
+        if submitted {
+            rendered = Some((owner, rev));
         }
     }
     let end_status = unsafe { (va.end_picture)(dpy, context) };
+    if let Some((owner, rev)) = rendered
+        && let Some(entry) = live().iter_mut().find(|l| {
+            l.owner == owner && l.dpy == dpy as usize && l.context == context
+        })
+    {
+        entry.finish(rev, end_status);
+    }
     if let Some(id) = created_id {
         unsafe {
             (va.destroy_buffer)(dpy, id);
@@ -262,4 +286,58 @@ fn is_mesa(va: &Libva, dpy: VaDisplay) -> bool {
         std::fs::read_to_string("/sys/class/drm/renderD128/device/vendor")
             .is_ok_and(|v| v.trim() == "0x1002")
     })
+}
+
+impl LiveRate {
+    fn pending(&self) -> Option<(Instance, u64, Vec<u8>)> {
+        if self.pending_rev == self.applied_rev {
+            return None;
+        }
+        let mut buf = self.template.clone();
+        patch_first_field(&mut buf, self.kbps?.saturating_mul(1000));
+        Some((self.owner, self.pending_rev, buf))
+    }
+
+    fn finish(&mut self, rev: u64, status: c_int) {
+        if status == VA_STATUS_SUCCESS {
+            self.applied_rev = self.applied_rev.max(rev);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retiring_deck_cannot_remove_replacement() {
+        let old = DeckSlot::new();
+        let new = DeckSlot::new();
+        for owner in [old.0, new.0] {
+            live().push(LiveRate { owner, template: vec![0; 8], ..Default::default() });
+        }
+        assert!(set_bitrate_of(new.0, 2000));
+        assert!(set_bitrate_of(old.0, 1000));
+        let retired = old.0;
+        drop(old);
+        assert!(!set_bitrate_of(retired, 3000));
+        let entries = live();
+        assert_eq!(entries.iter().find(|l| l.owner == new.0).unwrap().kbps, Some(2000));
+    }
+
+    #[test]
+    fn failed_end_picture_retries_same_revision() {
+        let mut rate = LiveRate {
+            kbps: Some(2000), template: vec![0; 8], pending_rev: 1, ..Default::default()
+        };
+        let first = rate.pending().unwrap();
+        rate.finish(first.1, VA_STATUS_ERROR_OPERATION_FAILED);
+        assert_eq!(rate.pending().unwrap(), first);
+        rate.pending_rev += 1;
+        rate.kbps = Some(3000);
+        rate.finish(first.1, VA_STATUS_SUCCESS);
+        assert_eq!(rate.pending().unwrap().1, 2);
+        rate.finish(2, VA_STATUS_SUCCESS);
+        assert!(rate.pending().is_none());
+    }
 }

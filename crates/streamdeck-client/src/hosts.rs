@@ -250,6 +250,13 @@ impl HostStore {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // On Windows, opening a file beneath a non-directory path returns
+                // ERROR_PATH_NOT_FOUND (mapped to ErrorKind::NotFound) instead of NotADirectory.
+                if let Some(parent) = path.parent()
+                    && parent.metadata().is_ok_and(|m| !m.is_dir())
+                {
+                    return Err(e).with_context(|| format!("reading paired PCs from {}", path.display()));
+                }
                 return Ok(Self { path: Some(path.to_path_buf()), hosts: Vec::new(), corrupt: false });
             }
             Err(e) => return Err(e).with_context(|| format!("reading paired PCs from {}", path.display())),

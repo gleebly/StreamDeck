@@ -1,6 +1,7 @@
 use anyhow::{Result, bail};
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::ptr;
+use std::time::{Duration, Instant};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -43,7 +44,9 @@ unsafe extern "C" {
 
     fn wl_display_connect(name: *const c_char) -> *mut WlDisplay;
     fn wl_display_disconnect(display: *mut WlDisplay);
-    fn wl_display_roundtrip(display: *mut WlDisplay) -> c_int;
+    static wl_callback_interface: WlInterface;
+    #[cfg(test)]
+    fn wl_display_connect_to_fd(fd: c_int) -> *mut WlDisplay;
     fn wl_display_dispatch_pending(display: *mut WlDisplay) -> c_int;
     fn wl_display_flush(display: *mut WlDisplay) -> c_int;
     fn wl_display_get_fd(display: *mut WlDisplay) -> c_int;
@@ -72,6 +75,62 @@ unsafe extern "C" {
         data: *mut c_void,
     ) -> c_int;
     fn wl_proxy_destroy(proxy: *mut WlProxy);
+}
+
+unsafe extern "C" fn sync_done(data: *mut c_void, _: *mut WlProxy, _: u32) {
+    // SAFETY: roundtrip keeps this flag alive until it destroys the callback.
+    unsafe { *data.cast::<bool>() = true };
+}
+
+static SYNC_LISTENER: SyncFnTable<1> = SyncFnTable([sync_done as *const c_void]);
+
+/// Like wl_display_roundtrip, with one absolute deadline shared by all phases of a query.
+/// SAFETY: the caller exclusively drives this display and holds no borrows of listener data.
+unsafe fn roundtrip(dpy: *mut WlDisplay, deadline: Instant) -> bool {
+    unsafe {
+        // wl_display.sync (opcode 0) orders this callback after preceding requests.
+        let callback = wl_proxy_marshal_constructor(dpy.cast(), 0, &wl_callback_interface, ptr::null::<c_void>());
+        if callback.is_null() {
+            return false;
+        }
+        let mut done = false;
+        let installed = wl_proxy_add_listener(callback, SYNC_LISTENER.0.as_ptr(), (&raw mut done).cast()) == 0;
+        let fd = wl_display_get_fd(dpy);
+        while installed && Instant::now() < deadline {
+            if wl_display_dispatch_pending(dpy) < 0 || done {
+                break;
+            }
+            if wl_display_prepare_read(dpy) != 0 {
+                continue;
+            }
+            // Every prepared read must be consumed or cancelled, including on timeout and EINTR.
+            let mut events = libc::POLLIN;
+            if wl_display_flush(dpy) < 0 {
+                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::WouldBlock {
+                    wl_display_cancel_read(dpy);
+                    break;
+                }
+                events |= libc::POLLOUT;
+            }
+            let mut pfd = libc::pollfd { fd, events, revents: 0 };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let timeout = remaining.as_millis().min(c_int::MAX as u128) as c_int;
+            let ready = libc::poll(&mut pfd, 1, timeout);
+            if ready > 0 && pfd.revents & libc::POLLIN != 0 {
+                if wl_display_read_events(dpy) < 0 {
+                    break;
+                }
+            } else {
+                let interrupted = ready < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted;
+                wl_display_cancel_read(dpy);
+                if !interrupted && (ready <= 0 || pfd.revents & libc::POLLOUT == 0) {
+                    break;
+                }
+            }
+        }
+        wl_proxy_destroy(callback);
+        done
+    }
 }
 
 // Static Wayland protocol descriptors for `zkde_screencast_unstable_v1` and `kde_output_order_v1`.
@@ -420,6 +479,10 @@ pub struct KwinCapture {
 }
 
 impl KwinCapture {
+    pub(crate) fn close_token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.closed_flag)
+    }
+
     /// Returns true if KWin closed this screencast stream (e.g. monitor sleep/DPMS/replug)
     /// so the host can seamlessly reopen a fresh PipeWire node.
     pub fn is_closed(&self) -> bool {
@@ -429,6 +492,7 @@ impl KwinCapture {
 
 impl Drop for KwinCapture {
     fn drop(&mut self) {
+        self.closed_flag.store(true, Ordering::Release);
         self.stop_flag.store(true, Ordering::Relaxed);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -444,15 +508,20 @@ fn oriented_mode(out: &OutputEntry) -> Option<(u32, u32, u32)> {
     out.mode.map(|(w, h, mhz)| if out.sideways { (h, w, mhz) } else { (w, h, mhz) })
 }
 
-/// Which of the outputs that appeared after a virtual output was asked for is that output: the first whose name
-/// contains the name asked for, else the first with a name at all (KWin need not keep the name as it is). Outputs
-/// whose name has not arrived yet do not count.
+/// A waking physical connector may be announced before the virtual output.
 fn pick_new_output(names: &[&str], asked: &str) -> Option<usize> {
-    let named = || names.iter().enumerate().filter(|(_, n)| !n.is_empty());
-    named().find(|(_, n)| n.contains(asked)).or_else(|| named().next()).map(|(i, _)| i)
+    names.iter().position(|&name| {
+        !asked.is_empty() && (name == asked || name.strip_prefix("Virtual-") == Some(asked))
+    }).or_else(|| {
+        names.iter().position(|name| {
+            name.split_once('-').is_some_and(|(kind, id)| {
+                kind.eq_ignore_ascii_case("virtual") && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+            })
+        })
+    })
 }
 
-/// Waits up to two seconds for the output that KWin adds for a virtual output stream, and its name: entries past
+/// Waits until the startup deadline for the new virtual output and its name. Entries past
 /// `known` in `outputs` are the ones bound since the request. Round trips dispatch the registry, so each new global
 /// is bound, and then its name event.
 ///
@@ -463,8 +532,8 @@ unsafe fn wait_for_new_output(
     state: *mut CaptureState,
     known: usize,
     asked: &str,
+    deadline: Instant,
 ) -> Option<NamedOutput> {
-    let start = std::time::Instant::now();
     loop {
         // SAFETY: the references made here end with this block, before the next dispatch.
         let found = unsafe {
@@ -474,11 +543,11 @@ unsafe fn wait_for_new_output(
         };
         // SAFETY: as above; a plain read of two fields.
         let gone = unsafe { (*state).closed || (*state).error.is_some() };
-        if found.is_some() || gone || start.elapsed() >= std::time::Duration::from_secs(2) {
+        if found.is_some() || gone || Instant::now() >= deadline {
             return found;
         }
         // SAFETY: `dpy` is connected; this thread is its only user, so the round trip's dispatch is the only one.
-        if unsafe { wl_display_roundtrip(dpy) } < 0 {
+        if !unsafe { roundtrip(dpy, deadline) } {
             return None;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -603,15 +672,16 @@ pub fn open_kwin_screencast(target: &CaptureTarget) -> Result<KwinCapture> {
                 return;
             }
 
+            let deadline = Instant::now() + Duration::from_secs(3);
             let roundtrip_ok = unsafe {
                 wl_proxy_add_listener(reg, REG_LISTENER.0.as_ptr(), state_ptr);
-                wl_display_roundtrip(dpy) >= 0 && wl_display_roundtrip(dpy) >= 0
+                roundtrip(dpy, deadline) && roundtrip(dpy, deadline)
             };
             if !roundtrip_ok {
                 let err = unsafe { wl_display_get_error(dpy) };
                 unsafe { cleanup_wayland(state, reg, ptr::null_mut(), dpy) };
                 let _ = tx.send(Err(anyhow::anyhow!(
-                    "Wayland roundtrip failed (error {err})"
+                    "Wayland registry sync failed or timed out (error {err})"
                 )));
                 return;
             }
@@ -743,11 +813,11 @@ pub fn open_kwin_screencast(target: &CaptureTarget) -> Result<KwinCapture> {
 
             // Wait up to 2s via poll() for KWin's async PipeWire node creation (returns in ~2-15ms normally!)
             let fd = unsafe { wl_display_get_fd(dpy) };
-            let wait_start = std::time::Instant::now();
+            let node_deadline = deadline.min(Instant::now() + Duration::from_secs(2));
             let settled = |st: *mut CaptureState| unsafe {
                 (*st).node_id.is_some() || (*st).error.is_some() || (*st).closed
             };
-            while wait_start.elapsed() < std::time::Duration::from_secs(2) {
+            while Instant::now() < node_deadline {
                 if settled(state) {
                     break;
                 }
@@ -811,7 +881,7 @@ pub fn open_kwin_screencast(target: &CaptureTarget) -> Result<KwinCapture> {
                 (Some(known), _) => Some(known),
                 (None, CaptureTarget::Virtual { name, width, height }) => {
                     // SAFETY: `state` is live and no reference to it is held here.
-                    unsafe { wait_for_new_output(dpy, state, outputs_before, name) }
+                    unsafe { wait_for_new_output(dpy, state, outputs_before, name, deadline) }
                         .map(|(output, mode)| (output, mode.or(Some((*width, *height, 0)))))
                 }
                 (None, CaptureTarget::Monitor { .. } | CaptureTarget::Window { .. }) => None,
@@ -1039,6 +1109,7 @@ fn bounding_box(rects: &[[i32; 4]]) -> Option<[i32; 4]> {
 
 /// All outputs and their logical rects `(name, [x, y, w, h])` from `zxdg_output_manager_v1`.
 fn query_xdg_outputs() -> Option<Vec<(String, [i32; 4])>> {
+    let deadline = Instant::now() + Duration::from_secs(2);
     let dpy = unsafe { wl_display_connect(ptr::null()) };
     if dpy.is_null() {
         return None;
@@ -1079,7 +1150,7 @@ fn query_xdg_outputs() -> Option<Vec<(String, [i32; 4])>> {
         if !reg.is_null() {
             wl_proxy_add_listener(reg, LAYOUT_REG_LISTENER.0.as_ptr(), state as *mut c_void);
             // The first round trip binds the globals, the second brings the monitors' names.
-            if wl_display_roundtrip(dpy) >= 0 && wl_display_roundtrip(dpy) >= 0 && !(*state).xdg_mgr.is_null() {
+            if roundtrip(dpy, deadline) && roundtrip(dpy, deadline) && !(*state).xdg_mgr.is_null() {
                 let outputs = (*state).outputs.clone();
                 for &out in &outputs {
                     let rect = Box::into_raw(Box::<XdgRect>::default());
@@ -1096,7 +1167,7 @@ fn query_xdg_outputs() -> Option<Vec<(String, [i32; 4])>> {
                         xdg_outputs.push(xdg);
                     }
                 }
-                if wl_display_roundtrip(dpy) >= 0 {
+                if roundtrip(dpy, deadline) {
                     let placed: Vec<(String, [i32; 4])> = outputs
                         .iter()
                         .zip(&rects)
@@ -1231,6 +1302,7 @@ static LIST_REG_LISTENER: SyncFnTable<2> = SyncFnTable([list_global as *const c_
 /// compositor that answers.
 pub fn list_outputs() -> Option<OutputList> {
     // SAFETY: a null name connects to $WAYLAND_DISPLAY; the result is checked before use.
+    let deadline = Instant::now() + Duration::from_secs(2);
     let dpy = unsafe { wl_display_connect(ptr::null()) };
     if dpy.is_null() {
         return None;
@@ -1248,7 +1320,7 @@ pub fn list_outputs() -> Option<OutputList> {
             wl_proxy_add_listener(reg, LIST_REG_LISTENER.0.as_ptr(), state as *mut c_void);
             // The first round trip binds the globals, the second brings the names and the order. An output whose name
             // has not come (yet) makes the whole list unknown: a shorter list would look like a monitor switched off.
-            if wl_display_roundtrip(dpy) >= 0 && wl_display_roundtrip(dpy) >= 0 {
+            if roundtrip(dpy, deadline) && roundtrip(dpy, deadline) {
                 let names: Vec<String> = (*state).outputs.iter().map(|&o| (*o).name.clone()).collect();
                 if names.iter().all(|n| !n.is_empty()) {
                     found = Some(OutputList { names, order: (*state).order.clone() });
@@ -1275,6 +1347,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dropping_virtual_capture_cancels_queued_primary_switch() {
+        let capture = KwinCapture {
+            node_id: 1,
+            output_name: "Virtual-StreamDeck".into(),
+            size: None,
+            virtual_output: true,
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            closed_flag: Arc::new(AtomicBool::new(false)),
+            handle: None,
+        };
+        let mut primary = crate::display::PrimaryState::default();
+        let job = primary.begin(&capture).unwrap();
+        drop(capture);
+        job.run(|_| panic!("closed capture became primary")).unwrap();
+    }
+
+    #[test]
+    fn wayland_sync_completes_on_callback_done() {
+        use std::io::{Read, Write};
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let responder = std::thread::spawn(move || {
+            // wl_display.sync carries a new callback id. Reply with wl_callback.done(serial).
+            let mut request = [0; 12];
+            server.read_exact(&mut request).unwrap();
+            let mut reply = [0; 12];
+            reply[..4].copy_from_slice(&request[8..]);
+            reply[4..8].copy_from_slice(&(12u32 << 16).to_ne_bytes());
+            server.write_all(&reply).unwrap();
+            server
+        });
+        unsafe {
+            let dpy = wl_display_connect_to_fd(client.into_raw_fd());
+            assert!(!dpy.is_null());
+            let synced = roundtrip(dpy, Instant::now() + Duration::from_secs(1));
+            wl_display_disconnect(dpy);
+            responder.join().unwrap();
+            assert!(synced);
+        }
+    }
+
+    #[test]
+    fn silent_wayland_socket_times_out_and_releases_prepared_read() {
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+        let (client, _silent_server) = UnixStream::pair().unwrap();
+        unsafe {
+            let dpy = wl_display_connect_to_fd(client.into_raw_fd());
+            assert!(!dpy.is_null());
+            let start = Instant::now();
+            assert!(!roundtrip(dpy, start + Duration::from_millis(50)));
+            assert!(start.elapsed() >= Duration::from_millis(40));
+            assert!(start.elapsed() < Duration::from_secs(1));
+            assert_eq!(wl_display_prepare_read(dpy), 0);
+            wl_display_cancel_read(dpy);
+            wl_display_disconnect(dpy);
+        }
+    }
+
+    #[test]
     fn the_desktop_is_the_box_around_all_monitors() {
         let three = [[0, 0, 1920, 1080], [1920, 0, 1920, 1080], [3840, 0, 1920, 1080]];
         assert_eq!(bounding_box(&three), Some([0, 0, 5760, 1080]));
@@ -1298,7 +1431,10 @@ mod tests {
         assert_eq!(pick_new_output(&["Virtual-StreamDeck"], "StreamDeck"), Some(0));
         // A monitor plugged in at the same moment does not win over ours, wherever it comes.
         assert_eq!(pick_new_output(&["HDMI-A-1", "", "Virtual-StreamDeck"], "StreamDeck"), Some(2));
-        // KWin may name it differently: then the only new output with a name is it.
+        assert_eq!(pick_new_output(&["HDMI-A-1", ""], "StreamDeck"), None);
+        assert_eq!(pick_new_output(&["Virtual-StreamDeck", "DP-1"], "StreamDeck"), Some(0));
+        assert_eq!(pick_new_output(&["DP-1", "Virtual-1"], "StreamDeck"), Some(1));
+        assert_eq!(pick_new_output(&["Virtual-1", "DP-1"], "StreamDeck"), Some(0));
         assert_eq!(pick_new_output(&["", "Virtual-1"], "StreamDeck"), Some(1));
     }
 

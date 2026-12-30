@@ -2,7 +2,9 @@
 
 use std::fs::File;
 use std::io::{self, Write};
-use std::path::PathBuf;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 
 const MAX_BYTES: u64 = 4 << 20;
 
@@ -18,8 +20,10 @@ impl Tee {
             return;
         }
         let Some(ref p) = self.path else { return };
+        if rotate(p).is_err() {
+            return;
+        }
         self.file = None;
-        let _ = std::fs::rename(p, p.with_extension("old.log"));
         if let Ok(f) = open_append(p) {
             self.written = 0;
             self.file = Some(f);
@@ -59,20 +63,78 @@ fn path() -> Option<PathBuf> {
     Some(state.join("streamdeck").join("host.log"))
 }
 
-fn open_append(path: &PathBuf) -> io::Result<File> {
-    let mut options = File::options();
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.create(true).append(true).open(path)
+fn require_regular(path: &Path) -> io::Result<()> {
+    match path.symlink_metadata() {
+        Ok(metadata) if metadata.is_file() => Ok(()),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "log path is not a regular file",
+        )),
+        Err(err) => Err(err),
+    }
 }
 
-fn open(path: &PathBuf) -> io::Result<(File, u64)> {
-    std::fs::create_dir_all(path.parent().unwrap_or(path))?;
-    if path.metadata().is_ok_and(|m| m.len() > MAX_BYTES) {
-        let _ = std::fs::rename(path, path.with_extension("old.log"));
+fn open_append(path: &Path) -> io::Result<File> {
+    match require_regular(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let mut options = File::options();
+    #[cfg(unix)]
+    options
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = options.create(true).append(true).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "log path is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    Ok(file)
+}
+
+fn rotate(path: &Path) -> io::Result<()> {
+    require_regular(path)?;
+    let old = path.with_extension("old.log");
+    match require_regular(&old) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    // Harden the source before publishing it as the rotated log.
+    let file = open_append(path)?;
+    drop(file);
+    std::fs::rename(path, old)
+}
+
+fn open(path: &Path) -> io::Result<(File, u64)> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        let mut dirs = std::fs::DirBuilder::new();
+        dirs.recursive(true);
+        #[cfg(unix)]
+        dirs.mode(0o700);
+        dirs.create(parent)?;
+        #[cfg(unix)]
+        File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(parent)?
+            .set_permissions(std::fs::Permissions::from_mode(0o700))?;
     }
     let file = open_append(path)?;
-    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let size = file.metadata()?.len();
+    if size > MAX_BYTES {
+        drop(file);
+        rotate(path)?;
+        let file = open_append(path)?;
+        let size = file.metadata()?.len();
+        return Ok((file, size));
+    }
     Ok((file, size))
 }
 
@@ -94,4 +156,63 @@ pub fn init() {
             written,
         })))
         .init();
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn existing_logs_and_rotated_logs_are_private() {
+        let dir = std::env::temp_dir().join(format!("streamdeck-log-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("host.log");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&path, b"log").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let (file, _) = open(&path).unwrap();
+        let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&path), 0o600);
+        let mut tee = Tee {
+            path: Some(path.clone()),
+            file: Some(file),
+            written: MAX_BYTES + 1,
+        };
+        tee.maybe_rotate();
+        assert_eq!(mode(&path.with_extension("old.log")), 0o600);
+        assert_eq!(mode(&path), 0o600);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_symlinks_when_opening_and_rotating() {
+        let dir =
+            std::env::temp_dir().join(format!("streamdeck-log-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let target = dir.join("target");
+        std::fs::write(&target, b"untouched").unwrap();
+        let path = dir.join("host.log");
+        symlink(&target, &path).unwrap();
+        assert!(open_append(&path).is_err());
+        assert!(rotate(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
+
+        let file = open_append(&path).unwrap();
+        let old = path.with_extension("old.log");
+        symlink(&target, &old).unwrap();
+        let mut tee = Tee {
+            path: Some(path.clone()),
+            file: Some(file),
+            written: MAX_BYTES + 1,
+        };
+        tee.maybe_rotate();
+        assert!(path.is_file());
+        assert_eq!(std::fs::read_link(old).unwrap(), target);
+        assert_eq!(std::fs::read(target).unwrap(), b"untouched");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

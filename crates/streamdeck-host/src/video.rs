@@ -58,12 +58,19 @@ pub struct EncodedFrame {
 #[cfg(not(target_os = "windows"))]
 pub(crate) const SRGB_AS_YUV: &str = "2:3:7:1";
 
-/// Encoder -> network hand-off that never discards an encoded frame: losing one breaks the reference chain
-/// and costs a keyframe. Backpressure is applied by not encoding the next frame instead.
+/// Encoder-to-network handoff. Backpressure holds frames before encoding to preserve the reference chain.
+/// A staged encoder starts sending only when activated, beginning with a keyframe.
 #[derive(Clone)]
 pub struct FrameSender {
     tx: Sender<EncodedFrame>,
     queued: Arc<AtomicUsize>,
+    encoder: Arc<()>,
+    output: Arc<Mutex<FrameOutput>>,
+}
+
+struct FrameOutput {
+    encoder: Option<Arc<()>>,
+    waiting_for_keyframe: bool,
 }
 
 pub struct FrameReceiver {
@@ -74,13 +81,41 @@ pub struct FrameReceiver {
 pub fn frame_channel() -> (FrameSender, FrameReceiver) {
     let (tx, rx) = std::sync::mpsc::channel();
     let queued = Arc::new(AtomicUsize::new(0));
-    (FrameSender { tx, queued: Arc::clone(&queued) }, FrameReceiver { rx, queued })
+    let encoder = Arc::new(());
+    let output = Arc::new(Mutex::new(FrameOutput {
+        encoder: Some(Arc::clone(&encoder)),
+        waiting_for_keyframe: false,
+    }));
+    let sender = FrameSender { tx, queued: Arc::clone(&queued), encoder, output };
+    (sender, FrameReceiver { rx, queued })
 }
 
 impl FrameSender {
-    fn send(&self, frame: EncodedFrame) {
+    pub(crate) fn staged(&self) -> Self {
+        Self { encoder: Arc::new(()), ..self.clone() }
+    }
+
+    pub(crate) fn pause(&self) {
+        self.output.lock().unwrap().encoder = None;
+    }
+
+    pub(crate) fn activate(&self) {
+        let mut output = self.output.lock().unwrap();
+        output.encoder = Some(Arc::clone(&self.encoder));
+        output.waiting_for_keyframe = true;
+    }
+
+    fn send(&self, counter: &std::sync::atomic::AtomicU32, data: Vec<u8>, is_keyframe: bool) {
+        let mut output = self.output.lock().unwrap();
+        if !output.encoder.as_ref().is_some_and(|active| Arc::ptr_eq(active, &self.encoder))
+            || (output.waiting_for_keyframe && !is_keyframe)
+        {
+            return;
+        }
+        output.waiting_for_keyframe = false;
+        let frame_id = counter.fetch_add(1, Ordering::Relaxed);
         self.queued.fetch_add(1, Ordering::Relaxed);
-        let _ = self.tx.send(frame);
+        let _ = self.tx.send(EncodedFrame { frame_id, data, is_keyframe });
     }
 
     fn is_backed_up(&self) -> bool {
@@ -128,6 +163,8 @@ impl HostDelays {
 }
 
 pub struct VideoEncoder {
+    #[cfg(target_os = "linux")]
+    va_slot: crate::va_live::DeckSlot,
     delays: Arc<Mutex<HostDelays>>,
     gate: Option<Arc<Mutex<RateGate>>>,
     pipeline: gst::Pipeline,
@@ -372,7 +409,7 @@ impl VideoEncoder {
         );
 
         #[cfg(target_os = "linux")]
-        crate::va_live::reset();
+        let va_slot = crate::va_live::DeckSlot::new();
         let element = gst::parse::launch(&pipeline_str)
             .with_context(|| format!("Failed to construct video pipeline: {pipeline_str}"))?;
         // pipewiresrc now owns the fd and will close it when the element is finalized.
@@ -398,8 +435,8 @@ impl VideoEncoder {
         // Deck's now, so `va_live` retargets this one.
         #[cfg(target_os = "linux")]
         if let Some(pad) = encoder.static_pad("sink") {
-            pad.add_probe(gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM, |_, _| {
-                crate::va_live::set_thread_encoder(crate::va_live::Encoder::Deck);
+            pad.add_probe(gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM, move |_, _| {
+                crate::va_live::set_thread_encoder(va_slot.0);
                 gst::PadProbeReturn::Ok
             });
         }
@@ -535,7 +572,6 @@ impl VideoEncoder {
                     let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
                     let is_keyframe = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
                     let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
-                    let frame_id = frame_id_counter.fetch_add(1, Ordering::Relaxed);
                     last_enc_cb.store(started_at.elapsed().as_millis() as u64, Ordering::Relaxed);
                     frames_cb.fetch_add(1, Ordering::Relaxed);
                     {
@@ -545,11 +581,7 @@ impl VideoEncoder {
                         }
                     }
 
-                    frame_tx.send(EncodedFrame {
-                        frame_id,
-                        data: map.as_slice().to_vec(),
-                        is_keyframe,
-                    });
+                    frame_tx.send(&frame_id_counter, map.as_slice().to_vec(), is_keyframe);
                     Ok(gst::FlowSuccess::Ok)
                 })
                 .build(),
@@ -620,6 +652,8 @@ impl VideoEncoder {
         }
 
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            va_slot,
             delays,
             gate,
             pipeline,
@@ -697,7 +731,7 @@ impl VideoEncoder {
         let scaled_kbps = (f64::from(bitrate_kbps) * scale) as u32;
         let diff = scaled_kbps.abs_diff(self.last_bitrate_kbps);
         #[cfg(target_os = "linux")]
-        if diff * 100 >= self.last_bitrate_kbps && crate::va_live::set_bitrate(scaled_kbps) {
+        if diff * 100 >= self.last_bitrate_kbps && crate::va_live::set_bitrate_of(self.va_slot.0, scaled_kbps) {
             self.last_bitrate_kbps = scaled_kbps;
             self.last_rate_update = Instant::now();
             return;
@@ -731,7 +765,7 @@ impl VideoEncoder {
             return;
         }
         #[cfg(target_os = "linux")]
-        let live = crate::va_live::set_bitrate(bitrate_kbps);
+        let live = crate::va_live::set_bitrate_of(self.va_slot.0, bitrate_kbps);
         #[cfg(not(target_os = "linux"))]
         let live = false;
         if !live {
@@ -768,21 +802,33 @@ impl VideoEncoder {
             return false;
         }
         self.last_keyframe_req = Some(Instant::now());
-        if let Some(src_pad) = self.encoder.static_pad("src") {
-            let ev = gst_video::UpstreamForceKeyUnitEvent::builder()
-                .all_headers(true)
-                .build();
-            let ok = src_pad.send_event(ev);
-            log::debug!("Requested immediate keyframe (PLI): sent={ok}");
-            return ok;
+        Self::send_keyframe_request(self.encoder.static_pad("src"))
+    }
+
+    /// Capture the pad so a new pipeline's first keyframe request can run outside the UDP loop.
+    pub(crate) fn keyframe_request(&mut self) -> impl FnOnce() + Send + 'static {
+        self.last_keyframe_req = Some(Instant::now());
+        let pad = self.encoder.static_pad("src");
+        move || {
+            Self::send_keyframe_request(pad);
         }
-        false
+    }
+
+    fn send_keyframe_request(pad: Option<gst::Pad>) -> bool {
+        let Some(src_pad) = pad else { return false };
+        let ev = gst_video::UpstreamForceKeyUnitEvent::builder()
+            .all_headers(true)
+            .build();
+        let ok = src_pad.send_event(ev);
+        log::debug!("Requested immediate keyframe (PLI): sent={ok}");
+        ok
     }
 }
 
 impl Drop for VideoEncoder {
     fn drop(&mut self) {
         self.stop_bus.store(true, Ordering::Relaxed);
+        // The va_slot field drops after this shutdown, once streaming callbacks have stopped.
         let _ = self.pipeline.set_state(gst::State::Null);
         if let Some(handle) = self.bus_thread.take() {
             let _ = handle.join();
@@ -863,6 +909,28 @@ fn build_windows_encoder_desc(codec: VideoCodec, bitrate_kbps: u32, key_int: u32
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_frames_begin_at_a_keyframe_after_activation() {
+        let (old, receiver) = frame_channel();
+        let staged = old.staged();
+        let counter = std::sync::atomic::AtomicU32::new(1);
+        staged.send(&counter, vec![0], true);
+        old.send(&counter, vec![1], true);
+        staged.activate();
+        old.send(&counter, vec![0], true);
+        staged.send(&counter, vec![0], false);
+        staged.send(&counter, vec![2], true);
+        staged.send(&counter, vec![3], false);
+
+        for expected in 1..=3 {
+            let frame = receiver.recv_timeout(Duration::ZERO).unwrap();
+            assert_eq!(frame.frame_id, u32::from(expected));
+            assert_eq!(frame.data, [expected]);
+            assert_eq!(frame.is_keyframe, expected != 3);
+        }
+        assert!(matches!(receiver.recv_timeout(Duration::ZERO), Err(RecvTimeoutError::Timeout)));
+    }
 
     #[test]
     fn waiting_app_pipeline_handles_special_characters_safely() {

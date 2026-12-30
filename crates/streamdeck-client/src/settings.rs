@@ -24,6 +24,14 @@ pub struct Settings {
     file: Option<PathBuf>,
 }
 
+fn parse_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "on" | "yes" => Some(true),
+        "false" | "0" | "off" | "no" => Some(false),
+        _ => None,
+    }
+}
+
 impl Settings {
     pub fn load() -> Self {
         let Some(file) = config_dir().map(|d| d.join("client.conf")) else {
@@ -59,24 +67,14 @@ impl Settings {
                         .filter(|&v| v > 0)
                         .map(|v| v.clamp(2_000, 300_000));
                 }
-                "fullscreen" => {
-                    s.fullscreen = match value {
-                        "true" | "1" | "on" | "yes" => Some(true),
-                        "false" | "0" | "off" | "no" => Some(false),
-                        _ => None,
-                    };
-                }
+                "fullscreen" => s.fullscreen = parse_bool(value),
                 "ui_mode" if crate::theme::UiMode::from_str_tag(value).is_some() => {
                     s.ui_mode = Some(value.to_owned());
                 }
                 "sharpness" if crate::gl_video::Sharpness::from_tag(value).is_some() => {
                     s.sharpness = Some(value.to_owned());
                 }
-                "auto_update" => {
-                    if let Ok(value) = value.parse() {
-                        s.auto_update = Some(value);
-                    }
-                }
+                "auto_update" => s.auto_update = parse_bool(value),
                 _ => {}
             }
         }
@@ -106,22 +104,34 @@ impl Settings {
 
     pub fn save(&self) {
         use std::io::Write;
+        static NEXT_TMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let Some(file) = &self.file else { return };
-        let tmp = file.with_extension("conf.tmp");
+        let seq = NEXT_TMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut tmp_name = std::ffi::OsString::from(".");
+        tmp_name.push(file.file_name().unwrap_or_else(|| std::ffi::OsStr::new("client.conf")));
+        tmp_name.push(format!(".tmp.{}.{}.{:016x}", std::process::id(), seq, rand::random::<u64>()));
+        let tmp = file.with_file_name(tmp_name);
+        let mut created_tmp = false;
         let result = (|| -> std::io::Result<()> {
-            if let Some(parent) = file.parent() {
-                std::fs::create_dir_all(parent)?;
+            if let Some(parent) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
                 #[cfg(unix)]
                 {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+                    std::fs::DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o700)
+                        .create(parent)?;
+                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
                 }
+                #[cfg(not(unix))]
+                std::fs::create_dir_all(parent)?;
             }
             let mut opts = std::fs::OpenOptions::new();
-            opts.create(true).write(true).truncate(true);
+            opts.create_new(true).write(true);
             #[cfg(unix)]
             std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
             let mut f = opts.open(&tmp)?;
+            created_tmp = true;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -129,10 +139,25 @@ impl Settings {
             }
             f.write_all(self.to_text().as_bytes())?;
             f.sync_all()?;
-            std::fs::rename(&tmp, file)
+            drop(f);
+            let renamed = std::fs::rename(&tmp, file);
+            #[cfg(target_os = "windows")]
+            if let Err(e) = &renamed
+                && matches!(
+                    e.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+                )
+                && file.is_file()
+            {
+                std::fs::remove_file(file)?;
+                return std::fs::rename(&tmp, file);
+            }
+            renamed
         })();
         if let Err(e) = result {
-            let _ = std::fs::remove_file(&tmp);
+            if created_tmp {
+                let _ = std::fs::remove_file(&tmp);
+            }
             log::warn!("Could not save settings to {}: {e}", file.display());
         }
     }
@@ -159,9 +184,25 @@ mod tests {
             assert_eq!(Settings::parse(&settings.to_text()), settings);
         }
         assert_eq!(
-            Settings::parse("ui_mode=phone\nsharpness=high\nauto_update=1"),
+            Settings::parse("ui_mode=phone\nsharpness=high\nauto_update=maybe"),
             Settings::default()
         );
+    }
+
+    #[test]
+    fn parse_bool_accepts_all_case_insensitive_spellings_for_auto_update_and_fullscreen() {
+        for raw in ["on", "ON", "yes", "Yes", "1", "true", "TRUE"] {
+            let parsed = Settings::parse(&format!("auto_update={raw}\nfullscreen={raw}\n"));
+            assert_eq!(parsed.auto_update, Some(true), "raw={raw}");
+            assert_eq!(parsed.fullscreen, Some(true), "raw={raw}");
+            assert_eq!(parsed.to_text(), "fullscreen=true\nauto_update=true\n");
+        }
+        for raw in ["off", "OFF", "no", "No", "0", "false", "FALSE"] {
+            let parsed = Settings::parse(&format!("auto_update={raw}\nfullscreen={raw}\n"));
+            assert_eq!(parsed.auto_update, Some(false), "raw={raw}");
+            assert_eq!(parsed.fullscreen, Some(false), "raw={raw}");
+            assert_eq!(parsed.to_text(), "fullscreen=false\nauto_update=false\n");
+        }
     }
 
     #[test]
@@ -193,6 +234,12 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(config.join("streamdeck"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
             let mode = std::fs::metadata(config.join("streamdeck").join("client.conf"))
                 .unwrap()
                 .permissions()
@@ -200,6 +247,39 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+        std::fs::remove_dir_all(&config).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_ignores_preexisting_conf_tmp_symlink_and_enforces_private_modes() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let config = std::env::temp_dir().join(format!(
+            "streamdeck-settings-symlink-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let _ = std::fs::remove_dir_all(&config);
+        let dir = config.join("streamdeck");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let victim = config.join("victim.txt");
+        std::fs::write(&victim, "untouched").unwrap();
+        let legacy_tmp = dir.join("client.conf.tmp");
+        symlink(&victim, &legacy_tmp).unwrap();
+
+        let file = dir.join("client.conf");
+        let mut s = Settings::load_from(file.clone());
+        s.auto_update = Some(true);
+        s.save();
+
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        assert!(legacy_tmp.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(Settings::load_from(file).auto_update, Some(true));
+
         std::fs::remove_dir_all(&config).unwrap();
     }
 }

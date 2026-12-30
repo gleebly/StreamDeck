@@ -1131,7 +1131,7 @@
 
   // Capture phase on the window: the page decides before any element does what a key means.
   window.addEventListener('keydown', (e) => {
-    if (e.target === $('oskInput')) return;
+    if (e.target === $('oskInput') || $('virtualPad').contains(e.target)) return;
     if (streaming && $('menu').hidden && e.code === 'F3') { e.preventDefault(); if (!e.repeat) $('toggleStats').click(); return; }
     if (isTvOnlyKey(e)) noticeRemote();
     if (streaming && $('menu').hidden) {
@@ -1230,7 +1230,7 @@
   document.addEventListener('keyup', (e) => {
     const keyCode = KEYS[e.code];
     if (!keyCode || !heldKeys.has(keyCode)) return;
-    e.preventDefault();
+    if (!$('virtualPad').contains(e.target)) e.preventDefault();
     heldKeys.delete(keyCode);
     sendEvent(encodeKey(keyCode, false));
   });
@@ -1894,10 +1894,12 @@
   // Touch pointers are independent of the browser's emulated mouse events.
   const virtualState = Object.assign({}, NEUTRAL);
   const virtualPointers = new Map();
+  const virtualKeys = new Map();
   const touchPoints = new Map();
   let gesture = null;
   function resetVirtual() {
     virtualPointers.clear();
+    virtualKeys.clear();
     document.querySelectorAll('#virtualPad .pressed').forEach((el) => { el.classList.remove('pressed'); });
     document.querySelectorAll('#virtualPad .stick-nub').forEach((el) => { el.style.transform = ''; });
     touchPoints.clear(); if (gesture) clearTimeout(gesture.timer); gesture = null;
@@ -1917,12 +1919,14 @@
   }
   function rebuildVirtual() {
     Object.keys(virtualState).forEach((key) => { virtualState[key] = 0; });
-    virtualPointers.forEach((p) => {
+    function applyVirtual(p) {
       if (p.button === 'LT') virtualState.lt = 255;
       else if (p.button === 'RT') virtualState.rt = 255;
       else if (p.button) virtualState.buttons |= BTN[p.button] || 0;
       else if (p.stick) { virtualState[p.stick === 'left' ? 'lx' : 'rx'] = p.x; virtualState[p.stick === 'left' ? 'ly' : 'ry'] = p.y; }
-    });
+    }
+    virtualKeys.forEach(applyVirtual);
+    virtualPointers.forEach(applyVirtual);
   }
   const overlay = $('virtualPad');
   function moveVirtual(e) {
@@ -1940,9 +1944,70 @@
   overlay.addEventListener('pointerdown', (e) => {
     const button = e.target.getAttribute('data-pad'); const stick = e.target.getAttribute('data-stick');
     if (!button && !stick) return;
+    if (stick && (Array.from(virtualPointers.values()).some((p) => p.stick === stick) || virtualKeys.has(e.target))) return;
     e.preventDefault(); try { e.target.setPointerCapture(e.pointerId); } catch (_) {}
     virtualPointers.set(e.pointerId, { button: button, stick: stick, element: e.target, x: 0, y: 0 });
     if (stick) moveVirtual(e); else { e.target.classList.add('pressed'); rebuildVirtual(); }
+  });
+  function releaseVirtualKey(element) {
+    if (!virtualKeys.has(element)) return;
+    virtualKeys.delete(element);
+    if (!Array.from(virtualPointers.values()).some((p) => p.element === element)) {
+      element.classList.remove('pressed');
+      const nub = element.querySelector('.stick-nub');
+      if (nub) nub.style.transform = '';
+    }
+    rebuildVirtual();
+  }
+  overlay.addEventListener('keydown', (e) => {
+    const element = e.target;
+    const button = element.getAttribute('data-pad');
+    const stick = element.getAttribute('data-stick');
+    const key = e.key;
+    if (button && (key === ' ' || key === 'Enter' || key === 'Spacebar')) {
+      e.preventDefault();
+      if (e.repeat || virtualKeys.has(element)) return;
+      virtualKeys.set(element, { button: button, element: element });
+      element.classList.add('pressed');
+      rebuildVirtual();
+    } else if (stick && /^Arrow(Left|Right|Up|Down)$/.test(key)) {
+      e.preventDefault();
+      if (e.repeat || Array.from(virtualPointers.values()).some((p) => p.stick === stick)) return;
+      let state = virtualKeys.get(element);
+      if (!state) { state = { stick: stick, element: element, keys: {} }; virtualKeys.set(element, state); }
+      state.keys[key] = true;
+      updateStickKeys(state);
+    }
+  });
+  function updateStickKeys(state) {
+    const x = (state.keys.ArrowRight ? 1 : 0) - (state.keys.ArrowLeft ? 1 : 0);
+    const y = (state.keys.ArrowDown ? 1 : 0) - (state.keys.ArrowUp ? 1 : 0);
+    const scale = x && y ? Math.SQRT1_2 : 1;
+    state.x = Math.round(x * scale * (x < 0 ? 32768 : 32767));
+    state.y = Math.round(y * scale * (y < 0 ? 32768 : 32767));
+    const nub = state.element.querySelector('.stick-nub');
+    if (nub) nub.style.transform = 'translate(' + (x * scale * 20) + 'px, ' + (y * scale * 20) + 'px)';
+    rebuildVirtual();
+  }
+  overlay.addEventListener('keyup', (e) => {
+    const state = virtualKeys.get(e.target);
+    if (!state) return;
+    if (state.button && (e.key === ' ' || e.key === 'Enter' || e.key === 'Spacebar')) {
+      e.preventDefault(); releaseVirtualKey(e.target);
+    } else if (state.stick && state.keys[e.key]) {
+      e.preventDefault(); delete state.keys[e.key];
+      if (Object.keys(state.keys).length) updateStickKeys(state);
+      else releaseVirtualKey(e.target);
+    }
+  });
+  overlay.addEventListener('focusout', (e) => { releaseVirtualKey(e.target); });
+  overlay.addEventListener('click', (e) => {
+    const button = e.target.getAttribute('data-pad');
+    if (!button || e.detail !== 0 || virtualKeys.has(e.target)) return;
+    const element = e.target;
+    virtualKeys.set(element, { button: button, element: element });
+    element.classList.add('pressed'); rebuildVirtual();
+    setTimeout(() => { releaseVirtualKey(element); }, 100);
   });
   overlay.addEventListener('pointermove', moveVirtual);
   function endVirtual(e) {
@@ -1950,7 +2015,7 @@
     if (!p) return;
     virtualPointers.delete(e.pointerId);
     if (p.stick) { const nub = p.element.querySelector('.stick-nub'); if (nub) nub.style.transform = ''; }
-    else if (!Array.from(virtualPointers.values()).some((other) => other.element === p.element)) p.element.classList.remove('pressed');
+    else if (!virtualKeys.has(p.element) && !Array.from(virtualPointers.values()).some((other) => other.element === p.element)) p.element.classList.remove('pressed');
     rebuildVirtual();
   }
   overlay.addEventListener('pointerup', endVirtual);

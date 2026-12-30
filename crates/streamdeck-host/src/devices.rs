@@ -50,31 +50,78 @@ pub fn config_dir() -> PathBuf {
 
 /// Writes `path` whole or not at all: a private (0600) temporary file next to it, synced, then renamed over it.
 pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    #[cfg(unix)]
+    use std::fs::File;
+    use std::fs::{DirBuilder, OpenOptions};
+    use std::io::{self, Write};
+    #[cfg(unix)]
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    fn rename_replace(tmp: &Path, path: &Path) -> io::Result<()> {
+        let renamed = std::fs::rename(tmp, path);
+        #[cfg(target_os = "windows")]
+        if let Err(e) = &renamed
+            && matches!(
+                e.kind(),
+                io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+            )
+            && path.is_file()
+        {
+            std::fs::remove_file(path)?;
+            return std::fs::rename(tmp, path);
+        }
+        renamed
     }
-    let mut tmp_name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
-    tmp_name.push(".tmp");
-    let tmp = path.with_file_name(tmp_name);
-    let written = (|| -> std::io::Result<()> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.create(true).write(true).truncate(true);
+
+    let write = || -> io::Result<()> {
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing file name"))?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut dirs = DirBuilder::new();
+        dirs.recursive(true);
         #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-        let mut f = opts.open(&tmp)?;
-        // A temporary file left over with other permissions keeps them through `mode`: set them anyway.
+        dirs.mode(0o700);
+        dirs.create(parent)?;
+
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
         #[cfg(unix)]
-        f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, path)
-    })();
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("writing {}", path.display()));
-    }
-    Ok(())
+        opts.mode(0o600);
+        let (tmp, mut file) = loop {
+            let mut tmp_name = name.to_os_string();
+            let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            tmp_name.push(format!(".tmp-{}-{id}", std::process::id()));
+            let tmp = parent.join(tmp_name);
+            match opts.open(&tmp) {
+                Ok(file) => break (tmp, file),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        };
+
+        let written = (|| {
+            #[cfg(unix)]
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            file.write_all(bytes)?;
+            file.sync_all()
+        })();
+        drop(file);
+        if let Err(err) = written.and_then(|()| rename_replace(&tmp, path)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        #[cfg(unix)]
+        let _ = File::open(parent).and_then(|dir| dir.sync_all());
+        Ok(())
+    };
+    write().with_context(|| format!("writing {}", path.display()))
 }
 
 fn random_hex<const N: usize>() -> String {
@@ -564,5 +611,46 @@ mod tests {
         assert!(store.touch_last_seen(&deck.id, None, t + 120).unwrap());
         assert!(!store.touch_last_seen("ffffffffffffffff", None, t + 500).unwrap(), "unknown device");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn atomic_writes_are_private_and_leave_no_temporary_file() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = temp_dir("atomic");
+        let nested = dir.join("nested");
+        let path = nested.join("file");
+        write_private_atomic(&path, b"initial").unwrap();
+        assert_eq!(
+            std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let other = dir.join("other");
+        std::fs::write(&other, b"untouched").unwrap();
+        let stale = nested.join("file.tmp");
+        symlink(&other, &stale).unwrap();
+        let payloads: Vec<_> = (0..8).map(|byte| vec![byte; 4096]).collect();
+        let barrier = std::sync::Barrier::new(payloads.len());
+        std::thread::scope(|scope| {
+            for payload in &payloads {
+                let (path, barrier) = (&path, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    write_private_atomic(path, payload).unwrap();
+                });
+            }
+        });
+        assert!(payloads.contains(&std::fs::read(&path).unwrap()));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read(&other).unwrap(), b"untouched");
+        assert_eq!(std::fs::read_link(&stale).unwrap(), other);
+        assert!(write_private_atomic(&nested, b"cannot replace directory").is_err());
+        assert_eq!(std::fs::read_dir(&nested).unwrap().count(), 2);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -33,7 +33,7 @@ config="${XDG_CONFIG_HOME:-$HOME/.config}/streamdeck/host.conf"
 
 # Asks the running host, or falls back to host.conf when no host listens on the socket.
 python3 - "$socket" "$command" "$config" <<'PY'
-import os, socket, sys
+import os, secrets, socket, sys
 
 path, command, config = sys.argv[1], sys.argv[2], sys.argv[3]
 
@@ -69,14 +69,36 @@ def offline():
     if words[0] != "status":
         key = "web" if words[0] == "web" else "virtual_display"
         settings[key] = {"on": True, "off": False, "toggle": not settings[key]}[words[1]]
-        os.makedirs(os.path.dirname(config), exist_ok=True)
-        tmp = config + ".tmp"
-        with open(tmp, "w") as f:
-            for k in ("web", "virtual_display"):
-                f.write(f"{k}={'on' if settings[k] else 'off'}\n")
-            for line in others:
-                f.write(line + "\n")
-        os.replace(tmp, config)
+        parent = os.path.dirname(config)
+        if parent:
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+        tmp = f"{config}.tmp.{os.getpid()}.{secrets.token_hex(8)}"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            payload = "".join(
+                [f"{k}={'on' if settings[k] else 'off'}\n" for k in ("web", "virtual_display")]
+                + [f"{line}\n" for line in others]
+            ).encode()
+            view = memoryview(payload)
+            while view:
+                written = os.write(fd, view)
+                view = view[written:]
+            os.fsync(fd)
+            os.close(fd)
+            fd = -1
+            os.replace(tmp, config)
+        except Exception:
+            if fd != -1:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
     print(f"The StreamDeck host is not running; {'saved to' if words[0] != 'status' else 'read from'} {config}")
     if words[0] != "status":
         print("It applies when the host next starts.")

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use zbus::Connection;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
@@ -10,17 +10,31 @@ const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const SCREENCAST_IFACE: &str = "org.freedesktop.portal.ScreenCast";
 const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
+const SESSION_IFACE: &str = "org.freedesktop.portal.Session";
 
 /// How long a portal dialog or call may stay unanswered before a shutdown signal is noticed.
 const SHUTDOWN_POLL: Duration = Duration::from_millis(200);
 
 /// Keeps the KDE xdg-desktop-portal ScreenCast session alive, and opens PipeWire connections to its stream.
-#[derive(Debug)]
+#[derive(Clone)]
 pub struct PortalCapture {
     pub node_id: u32,
     connection: Connection,
     session_handle: OwnedObjectPath,
     runtime: tokio::runtime::Handle,
+    closed: tokio::sync::watch::Receiver<bool>,
+    restore_token: Option<String>,
+    virtual_only: bool,
+    shutdown: fn() -> bool,
+}
+
+impl std::fmt::Debug for PortalCapture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PortalCapture")
+            .field("node_id", &self.node_id)
+            .field("session_handle", &self.session_handle)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PortalCapture {
@@ -30,6 +44,9 @@ impl PortalCapture {
     /// second client cannot start on a socket that the first already spoke on (a `dup` shares the socket).
     /// Blocks the calling thread for one D-Bus round trip, at most `OPEN_REMOTE_TIMEOUT`.
     pub fn open_pipewire_fd(&self) -> Result<OwnedFd> {
+        if *self.closed.borrow() {
+            bail!("Portal ScreenCast session is closed");
+        }
         const OPEN_REMOTE_TIMEOUT: Duration = Duration::from_secs(2);
         let call = async {
             let proxy =
@@ -48,19 +65,53 @@ impl PortalCapture {
             .context("OpenPipeWireRemote failed")?;
             anyhow::Ok(OwnedFd::from(fd))
         };
-        // The host's main loop runs inside the multi-threaded runtime's `block_on`, which may block in place;
-        // other threads are outside any runtime and may block on it directly.
-        let fd = match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+        let fd = self.block_on(call)?;
+        set_cloexec(&fd).context("Could not mark the portal PipeWire fd close-on-exec")?;
+        Ok(fd)
+    }
+
+    /// Returns this session if it can still open a live remote, or restores a new session.
+    pub fn renegotiate(&self) -> Result<Self> {
+        if let Ok(fd) = self.open_pipewire_fd()
+            && remote_is_live(&fd)?
+            && !*self.closed.borrow()
+        {
+            return Ok(self.clone());
+        }
+        self.block_on(open_portal_screencast_with_token(
+            self.virtual_only,
+            self.restore_token.clone().or_else(load_restore_token),
+            self.shutdown,
+        ))
+    }
+
+    fn block_on<T>(&self, call: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+        // The host main loop runs inside a multi-threaded runtime. Capture threads may call from outside it.
+        match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
             Ok(tokio::runtime::RuntimeFlavor::MultiThread) => {
                 tokio::task::block_in_place(|| self.runtime.block_on(call))
             }
-            Ok(_) => bail!(
-                "Cannot open a portal PipeWire connection from a single-threaded Tokio runtime"
-            ),
+            Ok(_) => bail!("Cannot block on the portal from a single-threaded Tokio runtime"),
             Err(_) => self.runtime.block_on(call),
-        }?;
-        set_cloexec(&fd).context("Could not mark the portal PipeWire fd close-on-exec")?;
-        Ok(fd)
+        }
+    }
+}
+
+fn remote_is_live(fd: &OwnedFd) -> std::io::Result<bool> {
+    let mut poll = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: poll points to one writable pollfd and its descriptor remains owned by fd.
+        if unsafe { libc::poll(&mut poll, 1, 0) } >= 0 {
+            return Ok(poll.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) == 0);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
+        }
     }
 }
 
@@ -82,42 +133,24 @@ fn set_cloexec(fd: &OwnedFd) -> std::io::Result<()> {
 }
 
 fn token_path() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let home = std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("."));
-            home.join(".config")
-        });
-    base.join("streamdeck").join("portal_token")
+    crate::devices::config_dir().join("portal_token")
 }
 
-fn load_restore_token() -> Option<String> {
-    std::fs::read_to_string(token_path())
+fn read_restore_token(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
 
+fn load_restore_token() -> Option<String> {
+    read_restore_token(&token_path())
+}
+
 fn save_restore_token(token: &str) {
     let path = token_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).write(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    let res = opts
-        .open(&path)
-        .and_then(|mut f| std::io::Write::write_all(&mut f, token.as_bytes()));
-    if let Err(e) = res {
-        log::warn!("Could not save portal restore_token to {:?}: {e}", path);
-    } else {
-        log::info!("Saved KDE portal restore_token to {:?}", path);
+    if let Err(err) = crate::devices::write_private_atomic(&path, token.as_bytes()) {
+        log::warn!("Could not save KDE portal restore token: {err:#}");
     }
 }
 
@@ -130,6 +163,19 @@ fn save_restore_token(token: &str) {
 pub async fn open_portal_screencast(
     virtual_only: bool,
     reset_token: bool,
+    shutdown: fn() -> bool,
+) -> Result<PortalCapture> {
+    let saved_token = if reset_token {
+        None
+    } else {
+        load_restore_token()
+    };
+    open_portal_screencast_with_token(virtual_only, saved_token, shutdown).await
+}
+
+async fn open_portal_screencast_with_token(
+    virtual_only: bool,
+    saved_token: Option<String>,
     shutdown: fn() -> bool,
 ) -> Result<PortalCapture> {
     let conn = Connection::session()
@@ -169,6 +215,17 @@ pub async fn open_portal_screencast(
         .context("Portal CreateSession did not return session_handle")?;
     let session_handle = OwnedObjectPath::try_from(session_handle_str)?;
     log::info!("Portal ScreenCast session created: {}", session_handle.as_str());
+    let session_proxy =
+        zbus::Proxy::new(&conn, PORTAL_BUS, session_handle.as_str(), SESSION_IFACE).await?;
+    let mut closed_signal = session_proxy.receive_signal("Closed").await?;
+    let (closed_tx, closed) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        use zbus::export::ordered_stream::OrderedStreamExt;
+        tokio::select! {
+            _ = closed_signal.next() => { let _ = closed_tx.send(true); }
+            _ = closed_tx.closed() => {}
+        }
+    });
 
     // 2. SelectSources (types: 1=MONITOR, 4=VIRTUAL; cursor_mode: 2=EMBEDDED; persist_mode: 2=PERMANENT)
     let req_token = format!("ds_req_select_{rand_id}");
@@ -182,7 +239,6 @@ pub async fn open_portal_screencast(
     select_opts.insert("cursor_mode", Value::from(2u32));
     select_opts.insert("persist_mode", Value::from(2u32));
 
-    let saved_token = if reset_token { None } else { load_restore_token() };
     if let Some(ref tok) = saved_token {
         log::info!("Reusing saved KDE portal restore_token (no popup expected)");
         select_opts.insert("restore_token", Value::from(tok.as_str()));
@@ -215,11 +271,12 @@ pub async fn open_portal_screencast(
     )
     .await?;
 
-    if let Some(tok_val) = start_res.get("restore_token")
-        && let Ok(tok) = String::try_from(tok_val.clone())
-        && !tok.is_empty()
-    {
-        save_restore_token(&tok);
+    let restore_token = start_res
+        .get("restore_token")
+        .and_then(|tok| String::try_from(tok.clone()).ok())
+        .filter(|tok| !tok.is_empty());
+    if let Some(token) = &restore_token {
+        save_restore_token(token);
     }
 
     let streams_val = start_res
@@ -241,6 +298,10 @@ pub async fn open_portal_screencast(
         connection: conn,
         session_handle,
         runtime: tokio::runtime::Handle::current(),
+        closed,
+        restore_token: restore_token.or(saved_token),
+        virtual_only,
+        shutdown,
     })
 }
 
@@ -295,4 +356,31 @@ where
         bail!("Portal {method} cancelled or failed (response code={code})");
     }
     Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_closed_pipewire_peer_is_detected() {
+        let (remote, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let remote = OwnedFd::from(remote);
+        assert!(remote_is_live(&remote).unwrap());
+        drop(peer);
+        assert!(!remote_is_live(&remote).unwrap());
+    }
+
+    #[test]
+    fn ignores_missing_and_blank_restore_tokens() {
+        let path =
+            std::env::temp_dir().join(format!("streamdeck-portal-token-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(read_restore_token(&path), None);
+        crate::devices::write_private_atomic(&path, b"  \n").unwrap();
+        assert_eq!(read_restore_token(&path), None);
+        crate::devices::write_private_atomic(&path, b"sample-token\n").unwrap();
+        assert_eq!(read_restore_token(&path).as_deref(), Some("sample-token"));
+        std::fs::remove_file(path).unwrap();
+    }
 }

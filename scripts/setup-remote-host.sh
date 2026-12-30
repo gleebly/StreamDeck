@@ -15,18 +15,30 @@ UNIT_FILE="$UNIT_DIR/streamdeck-host.service"
 if [[ ! -x "$HOST_BIN" ]]; then
   echo "Building release streamdeck-host..."
   (cd "$ROOT_DIR" && cargo build --release -p streamdeck-host)
-  install_host "$ROOT_DIR/target/release/streamdeck-host"
+  install_host "${CARGO_TARGET_DIR:-$ROOT_DIR/target}/release/streamdeck-host"
 fi
 
+systemd_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//%/%%}"
+  printf '"%s"' "$s"
+}
+
+exec_start="$(systemd_escape "$HOST_BIN") --source auto"
+
 mkdir -p "$UNIT_DIR"
-cat > "$UNIT_FILE" <<EOF
+UNIT_TMP="$(mktemp "${UNIT_FILE}.tmp.XXXXXX")"
+trap 'rm -f "$UNIT_TMP"' EXIT
+cat > "$UNIT_TMP" <<EOF
 [Unit]
 Description=StreamDeck Ultra-Low-Latency Game Stream Host (VA-API AV1/HEVC)
 After=graphical-session.target pipewire.service network-online.target
 
 [Service]
 Type=simple
-ExecStart="$HOST_BIN" --source auto --max-bitrate 100000
+ExecStart=$exec_start
 Restart=on-failure
 RestartSec=3
 Environment=RUST_LOG=info
@@ -34,9 +46,21 @@ Environment=RUST_LOG=info
 [Install]
 WantedBy=graphical-session.target
 EOF
+chmod 644 "$UNIT_TMP"
+mv -f "$UNIT_TMP" "$UNIT_FILE"
+trap - EXIT
 
 systemctl --user daemon-reload
 echo "Installed user service at: $UNIT_FILE"
+if systemctl --user is-active --quiet streamdeck-host.service 2>/dev/null; then
+  if someone_is_streaming; then
+    echo "Someone is streaming right now, so the running service was left untouched. Restart when idle:"
+    echo "  systemctl --user restart streamdeck-host.service"
+  else
+    systemctl --user restart streamdeck-host.service
+    echo "Restarted running streamdeck-host.service to apply the updated unit."
+  fi
+fi
 echo ""
 echo "=== Remote Connectivity Readiness Check ==="
 
@@ -75,10 +99,16 @@ fi
 if systemctl is-active --quiet ufw 2>/dev/null; then
   echo ""
   echo "[ACTION NEEDED] UFW firewall is ACTIVE!"
-  echo "  Make sure UDP 47998 is allowed for LAN, IPv6, Tailscale, and ZeroTier:"
+  echo "  Make sure UDP 47998 (native), TCP 47990 (web), and UDP 47991:47995 (WebRTC) are allowed for LAN, IPv6, Tailscale, and ZeroTier:"
   echo "    sudo ufw allow 47998/udp comment 'StreamDeck'"
+  echo "    sudo ufw allow 47990/tcp comment 'StreamDeck Web'"
+  echo "    sudo ufw allow 47991:47995/udp comment 'StreamDeck WebRTC'"
   echo "    sudo ufw allow in on tailscale0 to any port 47998 proto udp comment 'StreamDeck Tailscale'"
+  echo "    sudo ufw allow in on tailscale0 to any port 47990 proto tcp comment 'StreamDeck Web Tailscale'"
+  echo "    sudo ufw allow in on tailscale0 to any port 47991:47995 proto udp comment 'StreamDeck WebRTC Tailscale'"
   echo "    sudo ufw allow in on zt+ to any port 47998 proto udp comment 'StreamDeck ZeroTier'"
+  echo "    sudo ufw allow in on zt+ to any port 47990 proto tcp comment 'StreamDeck Web ZeroTier'"
+  echo "    sudo ufw allow in on zt+ to any port 47991:47995 proto udp comment 'StreamDeck WebRTC ZeroTier'"
 fi
 
 echo ""

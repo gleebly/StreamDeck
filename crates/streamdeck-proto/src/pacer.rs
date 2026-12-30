@@ -33,6 +33,11 @@ pub struct BatchPlan {
     pub batch_spacing: Duration,
 }
 
+/// Compute the next WAN batch deadline after dispatching the current batch.
+pub fn rebase_deadline(now: Instant, planned_next: Instant, batch_spacing: Duration) -> Instant {
+    planned_next.max(now + batch_spacing)
+}
+
 impl FramePacer {
     pub fn new(fps: u16) -> Self {
         let fps = fps.max(30) as u64;
@@ -228,6 +233,16 @@ impl FramePacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wan_batches_keep_their_spacing_after_oversleep() {
+        let start = Instant::now();
+        let spacing = Duration::from_millis(2);
+        let woke = start + spacing * 5;
+        let next = rebase_deadline(woke, start + spacing, spacing);
+        assert_eq!(next - woke, spacing);
+        assert_eq!(rebase_deadline(next, next + spacing, spacing) - next, spacing);
+    }
 
     /// First to last batch.
     fn spread(shards: usize, fps: u16, link: LinkClass, keyframe: bool) -> Duration {

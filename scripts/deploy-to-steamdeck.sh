@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Deploy StreamDeck client + self-contained Zen-2-safe hardware VA-API bundle to your Steam Deck OLED.
 # Usage:
-#   ./scripts/deploy-to-steamdeck.sh deck@steamdeck [--codec av1|hevc] [--native] [--pair-on-deck]
+#   ./scripts/deploy-to-steamdeck.sh deck@steamdeck [--codec hevc10|hevc|av1|h264] [--native] [--pair-on-deck]
 #   --native       streams at panel size instead of 1080p: slightly cheaper to decode, visibly softer.
 #   --pair-on-deck installs without copying a shared PSK or host IP; pair directly from the Deck using a 6-digit PIN.
 set -euo pipefail
 
 if [[ $# -lt 1 ]]; then
-  echo "Usage: $0 <deck@host> [--lan-ip <IP>] [--remote-ip <IP>] [--ipv6 <IPv6>] [--codec av1|hevc] [--native] [--pair-on-deck]"
+  echo "Usage: $0 <deck@host> [--lan-ip <IP>] [--remote-ip <IP>] [--ipv6 <IPv6>] [--codec hevc10|hevc|av1|h264] [--native] [--pair-on-deck]"
   exit 1
 fi
 
@@ -38,8 +38,9 @@ done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-BIN="$ROOT_DIR/target/release/streamdeck-client"
-PSK_FILE="$HOME/.config/streamdeck/psk"
+RELEASE_DIR="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/release"
+BIN="$RELEASE_DIR/streamdeck-client"
+PSK_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/streamdeck/psk"
 source "$SCRIPT_DIR/host-install.sh"
 
 echo "Building the client and the host (instant if nothing changed)..."
@@ -52,10 +53,17 @@ PSK_QUOTED=""
 if [[ "$PAIR_ON_DECK" -eq 0 ]]; then
   if [[ ! -f "$PSK_FILE" ]]; then
     echo "Generating pairing key at $PSK_FILE..."
-    mkdir -p "$(dirname "$PSK_FILE")"
-    head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$PSK_FILE"
-    echo "" >> "$PSK_FILE"
-    chmod 600 "$PSK_FILE"
+    (
+      umask 077
+      mkdir -p -m 700 "$(dirname "$PSK_FILE")"
+      tmp_psk="$(mktemp "${PSK_FILE}.tmp.XXXXXX")"
+      trap 'rm -f "$tmp_psk"' EXIT
+      head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$tmp_psk"
+      printf '\n' >> "$tmp_psk"
+      chmod 600 "$tmp_psk"
+      mv -f "$tmp_psk" "$PSK_FILE"
+      trap - EXIT
+    )
   fi
   PSK="$(tr -d ' \r\n' < "$PSK_FILE")"
 
@@ -90,10 +98,10 @@ if [[ "$PAIR_ON_DECK" -eq 0 ]]; then
 fi
 
 echo "Staging Zen-2-safe SteamOS bundle (client + complete isolated GStreamer 1.28 VA-API plugins)..."
-STAGE="$(mktemp -d /tmp/streamdeck-bundle.XXXXXX)"
+STAGE="$(mktemp -d "${TMPDIR:-/tmp}/streamdeck-bundle.XXXXXX")"
 CTL="$STAGE/ssh.sock"
 SSH_OPTS=(-o ControlMaster=auto -o "ControlPath=$CTL" -o ControlPersist=30)
-trap 'ssh -o "ControlPath=$CTL" -O exit "$DECK_SSH" 2>/dev/null || true; rm -rf "$STAGE"' EXIT
+trap 'ssh -o "ControlPath=$CTL" -O exit -- "$DECK_SSH" 2>/dev/null || true; rm -rf "$STAGE"' EXIT
 
 mkdir -p "$STAGE/lib" "$STAGE/gst-plugins"
 cp "$BIN" "$STAGE/streamdeck-client"
@@ -189,12 +197,12 @@ else
   echo "  Endpoints to race:$HOST_FLAGS"
 fi
 
-ssh "${SSH_OPTS[@]}" "$DECK_SSH" "mkdir -p ~/Applications/streamdeck && rm -rf ~/Applications/streamdeck/lib ~/Applications/streamdeck/gst-plugins ~/Applications/streamdeck/gst-registry.bin"
-tar -C "$STAGE" -cf - . | ssh "${SSH_OPTS[@]}" "$DECK_SSH" "tar -C ~/Applications/streamdeck -xf -"
+ssh "${SSH_OPTS[@]}" -- "$DECK_SSH" "mkdir -p ~/Applications/streamdeck && rm -rf ~/Applications/streamdeck/lib ~/Applications/streamdeck/gst-plugins ~/Applications/streamdeck/gst-registry.bin"
+tar -C "$STAGE" -cf - . | ssh "${SSH_OPTS[@]}" -- "$DECK_SSH" "tar -C ~/Applications/streamdeck -xf -"
 
 # The PC's host from the same build. Only now, with the Deck's client in place: a host that is newer than the Deck
 # can lock it out.
-install_host "$ROOT_DIR/target/release/streamdeck-host"
+install_host "$RELEASE_DIR/streamdeck-host"
 echo ""
 if ! systemctl --user is-active --quiet streamdeck-host 2>/dev/null; then
   echo "Installed the matching host as $STREAMDECK_INSTALLED_HOST. If a host runs in a terminal, restart it."
@@ -210,7 +218,7 @@ fi
 
 echo ""
 echo "Verifying isolated hardware VA-API decoders, symbols, native libopus & Wi-Fi power save on Steam Deck..."
-ssh "${SSH_OPTS[@]}" "$DECK_SSH" '
+ssh "${SSH_OPTS[@]}" -- "$DECK_SSH" '
   APP="$HOME/Applications/streamdeck"
   echo "--- Missing shared libs check ---"
   LD_LIBRARY_PATH="$APP/lib" ldd "$APP/gst-plugins/"*.so "$APP/streamdeck-client" 2>/dev/null | grep "not found" || echo "  ALL shared libraries resolved cleanly!"

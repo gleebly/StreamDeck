@@ -12,6 +12,7 @@ pub struct RateGate {
     /// Frames' worth of budget; may go negative so that 90 fps arriving on a 120 Hz grid (8/8/17 ms) all pass.
     credit: f64,
     last_seen: Option<Instant>,
+    last_motion: Option<Instant>,
     last_admitted: Option<Instant>,
     /// The newest picture was turned away, so a repeat of it is news.
     owed: bool,
@@ -30,6 +31,7 @@ impl RateGate {
             period,
             credit: 1.0,
             last_seen: None,
+            last_motion: None,
             last_admitted: None,
             owed: false,
             spacing_s: period.as_secs_f64(),
@@ -65,19 +67,24 @@ impl RateGate {
             self.new_pictures.push_back(now);
             self.prune(now);
         }
+        // Keepalives pace only other keepalives. The first frame after idle starts a new sample.
+        if is_repeat && !self.owed {
+            if !self.wants_repeat(now) {
+                return false;
+            }
+            self.last_admitted = Some(now);
+            self.last_motion = None;
+            return true;
+        }
         let period_s = self.period.as_secs_f64();
         if let Some(last) = self.last_seen.replace(now) {
             self.credit = (self.credit + now.saturating_duration_since(last).as_secs_f64() / period_s).min(1.0);
         }
-        let since_admitted = self.last_admitted.map(|t| now.saturating_duration_since(t));
-        let admitted = if is_repeat && !self.owed {
-            self.wants_repeat(now)
-        } else {
-            self.credit > 0.4
-        };
+        let admitted = self.credit > 0.4;
         if admitted {
             self.credit -= 1.0;
             self.last_admitted = Some(now);
+            let since_admitted = self.last_motion.replace(now).map(|t| now.saturating_duration_since(t));
             if let Some(t) = since_admitted.filter(|_| !self.held_back) {
                 self.spacing_s += (t.as_secs_f64().min(period_s * 2.0) - self.spacing_s) * 0.15;
             }
@@ -293,5 +300,29 @@ mod tests {
             "unpruned len={}",
             gate.new_pictures.len()
         );
+    }
+
+    #[test]
+    fn idle_repeat_leaves_fresh_credit() {
+        let mut gate = RateGate::new(90);
+        let now = Instant::now();
+        assert!(gate.admit(now, false));
+        assert!(gate.admit(now + Duration::from_millis(22), true));
+        assert!(gate.admit(now + Duration::from_millis(23), false));
+    }
+
+    #[test]
+    fn idle_to_full_rate_preserves_scale() {
+        let mut gate = RateGate::new(90);
+        let now = Instant::now();
+        assert!(gate.admit(now, false));
+        for i in 1..=100 {
+            assert!(gate.admit(now + Duration::from_millis(i * 22), true));
+            assert_eq!(gate.bits_per_frame_scale(), 1.0);
+        }
+        for i in 0..90 {
+            assert!(gate.admit(now + Duration::from_millis(2201) + gate.period * i, false));
+            assert_eq!(gate.bits_per_frame_scale(), 1.0);
+        }
     }
 }

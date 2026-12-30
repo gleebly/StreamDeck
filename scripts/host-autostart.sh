@@ -10,7 +10,7 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$root/scripts/host-install.sh"
 unit="${STREAMDECK_UNIT:-streamdeck-host}.service"
 file="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$unit"
-built="$root/target/release/streamdeck-host"
+built="${CARGO_TARGET_DIR:-$root/target}/release/streamdeck-host"
 host="$STREAMDECK_INSTALLED_HOST"
 
 if [[ "${1:-}" == "--undo" ]]; then

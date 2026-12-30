@@ -1,8 +1,8 @@
 //! Decides which packets to ask the host for again.
 //!
 //! Over Wi-Fi a missing packet is far more often queued than lost, and asking for a queued packet makes the
-//! queue longer. So nothing here runs on timers: a packet is lost once something sent after it has arrived,
-//! and a resent copy is lost once something sent after *that* has.
+//! queue longer. Later packets give evidence of loss. A short, liveness-gated timeout covers a missing
+//! tail when the sender has paused.
 
 use streamdeck_proto::fec::compute_stripes;
 use streamdeck_proto::packet::EFFECTIVE_NACK_SHARDS;
@@ -59,9 +59,11 @@ impl Evidence {
     }
 }
 
-/// How much of one silence counts as waiting. The host sends audio every 10 ms whatever the game does, so anything
-/// longer means the radio is away, not that packets are lost.
+/// How much of one silence counts toward the general recovery budget.
+/// Streams with audio usually receive a packet every 10 ms.
 const COUNTED_SILENCE: Duration = Duration::from_millis(20);
+/// One streaming ping interval plus room for the receiver's normal packet gap.
+const TAIL_PONG_FRESHNESS: Duration = Duration::from_millis(80);
 
 /// Time during which the link could have delivered something.
 ///
@@ -91,6 +93,18 @@ impl LinkClock {
 
     pub fn at(&self, now: Instant) -> Duration {
         now.saturating_duration_since(self.start).saturating_sub(self.silence + self.uncounted(now))
+    }
+
+    pub fn tail_stale(
+        &self,
+        now: Instant,
+        last_shard_at: Instant,
+        wait: Duration,
+        last_pong_at: Option<Instant>,
+    ) -> bool {
+        now.saturating_duration_since(last_shard_at) >= wait
+            && (!self.is_silent(now)
+                || last_pong_at.is_some_and(|pong| now.saturating_duration_since(pong) <= TAIL_PONG_FRESHNESS))
     }
 
     fn uncounted(&self, now: Instant) -> Duration {
@@ -194,6 +208,25 @@ mod tests {
         // Once the frame's tail has gone quiet past the pacer spread, missing tail shards are NACKed immediately.
         let wanted = shards_to_request_with_tail(&evidence(2, 0), 10, 2, BASE, &shards, &mut asked, true);
         assert!(!wanted.is_empty());
+    }
+
+    #[test]
+    fn paused_video_without_audio_can_request_a_missing_tail_before_the_next_ping() {
+        let t0 = Instant::now();
+        let last_shard = t0 + Duration::from_millis(5);
+        let mut link = LinkClock::new(t0);
+        link.heard(last_shard);
+        let wait = Duration::from_millis(22);
+        let now = last_shard + wait;
+        assert!(link.is_silent(now));
+        assert!(link.at(now) - link.at(last_shard) < wait);
+        assert!(!link.tail_stale(now, last_shard, wait, None));
+        assert!(!link.tail_stale(now - Duration::from_millis(1), last_shard, wait, Some(t0)));
+        let stale = link.tail_stale(now, last_shard, wait, Some(t0));
+        let mut asked = [None; 3];
+        let seen = Evidence { now, ..evidence(1, 0) };
+        assert_eq!(shards_to_request_with_tail(&seen, 3, 0, BASE, &[true, true, false], &mut asked, stale), [2]);
+        assert!(!link.tail_stale(t0 + Duration::from_millis(81), last_shard, wait, Some(t0)));
     }
 
     #[test]

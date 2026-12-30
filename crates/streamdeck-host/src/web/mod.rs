@@ -117,6 +117,7 @@ struct Server {
     cert_sha256: Option<[u8; 32]>,
     connections: Arc<ConnectionLimits>,
     pairing: Mutex<auth::Pairing>,
+    code_file: Option<PathBuf>,
     clients: auth::Clients,
     session: Mutex<Option<WebSession>>,
     /// Who the browser stream in `session` is for. Locked after `session` where both are.
@@ -209,7 +210,15 @@ impl WebServer {
     }
 
     pub fn cancel_pairing(&self, ip: IpAddr) -> bool {
-        self.server.pairing.lock().unwrap_or_else(|e| e.into_inner()).cancel(ip)
+        let mut pairing = self
+            .server
+            .pairing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let canceled = pairing.cancel(ip);
+        self.server
+            .clear_expired_code_file(&pairing, Instant::now());
+        canceled
     }
 
     pub fn port(&self) -> u16 {
@@ -255,6 +264,25 @@ pub fn clients() -> Clients {
     Clients::new(config_dir().join("web-clients"))
 }
 
+impl Server {
+    fn clear_expired_code_file(&self, pairing: &auth::Pairing, now: Instant) {
+        if pairing.pending(now).is_empty() {
+            clear_code_file(self.code_file.as_deref());
+        }
+    }
+
+    fn attempt_pairing(&self, ip: IpAddr, code: &str, now: Instant) -> Result<(), auth::PairError> {
+        let mut pairing = self.pairing.lock().unwrap_or_else(|e| e.into_inner());
+        let result = pairing.attempt(ip, code, now);
+        if result.is_ok() {
+            clear_code_file(self.code_file.as_deref());
+        } else {
+            self.clear_expired_code_file(&pairing, now);
+        }
+        result
+    }
+}
+
 impl Drop for WebServer {
     fn drop(&mut self) {
         let take_session = |server: &Server| server.session.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -271,6 +299,7 @@ impl Drop for WebServer {
         }
         // A request answered while the server was stopping may have started a stream after the first take.
         drop(take_session(&self.server));
+        clear_code_file(self.server.code_file.as_deref());
     }
 }
 
@@ -303,6 +332,9 @@ fn start_in(mut opts: WebOptions, dir: &std::path::Path) -> Result<WebServer> {
         cert_sha256: cert_sha256(dir),
         connections: Arc::new(ConnectionLimits::new(MAX_CONNECTIONS, MAX_CONNECTIONS_PER_PEER)),
         pairing: Mutex::default(),
+        code_file: std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|dir| !dir.is_empty())
+            .map(|dir| PathBuf::from(dir).join("streamdeck-web-code")),
         clients: auth::Clients::new(dir.join("web-clients")),
         session: Mutex::new(None),
         session_info: Mutex::new(None),
@@ -362,6 +394,10 @@ async fn serve(server: Arc<Server>, listener: std::net::TcpListener, mut stop: t
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         loop {
             tick.tick().await;
+            {
+                let pairing = reaping.pairing.lock().unwrap_or_else(|e| e.into_inner());
+                reaping.clear_expired_code_file(&pairing, Instant::now());
+            }
             let ended = {
                 let mut slot = reaping.session.lock().unwrap_or_else(|e| e.into_inner());
                 if slot.as_ref().is_some_and(WebSession::has_ended) { slot.take() } else { None }
@@ -779,8 +815,7 @@ async fn route(server: &Arc<Server>, request: Request, peer: SocketAddr) -> Resp
             let Ok(body) = serde_json::from_slice::<PairBody>(&request.body) else {
                 return Response::error(400, "Bad request");
             };
-            let result =
-                server.pairing.lock().unwrap_or_else(|e| e.into_inner()).attempt(peer.ip(), &body.code, Instant::now());
+            let result = server.attempt_pairing(peer.ip(), &body.code, Instant::now());
             match result {
                 Ok(()) => match server.clients.add(&body.name) {
                     Ok(token) => {
@@ -905,11 +940,31 @@ async fn ota_response(server: &Arc<Server>, header: Option<&str>, download: bool
 }
 
 async fn request_code(server: &Arc<Server>, peer: SocketAddr) -> Response {
-    let code = server.pairing.lock().unwrap_or_else(|e| e.into_inner()).request(peer.ip(), Instant::now());
+    let code = {
+        let mut pairing = server.pairing.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let code = pairing.request(peer.ip(), now);
+        if let Ok(auth::Requested {
+            code,
+            announce: true,
+        }) = &code
+        {
+            announce_code(server.code_file.as_deref(), code, peer);
+        } else {
+            server.clear_expired_code_file(&pairing, now);
+        }
+        code
+    };
     match code {
         Ok(auth::Requested { code, announce: true }) => {
             log::info!("Browser server: {peer} asks to pair; the code is shown on the PC");
-            announce_code(&code, peer).await;
+            let body = format!(
+                "Code for the browser at {}: {code}",
+                peer.ip().to_canonical()
+            );
+            if notify("StreamDeck pairing", &body).await.is_err() {
+                log::warn!("Browser server: no desktop notification for the pairing code");
+            }
             Response::json(200, serde_json::json!({}))
         }
         // Shown a moment ago: once more would only be another notification over the game.
@@ -921,27 +976,24 @@ async fn request_code(server: &Arc<Server>, peer: SocketAddr) -> Response {
     }
 }
 
-/// Shows the pairing code on the PC: a desktop notification (urgent, so it shows over a game too, and in the Deck's
-/// picture), the terminal if there is one, and a file only this user can read. Never the log.
-async fn announce_code(code: &str, peer: SocketAddr) {
+/// Shows the code on the terminal and publishes it privately while the pairing lock is held.
+fn announce_code(path: Option<&std::path::Path>, code: &str, peer: SocketAddr) {
     if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
         eprintln!("Browser pairing code: {code}  (asked by {peer})");
     }
-    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
-        let path = dir.join("streamdeck-web-code");
-        let mut opts = std::fs::OpenOptions::new();
-        opts.create(true).write(true).truncate(true);
-        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-        if let Ok(mut f) = opts.open(&path) {
-            use std::io::Write;
-            let _ = writeln!(f, "{code}");
-        }
+    if let Some(path) = path
+        && let Err(err) = crate::devices::write_private_atomic(path, format!("{code}\n").as_bytes())
+    {
+        log::warn!("Browser server: could not write the pairing code file: {err:#}");
     }
-    let body = format!("Code for the browser at {}: {code}", peer.ip().to_canonical());
-    if let Err(e) = notify("StreamDeck pairing", &body).await {
-        log::warn!(
-            "Browser server: no desktop notification for the pairing code ({e}); it is in $XDG_RUNTIME_DIR/streamdeck-web-code"
-        );
+}
+
+fn clear_code_file(path: Option<&std::path::Path>) {
+    if let Some(path) = path
+        && let Err(err) = std::fs::remove_file(path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("Browser server: could not remove the pairing code file: {err}");
     }
 }
 
@@ -1310,6 +1362,86 @@ mod tests {
         assert_eq!(json["loss_pct"], 0.5);
     }
 
+    #[test]
+    fn pairing_code_file_is_private_and_removed_on_consumption_expiry_cancel_and_shutdown() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("streamdeck-web-code-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("streamdeck-web-code");
+        let server = Arc::new(Server {
+            tls: tls::acceptor(&dir).unwrap(),
+            cert_sha256: None,
+            connections: Arc::new(ConnectionLimits::new(
+                MAX_CONNECTIONS,
+                MAX_CONNECTIONS_PER_PEER,
+            )),
+            pairing: Mutex::default(),
+            code_file: Some(path.clone()),
+            clients: auth::Clients::new(dir.join("web-clients")),
+            session: Mutex::new(None),
+            session_info: Mutex::new(None),
+            next_id: AtomicU64::new(1),
+            opts: WebOptions {
+                port: 0,
+                local_only: true,
+                source: WebSource::Fixed(crate::video::VideoSource::TestPattern),
+                audio: false,
+                input: false,
+                host_name: Arc::default(),
+                updater: None,
+                device_keys: None,
+            },
+        });
+        let web = WebServer {
+            server: Arc::clone(&server),
+            stop: None,
+            thread: None,
+        };
+        let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let now = Instant::now();
+        let publish = |now| {
+            let code = server
+                .pairing
+                .lock()
+                .unwrap()
+                .request(peer.ip(), now)
+                .unwrap()
+                .code;
+            announce_code(Some(&path), &code, peer);
+            code
+        };
+
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let code = publish(now);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{code}\n"));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        server.attempt_pairing(peer.ip(), &code, now).unwrap();
+        assert!(!path.exists());
+
+        let later = now + Duration::from_secs(300);
+        publish(later);
+        let pairing = server.pairing.lock().unwrap();
+        server.clear_expired_code_file(&pairing, later);
+        assert!(path.exists());
+        server.clear_expired_code_file(&pairing, later + Duration::from_secs(300));
+        assert!(!path.exists());
+        drop(pairing);
+
+        publish(later + Duration::from_secs(300));
+        assert!(web.cancel_pairing(peer.ip()));
+        assert!(!path.exists());
+
+        publish(later + Duration::from_secs(600));
+        drop(web);
+        assert!(!path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn pending_pairings_and_devices_are_not_served_over_http() {
         let dir = std::env::temp_dir().join(format!("streamdeck-web-routes-{}", std::process::id()));
@@ -1319,6 +1451,7 @@ mod tests {
             cert_sha256: cert_sha256(&dir),
             connections: Arc::new(ConnectionLimits::new(MAX_CONNECTIONS, MAX_CONNECTIONS_PER_PEER)),
             pairing: Mutex::default(),
+            code_file: None,
             clients: auth::Clients::new(dir.join("web-clients")),
             session: Mutex::new(None),
             session_info: Mutex::new(None),
@@ -1373,6 +1506,7 @@ mod tests {
             cert_sha256: cert_sha256(&dir),
             connections: Arc::new(ConnectionLimits::new(MAX_CONNECTIONS, MAX_CONNECTIONS_PER_PEER)),
             pairing: Mutex::default(),
+            code_file: None,
             clients: auth::Clients::new(dir.join("web-clients")),
             session: Mutex::new(None),
             session_info: Mutex::new(None),

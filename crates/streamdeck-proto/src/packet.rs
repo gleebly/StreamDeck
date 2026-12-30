@@ -874,6 +874,42 @@ pub fn encode_audio_frame_redundant(
     buf
 }
 
+/// Encode a bounded v2 audio datagram with a zero session ID.
+pub fn encode_audio_frame_bounded(
+    seq: u32,
+    pts_us: u64,
+    opus: &[u8],
+    prev_seq: u32,
+    prev_opus: Option<&[u8]>,
+    max_udp_payload: usize,
+) -> Result<Vec<u8>> {
+    encode_session_audio_frame_bounded(0, seq, pts_us, opus, prev_seq, prev_opus, max_udp_payload)
+}
+
+/// Encode a bounded v2 audio datagram for an active session.
+/// V2 carries the low 32 timestamp bits and infers the redundant sequence as `seq - 1`.
+pub fn encode_session_audio_frame_bounded(
+    session_id: u32,
+    seq: u32,
+    pts_us: u64,
+    opus: &[u8],
+    prev_seq: u32,
+    prev_opus: Option<&[u8]>,
+    max_udp_payload: usize,
+) -> Result<Vec<u8>> {
+    let timestamp_us = pts_us as u32;
+    if let Some(prev) = prev_opus.filter(|prev| !prev.is_empty() && prev_seq == seq.wrapping_sub(1))
+        && u16::try_from(opus.len()).is_ok()
+        && HEADER_LEN + 10 + opus.len() <= max_udp_payload.saturating_sub(prev.len())
+    {
+        return Ok(encode_audio_frame_redundant(session_id, seq, timestamp_us, opus, Some(prev)));
+    }
+    if max_udp_payload.checked_sub(HEADER_LEN + 8).is_none_or(|room| opus.len() > room) {
+        bail!("primary audio frame exceeds UDP payload limit of {max_udp_payload} bytes");
+    }
+    Ok(encode_audio_frame(session_id, seq, timestamp_us, opus))
+}
+
 pub type RedundantAudioFrame<'a> = (u32, u32, &'a [u8], Option<&'a [u8]>);
 
 pub fn decode_audio_frame_redundant(body: &[u8]) -> Result<RedundantAudioFrame<'_>> {
@@ -1992,6 +2028,34 @@ pub fn decode_update_info_reply(psk: &str, body: &[u8]) -> Result<UpdateInfoRepl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_audio_preserves_redundancy_at_the_payload_limit() {
+        let packet = encode_session_audio_frame_bounded(
+            42, 0, u64::from(u32::MAX) + 3, &[1, 2], u32::MAX, Some(&[3]), HEADER_LEN + 13,
+        )
+        .unwrap();
+        assert_eq!(packet.len(), HEADER_LEN + 13);
+        let (kind, session, body) = parse_header(&packet).unwrap();
+        assert_eq!((kind, session), (PacketType::AudioFrameRedundant, 42));
+        assert_eq!(decode_audio_frame_redundant(body).unwrap(), (0, 2, &[1, 2][..], Some(&[3][..])));
+    }
+
+    #[test]
+    fn bounded_audio_drops_redundancy_to_fit_the_primary_frame() {
+        let limit = HEADER_LEN + 8 + 2;
+        let packet = encode_audio_frame_bounded(7, 9, &[1, 2], 6, Some(&[3]), limit).unwrap();
+        assert_eq!(packet.len(), limit);
+        let (kind, _, body) = parse_header(&packet).unwrap();
+        assert_eq!(kind, PacketType::AudioFrame);
+        assert_eq!(decode_audio_frame(body).unwrap(), (7, 9, &[1, 2][..]));
+    }
+
+    #[test]
+    fn bounded_audio_rejects_an_oversize_primary() {
+        assert!(encode_audio_frame_bounded(7, 9, &[1, 2], 6, Some(&[3]), HEADER_LEN + 9).is_err());
+    }
+
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
     #[test]

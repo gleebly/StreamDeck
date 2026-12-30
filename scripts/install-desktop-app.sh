@@ -60,7 +60,7 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
   exit 0
 fi
 
-BIN_SRC="$ROOT_DIR/target/release/streamdeck-desktop"
+BIN_SRC="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/release/streamdeck-desktop"
 if [[ "$NO_BUILD" -eq 0 ]]; then
   echo "Building streamdeck-desktop (release)..."
   (cd "$ROOT_DIR" && cargo build --release -p streamdeck-desktop)

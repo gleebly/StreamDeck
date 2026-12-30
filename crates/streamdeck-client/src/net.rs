@@ -849,6 +849,28 @@ pub fn race_endpoints_discovering_cancellable(
     candidates: &[SocketAddr],
     cancel: &AtomicBool,
 ) -> Result<(SocketAddr, Duration, Vec<SocketAddr>)> {
+    let (ranked, advertised) = race_endpoints_inner(socket, candidates, cancel, false)?;
+    let (peer, rtt) = ranked[0];
+    Ok((peer, rtt, advertised))
+}
+
+pub type RankedEndpoints = Vec<(SocketAddr, Duration)>;
+
+/// Returns every responder within the discovery window in path-preference order.
+pub fn race_endpoints_ranked_cancellable(
+    socket: &UdpSocket,
+    candidates: &[SocketAddr],
+    cancel: &AtomicBool,
+) -> Result<(RankedEndpoints, Vec<SocketAddr>)> {
+    race_endpoints_inner(socket, candidates, cancel, true)
+}
+
+fn race_endpoints_inner(
+    socket: &UdpSocket,
+    candidates: &[SocketAddr],
+    cancel: &AtomicBool,
+    collect_all: bool,
+) -> Result<(RankedEndpoints, Vec<SocketAddr>)> {
     check_cancelled(cancel)?;
     if candidates.is_empty() {
         bail!("No valid host endpoints provided");
@@ -865,7 +887,7 @@ pub fn race_endpoints_discovering_cancellable(
         let _ = socket.send_to(&ping0, c);
     }
 
-    let mut best: Option<(SocketAddr, Duration)> = None;
+    let mut responders = RankedEndpoints::new();
     let is_lan = |lbl: &str| matches!(lbl, "LAN" | "LAN-V6");
     let mut retries = [120, 260, 550].into_iter().map(Duration::from_millis).peekable();
     // Only a fast LAN answer shortens the cold-path discovery budget.
@@ -913,28 +935,10 @@ pub fn race_endpoints_discovering_cancellable(
                 extra_eps.len()
             );
 
-            // Give nearby direct paths priority over an overlay.
-            let is_better = match best {
-                None => true,
-                Some((bp, br)) => {
-                    let old_label = classify_path(bp);
-                    let new_direct = !is_overlay_path(label);
-                    let old_direct = !is_overlay_path(old_label);
-                    if is_lan(label) && !old_direct {
-                        rtt <= br + Duration::from_millis(15)
-                    } else if !new_direct && is_lan(old_label) {
-                        rtt + Duration::from_millis(15) < br
-                    } else if new_direct && !old_direct {
-                        rtt <= br + Duration::from_millis(6)
-                    } else if !new_direct && old_direct {
-                        rtt + Duration::from_millis(6) < br
-                    } else {
-                        rtt < br
-                    }
-                }
-            };
-            if is_better {
-                best = Some((peer, rtt));
+            if let Some((_, previous)) = responders.iter_mut().find(|(addr, _)| *addr == peer) {
+                *previous = (*previous).min(rtt);
+            } else {
+                responders.push((peer, rtt));
             }
 
             let newly_added = add_discovered_endpoints(&mut probed, extra_eps, allow_loopback);
@@ -947,22 +951,90 @@ pub fn race_endpoints_discovering_cancellable(
                     let _ = socket.send_to(&ping_disc, ep);
                 }
             }
-            if is_lan(label) && rtt < Duration::from_millis(20) {
+            if is_lan(label) && rtt < Duration::from_millis(20)
+                && (!collect_all || probed.iter().all(|candidate| {
+                    responders.iter().any(|(peer, _)| to_v6_mapped(*peer) == *candidate)
+                }))
+            {
                 deadline = deadline.min(reply_now + Duration::from_millis(60));
             }
         }
     }
 
     check_cancelled(cancel)?;
-    if best.is_none()
-        && let Some(theirs) = other_build
-    {
-        return Err(theirs.into());
+    if responders.is_empty() {
+        if let Some(theirs) = other_build {
+            return Err(theirs.into());
+        }
+        bail!("No host responded to UDP probes (is streamdeck-host running and port 47998 open?)");
     }
-    let (peer, rtt) = best.context(
-        "No host responded to UDP probes (is streamdeck-host running and port 47998 open?)",
-    )?;
-    Ok((peer, rtt, advertised))
+
+    let mut ranked = RankedEndpoints::with_capacity(responders.len());
+    while !responders.is_empty() {
+        let mut best = 0;
+        for (idx, &(peer, rtt)) in responders.iter().enumerate().skip(1) {
+            let (previous, previous_rtt) = responders[best];
+            let label = classify_path(peer);
+            let previous_label = classify_path(previous);
+            let preference = |direct_label| Duration::from_millis(if is_lan(direct_label) { 15 } else { 6 });
+            let better = match (is_overlay_path(label), is_overlay_path(previous_label)) {
+                (false, true) => rtt <= previous_rtt + preference(label),
+                (true, false) => rtt + preference(previous_label) < previous_rtt,
+                _ => rtt < previous_rtt,
+            };
+            if better {
+                best = idx;
+            }
+        }
+        ranked.push(responders.remove(best));
+    }
+    Ok((ranked, advertised))
+}
+
+#[derive(Default)]
+pub struct HandshakeFailures(Mutex<BTreeMap<SocketAddr, Instant>>);
+
+impl HandshakeFailures {
+    pub fn deprioritize(&self, ranked: &mut [(SocketAddr, Duration)]) {
+        let mut failed = self.0.lock().unwrap();
+        failed.retain(|_, at| at.elapsed() < Duration::from_secs(10));
+        ranked.sort_by_key(|(peer, _)| failed.contains_key(&to_v6_mapped(*peer)));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn handshake_ranked_cancellable(
+    socket: &UdpSocket,
+    ranked: &[(SocketAddr, Duration)],
+    failures: &HandshakeFailures,
+    psk: &str,
+    width: u16,
+    height: u16,
+    fps: u16,
+    codec: VideoCodec,
+    max_bitrate_kbps: u32,
+    cancel: &AtomicBool,
+) -> Result<((SocketAddr, Duration), HandshakeResult)> {
+    let attempts = if ranked.len() > 1 { 2 } else { 5 };
+    let mut last_error = None;
+    for &(peer, rtt) in ranked {
+        let probe_rtt_us = Some(rtt.as_micros().min(u32::MAX as u128) as u32);
+        match handshake_with_attempts(
+            socket, peer, psk, width, height, fps, codec, max_bitrate_kbps, probe_rtt_us, cancel, attempts,
+        ) {
+            Ok(hs) => {
+                failures.0.lock().unwrap().remove(&to_v6_mapped(peer));
+                return Ok(((peer, rtt), hs));
+            }
+            Err(error) => {
+                check_cancelled(cancel)?;
+                log::warn!("Handshake attempt on {peer} failed: {error:#}");
+                failures.0.lock().unwrap().insert(to_v6_mapped(peer), Instant::now());
+                last_error = Some(error);
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("No discovery responders to handshake with")))
 }
 
 pub struct HandshakeResult {
@@ -999,6 +1071,25 @@ pub fn handshake_cancellable(
     probe_rtt_us: Option<u32>,
     cancel: &AtomicBool,
 ) -> Result<HandshakeResult> {
+    handshake_with_attempts(
+        socket, peer, psk, width, height, fps, codec, max_bitrate_kbps, probe_rtt_us, cancel, 5,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handshake_with_attempts(
+    socket: &UdpSocket,
+    peer: SocketAddr,
+    psk: &str,
+    width: u16,
+    height: u16,
+    fps: u16,
+    codec: VideoCodec,
+    max_bitrate_kbps: u32,
+    probe_rtt_us: Option<u32>,
+    cancel: &AtomicBool,
+    attempts: usize,
+) -> Result<HandshakeResult> {
     check_cancelled(cancel)?;
     let _timeout = ProbeTimeout::new(socket)?;
     let nonce: [u8; 16] = rand::random();
@@ -1017,7 +1108,7 @@ pub fn handshake_cancellable(
 
     let mut buf = [0u8; 512];
     let mut saw_bad_auth = false;
-    for attempt in 0..5 {
+    for attempt in 0..attempts {
         check_cancelled(cancel)?;
         socket.send_to(&pkt, target)?;
         let deadline = Instant::now() + Duration::from_millis(750);
@@ -1048,7 +1139,7 @@ pub fn handshake_cancellable(
                 });
             }
         }
-        log::debug!("Handshake retry {}/5...", attempt + 1);
+        log::debug!("Handshake retry {}/{attempts}...", attempt + 1);
     }
 
     check_cancelled(cancel)?;
@@ -1118,6 +1209,8 @@ struct InFlightFrame {
     /// Both on the `LinkClock`.
     first_seen: Duration,
     last_shard_at: Duration,
+    last_shard_wall_at: Instant,
+    silent_tail_requested: bool,
 }
 
 pub struct InputSender {
@@ -1235,21 +1328,31 @@ pub fn shared_peer(peer: SocketAddr) -> Arc<Mutex<SocketAddr>> {
     Arc::new(Mutex::new(to_v6_mapped(peer)))
 }
 
+fn next_ping_ts(last_ping_ts: &mut u64, start: Instant) -> u64 {
+    *last_ping_ts = (start.elapsed().as_micros() as u64).max(*last_ping_ts + 1);
+    *last_ping_ts
+}
+
+fn confirms_active_pong(body: &[u8], attempt_ts: u64) -> bool {
+    decode_pong_flags(body) & PONG_FLAG_ROUTE_ACTIVE != 0
+        && decode_ping_pong(body).is_ok_and(|pong_ts| pong_ts >= attempt_ts)
+}
+
 struct PendingMigration {
     candidate: SocketAddr,
     label: &'static str,
     probe_rtt_us: u32,
     started_at: Instant,
     last_ping_at: Instant,
+    attempt_ts: u64,
 }
 
 impl PendingMigration {
     const TIMEOUT: Duration = Duration::from_millis(1500);
     const RETRY_GAP: Duration = Duration::from_millis(100);
 
-    fn confirms_route(ptype: PacketType, body: &[u8]) -> bool {
+    fn confirms_media(ptype: PacketType, body: &[u8]) -> bool {
         match ptype {
-            PacketType::Pong => decode_pong_flags(body) & PONG_FLAG_ROUTE_ACTIVE != 0,
             PacketType::VideoShard => valid_video_shard(body).is_some(),
             PacketType::AudioFrame => decode_audio_frame(body).is_ok(),
             PacketType::AudioFrameRedundant => decode_audio_frame_redundant(body).is_ok(),
@@ -1393,6 +1496,7 @@ fn run_recv_loop_with_path(
             let mut asked_frames: BTreeMap<u32, Ask> = BTreeMap::new();
             let mut last_delivery_at = Instant::now();
             let mut link = LinkClock::new(last_delivery_at);
+            let mut last_pong_at = None;
             let mut last_delivery_link = Duration::ZERO;
             let mut waiting_for_keyframe = true;
 
@@ -1403,6 +1507,10 @@ fn run_recv_loop_with_path(
             let mut last_ping_at: Option<Instant> = None;
             let mut last_upgrade_probe_at = Instant::now();
             let mut last_failover_probe_at: Option<Instant> = None;
+            let mut failover_ts: Option<u64> = None;
+            let mut failover_candidate = target;
+            let mut next_backup = 0;
+            let mut last_ping_ts = 0;
             let mut last_timer_tick: Option<Instant> = None;
             let mut last_fb_at = Instant::now();
             let mut last_fps_tick = Instant::now();
@@ -1486,26 +1594,30 @@ fn run_recv_loop_with_path(
                             log::info!("Live path migration to {} timed out; keeping {target}", pm.candidate);
                             pending_migration = None;
                         } else if now.duration_since(pm.last_ping_at) >= PendingMigration::RETRY_GAP {
-                            let ping = encode_ping_migrate(session_id, start.elapsed().as_micros() as u64, &auth_key);
+                            pm.attempt_ts = next_ping_ts(&mut last_ping_ts, start);
+                            let ping = encode_ping_migrate(session_id, pm.attempt_ts, &auth_key);
                             let _ = socket.send_to(&ping, pm.candidate);
                             pm.last_ping_at = now;
                         }
                     }
-                    if pending_migration.is_none() && target_silent > Duration::from_millis(800)
+                    if pending_migration.is_none()
+                        && (failover_ts.is_some() || target_silent > Duration::from_millis(800))
                         && last_failover_probe_at
                             .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(400))
                     {
-                        let roam_ping = encode_ping_migrate(
-                            session_id,
-                            start.elapsed().as_micros() as u64,
-                            &auth_key,
-                        );
-                        for &cand in &probe_pool {
-                            if cand != target {
-                                let _ = socket.send_to(&roam_ping, cand);
-                            }
+                        let mut backups = probe_pool.iter().copied().filter(|&peer| peer != target);
+                        let count = backups.clone().count();
+                        if count > 0 {
+                            // A migration moves the host's route. Keep a single candidate per round
+                            // so a later reply cannot confirm a second route for the same timestamp.
+                            failover_candidate = backups.nth(next_backup % count).unwrap();
+                            next_backup += 1;
+                            let ts = next_ping_ts(&mut last_ping_ts, start);
+                            let roam_ping = encode_ping_migrate(session_id, ts, &auth_key);
+                            let _ = socket.send_to(&roam_ping, failover_candidate);
+                            failover_ts = Some(ts);
+                            last_failover_probe_at = Some(now);
                         }
-                        last_failover_probe_at = Some(now);
                     }
                     // After this long some of it is probably lost. (With only the video missing the game or the GPU
                     // has stopped: nothing is lost, and the next frame can be shown as it is.)
@@ -1522,10 +1634,10 @@ fn run_recv_loop_with_path(
 
                     // 60ms Ping cadence gives AbrController fresh RTT samples (paused on a dead target during
                     // asymmetric failover so the host's ClientPath::QUIET window can elapse promptly).
-                    if target_silent <= Duration::from_millis(800)
+                    if target_silent <= Duration::from_millis(800) && failover_ts.is_none()
                         && last_ping_at.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(60))
                     {
-                        let ping = encode_ping(session_id, start.elapsed().as_micros() as u64);
+                        let ping = encode_ping(session_id, next_ping_ts(&mut last_ping_ts, start));
                         let _ = socket.send_to(&ping, target);
                         last_ping_at = Some(now);
                     }
@@ -1534,7 +1646,7 @@ fn run_recv_loop_with_path(
                     if is_overlay_path(path_label) && pending_migration.is_none()
                         && now.saturating_duration_since(last_upgrade_probe_at) >= Duration::from_secs(8)
                     {
-                        let probe = encode_ping(0, start.elapsed().as_micros() as u64);
+                        let probe = encode_ping(0, next_ping_ts(&mut last_ping_ts, start));
                         let _ = socket.send_to(&probe, target);
                         for &cand in &probe_pool {
                             if cand != target && !is_overlay_path(classify_path(cand)) {
@@ -1646,7 +1758,8 @@ fn run_recv_loop_with_path(
                     };
                     arrived = (highest_seq, newest_send_us);
                     let mut requests: Vec<(u32, Vec<u16>)> = Vec::new();
-                    if nacks_allowed(min_rtt_us, link_silent) {
+                    let regular_nacks = nacks_allowed(min_rtt_us, link_silent);
+                    if regular_nacks {
                         // Frames that vanished completely, e.g. a small one hit by a burst.
                         let newest = inflight
                             .iter()
@@ -1661,15 +1774,21 @@ fn run_recv_loop_with_path(
                                 }
                             }
                         }
-                        for (&id, f) in &mut inflight {
+                    }
+                    if nacks_allowed(min_rtt_us, false) {
+                        let oldest = inflight.keys().next().copied();
+                        let tail_wait = Duration::from_millis((rtt_ms * 0.15 + 22.0).clamp(22.0, 75.0) as u64);
+                        let scan_limit = if regular_nacks { usize::MAX } else { 1 };
+                        for (&id, f) in inflight.iter_mut().take(scan_limit) {
                             // The copies just asked for as a whole frame are on their way.
                             if asked_frames.get(&id).is_some_and(|ask| !seen.is_overdue(ask)) {
                                 continue;
                             }
-                            let tail_stale_ms = (rtt_ms * 0.15 + 22.0).clamp(22.0, 75.0) as u64;
-                            let tail_stale = id == next_frame
-                                && !link_silent
-                                && link_now.saturating_sub(f.last_shard_at) >= Duration::from_millis(tail_stale_ms);
+                            let tail_stale = Some(id) == oldest
+                                && link.tail_stale(now, f.last_shard_wall_at, tail_wait, last_pong_at);
+                            if !regular_nacks && (!tail_stale || f.silent_tail_requested) {
+                                continue;
+                            }
                             let wanted = shards_to_request_with_tail(
                                 &seen,
                                 f.data_shards,
@@ -1680,6 +1799,7 @@ fn run_recv_loop_with_path(
                                 tail_stale,
                             );
                             if !wanted.is_empty() {
+                                f.silent_tail_requested |= link_silent;
                                 requests.push((id, wanted));
                             }
                         }
@@ -1766,20 +1886,21 @@ fn run_recv_loop_with_path(
                         {
                             for m in add_discovered_endpoints(&mut probe_pool, extra_eps, allow_loopback) {
                                 if !is_overlay_path(classify_path(m)) {
-                                    let ping = encode_ping(0, start.elapsed().as_micros() as u64);
+                                    let ping = encode_ping(0, next_ping_ts(&mut last_ping_ts, start));
                                     let _ = socket.send_to(&ping, m);
                                 }
                             }
                             let new_label = classify_path(from_mapped);
                             let elapsed_us = rx_now.duration_since(start).as_micros() as u64;
-                            if pending_migration.is_none() && !is_overlay_path(new_label)
+                            if pending_migration.is_none() && failover_ts.is_none() && !is_overlay_path(new_label)
                                 && from_mapped != target && sent_us <= elapsed_us
                             {
                                 let probe_rtt_us = (elapsed_us - sent_us).min(u32::MAX as u64) as u32;
                                 if probe_rtt_us < rtt_us.saturating_add(3_000)
                                     || matches!(new_label, "LAN" | "LAN-V6")
                                 {
-                                    let ping = encode_ping_migrate(session_id, elapsed_us, &auth_key);
+                                    let attempt_ts = next_ping_ts(&mut last_ping_ts, start);
+                                    let ping = encode_ping_migrate(session_id, attempt_ts, &auth_key);
                                     let _ = socket.send_to(&ping, from_mapped);
                                     pending_migration = Some(PendingMigration {
                                         candidate: from_mapped,
@@ -1787,6 +1908,7 @@ fn run_recv_loop_with_path(
                                         probe_rtt_us,
                                         started_at: rx_now,
                                         last_ping_at: rx_now,
+                                        attempt_ts,
                                     });
                                 }
                             }
@@ -1812,7 +1934,8 @@ fn run_recv_loop_with_path(
                     if pending_migration.as_ref().is_some_and(|pm| from_mapped == pm.candidate) {
                         let pm = pending_migration.as_ref().unwrap();
                         if rx_now.duration_since(pm.started_at) >= PendingMigration::TIMEOUT
-                            || !PendingMigration::confirms_route(ptype, body)
+                            || !(PendingMigration::confirms_media(ptype, body)
+                                || (ptype == PacketType::Pong && confirms_active_pong(body, pm.attempt_ts)))
                         {
                             continue;
                         }
@@ -1842,10 +1965,13 @@ fn run_recv_loop_with_path(
                     if from_mapped == target {
                         last_target_packet_at = rx_now;
                     } else if pending_migration.is_none() && !from_draining_prev
-                        && rx_now.duration_since(last_target_packet_at) > Duration::from_millis(650)
                         && probe_pool.contains(&from_mapped)
-                        && (PendingMigration::confirms_route(ptype, body)
-                            || (ptype == PacketType::Pong && body.len() < 11 && decode_ping_pong(body).is_ok()))
+                        && match failover_ts {
+                            Some(ts) => from_mapped == failover_candidate
+                                && ptype == PacketType::Pong && confirms_active_pong(body, ts),
+                            None => rx_now.duration_since(last_target_packet_at) > Duration::from_millis(650)
+                                && PendingMigration::confirms_media(ptype, body),
+                        }
                     {
                         // A silent path can also fail over to any known backup, including either overlay.
                         let new_label = classify_path(from_mapped);
@@ -1869,6 +1995,10 @@ fn run_recv_loop_with_path(
                         let _ = socket.send_to(&make_keyframe_req(last_delivered_frame), target);
                     }
                     if target != previous_target {
+                        last_pong_at = None;
+                        failover_ts = None;
+                        last_failover_probe_at = None;
+                        next_backup = 0;
                         // Both live upgrades and silent-path failovers start a fresh feedback window.
                         loss_tracker = LossTracker::new();
                         last_fb_at = rx_now;
@@ -1900,6 +2030,7 @@ fn run_recv_loop_with_path(
                                 stats.lock().unwrap().game_fps = decode_pong_game_fps(body);
                             }
                             if !migrated && let Ok(sent_us) = decode_ping_pong(body) {
+                                last_pong_at = Some(rx_now);
                                 let sample = (start.elapsed().as_micros() as u64)
                                     .saturating_sub(sent_us)
                                     .min(u32::MAX as u64) as u32;
@@ -2043,6 +2174,8 @@ fn run_recv_loop_with_path(
                                         asked,
                                         first_seen: link.at(pkt_now),
                                         last_shard_at: link.at(pkt_now),
+                                        last_shard_wall_at: pkt_now,
+                                        silent_tail_requested: false,
                                     }
                                 });
 
@@ -2056,6 +2189,8 @@ fn run_recv_loop_with_path(
                             }
 
                             entry.last_shard_at = link.at(pkt_now);
+                            entry.last_shard_wall_at = pkt_now;
+                            entry.silent_tail_requested = false;
                             if let Some(seen @ false) = entry.present.get_mut(idx)
                                 && let Some(dst) = entry
                                     .slab
@@ -3927,6 +4062,10 @@ mod tests {
         const KEY: &str = "test-psk";
 
         fn new() -> Self {
+            Self::with_backup(None)
+        }
+
+        fn with_backup(backup: Option<SocketAddr>) -> Self {
             let old = UdpSocket::bind("[::1]:0").unwrap();
             let candidate = UdpSocket::bind("[::1]:0").unwrap();
             candidate.set_read_timeout(Some(Duration::from_millis(350))).unwrap();
@@ -3936,8 +4075,10 @@ mod tests {
             let active_peer = shared_peer(old.local_addr().unwrap());
             let (audio_tx, audio) = std::sync::mpsc::channel();
             let stop = Arc::new(AtomicBool::new(false));
+            let mut candidates = vec![candidate.local_addr().unwrap()];
+            candidates.extend(backup);
             let worker = run_recv_loop_with_path(
-                Arc::new(client), Arc::clone(&active_peer), vec![candidate.local_addr().unwrap()],
+                Arc::new(client), Arc::clone(&active_peer), candidates,
                 Self::SID, Self::KEY.into(), None, VideoCodec::Hevc, |_, _| {},
                 move |seq, _, _, _| { let _ = audio_tx.send(seq); },
                 |_, _, _| {}, Arc::default(), Arc::clone(&stop), "ZEROTIER",
@@ -3951,8 +4092,12 @@ mod tests {
         }
 
         fn next_migration_ping(&self) -> u64 {
+            Self::recv_migration_ping(&self.candidate)
+        }
+
+        fn recv_migration_ping(socket: &UdpSocket) -> u64 {
             let mut buf = [0; 512];
-            let (len, _) = self.candidate.recv_from(&mut buf).unwrap();
+            let (len, _) = socket.recv_from(&mut buf).unwrap();
             let (ptype, sid, body) = parse_header(&buf[..len]).unwrap();
             assert_eq!((ptype, sid), (PacketType::Ping, Self::SID));
             let (ts, flags, tag) = decode_ping_ex(body).unwrap();
@@ -3994,7 +4139,50 @@ mod tests {
         host.expect_audio(1);
         let retry = host.next_migration_ping();
         assert!(retry >= first + 100_000);
+        host.pong(first, PONG_FLAG_ROUTE_ACTIVE);
+        host.send_audio(&host.old, 2);
+        host.expect_audio(2);
         host.expect_peer(&host.old);
+        host.pong(retry, PONG_FLAG_ROUTE_ACTIVE);
+        host.send_audio(&host.candidate, 3);
+        host.expect_audio(3);
+        host.expect_peer(&host.candidate);
+    }
+
+    #[test]
+    fn live_failover_ignores_inactive_and_stale_backup_pongs_in_either_order() {
+        for active_first in [false, true] {
+            let active = UdpSocket::bind("[::1]:0").unwrap();
+            active.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let host = MigrationHost::with_backup(Some(active.local_addr().unwrap()));
+            host.candidate.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let stale_ts = host.next_migration_ping();
+            host.pong(stale_ts, 0);
+            let active_ts = MigrationHost::recv_migration_ping(&active);
+            assert!(active_ts > stale_ts);
+
+            let pong = |from: &UdpSocket, ts, flags| {
+                let packet = encode_pong_with_flags(MigrationHost::SID, ts, 600, flags);
+                from.send_to(&packet, host.client).unwrap();
+            };
+            pong(&active, stale_ts, PONG_FLAG_ROUTE_ACTIVE);
+            pong(&active, active_ts, 0);
+            pong(&host.candidate, stale_ts, PONG_FLAG_ROUTE_ACTIVE);
+            host.send_audio(&host.old, 1);
+            host.expect_audio(1);
+            host.expect_peer(&host.old);
+
+            if active_first {
+                pong(&active, active_ts, PONG_FLAG_ROUTE_ACTIVE);
+                pong(&host.candidate, active_ts, 0);
+            } else {
+                pong(&host.candidate, active_ts, 0);
+                pong(&active, active_ts, PONG_FLAG_ROUTE_ACTIVE);
+            }
+            host.send_audio(&active, 2);
+            host.expect_audio(2);
+            host.expect_peer(&active);
+        }
     }
 
     #[test]
@@ -4030,12 +4218,15 @@ mod tests {
     fn unconfirmed_migration_expires_on_the_old_path() {
         let host = MigrationHost::new();
         let ts = host.begin();
-        std::thread::sleep(PendingMigration::TIMEOUT + Duration::from_millis(25));
-        host.send_audio(&host.old, 1);
-        host.expect_audio(1);
+        // Keep the primary live so this exercises explicit timeout independently of silent-path failover.
+        for seq in 1..=3 {
+            std::thread::sleep(Duration::from_millis(510));
+            host.send_audio(&host.old, seq);
+            host.expect_audio(seq);
+        }
         host.pong(ts, PONG_FLAG_ROUTE_ACTIVE);
-        host.send_audio(&host.old, 2);
-        host.expect_audio(2);
+        host.send_audio(&host.old, 4);
+        host.expect_audio(4);
         host.expect_peer(&host.old);
         // Discard packets queued before the previous migration expired. A fresh probe can start another.
         host.candidate.set_nonblocking(true).unwrap();
@@ -4463,6 +4654,30 @@ mod tests {
         assert_eq!(host.delivered(), (1..host.frame).collect::<Vec<_>>());
     }
 
+    #[test]
+    fn a_paused_video_tail_is_requested_without_audio_or_another_pong() {
+        let mut host = FakeHost::new();
+        let key = host.encode(true);
+        host.send(&key);
+        host.answer_next_ping();
+        let cut = host.encode(false);
+        let (_, _, body) = parse_header(&cut[0]).unwrap();
+        let (header, _) = decode_video_shard(body).unwrap();
+        let missing = usize::from(header.data_shards) - 1;
+        host.send(&cut[..missing]);
+
+        let started = Instant::now();
+        loop {
+            let (keyframes, resends) = host.requests();
+            assert_eq!(keyframes, 0);
+            if resends > 0 {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_millis(100), "tail NACK did not arrive");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// The game freezes for almost a second while the sound goes on: nothing is lost, so the next frame is shown.
     #[test]
     fn a_frozen_game_does_not_cost_a_keyframe() {
@@ -4649,6 +4864,77 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         let _ = rx.join();
+    }
+
+    #[test]
+    fn ranked_handshake_falls_back_from_fast_probe_only_endpoint() {
+        let fast = UdpSocket::bind("[::1]:0").unwrap();
+        let healthy = UdpSocket::bind("[::1]:0").unwrap();
+        let fast_addr = fast.local_addr().unwrap();
+        let healthy_addr = healthy.local_addr().unwrap();
+        let serve = |socket: UdpSocket, responds_to_hello| {
+            socket.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            std::thread::spawn(move || {
+                let mut buf = [0; 512];
+                let mut hellos = 0;
+                loop {
+                    let (len, peer) = socket.recv_from(&mut buf).unwrap();
+                    let (ptype, _, body) = parse_header(&buf[..len]).unwrap();
+                    match ptype {
+                        PacketType::Ping => {
+                            if responds_to_hello {
+                                std::thread::sleep(Duration::from_millis(40));
+                            }
+                            let ts = decode_ping_pong(body).unwrap();
+                            socket.send_to(&encode_pong_with_endpoints(0, ts, &[]), peer).unwrap();
+                        }
+                        PacketType::Hello => {
+                            hellos += 1;
+                            if responds_to_hello {
+                                let hello = decode_hello(body).unwrap();
+                                let nonce = [9; 16];
+                                let mut extra = [0; 20];
+                                extra[..4].copy_from_slice(&42u32.to_le_bytes());
+                                extra[4..].copy_from_slice(&hello.nonce);
+                                let welcome = WelcomePayload {
+                                    session_id: 42,
+                                    width: hello.width,
+                                    height: hello.height,
+                                    fps: hello.fps,
+                                    codec: hello.preferred_codec,
+                                    initial_bitrate_kbps: 10_000,
+                                    nonce,
+                                    auth_tag: handshake_tag("test-psk", "WELCOME", &nonce, &extra),
+                                };
+                                socket.send_to(&encode_welcome(&welcome), peer).unwrap();
+                                return hellos;
+                            }
+                            if hellos == 2 {
+                                return hellos;
+                            }
+                        }
+                        _ => panic!("Unexpected packet {ptype:?}"),
+                    }
+                }
+            })
+        };
+        let fast_worker = serve(fast, false);
+        let healthy_worker = serve(healthy, true);
+        let client = create_dual_stack_client_socket().unwrap();
+        let cancel = AtomicBool::new(false);
+        let failures = HandshakeFailures::default();
+        let (mut ranked, _) =
+            race_endpoints_ranked_cancellable(&client, &[fast_addr, healthy_addr], &cancel).unwrap();
+        assert_eq!(ranked.iter().map(|&(peer, _)| peer).collect::<Vec<_>>(), [fast_addr, healthy_addr]);
+        let ((peer, _), hs) = handshake_ranked_cancellable(
+            &client, &ranked, &failures, "test-psk", 1920, 1080, 60, VideoCodec::Hevc, 65_000, &cancel,
+        ).unwrap();
+        assert_eq!(peer, healthy_addr);
+        assert_eq!(hs.welcome.session_id, 42);
+        assert_eq!(fast_worker.join().unwrap(), 2);
+        assert_eq!(healthy_worker.join().unwrap(), 1);
+        failures.deprioritize(&mut ranked);
+        assert_eq!(ranked[0].0, healthy_addr);
     }
 
     #[test]

@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 
 /// KWin names the virtual output after this: `Virtual-StreamDeck` (seen with KWin 6.8).
 pub const VIRTUAL_OUTPUT: &str = "StreamDeck";
+const IDLE_DROP_AFTER: Duration = Duration::from_secs(30);
+
 /// Captures are opened at most this often, as the reopen after a closed stream always was.
 pub const REOPEN_EVERY: Duration = Duration::from_secs(2);
 /// A monitor has to be back this long before the Deck leaves the virtual output: a waking monitor may come and go.
@@ -97,7 +99,7 @@ pub enum Action {
     GoVirtual,
     /// A monitor is back (or the fallback was turned off): show it, then let the virtual output go.
     BackToMonitor,
-    /// The fallback was turned off with no monitor to go back to: let the virtual output go.
+    /// Release the virtual output after idle expiry, closure or disabling fallback.
     DropVirtual,
     /// The Deck shows a monitor, but not the one it should (`--monitor` if listed, else KWin's main one), which has
     /// been listed for `BACK_AFTER`: show that one, by its name, then let the other capture go.
@@ -107,6 +109,7 @@ pub enum Action {
 /// The decisions, with their clocks. Time comes in from the caller, so tests choose it.
 #[derive(Debug, Default)]
 pub struct Fallback {
+    idle_since: Option<Instant>,
     /// Since when the capture is closed.
     closed_since: Option<Instant>,
     /// The last time a capture was opened (or tried).
@@ -127,9 +130,16 @@ pub struct Fallback {
     seen_list: Option<(Vec<String>, Vec<String>)>,
 }
 
+pub fn rollback_virtual(created_for_session: bool, browser_streaming: bool) -> bool {
+    created_for_session && !browser_streaming
+}
+
 impl Fallback {
     pub fn step(&mut self, now: Instant, view: &View) -> Action {
         let elapsed = |since: Instant| now.saturating_duration_since(since);
+        if view.streaming || !matches!(view.showing, Showing::Virtual { closed: false, .. }) {
+            self.idle_since = None;
+        }
         if !view.showing.closed() {
             self.closed_since = None;
         } else if self.closed_since.is_none() {
@@ -225,6 +235,10 @@ impl Fallback {
                 }
             }
             Showing::Virtual { closed, .. } => {
+                if !closed && !view.streaming && elapsed(*self.idle_since.get_or_insert(now)) >= IDLE_DROP_AFTER {
+                    self.idle_since = None;
+                    return Action::DropVirtual;
+                }
                 if !view.fallback_on {
                     self.back_since = None;
                     return match any_monitor {
@@ -239,7 +253,6 @@ impl Fallback {
                 }
                 self.back_since = None;
                 if !closed {
-                    // Kept while nobody watches too, until a monitor is back: no making and dropping in turn.
                     Action::Stay
                 } else if go_virtual {
                     Action::GoVirtual
@@ -268,6 +281,9 @@ impl Fallback {
 
     /// The caller carried `action` out (`ok`) or failed to.
     pub fn done(&mut self, action: &Action, ok: bool, now: Instant) {
+        if ok && !matches!(action, Action::Stay) {
+            self.idle_since = None;
+        }
         match action {
             Action::Stay | Action::DropVirtual => return,
             Action::GoVirtual if ok => (self.virtual_failed, self.virtual_made) = (None, Some(now)),
@@ -469,6 +485,70 @@ impl Drop for OutputWatch {
     }
 }
 
+/// Remember KWin's physical primary while it is still visible, before opening the virtual stream.
+/// Keep this state across virtual retries and failed restores.
+#[derive(Default)]
+pub struct PrimaryState {
+    saved: Option<String>,
+    active: Option<Arc<AtomicBool>>,
+    serial: Arc<Mutex<()>>,
+}
+
+pub struct PrimarySwitch {
+    output: String,
+    closed: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+    serial: Arc<Mutex<()>>,
+}
+
+impl PrimaryState {
+    pub fn remember_physical(&mut self, main: Option<&str>) {
+        if self.active.is_none()
+            && let Some(name) = main.filter(|n| !n.is_empty() && !is_ours(n) && *n != VIRTUAL_OUTPUT)
+        {
+            self.saved = Some(name.to_owned());
+        }
+    }
+
+    /// Hand the returned job to the background worker after opening a virtual capture.
+    pub fn begin(&mut self, capture: &KwinCapture) -> Option<PrimarySwitch> {
+        capture.virtual_output.then(|| self.job(&capture.output_name, capture.close_token()))
+    }
+
+    fn job(&mut self, output: &str, closed: Arc<AtomicBool>) -> PrimarySwitch {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        if let Some(old) = self.active.replace(cancelled.clone()) {
+            old.store(true, Ordering::Release);
+        }
+        PrimarySwitch { output: output.to_owned(), closed, cancelled, serial: self.serial.clone() }
+    }
+
+    /// Run off the main loop. A switch already in progress must finish before restoration.
+    pub fn restore(&mut self, set_primary: impl FnOnce(&str) -> Result<()>) -> Result<()> {
+        if let Some(active) = &self.active {
+            active.store(true, Ordering::Release);
+            let _guard = self.serial.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(name) = self.saved.as_deref() {
+                set_primary(name)?;
+                self.saved = None;
+            }
+            self.active = None;
+        }
+        Ok(())
+    }
+}
+
+impl PrimarySwitch {
+    /// Check lifetime after any slow monitor query, immediately before invoking kscreen-doctor.
+    pub fn run(self, set_primary: impl FnOnce(&str) -> Result<()>) -> Result<()> {
+        let _guard = self.serial.lock().unwrap_or_else(|e| e.into_inner());
+        if self.closed.load(Ordering::Acquire) || self.cancelled.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        set_primary(&self.output)
+    }
+}
+
 /// Makes `output` KDE's main display: `kscreen-doctor output.<name>.priority.1`, given five seconds.
 pub fn kscreen_make_primary(output: &str) -> Result<()> {
     let mut child = Command::new("kscreen-doctor")
@@ -505,6 +585,35 @@ mod tests {
     use super::*;
 
     const VIRT: &str = "Virtual-StreamDeck";
+
+    #[test]
+    fn primary_restoration_retries_and_consumes_saved_name_once() {
+        let mut state = PrimaryState::default();
+        state.remember_physical(Some("DP-2"));
+        state.remember_physical(None);
+        let job = state.job(VIRT, Arc::new(AtomicBool::new(false)));
+        state.remember_physical(Some(VIRT));
+        let mut calls = Vec::new();
+        job.run(|name| { calls.push(name.to_owned()); Ok(()) }).unwrap();
+        assert!(state.restore(|_| anyhow::bail!("monitor still waking")).is_err());
+        state.restore(|name| { calls.push(name.to_owned()); Ok(()) }).unwrap();
+        state.restore(never_primary).unwrap();
+        assert_eq!(calls, [VIRT, "DP-2"]);
+    }
+
+    #[test]
+    fn delayed_primary_worker_skips_closed_or_replaced_capture() {
+        let mut state = PrimaryState::default();
+        let closed = Arc::new(AtomicBool::new(false));
+        let job = state.job(VIRT, closed.clone());
+        closed.store(true, Ordering::Release);
+        job.run(never_primary).unwrap();
+        let stale = state.job(VIRT, Arc::new(AtomicBool::new(false)));
+        let latest = state.job(VIRT, Arc::new(AtomicBool::new(false)));
+        stale.run(never_primary).unwrap();
+        state.restore(never_primary).unwrap();
+        latest.run(never_primary).unwrap();
+    }
 
     /// Drives a `Fallback` the way the main loop does, with a clock of its own.
     struct Sim {
@@ -645,6 +754,35 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_cancels_idle_drop() {
+        let mut sim = Sim::new(&[VIRT]);
+        sim.streaming = false;
+        assert_eq!(sim.step(virt(false)), Action::Stay);
+        sim.streaming = true;
+        assert_eq!(sim.at(20_000, &[VIRT]).step(virt(false)), Action::Stay);
+        sim.streaming = false;
+        assert_eq!(sim.at(31_000, &[VIRT]).step(virt(false)), Action::Stay);
+        assert_eq!(sim.at(61_000, &[VIRT]).step(virt(false)), Action::DropVirtual);
+    }
+
+    #[test]
+    fn remaining_browser_keeps_virtual_alive() {
+        let mut sim = Sim::new(&[VIRT]);
+        for (ms, native, browser) in [(0, true, true), (1, false, true), (60_000, false, true)] {
+            sim.streaming = native || browser;
+            assert_eq!(sim.at(ms, &[VIRT]).step(virt(false)), Action::Stay);
+        }
+    }
+
+    #[test]
+    fn only_rollback_new_unshared_outputs() {
+        assert!(rollback_virtual(true, false));
+        assert!(!rollback_virtual(true, true));
+        assert!(!rollback_virtual(false, false));
+        assert!(!rollback_virtual(false, true));
+    }
+
+    #[test]
     fn nobody_streaming_means_no_virtual_display() {
         let mut sim = Sim::new(&["DP-2"]);
         sim.streaming = false;
@@ -656,12 +794,10 @@ mod tests {
         sim.streaming = true;
         assert_eq!(sim.at(3500, &[]).step(monitor("DP-2", true)), Action::GoVirtual);
         sim.done(Action::GoVirtual, true);
-        // The Deck leaves: the virtual output stays until a monitor is back, rather than come and go.
         sim.streaming = false;
         assert_eq!(sim.at(9000, &[VIRT]).step(virt(false)), Action::Stay);
-        assert_eq!(sim.at(60_000, &[VIRT]).step(virt(false)), Action::Stay);
-        assert_eq!(sim.at(61_000, &[VIRT, "DP-2"]).step(virt(false)), Action::Stay);
-        assert_eq!(sim.at(63_000, &[VIRT, "DP-2"]).step(virt(false)), Action::BackToMonitor);
+        assert_eq!(sim.at(38_999, &[VIRT]).step(virt(false)), Action::Stay);
+        assert_eq!(sim.at(39_000, &[VIRT]).step(virt(false)), Action::DropVirtual);
         // Closed by KWin with nobody watching: let go, not made again.
         let mut sim = Sim::new(&[VIRT]);
         sim.streaming = false;

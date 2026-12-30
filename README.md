@@ -25,7 +25,7 @@ StreamDeck is an open-source, self-hosted game streaming suite written in Rust (
 | **Fixed bitrate** causes bufferbloat and multi-second freezes when Wi-Fi slows down | **Queue-based ABR (`AbrController`)** slows down only for a *standing* queue rather than random packet loss, and retargets the VA-API encoder live without emitting a keyframe (`va_live`). |
 | **Bursty UDP frames** overflow Wi-Fi airtime buffers | **`FramePacer`** sends each frame in small batches at about 200 Mbps on Wi-Fi instead of all at once, so small frames arrive within 1–2 ms. |
 | **Dropped packets freeze the image** until a full keyframe arrives | **Per-frame Reed-Solomon FEC** paired with immediate loss-driven NACK resends (`recovery.rs`). Encoded frames are never dropped on the host; a silent link pauses the encoder instead to keep the reference chain intact. |
-| **Wi-Fi gaps** deliver many frames at once, and dropping them breaks the picture | The client decodes the whole burst at full speed and shows the newest picture. Only a decoder that is still behind after 400 ms, or 48 frames behind, drops some and asks for a keyframe. |
+| **Wi-Fi gaps** deliver many frames at once, and dropping them breaks the picture | The client decodes the whole burst at full speed and shows the newest picture. Only a decoder that is still behind after 120 ms, or 48 frames behind, drops some and asks for a keyframe. |
 | **Input lag spikes** whenever video queues up | **Dedicated `ChaCha20-Poly1305` AEAD-encrypted input channel** with button-change duplication, injected directly into kernel `/dev/uinput` (Xbox 360 gamepad with rumble, mouse, and filtered keyboard). |
 | **Manual home vs. remote switching** and relay overhead | **Happy-Eyeballs endpoint racing** probes LAN IP, direct public IPv6/IPv4, Tailscale, and ZeroTier simultaneously on connect and after Steam Deck sleep/wake, automatically picking the fastest direct UDP path. |
 | **Resolution / monitor power mismatch** | Zero-popup KWin DMABuf monitor capture (with Portal or virtual display fallback) streams at the monitor's aspect ratio while the client scales and letterboxes. Switching off all physical monitors automatically spawns a virtual display while streaming. |
@@ -90,7 +90,7 @@ cd StreamDeck
 
 What each step does:
 1. **`./scripts/install-desktop-app.sh`** builds `streamdeck-desktop` in release mode, installs it to `~/.local/bin/streamdeck-desktop`, installs the SVG icon, and adds a **StreamDeck** entry to your application menu (`--no-build` skips compilation; `--uninstall` removes it cleanly).
-2. **`./scripts/deploy-to-steamdeck.sh deck@<your-deck-ip> --pair-on-deck`** builds matching `streamdeck-client` and `streamdeck-host` binaries, stages an isolated SteamOS bundle under `~/Applications/streamdeck` (defaults to 1920×1080 @ 90 Hz HEVC 10-bit; pass `--native` for 1280×800 or `--codec av1|hevc`), installs the matching host binary at `~/.local/lib/streamdeck/streamdeck-host`, and restarts `streamdeck-host.service` if idle. In `--pair-on-deck` mode, no shared PSK or static IP is copied.
+2. **`./scripts/deploy-to-steamdeck.sh deck@<your-deck-ip> --pair-on-deck`** builds matching `streamdeck-client` and `streamdeck-host` binaries, stages an isolated SteamOS bundle under `~/Applications/streamdeck` (defaults to 1920×1080 @ 90 Hz HEVC 10-bit; pass `--native` for 1280×800 or `--codec hevc10|hevc|av1|h264`, default `hevc10`), installs the matching host binary at `~/.local/lib/streamdeck/streamdeck-host`, and restarts `streamdeck-host.service` if idle. In `--pair-on-deck` mode, no shared PSK or static IP is copied.
 3. **`./scripts/host-autostart.sh`** installs, enables, and starts the `systemd --user` unit `streamdeck-host.service` (`--undo` disables and removes it). The service runs `~/.local/lib/streamdeck/streamdeck-host` rather than `target/release` so local rebuilds do not break protocol compatibility with your Deck.
 
 **First launch on Steam Deck:**
@@ -190,15 +190,16 @@ streamdeck-desktop --check-backend
 | Browse library | D-Pad / Left Stick | Arrow keys / `WASD` (`PageUp`/`PageDown`, `Home`/`End`) |
 | Launch game / Desktop | `A` | `Enter` / `Space` / Click |
 | Cycle quality preset, not saved (including `1440p·90/120` and `4K·60`) | `Y` | `Y` |
+| Cycle video codec on the launcher grid, not saved | — | `C` |
 | Filter library (`All` / `Recent` / `Running`) | `LB` / `RB` | `Tab` / `Shift+Tab` / `1`–`3` |
 | Refresh Steam library | `X` | `R` / `F5` |
 | Open / close **Settings & PC Controls** drawer | `Menu` | `M` / `F2` |
 | Switch or pair desktop PC | `View` | `P` |
 | Quit launcher (or close drawer) | `B` | `Esc` |
 
-Inside the **Settings & PC Controls** drawer you can adjust **Quality Preset**, **Video Codec** (keyboard shortcut `C`), **Max Bitrate** (`10`–`120 Mbps`), **Frame Pacing**, **Performance HUD**, toggle **PC Browser / TV Client** (`B`), toggle **PC Monitors-Off Streaming** (`V`), **Switch or Pair Desktop PC**, or **Refresh Library**.
+Inside the **Settings & PC Controls** drawer you can adjust **Quality Preset**, **Video Codec**, **Max Bitrate** (`10`–`120 Mbps`), **Frame Pacing**, **Performance HUD**, toggle **PC Browser / TV Client**, toggle **PC Monitors-Off Streaming**, **Switch or Pair Desktop PC**, or **Refresh Library**.
 
-A quality or codec picked in the drawer is remembered for that PC. The `Y` and `C` shortcuts are not saved: they last until you quit or switch PC, so a stray press cannot lower the picture for good. The line under the selected game's name shows the quality it will stream at.
+A quality or codec picked in the drawer is remembered for that PC. On the launcher grid, the `Y` (quality) and `C` (codec) shortcuts are not saved: they last until you quit or switch PC, so a stray press cannot lower the picture for good. The line under the selected game's name shows the quality it will stream at.
 
 The launcher has inline library search and a fullscreen button. Its resolution-independent UI supports `Auto`, `Handheld`, `Desktop`, and `TV` scaling, with a TV overscan safe margin. **Image Sharpness** (`Off`, `Subtle`, `Crisp`) adjusts the separable OpenGL Lanczos scaler kernel without an extra rendering pass; `Off` uses the ordinary kernel. The anti-aliased dark-glass OLED telemetry HUD includes labeled health badges.
 
@@ -207,13 +208,15 @@ The launcher has inline library search and a fullscreen button. Its resolution-i
 | Action | Controller | Keyboard |
 | :--- | :--- | :--- |
 | Cycle live telemetry HUD (`Compact` → `Detailed` → `Off`) | `LB + RB + View` | `F3` |
-| Adjust live max bitrate (`5 / 10 / 15 / 25 / 40 / 65 / 85 / 100 / 120 Mbps`) | `LB + RB + D-Pad Up / Down` | — |
-| Cycle frame pacing (`Adaptive Smooth` → `Ultra Low-Lag` → `VSync`) | `LB + RB + B` | — |
-| Force clean keyframe refresh | `LB + RB + Y` | — |
+| Toggle fullscreen | — | `F11` / `Ctrl + Shift + F` |
+| Mute / unmute audio | `LB + RB + L3` | `Ctrl + Shift + A` |
+| Adjust live max bitrate (`5 / 10 / 15 / 25 / 40 / 65 / 85 / 100 / 120 Mbps`) | `LB + RB + D-Pad Up / Down` | `Ctrl + Shift + Up / Down` |
+| Cycle frame pacing (`Adaptive Smooth` → `Ultra Low-Lag` → `VSync`) | `LB + RB + B` | `Ctrl + Shift + P` |
+| Force clean keyframe refresh | `LB + RB + Y` | `Ctrl + Shift + K` |
 | Toggle mouse absolute / relative mode (FPS cameras) | `LB + RB + R3` | `Ctrl + Shift + M` |
 | Toggle shortcuts overlay | `LB + RB + Menu` | `F1` |
 | Return to game launcher | Hold `LB + RB + A` | `Ctrl + Shift + L` |
-| Reconnect / re-race fastest endpoint | Hold `LB + RB + X` | — |
+| Reconnect / re-race fastest endpoint | Hold `LB + RB + X` | `Ctrl + Shift + R` |
 | Quit stream cleanly | Hold `LB + RB + Menu + View` | `Ctrl + Shift + Q` |
 
 - **Touchscreen & trackpads:** On Linux hosts, absolute pointer coordinates map accurately onto the streamed monitor (tapping clicks, dragging drags).
@@ -240,13 +243,13 @@ Open the QR code or `https://<host-ip>:47990` shown in the desktop app from any 
 
 The host and native client check upstream [GitHub Releases](https://github.com/gleebly/StreamDeck/releases/latest). A paired client can also discover a staged update from its PC host and download it directly over HTTPS using device authentication, a pinned TLS certificate, and BLAKE3 verification. After initial pairing and installation this LAN OTA path needs no SSH push to the Steam Deck. LAN OTA requires a staged compatible client and the host's HTTPS server to be available.
 
-Automatic updates default to off: available updates are shown with an Update action. When enabled, downloads and verification run in the background. The host waits until idle to apply an automatic update; the client offers a Restart action in the launcher when ready. Set `auto_update=on` or `auto_update=off` in `~/.config/streamdeck/host.conf`; the native client's current parser uses `auto_update=true` or `auto_update=false` in `~/.config/streamdeck/client.conf`.
+Automatic updates default to off: available updates are shown with an Update action. When enabled, downloads and verification run in the background. The host waits until idle to apply an automatic update; the client offers a Restart action in the launcher when ready. Both `~/.config/streamdeck/host.conf` and `~/.config/streamdeck/client.conf` accept `auto_update=on|off|true|false|1|0|yes|no`.
 
 For releases, `scripts/package-release.sh` builds and packages binaries and checksums; `--no-build` uses existing release binaries and `--stage-ota` stages the client for LAN distribution. `scripts/host-install.sh` also stages an executable client found beside the host binary when installing the host.
 
 ### Monitors-Off Streaming (Virtual Display)
 
-When physical monitors are powered on, StreamDeck leaves display layout untouched. When every physical monitor is switched off while a stream is active (with `--source auto` or `--source kwin`, on by default), the host creates a KWin virtual display (`1280×800` by default; configurable `640×360`–`3840×2160` in the desktop app or `virtual_size=WxH` in `host.conf`) and assigns it as primary if needed (`kscreen-doctor`). Once a physical monitor returns and stays connected for 2 seconds, the virtual display closes and streaming moves back automatically.
+When physical monitors are powered on, StreamDeck leaves display layout untouched. When every physical monitor is switched off while a stream is active (with `--source auto` or `--source kwin`, on by default), the host creates a KWin virtual display (`1280×800` by default; configurable `640×360`–`3840×2160` in the desktop app or `virtual_size=WxH` in `host.conf`) and assigns it as primary if needed (`kscreen-doctor`). Once a physical monitor returns and stays connected for 2 seconds, the virtual display closes and streaming moves back automatically. When no viewer (Steam Deck or browser) is streaming, a virtual display automatically closes after 30 seconds idle.
 
 Toggle live from the Desktop Companion App, the Steam Deck launcher drawer, or the CLI:
 ```bash
@@ -281,7 +284,8 @@ Toggle live from the Desktop Companion App, the Steam Deck launcher drawer, or t
 | `~/.config/streamdeck/hosts.json` | Client-side paired PCs and the quality picked for each in the drawer (mode `0600`) |
 | `~/.config/streamdeck/client.conf` | Client-side remembered HUD, pacing, bitrate cap, UI mode, sharpness, and automatic updates |
 | `~/.local/state/streamdeck/host.log` | Host runtime and 5-second `quality:` telemetry log (UTC) |
-| `~/Applications/streamdeck/client.log` | Steam Deck client runtime and `quality:` log (UTC) |
+| `~/.config/streamdeck/client.log` | `streamdeck-client` runtime and `quality:` log (`$XDG_CONFIG_HOME/streamdeck/client.log`, UTC) |
+| `~/Applications/streamdeck/client.log` | SteamOS launcher (`launch-streamdeck.sh`) stdout/stderr log |
 | `$XDG_RUNTIME_DIR/streamdeck-host.sock` | User-only Unix control socket (mode `0600`) |
 | `$XDG_RUNTIME_DIR/streamdeck-web-code` | Temporary active browser/TV pairing code |
 
@@ -304,7 +308,7 @@ Toggle live from the Desktop Companion App, the Steam Deck launcher drawer, or t
 2. **Color & encoding:** `vapostproc` converts to `P010_10LE` tagged `2:3:7:1` (BT.709 matrix/primaries with sRGB transfer curve so shadows are not washed out). `vah265enc` Main10 CBR uses `va_live` (`build.rs` exports `vaCreateBuffer` and `vaEndPicture`) to adjust bitrate live without keyframes, select Mesa's balanced preset with VBAQ, and disable CBR bit-stuffing.
 3. **Packetization & transport:** Every UDP packet stays under 1232 bytes (`MAX_SHARD_PAYLOAD = 1140`) for IPv6/WireGuard/Tailscale/ZeroTier MTU safety without fragmentation, and carries DSCP `AF41` (`STREAMDECK_WIFI_PRIORITY=0` disables marking).
 4. **Decode & playout:** `vah265dec` surfaces import directly into OpenGL via DMABuf with Lanczos scaling, proper chroma siting, and dithering (falling back to plane upload or SDL textures if unavailable). `Playout` adapts hold time to frame rhythm and jitter.
-5. **Native client audio:** 10 ms 160 kbps Opus frames with previous-packet redundancy (`AudioFrameRedundant`) feed `AudioBuffer`, adapting playout delay (~20–70 ms) via waveform splicing.
+5. **Native client audio:** 10 ms 160 kbps Opus frames with previous-packet redundancy (`AudioFrameRedundant`) feed `AudioBuffer`, adapting playout delay (~18–54 ms at a 10 ms period) via waveform splicing.
 6. **UI stack:** Dark-glass OLED design shared across the Steam Deck client (SDL2 primitives + embedded Noto Sans TTF via `ab_glyph`, zero FreeType/SDL2_ttf dependencies), the desktop companion app (WebView over custom protocol), and the TV browser page (zero external dependencies, overscan-safe viewport scaling, remote-first focus handling).
 
 ---
@@ -320,7 +324,7 @@ Toggle live from the Desktop Companion App, the Steam Deck launcher drawer, or t
 
 ### Diagnosing Stutters with `stream-report.sh`
 
-Both host (`~/.local/state/streamdeck/host.log`) and Deck (`~/Applications/streamdeck/client.log`) emit a `quality:` line every 5 seconds (UTC). Summarize the latest session or a UTC time window:
+Both host (`~/.local/state/streamdeck/host.log`) and client (`~/.config/streamdeck/client.log`, plus `~/Applications/streamdeck/client.log` for SteamOS launcher stdout/stderr) emit a `quality:` line every 5 seconds (UTC). Summarize the latest session or a UTC time window:
 
 ```bash
 ./scripts/stream-report.sh

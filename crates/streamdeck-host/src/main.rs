@@ -49,7 +49,7 @@ use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc,
 };
 use std::time::{Duration, Instant};
@@ -269,28 +269,105 @@ fn load_or_create_psk(cli_psk: Option<String>) -> Result<String> {
             });
         base.join("streamdeck").join("psk")
     };
-    if let Ok(existing) = std::fs::read_to_string(&path) {
-        let trimmed = existing.trim().to_string();
-        if !trimmed.is_empty() {
-            return Ok(trimmed);
+    load_or_create_psk_at(&path)
+}
+
+fn load_or_create_psk_at(path: &std::path::Path) -> Result<String> {
+    use std::fs::{self, DirBuilder, File, OpenOptions};
+    use std::io::{ErrorKind, Read, Write};
+    #[cfg(unix)]
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    #[cfg(windows)]
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let parent = path.parent().context("Pairing key path has no parent")?;
+    let mut dirs = DirBuilder::new();
+    dirs.recursive(true);
+    #[cfg(unix)]
+    dirs.mode(0o700);
+    dirs.create(parent)?;
+    #[cfg(unix)]
+    let directory = {
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(parent)?;
+        if dir.metadata()?.permissions().mode() & 0o7777 != 0o700 {
+            dir.set_permissions(fs::Permissions::from_mode(0o700))?;
+        }
+        dir
+    };
+
+    fn read_key(mut file: File) -> Result<String> {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            bail!("Pairing key is not a regular file");
+        }
+        #[cfg(unix)]
+        if metadata.permissions().mode() & 0o7777 != 0o600 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        let mut key = String::new();
+        file.read_to_string(&mut key)?;
+        let key = key.trim();
+        if key.is_empty() {
+            bail!("Pairing key file is empty");
+        }
+        Ok(key.to_owned())
+    }
+
+    let mut read = OpenOptions::new();
+    read.read(true);
+    #[cfg(unix)]
+    read.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(windows)]
+    read.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    match read.open(path) {
+        Ok(file) => return read_key(file),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("Opening pairing key {path:?}")),
+    }
+
+    struct TempKey(PathBuf);
+    impl Drop for TempKey {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
         }
     }
+
     let bytes: [u8; 12] = rand::random();
     let generated: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    let mut write = OpenOptions::new();
+    write.write(true).create_new(true);
+    #[cfg(unix)]
+    write.mode(0o600);
+    let (temp, mut file) = loop {
+        let candidate = parent.join(format!(".psk-{}-{:016x}.tmp", std::process::id(), rand::random::<u64>()));
+        match write.open(&candidate) {
+            Ok(file) => break (TempKey(candidate), file),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).context("Creating temporary pairing key"),
+        }
+    };
+    #[cfg(unix)]
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    writeln!(file, "{generated}")?;
+    file.sync_all()?;
+    drop(file);
+
+    // The link creates the destination exclusively and exposes only the complete key.
+    let published = fs::hard_link(&temp.0, path);
+    drop(temp);
+    match published {
+        Ok(()) => {
+            #[cfg(unix)]
+            let _ = directory.sync_all();
+            log::info!("Generated new pairing key at {path:?}");
+            Ok(generated)
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => read_key(read.open(path)?),
+        Err(e) => Err(e).with_context(|| format!("Publishing pairing key {path:?}")),
     }
-    {
-        use std::io::Write;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.create(true).write(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-        let mut f = opts.open(&path)?;
-        f.write_all(format!("{generated}\n").as_bytes())?;
-    }
-    log::info!("Generated new pairing key at {:?}", path);
-    Ok(generated)
 }
 
 fn bind_dual_stack_udp(port: u16, local_only: bool) -> Result<UdpSocket> {
@@ -409,8 +486,13 @@ fn update_pointer_area(
 /// Fixed-size ring cache of recent video shards for <1ms selective NACK retransmission. Shards are shared, so a NACK
 /// takes its handles and lets go of the lock before it sends. `Arc<Vec<u8>>` rather than `Arc<[u8]>`: the encoded
 /// datagram moves in without copying its bytes.
+struct CachedShard {
+    datagram: Arc<Vec<u8>>,
+    last_resent: Option<Instant>,
+}
+
 struct ShardRetransmitCache {
-    map: HashMap<(u32, u16), Arc<Vec<u8>>>,
+    map: HashMap<(u32, u16), CachedShard>,
     order: VecDeque<(u32, u16)>,
     capacity: usize,
 }
@@ -433,17 +515,53 @@ impl ShardRetransmitCache {
                 self.map.remove(&old);
             }
             self.order.push_back(key);
-            self.map.insert(key, datagram);
+            self.map.insert(key, CachedShard { datagram, last_resent: None });
         }
     }
 
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+
+    fn take_for_resend(
+        &mut self, frame_id: u32, shard_idx: u16, now: Instant, cooldown: Duration,
+    ) -> Option<Arc<Vec<u8>>> {
+        let shard = self.map.get_mut(&(frame_id, shard_idx))?;
+        if shard.last_resent.is_some_and(|last| now.saturating_duration_since(last) < cooldown) {
+            return None;
+        }
+        shard.last_resent = Some(now);
+        Some(Arc::clone(&shard.datagram))
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
     fn get(&self, frame_id: u32, shard_idx: u16) -> Option<Arc<Vec<u8>>> {
-        self.map.get(&(frame_id, shard_idx)).cloned()
+        self.map.get(&(frame_id, shard_idx)).map(|shard| Arc::clone(&shard.datagram))
     }
 }
 
 /// How many shards a session keeps for retransmission: about a second of video at 65-100 Mbps.
 const RETRANSMIT_CACHE_SHARDS: usize = 8192;
+const MAX_RESENDS_PER_NACK: usize = 16;
+
+fn record_frame_sent(
+    abr: &Mutex<AbrController>,
+    route_gen: &AtomicU64,
+    frame_route_gen: u64,
+    last_seq: u32,
+    bytes: usize,
+) {
+    // Migration holds this same lock while advancing the generation and resetting the flight window.
+    let mut abr = abr.lock().unwrap();
+    if route_gen.load(Ordering::Acquire) == frame_route_gen {
+        abr.on_frame_sent(last_seq, bytes, Instant::now());
+    }
+}
+
+fn audio_udp_payload_budget(remote: bool) -> usize {
+    if remote { 1072 } else { 1232 }
+}
 
 /// Something to do at most once per `period`, checked from a loop that wakes far more often.
 struct Every {
@@ -975,6 +1093,51 @@ fn verify_ctrl_tag(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VideoRestartKey {
+    session_id: u32,
+    source_generation: u64,
+}
+
+struct VideoRestart<T> {
+    pending: Option<(VideoRestartKey, mpsc::Receiver<T>)>,
+}
+
+impl<T: Send + 'static> VideoRestart<T> {
+    fn start(&mut self, key: VideoRestartKey, job: impl FnOnce() -> T + Send + 'static) -> std::io::Result<bool> {
+        if self.pending.is_some() {
+            return Ok(false);
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new().name("ds-video-heal".into()).spawn(move || {
+            let _ = tx.send(job());
+        })?;
+        self.pending = Some((key, rx));
+        Ok(true)
+    }
+
+    fn poll(&mut self, current: VideoRestartKey) -> Option<Result<T>> {
+        let (key, rx) = self.pending.as_ref()?;
+        let result = match rx.try_recv() {
+            Ok(result) => Ok(result),
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => Err(anyhow::anyhow!("Video restart worker ended without a result")),
+        };
+        let stale = *key != current;
+        self.pending = None;
+        if stale {
+            tokio::task::spawn_blocking(move || drop(result));
+            return None;
+        }
+        Some(result)
+    }
+}
+
+struct VideoReplacement {
+    source: video::VideoSource,
+    encoder: Result<(video::VideoEncoder, video::FrameSender)>,
+}
+
 struct ActiveSession {
     session_id: u32,
     /// The paired device the session is for; `None`: a client on the shared PSK.
@@ -1007,6 +1170,9 @@ struct ActiveSession {
     abr: Arc<Mutex<AbrController>>,
     encoder: Arc<Mutex<video::VideoEncoder>>,
     session_video_source: video::VideoSource,
+    video_source_generation: u64,
+    video_source_changed: bool,
+    video_restart: VideoRestart<Result<VideoReplacement>>,
     isolated_app: Option<app_isolation::IsolatedAppController>,
     isolated_window_attached: bool,
     isolated_audio_monitor: Option<String>,
@@ -1018,6 +1184,7 @@ struct ActiveSession {
     fps: u16,
     codec: VideoCodec,
     retransmit_cache: Arc<Mutex<ShardRetransmitCache>>,
+    route_gen: Arc<AtomicU64>,
     audio: Option<audio::AudioEncoder>,
     audio_tx: Option<audio::AudioQueue>,
     last_audio_heal: Instant,
@@ -1095,7 +1262,7 @@ impl ClientPath {
             self.newest_ping_us = self.newest_ping_us.max(sent_us);
             return false;
         }
-        if sent_us >= self.newest_ping_us && now.saturating_duration_since(self.heard_at) >= Self::QUIET {
+        if sent_us > self.newest_ping_us && now.saturating_duration_since(self.heard_at) >= Self::QUIET {
             self.force_move(now, sent_us);
             return true;
         }
@@ -1115,7 +1282,9 @@ impl ClientPath {
         let (ts, flags, tag) = decode_ping_ex(body)?;
         let elsewhere = *current != peer;
         let moved = if flags & PING_FLAG_MIGRATE != 0 && let Some(tag) = tag {
-            if verify_ping_migrate(auth_key, session_id, ts, flags, &tag) && ts >= self.newest_ping_us {
+            if verify_ping_migrate(auth_key, session_id, ts, flags, &tag)
+                && (ts > self.newest_ping_us || (!elsewhere && ts == self.newest_ping_us))
+            {
                 self.force_move(now, ts);
                 elsewhere
             } else {
@@ -1302,21 +1471,32 @@ impl InputOrderGuard {
 }
 
 const RELEASE_AFTER_INPUT_SILENCE: Duration = Duration::from_millis(700);
+const PRE_HELD_RELEASE_AFTER: Duration = Duration::from_secs(2);
 
 struct NativeInputFreshness {
     last_gamepad_at: Option<Instant>,
     gamepad_active: bool,
     last_kb_mouse_at: Instant,
     /// A Held snapshot confirms that the client repeats its keyboard and mouse state.
-    repeats_input: bool,
+    has_held: bool,
+    kb_mouse_watchdog_armed: bool,
 }
 
 impl NativeInputFreshness {
     fn new(now: Instant) -> Self {
-        Self { last_gamepad_at: None, gamepad_active: false, last_kb_mouse_at: now, repeats_input: false }
+        Self {
+            last_gamepad_at: None,
+            gamepad_active: false,
+            last_kb_mouse_at: now,
+            has_held: false,
+            kb_mouse_watchdog_armed: false,
+        }
     }
 
     fn record(&mut self, event: InputEvent, now: Instant) {
+        if !self.has_held && self.kb_mouse_watchdog_armed {
+            self.last_kb_mouse_at = now;
+        }
         match event {
             InputEvent::Gamepad(gamepad) => {
                 self.last_gamepad_at = Some(now);
@@ -1324,7 +1504,10 @@ impl NativeInputFreshness {
             }
             InputEvent::Key { .. } | InputEvent::Mouse { .. } | InputEvent::Held(_) => {
                 self.last_kb_mouse_at = now;
-                self.repeats_input |= matches!(event, InputEvent::Held(_));
+                self.has_held |= matches!(event, InputEvent::Held(_));
+                self.kb_mouse_watchdog_armed |= self.has_held
+                    || matches!(event, InputEvent::Key { pressed: true, .. })
+                    || matches!(event, InputEvent::Mouse { buttons, .. } if buttons != 0);
             }
         }
     }
@@ -1332,10 +1515,11 @@ impl NativeInputFreshness {
     fn poll(&mut self, now: Instant) -> (bool, bool) {
         let reset_gamepad = self.gamepad_active && self.last_gamepad_at
             .is_some_and(|at| now.saturating_duration_since(at) >= RELEASE_AFTER_INPUT_SILENCE);
-        let reset_kb_mouse = self.repeats_input
-            && now.saturating_duration_since(self.last_kb_mouse_at) >= RELEASE_AFTER_INPUT_SILENCE;
+        let timeout = if self.has_held { RELEASE_AFTER_INPUT_SILENCE } else { PRE_HELD_RELEASE_AFTER };
+        let reset_kb_mouse = self.kb_mouse_watchdog_armed
+            && now.saturating_duration_since(self.last_kb_mouse_at) >= timeout;
         self.gamepad_active &= !reset_gamepad;
-        self.repeats_input &= !reset_kb_mouse;
+        self.kb_mouse_watchdog_armed &= !reset_kb_mouse;
         (reset_gamepad, reset_kb_mouse)
     }
 }
@@ -1400,9 +1584,7 @@ impl QualityReport {
             }
             let _guard = Guard;
             #[cfg(target_os = "linux")]
-            if vram_guard::protect() {
-                log::info!("Asked the kernel to keep the encoder in video memory again");
-            }
+            vram_guard::refresh();
             log::info!(
                 "quality: game {game_fps} fps, stream {fps:.0} fps, target {:.0}M (low {:.0}M), rtt {rtt_ms:.1} ms, queue {} ms, loss {:.1}%, \
                  {} silent | longest wait: game {} ms, capture {} ms, GPU {} ms, {} held back | host {}{}",
@@ -1464,45 +1646,99 @@ impl ActiveSession {
         tokio::task::spawn_blocking(move || drop(self));
     }
 
-    fn restart_video_on(&mut self, new_source: video::VideoSource, reason: &str) {
+    fn change_video_source(&mut self, new_source: video::VideoSource) {
+        self.frame_tx.pause();
         self.session_video_source = new_source;
+        self.video_source_generation += 1;
+        self.video_source_changed = true;
+        self.last_heal_attempt = Instant::now() - Duration::from_secs(2);
+    }
+
+    fn video_restart_key(&self) -> VideoRestartKey {
+        VideoRestartKey { session_id: self.session_id, source_generation: self.video_source_generation }
+    }
+
+    fn restart_video(&mut self) {
+        if self.video_restart.pending.is_some() {
+            return;
+        }
         self.last_heal_attempt = Instant::now();
-        let cur_br = self
-            .abr
-            .lock()
-            .unwrap()
-            .decision(Instant::now())
-            .target_bitrate_kbps;
+        let abr = Arc::clone(&self.abr);
+        let cur_br = abr.lock().unwrap().decision(Instant::now()).target_bitrate_kbps;
+        let (codec, width, height, fps) = (self.codec, self.width, self.height, self.fps);
+        let source = self.session_video_source.clone();
+        let frame_tx = self.frame_tx.staged();
+        let frame_id_counter = Arc::clone(&self.frame_id_counter);
+        let key = self.video_restart_key();
         log::info!(
-            "Restarting video encoder for session {} ({reason}): {}x{}@{}Hz {} @ {} kbps",
-            self.session_id,
-            self.width,
-            self.height,
-            self.fps,
-            self.codec.name(),
-            cur_br
+            "Restarting video encoder for session {}: {width}x{height}@{fps}Hz {} @ {cur_br} kbps",
+            key.session_id,
+            codec.name(),
         );
-        self.encoder.lock().unwrap().stop();
-        match video::VideoEncoder::start(
-            &self.session_video_source,
-            self.codec,
-            self.width,
-            self.height,
-            self.fps,
-            cur_br,
-            self.frame_tx.clone(),
-            Arc::clone(&self.frame_id_counter),
-            Arc::clone(&self.abr),
-        ) {
-            Ok(mut new_enc) => {
-                new_enc.request_keyframe();
-                *self.encoder.lock().unwrap() = new_enc;
-            }
-            Err(e) => {
-                log::error!("Video encoder restart failed ({reason}; will retry in 2s): {e:?}");
-            }
+        let started = self.video_restart.start(key, move || {
+            #[cfg(target_os = "linux")]
+            let source = match source {
+                video::VideoSource::PipeWirePortal(capture) => {
+                    video::VideoSource::PipeWirePortal(Arc::new(capture.renegotiate()?))
+                }
+                other => other,
+            };
+            let encoder = video::VideoEncoder::start(
+                &source,
+                codec,
+                width,
+                height,
+                fps,
+                cur_br,
+                frame_tx.clone(),
+                frame_id_counter,
+                abr,
+            )
+            .and_then(|encoder| {
+                if codec == VideoCodec::Hevc10 {
+                    encoder.check_main10_startup()
+                } else {
+                    Ok(encoder)
+                }
+            })
+            .map(|encoder| (encoder, frame_tx));
+            Ok(VideoReplacement { source, encoder })
+        });
+        if let Err(e) = started {
+            log::error!("Could not start video restart worker: {e}");
         }
     }
+
+    fn poll_video_restart(&mut self) -> Option<video::VideoSource> {
+        let result = self.video_restart.poll(self.video_restart_key())?;
+        let VideoReplacement { source, encoder } = match result.and_then(|result| result) {
+            Ok(replacement) => replacement,
+            Err(e) => {
+                self.last_heal_attempt = Instant::now();
+                log::error!("Video recovery failed (will retry in 2s): {e:?}");
+                return None;
+            }
+        };
+
+        self.session_video_source = source.clone();
+        match encoder {
+            Ok((mut encoder, frame_tx)) => {
+                let request_keyframe = encoder.keyframe_request();
+                let old = std::mem::replace(&mut *self.encoder.lock().unwrap(), encoder);
+                frame_tx.activate();
+                self.frame_tx = frame_tx;
+                self.video_source_changed = false;
+                tokio::task::spawn_blocking(request_keyframe);
+                tokio::task::spawn_blocking(move || drop(old));
+            }
+            Err(e) => {
+                self.last_heal_attempt = Instant::now();
+                log::error!("Video encoder restart failed (will retry in 2s): {e:?}");
+            }
+        }
+        Some(source)
+    }
+
 }
 
 /// The session id travels in the clear, so it alone does not show who sent a packet: anyone who saw one could end
@@ -1601,11 +1837,10 @@ fn web_source(
     }
 }
 
-/// The output browsers capture next to `kwin`: a virtual display of ours by its name, else `--monitor` (or the main
-/// one).
+/// Follow the resolved KWin output when the Deck has a capture.
 #[cfg(target_os = "linux")]
-fn web_monitor_for(pinned: Option<&str>, kwin: Option<&kwin_capture::KwinCapture>) -> Option<String> {
-    kwin.filter(|k| k.virtual_output).map(|k| k.output_name.clone()).or_else(|| pinned.map(str::to_owned))
+fn web_monitor_for(pinned: Option<&str>, resolved: Option<&str>) -> Option<String> {
+    resolved.or(pinned).map(str::to_owned)
 }
 
 /// KWin's main output now.
@@ -1614,21 +1849,18 @@ fn kwin_main_output() -> Option<String> {
     kwin_capture::list_outputs().and_then(|list| list.order.into_iter().next())
 }
 
-/// `kscreen-doctor` on a short-lived thread of its own, which logs how it went: the main loop does not wait for it.
 #[cfg(target_os = "linux")]
-fn make_primary_in_background(output: &str) -> Result<()> {
+fn make_primary_in_background(output: &str, switch: display::PrimarySwitch) -> Result<()> {
     let output = output.to_owned();
     std::thread::Builder::new()
         .name("ds-primary".into())
         .spawn(move || {
-            // A monitor back in the meantime keeps its place: the virtual output is about to go anyway.
             if kwin_capture::list_outputs().is_some_and(|list| display::monitor_listed(&list.names, &output)) {
-                log::info!("A monitor is back: {output} is not made the main display");
+                log::info!("A monitor is back: keeping its primary display priority");
                 return;
             }
-            match display::kscreen_make_primary(&output) {
-                Ok(()) => log::info!("{output} is now the main display"),
-                Err(e) => log::warn!("Could not make {output} the main display: {e:#}"),
+            if let Err(e) = switch.run(display::kscreen_make_primary) {
+                log::warn!("Could not make {output} the main display: {e:#}");
             }
         })
         .context("could not start a thread for kscreen-doctor")?;
@@ -1657,6 +1889,8 @@ fn fallback_status(kwin_source: bool, kwin_guard: Option<&kwin_capture::KwinCapt
 #[cfg(target_os = "linux")]
 struct MonitorsOff {
     fallback: display::Fallback,
+    primary: Arc<Mutex<display::PrimaryState>>,
+    primary_restore: Option<tokio::task::JoinHandle<()>>,
     /// Which outputs KWin has, asked on a thread of its own. Without it the host reopens a closed capture as before.
     watch: Option<display::OutputWatch>,
     check: Every,
@@ -1680,13 +1914,31 @@ impl MonitorsOff {
         };
         MonitorsOff {
             fallback: display::Fallback::default(),
+            primary: Arc::new(Mutex::new({
+                let mut primary = display::PrimaryState::default();
+                if kwin_guard.is_some_and(|capture| !capture.virtual_output) {
+                    primary.remember_physical(kwin_main_output().as_deref());
+                }
+                primary
+            })),
+            primary_restore: None,
             watch,
             check: Every::new(Duration::from_millis(100), Instant::now()),
             // Started without a capture (no monitor): nothing closed, nothing to announce.
             was_closed: kwin_guard.is_none(),
-            web_monitor: Arc::new(Mutex::new(web_monitor_for(pinned, kwin_guard))),
+            web_monitor: Arc::new(Mutex::new(web_monitor_for(pinned, kwin_guard.map(|capture| capture.output_name.as_str())))),
             leaving: None,
         }
+    }
+
+    fn restore_primary_in_background(&mut self) {
+        if self.primary_restore.as_ref().is_some_and(|job| !job.is_finished()) {
+            return;
+        }
+        let primary = Arc::clone(&self.primary);
+        self.primary_restore = Some(tokio::task::spawn_blocking(move || {
+            restore_physical_primary(&primary);
+        }));
     }
 
     /// The virtual output that was let go is off KWin's list (or 3 s have passed): the desktop has its new layout.
@@ -1699,6 +1951,13 @@ impl MonitorsOff {
             return true;
         }
         false
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn restore_physical_primary(primary: &Mutex<display::PrimaryState>) {
+    if let Err(e) = primary.lock().unwrap_or_else(|p| p.into_inner()).restore(display::kscreen_make_primary) {
+        log::warn!("Could not restore the physical primary display: {e:#}");
     }
 }
 
@@ -1737,15 +1996,36 @@ fn follow_outputs(
         streaming,
     };
     let action = m.fallback.step(now, &view);
+    let restoring = m.primary_restore.as_ref().is_some_and(|job| !job.is_finished());
+    if action == display::Action::GoVirtual && restoring {
+        return false;
+    }
+    if !restoring && !matches!(showing, display::Showing::Virtual { .. }) {
+        // Retain the last known primary across the empty output list that triggers GoVirtual.
+        let main = latest.as_ref().and_then(|(_, list)| list.order.first().map(String::as_str));
+        m.primary.lock().unwrap_or_else(|p| p.into_inner()).remember_physical(main);
+    }
+    let primary_switch = std::cell::Cell::new(None);
     let leaving = kwin_guard.as_ref().filter(|k| k.virtual_output).map(|k| k.output_name.clone());
     let result = display::carry_out(
         &action,
         kwin_guard.as_ref(),
         pinned,
         config.virtual_size,
-        kwin_capture::open_kwin_screencast,
+        |target| {
+            let capture = kwin_capture::open_kwin_screencast(target)?;
+            if capture.virtual_output {
+                primary_switch.set(m.primary.lock().unwrap_or_else(|p| p.into_inner()).begin(&capture));
+            }
+            Ok(capture)
+        },
         kwin_main_output,
-        make_primary_in_background,
+        |name| {
+            if let Some(switch) = primary_switch.take() {
+                make_primary_in_background(name, switch)?;
+            }
+            Ok(())
+        },
     );
     m.fallback.done(&action, result.is_ok(), now);
     match result {
@@ -1757,20 +2037,25 @@ fn follow_outputs(
                 new_kwin.node_id
             );
             *video_source = video::VideoSource::PipeWireNode(new_kwin.node_id);
-            *m.web_monitor.lock().unwrap_or_else(|p| p.into_inner()) = web_monitor_for(pinned, Some(&new_kwin));
+            *m.web_monitor.lock().unwrap_or_else(|p| p.into_inner()) = web_monitor_for(pinned, Some(&new_kwin.output_name));
             if !new_kwin.virtual_output
                 && let Some(name) = leaving
             {
                 m.leaving = Some((name, now));
             }
             // Dropping the old capture closes it, and a virtual output with it: KWin moves the windows back.
+            let physical = !new_kwin.virtual_output;
             *kwin_guard = Some(new_kwin);
+            if physical {
+                m.restore_primary_in_background();
+            }
             true
         }
         Ok(Some(display::Change::Drop)) => {
             log::info!("Monitors-off streaming: the virtual display goes, with no monitor to show instead");
             *kwin_guard = None;
-            *m.web_monitor.lock().unwrap_or_else(|p| p.into_inner()) = pinned.map(str::to_owned);
+            m.restore_primary_in_background();
+            *m.web_monitor.lock().unwrap_or_else(|p| p.into_inner()) = web_monitor_for(pinned, None);
             false
         }
         Ok(None) => false,
@@ -2377,9 +2662,7 @@ async fn run_host() -> Result<()> {
     }
     gstreamer::init().context("Failed to initialize GStreamer")?;
     #[cfg(target_os = "linux")]
-    if vram_guard::protect() {
-        log::info!("The kernel will keep the encoder in video memory when a game fills the card");
-    }
+    let _vram_guard = vram_guard::protect();
 
     let psk = load_or_create_psk(args.psk.clone())?;
     // Each paired device's own key; clients on the shared PSK keep working.
@@ -2669,10 +2952,9 @@ async fn run_host() -> Result<()> {
                 if effects.config_changed {
                     run.follow(&host_config);
                     *launcher_host_name.lock().unwrap_or_else(|e| e.into_inner()) = host_config.host_name.clone();
-                    // Browsers capture the new monitor from their next stream; the Deck's capture moves to it at the
-                    // next change of outputs (`follow_outputs` reads the pin each time).
+                    // Keep browser capture aligned with the Deck while follow_outputs resolves the new pin.
                     *monitors_off.web_monitor.lock().unwrap_or_else(|p| p.into_inner()) =
-                        web_monitor_for(run.monitor.as_deref(), kwin_guard.as_ref());
+                        web_monitor_for(run.monitor.as_deref(), kwin_guard.as_ref().map(|capture| capture.output_name.as_str()));
                 }
                 let _ = reply.try_send(answer);
             }
@@ -2774,10 +3056,7 @@ async fn run_host() -> Result<()> {
                         #[cfg(not(target_os = "linux"))]
                         let _ = (rect, desktop);
                         #[cfg(target_os = "linux")]
-                        s.restart_video_on(
-                            video::VideoSource::PipeWireNode(node_id),
-                            "isolated window attached",
-                        );
+                        s.change_video_source(video::VideoSource::PipeWireNode(node_id));
                         #[cfg(not(target_os = "linux"))]
                         let _ = (node_id, title);
                     }
@@ -2801,39 +3080,39 @@ async fn run_host() -> Result<()> {
                         if let Some(ref mut inp) = virtual_input {
                             inp.reset_all();
                         }
-                        s.restart_video_on(
-                            video::VideoSource::WaitingApp {
-                                title: format!("{app_name} closed"),
-                                detail: "Hold LB+RB+A (or Ctrl+Shift+L) for Launcher, or wait if game restarts".into(),
-                            },
-                            "isolated window closed",
-                        );
+                        s.change_video_source(video::VideoSource::WaitingApp {
+                            title: format!("{app_name} closed"),
+                            detail: "Hold LB+RB+A (or Ctrl+Shift+L) for Launcher, or wait if game restarts".into(),
+                        });
                     }
                 }
             }
         }
 
-        // Self-healing video pipeline watchdog: if KWin renegotiates a DRM modifier or PipeWire stalls
-        // for >1.5s, restart ONLY the VideoEncoder seamlessly in <50ms (zero disconnect, zero audio drop!)
-        if watchdog_due && let Some(ref mut s) = session {
+        if let Some(ref mut s) = session {
             let isolated = s.is_isolated_video();
-            let desktop_reopened = !isolated && kwin_reopened;
-            let desktop_closed = !isolated && kwin_is_closed;
-            if desktop_reopened {
-                s.session_video_source = video_source.clone();
+            if !isolated && kwin_reopened {
+                s.change_video_source(video_source.clone());
                 #[cfg(target_os = "linux")]
                 if let Some(size) = kwin_guard.as_ref().and_then(|k| k.size) {
                     (s.width, s.height) = fit_stream_size(s.requested_size, size);
                 }
             }
-            if !desktop_closed
-                && (desktop_reopened || s.last_heal_attempt.elapsed() >= Duration::from_secs(2))
+
+            let recovered_source = s.poll_video_restart();
+            #[cfg(target_os = "linux")]
+            if let Some(source @ video::VideoSource::PipeWirePortal(_)) = recovered_source {
+                video_source = source;
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = recovered_source;
+
+            if watchdog_due
+                && (isolated || !kwin_is_closed)
+                && s.last_heal_attempt.elapsed() >= Duration::from_secs(2)
+                && (s.video_source_changed || s.encoder.lock().unwrap().needs_restart())
             {
-                let needs_heal = desktop_reopened || s.encoder.lock().unwrap().needs_restart();
-                if needs_heal {
-                    let src = s.session_video_source.clone();
-                    s.restart_video_on(src, "video pipeline self-heal");
-                }
+                s.restart_video();
             }
         }
 
@@ -2983,8 +3262,9 @@ async fn run_host() -> Result<()> {
                         let peer_is_remote = host_endpoints.is_overlay_ip(peer.ip())
                             || !host_endpoints.is_local_peer(peer.ip());
                         let mut abr = s.abr.lock().unwrap();
-                        abr.on_route_change(now, None);
-                        abr.set_remote_peer(peer_is_remote);
+                        s.route_gen.fetch_add(1, Ordering::AcqRel);
+                        abr.on_route_change_for(peer_is_remote);
+                        s.retransmit_cache.lock().unwrap().clear();
                         drop(abr);
                         log::info!("Client moved: {old_addr} -> {peer} (remote={peer_is_remote})");
                     }
@@ -3089,9 +3369,10 @@ async fn run_host() -> Result<()> {
 
                 // With every monitor off in Desktop mode, make the virtual display now so the encoder starts at its size.
                 #[cfg(target_os = "linux")]
-                if launched_app.is_none() && kwin_source {
+                let created_virtual = if launched_app.is_none() && kwin_source {
                     let pinned = run.monitor.as_deref();
-                    follow_outputs(&mut monitors_off, pinned, &host_config, true, &mut kwin_guard, &mut video_source);
+                    let replaced =
+                        follow_outputs(&mut monitors_off, pinned, &host_config, true, &mut kwin_guard, &mut video_source);
                     if kwin_guard.is_none() {
                         log::warn!(
                             "No picture for {peer}: no monitor, and no virtual display (monitors-off streaming {})",
@@ -3099,7 +3380,10 @@ async fn run_host() -> Result<()> {
                         );
                         continue;
                     }
-                }
+                    replaced && kwin_guard.as_ref().is_some_and(|k| k.virtual_output)
+                } else {
+                    false
+                };
 
                 let width = hello.width.clamp(640, 2560);
                 let height = hello.height.clamp(400, 1600);
@@ -3178,6 +3462,15 @@ async fn run_host() -> Result<()> {
                     abr.seed_initial_rtt_us(rtt_us, Instant::now());
                 }
                 let abr = Arc::new(Mutex::new(abr));
+                #[cfg(target_os = "linux")]
+                let mut rollback_startup = || {
+                    let browser = web_server.as_ref().is_some_and(|w| w.is_streaming());
+                    if display::rollback_virtual(created_virtual, browser) {
+                        kwin_guard = None;
+                        monitors_off.restore_primary_in_background();
+                        *monitors_off.web_monitor.lock().unwrap_or_else(|p| p.into_inner()) = run.monitor.clone();
+                    }
+                };
                 let encoder = match video::VideoEncoder::start(
                     &session_video_source,
                     codec,
@@ -3211,12 +3504,16 @@ async fn run_host() -> Result<()> {
                             Ok(enc) => Arc::new(Mutex::new(enc)),
                             Err(e2) => {
                                 log::error!("Failed to start fallback HEVC encoder: {e2:?}");
+                                #[cfg(target_os = "linux")]
+                                rollback_startup();
                                 continue;
                             }
                         }
                     }
                     Err(e) => {
                         log::error!("Failed to start video encoder: {e:?}");
+                        #[cfg(target_os = "linux")]
+                        rollback_startup();
                         continue;
                     }
                 };
@@ -3235,12 +3532,14 @@ async fn run_host() -> Result<()> {
                 let retransmit_cache = Arc::new(Mutex::new(ShardRetransmitCache::new(RETRANSMIT_CACHE_SHARDS)));
                 let stop_flag = Arc::new(AtomicBool::new(false));
                 let client_addr_shared = Arc::new(Mutex::new(peer));
+                let route_gen = Arc::new(AtomicU64::new(0));
 
                 // Spawn A-MPDU-batched, zero-spin `sendmmsg` video sender thread + immediate per-batch NACK cache
                 let start_video = || {
                     let sock = Arc::clone(&socket);
                     let abr_c = Arc::clone(&abr);
                     let cache_c = Arc::clone(&retransmit_cache);
+                    let route_gen_c = Arc::clone(&route_gen);
                     let stop_c = Arc::clone(&stop_flag);
                     let peer_c = Arc::clone(&client_addr_shared);
                     let endpoints_c = host_endpoints.clone();
@@ -3256,6 +3555,8 @@ async fn run_host() -> Result<()> {
                             let mut pacer = FramePacer::new(fps);
                             let mut packet_seq = 1u32;
                             let mut sent_keyframe = false;
+                            let mut wan_next_batch = None;
+                            let mut pacer_route_gen = 0;
 
                             while !stop_c.load(Ordering::Relaxed) {
                                 let frame = match frame_rx.recv_timeout(Duration::from_millis(50)) {
@@ -3268,10 +3569,10 @@ async fn run_host() -> Result<()> {
                                 }
                                 let frame_id = frame.frame_id;
 
-                                let (dst, decision, wire_kbps) = {
+                                let (dst, decision, wire_kbps, frame_route_gen) = {
                                     let dst = peer_c.lock().unwrap();
                                     let guard = abr_c.lock().unwrap();
-                                    (*dst, guard.decision(Instant::now()), guard.wire_kbps())
+                                    (*dst, guard.decision(Instant::now()), guard.wire_kbps(), route_gen_c.load(Ordering::Acquire))
                                 };
                                 let dst_is_lan = endpoints_c.is_local_peer(dst.ip());
                                 let max_payload = if decision.link_class == LinkClass::RemoteWan
@@ -3302,8 +3603,14 @@ async fn run_host() -> Result<()> {
                                     }
                                 };
 
+                                if pacer_route_gen != frame_route_gen {
+                                    pacer = FramePacer::new(fps);
+                                    pacer_route_gen = frame_route_gen;
+                                    wan_next_batch = None;
+                                }
+                                let wan = decision.link_class == LinkClass::RemoteWan;
                                 let total_shards = shards.len();
-                                let (frame_start, plan) = pacer.plan_frame_paced(
+                                let (mut frame_start, plan) = pacer.plan_frame_paced(
                                     total_shards,
                                     decision.link_class,
                                     frame.is_keyframe,
@@ -3317,6 +3624,13 @@ async fn run_host() -> Result<()> {
                                 };
                                 let frame_len = frame.data.len() as u32;
 
+                                if wan {
+                                    if let Some(deadline) = wan_next_batch {
+                                        frame_start = frame_start.max(deadline);
+                                    }
+                                } else {
+                                    wan_next_batch = None;
+                                }
                                 FramePacer::sleep_until(frame_start);
                                 let mut next_send = frame_start;
                                 let mut sent_bytes = 0usize;
@@ -3325,15 +3639,13 @@ async fn run_host() -> Result<()> {
                                 let batch_size = plan.batch_size.max(1);
                                 let mut shard_iter = shards.into_iter().enumerate();
                                 for batch_i in 0..total_shards.div_ceil(batch_size) {
-                                    if stop_c.load(Ordering::Relaxed) {
-                                        break;
-                                    }
                                     if batch_i > 0 && !plan.batch_spacing.is_zero() {
-                                        next_send += plan.batch_spacing;
                                         FramePacer::sleep_until(next_send);
-                                        if stop_c.load(Ordering::Relaxed) {
-                                            break;
-                                        }
+                                    }
+                                    if stop_c.load(Ordering::Relaxed)
+                                        || route_gen_c.load(Ordering::Acquire) != frame_route_gen
+                                    {
+                                        break;
                                     }
                                     let send_time_us = epoch.elapsed().as_micros() as u32;
                                     let mut batch_pkts: Vec<(u16, Arc<Vec<u8>>)> =
@@ -3362,15 +3674,35 @@ async fn run_host() -> Result<()> {
                                         sent_bytes +=
                                             send_udp_batch(&sock, dst, &slices[..group.len()]);
                                     }
-                                    // Insert IMMEDIATELY after sending each batch so early NACKs NEVER miss the cache!
-                                    cache_c.lock().unwrap().insert_batch(frame_id, batch_pkts);
+                                    // Publish each batch immediately, unless migration has invalidated its route.
+                                    let mut cache = cache_c.lock().unwrap();
+                                    if route_gen_c.load(Ordering::Acquire) != frame_route_gen {
+                                        break;
+                                    }
+                                    let shard_count = batch_pkts.len();
+                                    cache.insert_batch(frame_id, batch_pkts);
+                                    drop(cache);
+                                    if wan {
+                                        // Reserve the last batch's wire time even if this was a single-batch frame.
+                                        let bits = (shard_count * (REMOTE_SHARD_PAYLOAD + VIDEO_SHARD_OVERHEAD) * 8) as u64;
+                                        let spacing = if batch_i + 1 == total_shards.div_ceil(batch_size) {
+                                            Duration::from_nanos((bits * 1_000_000).div_ceil(u64::from(wire_kbps.max(1))))
+                                        } else {
+                                            plan.batch_spacing
+                                        };
+                                        next_send = streamdeck_proto::pacer::rebase_deadline(
+                                            Instant::now(), next_send + spacing, spacing,
+                                        );
+                                        wan_next_batch = Some(next_send);
+                                    } else {
+                                        next_send += plan.batch_spacing;
+                                    }
                                 }
                                 if sent_bytes > 0 {
                                     sent_keyframe |= frame.is_keyframe;
-                                    abr_c.lock().unwrap().on_frame_sent(
-                                        packet_seq.wrapping_sub(1),
-                                        sent_bytes,
-                                        Instant::now(),
+                                    record_frame_sent(
+                                        &abr_c, &route_gen_c, frame_route_gen,
+                                        packet_seq.wrapping_sub(1), sent_bytes,
                                     );
                                 }
                             }
@@ -3381,6 +3713,8 @@ async fn run_host() -> Result<()> {
                     Ok(thread) => thread,
                     Err(e) => {
                         log::warn!("Could not start stream for {peer}: {e}");
+                        #[cfg(target_os = "linux")]
+                        rollback_startup();
                         continue;
                     }
                 };
@@ -3398,22 +3732,33 @@ async fn run_host() -> Result<()> {
                     let sock = Arc::clone(&socket);
                     let stop_c = Arc::clone(&stop_flag);
                     let peer_c = Arc::clone(&client_addr_shared);
+                    let endpoints_c = host_endpoints.clone();
                     match std::thread::Builder::new().name("ds-audio-tx".into()).spawn(move || {
-                        let mut previous = None;
+                        let mut previous: Option<audio::CapturedAudio> = None;
+                        let mut warn_oversize = Every::new(Duration::from_secs(5), Instant::now());
                         while !stop_c.load(Ordering::Relaxed) {
                             let Some(frame) = audio_rx.recv_timeout(Duration::from_millis(50)) else {
                                 previous = None;
                                 continue;
                             };
-                            let pkt = encode_audio_frame_redundant(
+                            let dst = *peer_c.lock().unwrap();
+                            let remote = endpoints_c.is_overlay_ip(dst.ip()) || !endpoints_c.is_local_peer(dst.ip());
+                            let budget = audio_udp_payload_budget(remote);
+                            match streamdeck_proto::packet::encode_session_audio_frame_bounded(
                                 session_id,
                                 frame.seq,
-                                frame.sent_us,
+                                u64::from(frame.sent_us),
                                 &frame.opus,
+                                previous.as_ref().map_or(frame.seq, |prev| prev.seq),
                                 frame.redundant(previous.as_ref()),
-                            );
-                            let dst = *peer_c.lock().unwrap();
-                            let _ = sock.send_to(&pkt, dst);
+                                budget,
+                            ) {
+                                Ok(pkt) => { let _ = sock.send_to(&pkt, dst); }
+                                Err(e) if warn_oversize.due(Instant::now()) => {
+                                    log::warn!("Dropping audio frame exceeding {budget}-byte UDP payload: {e}");
+                                }
+                                Err(_) => {}
+                            }
                             previous = Some(frame);
                         }
                     }) {
@@ -3493,6 +3838,9 @@ async fn run_host() -> Result<()> {
                     abr,
                     encoder,
                     session_video_source,
+                    video_source_generation: 0,
+                    video_source_changed: false,
+                    video_restart: VideoRestart { pending: None },
                     isolated_app,
                     isolated_window_attached: false,
                     isolated_audio_monitor: None,
@@ -3504,6 +3852,7 @@ async fn run_host() -> Result<()> {
                     fps,
                     codec,
                     retransmit_cache,
+                    route_gen,
                     audio,
                     audio_tx: audio_tx_opt,
                     last_audio_heal,
@@ -3572,39 +3921,30 @@ async fn run_host() -> Result<()> {
             }
 
             PacketType::Nack => {
-                // Only to the client's own address: a request is a few bytes, the shards it asks for up to hundreds
-                // of times as many. Cap and pace chunks so a single NACK never dumps a 71 KB burst onto a WAN queue.
+                // Retransmissions belong to the active route and share one bounded, non-sleeping dispatch.
                 if let Some(ref mut s) = session
-                    && s.accepts_peer(pkt_sid, peer, now)
+                    && s.sent_by(pkt_sid, peer)
                     && let Ok((frame_id, missing_shards)) = decode_nack(body)
                 {
-                    s.last_activity = Instant::now();
-                    let dst = peer;
-                    // Only the handles under the lock: the video thread inserts into it after every batch.
-                    let mut shards: Vec<Arc<Vec<u8>>> = {
-                        let cache = s.retransmit_cache.lock().unwrap();
+                    s.last_activity = now;
+                    let cooldown = (Duration::from_micros(u64::from(s.last_rtt_us)) / 2)
+                        .clamp(Duration::from_millis(8), Duration::from_millis(40));
+                    let shards: Vec<_> = {
+                        let mut cache = s.retransmit_cache.lock().unwrap();
                         missing_shards
                             .into_iter()
-                            .filter_map(|idx| cache.get(frame_id, idx))
-                            .take(EFFECTIVE_NACK_SHARDS)
+                            .filter_map(|idx| cache.take_for_resend(frame_id, idx, now, cooldown))
+                            .take(MAX_RESENDS_PER_NACK)
                             .collect()
                     };
-                    let resent = shards.len();
-                    if resent > 0 {
-                        let mut bytes = 0usize;
-                        for (i, chunk) in shards.chunks(16).enumerate() {
-                            if i > 0 {
-                                std::thread::sleep(Duration::from_micros(250));
-                            }
-                            let to_send: Vec<&[u8]> = chunk.iter().map(|p| &p[..]).collect();
-                            bytes += send_udp_batch(&socket, dst, &to_send);
-                        }
+                    if !shards.is_empty() {
+                        let to_send: Vec<_> = shards.iter().map(|p| &p[..]).collect();
+                        let bytes = send_udp_batch(&socket, peer, &to_send);
                         if bytes > 0 {
                             s.abr.lock().unwrap().on_retransmit(bytes);
                         }
                     }
-                    shards.clear();
-                    log::debug!("NACK frame={frame_id}: retransmitted {resent} shards");
+                    log::debug!("NACK frame={frame_id}: dispatched {} shards", shards.len());
                 }
             }
 
@@ -3819,6 +4159,8 @@ async fn run_host() -> Result<()> {
     {
         drop(control_server);
         drop(web_server);
+        drop(kwin_guard.take());
+        restore_physical_primary(&monitors_off.primary);
         if let Some(stopping) = web_stopping
             && stopping.join().is_err()
         {
@@ -3856,6 +4198,134 @@ mod tests {
     use std::os::fd::AsRawFd;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    struct PskTestDir(std::path::PathBuf);
+
+    impl PskTestDir {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "streamdeck-psk-test-{}-{:016x}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for PskTestDir {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn existing_psk_and_directory_permissions_are_migrated() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = PskTestDir::new();
+        let path = dir.0.join("psk");
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&path, "existing-key\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert_eq!(super::load_or_create_psk_at(&path).unwrap(), "existing-key");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn psk_symlinks_are_refused_including_dangling_links() {
+        let dir = PskTestDir::new();
+        let target = dir.0.join("target");
+        let path = dir.0.join("psk");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(super::load_or_create_psk_at(&path).is_err());
+        assert!(!target.exists());
+
+        std::fs::write(&target, "untouched").unwrap();
+        assert!(super::load_or_create_psk_at(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
+    }
+
+    #[test]
+    fn concurrent_psk_startups_agree_on_one_persisted_key() {
+        const STARTUPS: usize = 16;
+        let dir = PskTestDir::new();
+        let parent = dir.0.join("streamdeck");
+        let path = parent.join("psk");
+        let barrier = std::sync::Barrier::new(STARTUPS);
+        let keys = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..STARTUPS)
+                .map(|_| scope.spawn(|| {
+                    barrier.wait();
+                    super::load_or_create_psk_at(&path).unwrap()
+                }))
+                .collect();
+            workers.into_iter().map(|worker| worker.join().unwrap()).collect::<Vec<_>>()
+        });
+
+        let persisted = std::fs::read_to_string(path).unwrap();
+        assert_eq!(persisted.trim().len(), 24);
+        assert!(keys.iter().all(|key| key == persisted.trim()));
+        assert_eq!(std::fs::read_dir(parent).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn video_restart_rejects_duplicates_even_after_source_changes() {
+        let mut restart = super::VideoRestart { pending: None };
+        let key = super::VideoRestartKey { session_id: 5, source_generation: 1 };
+        let next = super::VideoRestartKey { source_generation: 2, ..key };
+        let (release, wait) = std::sync::mpsc::channel();
+        assert!(restart.start(key, move || wait.recv().unwrap()).unwrap());
+        assert!(!restart.start(key, || panic!("duplicate restart")).unwrap());
+        assert!(!restart.start(next, || panic!("overlapping source restart")).unwrap());
+        release.send(()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn video_restart_discards_results_for_another_session_or_generation() {
+        let original = super::VideoRestartKey { session_id: 5, source_generation: 1 };
+        for current in [
+            super::VideoRestartKey { session_id: 6, ..original },
+            super::VideoRestartKey { source_generation: 2, ..original },
+        ] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(5).unwrap();
+            let mut restart = super::VideoRestart { pending: Some((original, rx)) };
+            assert!(restart.poll(current).is_none());
+            assert!(restart.pending.is_none());
+        }
+    }
+
+    #[test]
+    fn delayed_video_restart_allows_udp_loop_to_make_progress() {
+        let mut restart = super::VideoRestart { pending: None };
+        let key = super::VideoRestartKey { session_id: 5, source_generation: 1 };
+        let (release, wait) = std::sync::mpsc::channel();
+        assert!(restart.start(key, move || wait.recv_timeout(Duration::from_secs(2)).unwrap()).unwrap());
+
+        let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        receiver.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        sender.send_to(b"ping", receiver.local_addr().unwrap()).unwrap();
+        assert!(restart.poll(key).is_none());
+        let mut packet = [0; 8];
+        let (len, _) = receiver.recv_from(&mut packet).unwrap();
+        assert_eq!(&packet[..len], b"ping");
+        release.send(42).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(result) = restart.poll(key) {
+                assert_eq!(result.unwrap(), 42);
+                break;
+            }
+            assert!(Instant::now() < deadline, "restart worker never returned");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 
     /// A pipeline stand-in that reports which thread dropped it.
     struct Pipeline {
@@ -4129,6 +4599,32 @@ mod tests {
     }
 
     #[test]
+    fn first_backup_wins_each_migration_timestamp() {
+        use streamdeck_proto::packet::{PONG_FLAG_ROUTE_ACTIVE, encode_ping_migrate};
+        let now = Instant::now();
+        let old = "127.0.0.1:40000".parse().unwrap();
+        let a = "127.0.0.1:40001".parse().unwrap();
+        let b = "127.0.0.1:40002".parse().unwrap();
+        for (first, second) in [(a, b), (b, a)] {
+            let mut current = old;
+            let mut path = ClientPath::new(now);
+            for (peer, ts, active, previous) in [
+                (first, 100, PONG_FLAG_ROUTE_ACTIVE, Some(old)),
+                (second, 100, 0, None),
+                (first, 100, PONG_FLAG_ROUTE_ACTIVE, None),
+                (second, 101, PONG_FLAG_ROUTE_ACTIVE, Some(first)),
+            ] {
+                let packet = encode_ping_migrate(7, ts, "paired");
+                let (_, sid, body) = parse_header(&packet).unwrap();
+                assert_eq!(path.route_ping(now, peer, &mut current, sid, "paired", body).unwrap(),
+                    (ts, active, previous));
+                assert_eq!(current, if ts == 100 { first } else { second });
+            }
+            assert!(!path.ping(now + ClientPath::QUIET, 101, true));
+        }
+    }
+
+    #[test]
     fn authenticated_ping_moves_the_stream_and_marks_its_pong_active() {
         use streamdeck_proto::packet::{PONG_FLAG_ROUTE_ACTIVE, decode_pong_flags, encode_ping_migrate};
         let now = Instant::now();
@@ -4380,6 +4876,102 @@ mod tests {
         let af41 = 34 << 2;
         assert_eq!(received_class(&v4), af41, "IPv4");
         assert_eq!(received_class(&v6), af41, "IPv6");
+    }
+
+    #[test]
+    fn stale_route_frames_do_not_fill_the_new_flight_window() {
+        use super::{AbrController, AtomicU64, Mutex, Ordering, record_frame_sent};
+
+        let abr = Mutex::new(AbrController::new(12_000, 2_000, 24_000, 60));
+        let route_gen = AtomicU64::new(0);
+        {
+            let mut abr = abr.lock().unwrap();
+            route_gen.fetch_add(1, Ordering::AcqRel);
+            abr.on_route_change_for(true);
+        }
+        for seq in 1..=4 {
+            record_frame_sent(&abr, &route_gen, 0, seq, 1_000_000);
+        }
+        assert!(abr.lock().unwrap().may_encode(Instant::now()));
+        for seq in 5..=8 {
+            record_frame_sent(&abr, &route_gen, 1, seq, 1_000_000);
+        }
+        assert!(!abr.lock().unwrap().may_encode(Instant::now()));
+    }
+
+    #[test]
+    fn nack_coalesces_each_shard_until_its_cooldown_expires() {
+        let mut cache = ShardRetransmitCache::new(4);
+        cache.insert_batch(1, vec![(0, Arc::new(vec![10])), (1, Arc::new(vec![11]))]);
+        let now = Instant::now();
+        let cooldown = Duration::from_millis(20);
+        assert!(cache.take_for_resend(1, 0, now, cooldown).is_some());
+        assert!(cache.take_for_resend(1, 0, now, cooldown).is_none());
+        assert!(cache.take_for_resend(1, 1, now, cooldown).is_some());
+        assert!(cache.take_for_resend(1, 0, now + cooldown - Duration::from_millis(1), cooldown).is_none());
+        assert!(cache.take_for_resend(1, 0, now + cooldown, cooldown).is_some());
+    }
+
+    #[test]
+    fn audio_datagrams_respect_lan_and_remote_payload_budgets() {
+        use super::{audio_udp_payload_budget, encode_session_audio_frame_bounded};
+        use streamdeck_proto::packet::HEADER_LEN;
+
+        let lan = audio_udp_payload_budget(false);
+        let remote = audio_udp_payload_budget(true);
+        assert_eq!((lan, remote), (1232, 1072));
+        let opus = vec![0; 560];
+        let encode = |budget| encode_session_audio_frame_bounded(1, 2, 3, &opus, 1, Some(&opus), budget);
+        assert_eq!(encode(lan).unwrap().len(), HEADER_LEN + 10 + 2 * opus.len());
+        assert_eq!(encode(remote).unwrap().len(), HEADER_LEN + 8 + opus.len());
+        for budget in [lan, remote] {
+            let mut primary = vec![0; budget - HEADER_LEN - 8];
+            assert_eq!(
+                encode_session_audio_frame_bounded(1, 2, 3, &primary, 1, Some(&opus), budget).unwrap().len(),
+                budget
+            );
+            primary.push(0);
+            assert!(encode_session_audio_frame_bounded(1, 2, 3, &primary, 1, None, budget).is_err());
+        }
+    }
+
+    #[test]
+    fn pre_held_presses_expire_and_first_snapshot_switches_to_held_watchdog() {
+        use super::PRE_HELD_RELEASE_AFTER;
+
+        let now = Instant::now();
+        let key = InputEvent::Key { linux_keycode: 30, pressed: true };
+        let mouse = InputEvent::Mouse { dx: 0, dy: 0, wheel_y: 0, buttons: 1, at: None };
+        for press in [key, mouse] {
+            let mut freshness = NativeInputFreshness::new(now);
+            freshness.record(press, now);
+            let refresh = now + Duration::from_secs(1);
+            freshness.record(InputEvent::Gamepad(GamepadState::default()), refresh);
+            assert_eq!(freshness.poll(now + PRE_HELD_RELEASE_AFTER), (false, false));
+            assert_eq!(freshness.poll(refresh + PRE_HELD_RELEASE_AFTER), (false, true));
+            assert_eq!(freshness.poll(refresh + 2 * PRE_HELD_RELEASE_AFTER), (false, false));
+        }
+
+        let mut freshness = NativeInputFreshness::new(now);
+        freshness.record(key, now);
+        let mut held = HeldInput::default();
+        held.set_key(30, true);
+        for tick in 1..=30 {
+            let at = now + Duration::from_millis(tick * 100);
+            freshness.record(InputEvent::Held(held), at);
+            assert_eq!(freshness.poll(at), (false, false));
+        }
+        assert_eq!(freshness.poll(now + Duration::from_millis(3700)), (false, true));
+    }
+
+    #[test]
+    fn browser_capture_prefers_resolved_output_to_unavailable_pin() {
+        use super::web_monitor_for;
+
+        assert_eq!(web_monitor_for(Some("missing"), Some("DP-2")).as_deref(), Some("DP-2"));
+        assert_eq!(web_monitor_for(None, Some("Virtual-StreamDeck")).as_deref(), Some("Virtual-StreamDeck"));
+        assert_eq!(web_monitor_for(Some("DP-2"), None).as_deref(), Some("DP-2"));
+        assert_eq!(web_monitor_for(None, None), None);
     }
 
     #[test]

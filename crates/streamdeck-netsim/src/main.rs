@@ -13,7 +13,7 @@ use std::collections::{BinaryHeap, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum Profile {
@@ -137,7 +137,10 @@ impl Profile {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "streamdeck-netsim", about = "Reproducible Wi-Fi link simulator for StreamDeck")]
+#[command(
+    name = "streamdeck-netsim",
+    about = "Reproducible Wi-Fi link simulator for StreamDeck"
+)]
 struct Args {
     /// Port the client connects to
     #[arg(long, default_value_t = 48900)]
@@ -149,9 +152,12 @@ struct Args {
     profile: Profile,
     #[arg(long, default_value_t = 1)]
     seed: u64,
-    /// Stop after N seconds (measured from the first client packet) and print a summary
+    /// Stop after N seconds (measured from the first media packet) and print a summary
     #[arg(long, default_value_t = 3600)]
     secs: u64,
+    /// Append the media clock origin for the local benchmark runner.
+    #[arg(long)]
+    bench_timing: bool,
 }
 
 /// xorshift64*: tiny, seedable, good enough for a link model.
@@ -198,11 +204,18 @@ impl Ord for ScheduledPkt {
 struct Wire {
     q: Mutex<(BinaryHeap<Reverse<ScheduledPkt>>, u64)>,
     cv: Condvar,
+    #[cfg(test)]
+    waiting_for_deadline: AtomicBool,
 }
 
 impl Wire {
     fn new() -> Arc<Self> {
-        Arc::new(Self { q: Mutex::new((BinaryHeap::new(), 0)), cv: Condvar::new() })
+        Arc::new(Self {
+            q: Mutex::new((BinaryHeap::new(), 0)),
+            cv: Condvar::new(),
+            #[cfg(test)]
+            waiting_for_deadline: AtomicBool::new(false),
+        })
     }
 
     fn push(&self, at: Instant, data: Vec<u8>, dst: SocketAddr) {
@@ -213,24 +226,31 @@ impl Wire {
         self.cv.notify_one();
     }
 
+    fn wake_for_shutdown(&self) {
+        // Pair with the lock held by run between checking stop and entering the wait.
+        let _guard = self.q.lock().unwrap();
+        self.cv.notify_one();
+    }
+
     fn run(&self, sock: &UdpSocket, stop: &AtomicBool) {
         low_timer_slack();
+        let mut guard = self.q.lock().unwrap();
         while !stop.load(Ordering::Relaxed) {
-            let guard = self.q.lock().unwrap();
             let Some(Reverse(head)) = guard.0.peek() else {
-                let _ = self.cv.wait_timeout(guard, Duration::from_millis(20)).unwrap();
+                guard = self.cv.wait(guard).unwrap();
                 continue;
             };
-            let at = head.at;
-            let now = Instant::now();
-            if at > now {
-                drop(guard);
-                std::thread::sleep((at - now).min(Duration::from_millis(20)));
+            let remaining = head.at.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                #[cfg(test)]
+                self.waiting_for_deadline.store(true, Ordering::Relaxed);
+                (guard, _) = self.cv.wait_timeout(guard, remaining).unwrap();
                 continue;
             }
+            let pkt = guard.0.pop().unwrap().0;
             drop(guard);
-            let pkt = self.q.lock().unwrap().0.pop().unwrap().0;
             let _ = sock.send_to(&pkt.data, pkt.dst);
+            guard = self.q.lock().unwrap();
         }
     }
 }
@@ -253,13 +273,25 @@ struct Second {
 }
 
 fn is_timeout(e: &std::io::Error) -> bool {
-    matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
+}
+
+// StreamDeck v2 clear header: magic, version, type, and session ID.
+fn observe_media(start: &mut Option<Instant>, packet: &[u8], now: Instant) -> Option<Duration> {
+    if start.is_none() && matches!(packet, [b'S', b'D', 2, 5 | 6 | 13, _, _, _, _, ..]) {
+        *start = Some(now);
+    }
+    start.map(|t0| now.saturating_duration_since(t0))
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
     let link = args.profile.link();
-    let client_sock = Arc::new(UdpSocket::bind(("127.0.0.1", args.listen)).context("bind listen port")?);
+    let client_sock =
+        Arc::new(UdpSocket::bind(("127.0.0.1", args.listen)).context("bind listen port")?);
     let host_sock = Arc::new(UdpSocket::bind("127.0.0.1:0")?);
     for s in [&client_sock, &host_sock] {
         s.set_read_timeout(Some(Duration::from_millis(20)))?;
@@ -271,7 +303,10 @@ fn main() -> Result<()> {
     let started: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
 
     let mut threads = Vec::new();
-    for (wire, sock) in [(Arc::clone(&down), Arc::clone(&client_sock)), (Arc::clone(&up), Arc::clone(&host_sock))] {
+    for (wire, sock) in [
+        (Arc::clone(&down), Arc::clone(&client_sock)),
+        (Arc::clone(&up), Arc::clone(&host_sock)),
+    ] {
         let stop = Arc::clone(&stop);
         threads.push(std::thread::spawn(move || wire.run(&sock, &stop)));
     }
@@ -290,7 +325,9 @@ fn main() -> Result<()> {
             let mut buf = [0u8; 65536];
             let mut last = Instant::now();
             while !stop.load(Ordering::Relaxed) {
-                let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
+                let Ok((n, from)) = sock.recv_from(&mut buf) else {
+                    continue;
+                };
                 *client.lock().unwrap() = Some(from);
                 if rng.next() < link.loss_enter {
                     continue;
@@ -313,7 +350,8 @@ fn main() -> Result<()> {
     // Downlink: the in-order bottleneck queue.
     let mut rng = Rng(args.seed.wrapping_mul(0xD134_2543_DE82_EF95) | 1);
     let mut buf = [0u8; 65536];
-    let mut start: Option<Instant> = None;
+    let mut start = None;
+    let mut media_epoch_us = None;
     let mut secs: Vec<Second> = Vec::new();
     let mut busy_until = Instant::now();
     let mut last_delivery = Instant::now();
@@ -330,14 +368,15 @@ fn main() -> Result<()> {
             return if (8.0..16.0).contains(&t) { 10e6 } else { 35e6 };
         }
         // Two incommensurate sines: smooth, but never quite periodic.
-        let w = 0.5 + 0.32 * (t / link.fade_s * std::f64::consts::TAU).sin()
+        let w = 0.5
+            + 0.32 * (t / link.fade_s * std::f64::consts::TAU).sin()
             + 0.18 * (t / (link.fade_s * 0.37) * std::f64::consts::TAU + args.seed as f64).sin();
         (link.min_mbps + (link.max_mbps - link.min_mbps) * w.clamp(0.0, 1.0)) * 1e6
     };
 
     low_timer_slack();
     loop {
-        if start.is_some_and(|s| s.elapsed().as_secs() >= args.secs) {
+        if start.is_some_and(|s: Instant| s.elapsed().as_secs() >= args.secs) {
             break;
         }
         let n = match host_sock.recv_from(&mut buf) {
@@ -345,23 +384,40 @@ fn main() -> Result<()> {
             Err(e) if is_timeout(&e) => continue,
             Err(_) => continue,
         };
-        let Some(dst) = *client.lock().unwrap() else { continue };
+        let Some(dst) = *client.lock().unwrap() else {
+            continue;
+        };
         let now = Instant::now();
-        let t0 = *start.get_or_insert(now);
-        started.lock().unwrap().get_or_insert(t0);
-        let t = now.saturating_duration_since(t0).as_secs_f64();
+        let media_elapsed = observe_media(&mut start, &buf[..n], now);
+        if let Some(t0) = start
+            && media_epoch_us.is_none()
+        {
+            media_epoch_us = Some(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)?
+                    .saturating_sub(t0.elapsed())
+                    .as_micros(),
+            );
+            *started.lock().unwrap() = Some(t0);
+        }
+        let t = media_elapsed.unwrap_or_default().as_secs_f64();
+        let t0 = start.unwrap_or(now);
         // Hide the host's advertised direct endpoints on discovery Pongs (session_id == 0) so the client
         // cannot route around the simulator, without stripping game_fps from in-session Pongs (session_id != 0).
         let is_discovery_pong =
             n >= 16 && &buf[..2] == b"SD" && buf[3] == 2 && buf[4..8] == [0, 0, 0, 0];
         let n = if is_discovery_pong { 16 } else { n };
 
-        while secs.len() <= t as usize {
+        let mut setup = Second::default();
+        while start.is_some() && secs.len() <= t as usize {
             let s = secs.len() as f64;
             let cap = (0..10).map(|i| capacity(s + i as f64 / 10.0)).sum::<f64>() / 10.0;
-            secs.push(Second { cap_bits: cap, ..Default::default() });
+            secs.push(Second {
+                cap_bits: cap,
+                ..Default::default()
+            });
         }
-        let sec = &mut secs[t as usize];
+        let sec = secs.get_mut(t as usize).unwrap_or(&mut setup);
         let cap = capacity(t);
         if let Some(max_mtu) = link.max_udp_payload
             && n > max_mtu
@@ -379,13 +435,15 @@ fn main() -> Result<()> {
             }
         }
 
-        if let Some(back) = away_until(
-            args.profile,
-            busy_until
-                .max(now)
-                .saturating_duration_since(t0)
-                .as_secs_f64(),
-        ) {
+        if start.is_some()
+            && let Some(back) = away_until(
+                args.profile,
+                busy_until
+                    .max(now)
+                    .saturating_duration_since(t0)
+                    .as_secs_f64(),
+            )
+        {
             busy_until = t0 + Duration::from_secs_f64(back);
         }
         let backlog = busy_until.saturating_duration_since(now);
@@ -399,7 +457,12 @@ fn main() -> Result<()> {
         busy_until = busy_until.max(now) + Duration::from_secs_f64((n + 60) as f64 * 8.0 / cap);
         queued.push_back((busy_until, n));
         queued_bytes += n;
-        in_loss = rng.next() < if in_loss { link.loss_stay } else { link.loss_enter };
+        in_loss = rng.next()
+            < if in_loss {
+                link.loss_stay
+            } else {
+                link.loss_enter
+            };
         if in_loss {
             sec.rf_drops += 1;
             continue;
@@ -424,6 +487,8 @@ fn main() -> Result<()> {
         down.push(deliver_at, buf[..n].to_vec(), dst);
     }
     stop.store(true, Ordering::Relaxed);
+    down.wake_for_shutdown();
+    up.wake_for_shutdown();
     for t in threads {
         let _ = t.join();
     }
@@ -431,7 +496,11 @@ fn main() -> Result<()> {
     println!("sec  capacity  delivered  q_p95_ms  tail_drop  rf_drop  mtu_drop");
     for (i, s) in secs.iter_mut().enumerate() {
         s.qdelay_ms.sort_by(f64::total_cmp);
-        let p95 = s.qdelay_ms.get(s.qdelay_ms.len() * 95 / 100).copied().unwrap_or(0.0);
+        let p95 = s
+            .qdelay_ms
+            .get(s.qdelay_ms.len() * 95 / 100)
+            .copied()
+            .unwrap_or(0.0);
         println!(
             "{i:3}  {:7.1}M  {:8.1}M  {p95:8.1}  {:9}  {:7}  {:8}",
             s.cap_bits / 1e6,
@@ -441,5 +510,85 @@ fn main() -> Result<()> {
             s.mtu_drops
         );
     }
+    if args.bench_timing
+        && let Some(epoch) = media_epoch_us
+    {
+        println!("NETSIM_TIMING media_epoch_us={epoch}");
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn earlier_deadline_interrupts_wire_wait() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(18)))
+            .unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dst = receiver.local_addr().unwrap();
+        let wire = Wire::new();
+        let stop = AtomicBool::new(false);
+        let later = Instant::now() + Duration::from_secs(2);
+        wire.push(later, vec![2], dst);
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| wire.run(&sender, &stop));
+            let wait_limit = Instant::now() + Duration::from_secs(1);
+            while !wire.waiting_for_deadline.load(Ordering::Relaxed) && Instant::now() < wait_limit
+            {
+                std::thread::yield_now();
+            }
+            let was_waiting = wire.waiting_for_deadline.load(Ordering::Relaxed);
+            // push acquires the same mutex, so it cannot notify before the timed wait releases it.
+            let inserted = Instant::now();
+            wire.push(inserted, vec![1], dst);
+            let mut data = [0u8; 1];
+            let received = receiver.recv(&mut data);
+            let elapsed = inserted.elapsed();
+            stop.store(true, Ordering::Relaxed);
+            wire.wake_for_shutdown();
+
+            assert!(was_waiting);
+            assert_eq!(received.unwrap(), 1);
+            assert_eq!(data, [1]);
+            assert!(elapsed < Duration::from_millis(20), "{elapsed:?}");
+        });
+    }
+
+    #[test]
+    fn discovery_does_not_start_the_media_clock() {
+        let now = Instant::now();
+        for media_kind in [5, 6, 13] {
+            let mut start = None;
+            for (second, kind) in [1, 2, 3, 4].into_iter().enumerate() {
+                let packet = [b'S', b'D', 2, kind, 0, 0, 0, 0];
+                assert_eq!(
+                    observe_media(
+                        &mut start,
+                        &packet,
+                        now + Duration::from_secs(8 * second as u64)
+                    ),
+                    None
+                );
+                assert_eq!(start, None);
+            }
+            let packet = [b'S', b'D', 2, media_kind, 0, 0, 0, 1];
+            let first = now + Duration::from_secs(32);
+            assert_eq!(
+                observe_media(&mut start, &packet, first),
+                Some(Duration::ZERO)
+            );
+            assert_eq!(start, Some(first));
+            let pong = [b'S', b'D', 2, 2, 0, 0, 0, 0];
+            assert_eq!(
+                observe_media(&mut start, &pong, first + Duration::from_secs(8)),
+                Some(Duration::from_secs(8))
+            );
+            assert_eq!(start, Some(first));
+        }
+    }
 }

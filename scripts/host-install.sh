@@ -15,6 +15,33 @@ stage_ota_client() {
   cp "$1" "$dst.new"
   chmod 755 "$dst.new"
   mv -f "$dst.new" "$dst"
+
+  local search_dir cargo_toml="" version=""
+  search_dir="$(cd "$(dirname "$1")" && pwd)"
+  while [[ -n "$search_dir" ]]; do
+    if [[ -r "$search_dir/Cargo.toml" ]]; then
+      cargo_toml="$search_dir/Cargo.toml"
+      break
+    fi
+    [[ "$search_dir" == "/" ]] && break
+    search_dir="$(dirname "$search_dir")"
+  done
+  if [[ -n "$cargo_toml" ]]; then
+    version="$(awk '
+      /^\[workspace\.package\][[:space:]]*(#.*)?$/ { in_pkg = 1; next }
+      /^\[/ { in_pkg = 0 }
+      in_pkg && /^[[:space:]]*version[[:space:]]*=[[:space:]]*"[^"]+"/ {
+        sub(/^[^"]*"/, ""); sub(/".*$/, ""); print; exit
+      }
+    ' "$cargo_toml")"
+  fi
+  if [[ -n "$version" ]]; then
+    printf '%s\n' "$version" > "${dst}.version.new"
+    chmod 644 "${dst}.version.new"
+    mv -f "${dst}.version.new" "${dst}.version"
+  else
+    rm -f "${dst}.version"
+  fi
 }
 
 # install_host <built host>: replaces the installed copy in one step, so that a host starting meanwhile gets the old

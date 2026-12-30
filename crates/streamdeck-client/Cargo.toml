@@ -9,7 +9,6 @@ ab_glyph = "0.2"
 anyhow.workspace = true
 clap.workspace = true
 streamdeck-proto = { path = "../streamdeck-proto" }
-env_logger.workspace = true
 glow = "0.16"
 gstreamer.workspace = true
 gstreamer-app.workspace = true

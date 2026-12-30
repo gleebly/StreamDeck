@@ -407,6 +407,7 @@ fn percentile(sorted: &[f64], q: f64) -> f64 {
 }
 
 struct Session {
+    route: (SocketAddr, Duration),
     welcome: streamdeck_proto::packet::WelcomePayload,
     client_nonce: [u8; 16],
     stats: Arc<Mutex<net::TelemetryStats>>,
@@ -440,17 +441,15 @@ impl std::error::Error for OpenSessionError {
 /// answers, and anything not read right away looks like a congested link to the rate controller.
 fn open_session(
     socket: &std::net::UdpSocket,
-    peer: SocketAddr,
+    ranked: &[(SocketAddr, Duration)],
+    failures: &net::HandshakeFailures,
     psk: &str,
     profile: &StreamProfile,
     output: decoder::FrameOutput,
-    probe_rtt: Duration,
     cancel: &AtomicBool,
 ) -> std::result::Result<Session, OpenSessionError> {
     let stats = Arc::new(Mutex::new(net::TelemetryStats {
         connected: true,
-        endpoint: peer.to_string(),
-        path_label: net::classify_path(peer).to_string(),
         ..Default::default()
     }));
     let mailbox = decoder::FrameMailbox::new();
@@ -474,16 +473,16 @@ fn open_session(
         }
     };
     let mut video_dec = start_decoder_with_fallback(profile.codec)?;
-    let hs = net::handshake_cancellable(
+    let ((peer, probe_rtt), hs) = net::handshake_ranked_cancellable(
         socket,
-        peer,
+        ranked,
+        failures,
         psk,
         profile.width,
         profile.height,
         profile.fps,
         profile.codec,
         profile.max_bitrate_kbps,
-        Some(probe_rtt.as_micros().min(u32::MAX as u128) as u32),
         cancel,
     )
     .map_err(OpenSessionError::Handshake)?;
@@ -505,8 +504,14 @@ fn open_session(
         return Err(OpenSessionError::Handshake(anyhow::anyhow!("Session opening cancelled")));
     }
     video_dec.expect_size(welcome.width as u32, welcome.height as u32);
-    stats.lock().unwrap().codec = welcome.codec.name().to_string();
+    {
+        let mut stats = stats.lock().unwrap();
+        stats.codec = welcome.codec.name().to_string();
+        stats.endpoint = peer.to_string();
+        stats.path_label = net::classify_path(peer).to_string();
+    }
     Ok(Session {
+        route: (peer, probe_rtt),
         welcome,
         client_nonce: hs.client_nonce,
         stats,
@@ -523,12 +528,8 @@ fn run_headless_benchmark(
     secs: u64,
 ) -> Result<()> {
     let socket = Arc::new(net::create_dual_stack_client_socket()?);
-    let (peer, probe_rtt) = net::race_endpoints(&socket, candidates)?;
-    let path_label = net::classify_path(peer);
-    log::info!(
-        "Selected fastest host path: {peer} [{path_label}] (probe RTT {:.2} ms)",
-        probe_rtt.as_secs_f64() * 1000.0
-    );
+    let cancel = AtomicBool::new(false);
+    let (ranked, advertised) = net::race_endpoints_ranked_cancellable(&socket, candidates, &cancel)?;
 
     let secs = secs.max(1);
     let fps = args.fps.max(1);
@@ -540,14 +541,20 @@ fn run_headless_benchmark(
         max_bitrate_kbps: args.max_bitrate.unwrap_or(65_000),
     };
     let Session {
+        route: (peer, probe_rtt),
         welcome,
         client_nonce,
         stats,
         mailbox,
         video_dec,
     } = open_session(
-        &socket, peer, psk, &profile, decoder::FrameOutput::TenBit, probe_rtt, &AtomicBool::new(false),
+        &socket, &ranked, &net::HandshakeFailures::default(), psk, &profile, decoder::FrameOutput::TenBit, &cancel,
     )?;
+    log::info!(
+        "Connected over {peer} [{}] (probe RTT {:.2} ms)",
+        net::classify_path(peer),
+        probe_rtt.as_secs_f64() * 1000.0,
+    );
     let (audio_tx, audio_rx) = mpsc::sync_channel::<(Instant, audio_buffer::AudioPacket)>(64);
     let (rumble_tx, _rumble_rx) = mpsc::sync_channel::<(u16, u16, u16)>(16);
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -558,7 +565,7 @@ fn run_headless_benchmark(
     let rx_handle = net::run_recv_loop_auth(
         Arc::clone(&socket),
         Arc::clone(&peer_shared),
-        candidates.to_vec(),
+        candidates.iter().copied().chain(advertised).collect(),
         welcome.session_id,
         psk.to_string(),
         client_nonce,
@@ -592,6 +599,17 @@ fn run_headless_benchmark(
     );
 
     let start = Instant::now();
+    let epoch_us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .saturating_sub(start.elapsed())
+        .as_micros();
+    let end = start + Duration::from_secs(secs);
+    let emit_samples = std::env::var_os("STREAMDECK_BENCH_TIMING").is_some();
+    let mut arrival_samples = Vec::new();
+    let mut playout_samples = Vec::new();
+    let mut playout = pacing::Playout::new(start, welcome.fps);
+    // Track the UI's two-frame queue using timing metadata, without retaining decoder surfaces.
+    let mut held_frames = std::collections::VecDeque::<(Instant, Option<i64>)>::with_capacity(3);
     let mut decoded_frames = 0u64;
     let mut first_frame_ms = None;
     let mut max_y = 0u8;
@@ -599,18 +617,22 @@ fn run_headless_benchmark(
     let mut last_dims = (0u32, 0u32);
     let mut last_frame_at: Option<Instant> = None;
     let mut gaps_ms: Vec<f64> = Vec::new();
-    // (local - host clock) per displayed frame; unwrap u32 host send_time_us so 71.5min wraps never corrupt stats.
+    // (local - host clock) per decoded frame; unwrap u32 host send_time_us so 71.5min wraps never corrupt stats.
     let mut delays_ms: Vec<f64> = Vec::new();
     let mut unwrapped_send: Option<(u32, i64)> = None;
     let mut last_resync: Option<Instant> = None;
-    while start.elapsed() < Duration::from_secs(secs) {
+    while Instant::now() < end {
         while audio_rx.try_recv().is_ok() {}
         // As the app does: frames after one the decoder dropped are broken until the next keyframe.
         if mailbox.needs_keyframe() && last_resync.is_none_or(|t| t.elapsed() >= ui::DECODER_RESYNC_GAP) {
             input_sender.send_keyframe_req();
             last_resync = Some(Instant::now());
         }
-        if let Some(f) = mailbox.take_timeout(Duration::from_millis(25)) {
+        let now = Instant::now();
+        let wait = held_frames.front().map_or(Duration::from_millis(25), |(due, _)| {
+            due.saturating_duration_since(now)
+        }).min(end.saturating_duration_since(now));
+        if let Some(f) = mailbox.take_timeout(wait) {
             if first_frame_ms.is_none() {
                 first_frame_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
                 log::info!(
@@ -625,7 +647,7 @@ fn run_headless_benchmark(
             if let Some(prev) = last_frame_at.replace(now) {
                 gaps_ms.push((now - prev).as_secs_f64() * 1000.0);
             }
-            if let Some(m) = f.meta {
+            let (due, host_us) = if let Some(m) = f.meta {
                 let host_us = match unwrapped_send {
                     Some((raw, acc)) => {
                         let next = acc + i64::from(m.send_time_us.wrapping_sub(raw) as i32);
@@ -637,7 +659,17 @@ fn run_headless_benchmark(
                         0
                     }
                 };
-                delays_ms.push((start.elapsed().as_micros() as i64 - host_us) as f64 / 1000.0);
+                delays_ms.push(((now - start).as_micros() as i64 - host_us) as f64 / 1000.0);
+                (playout.due(m.send_time_us, now), Some(host_us))
+            } else {
+                (now, None)
+            };
+            if emit_samples {
+                arrival_samples.push((now, host_us));
+            }
+            held_frames.push_back((due, host_us));
+            if held_frames.len() > 2 {
+                held_frames.pop_front();
             }
             f.with_planes(|p| {
                 // Little-endian P010 keeps its top 8 bits in the odd bytes.
@@ -648,6 +680,14 @@ fn run_headless_benchmark(
                 }
             });
             decoded_frames += 1;
+        }
+        let now = Instant::now();
+        let mut newest_due = None;
+        while held_frames.front().is_some_and(|(due, _)| *due <= now) {
+            newest_due = held_frames.pop_front();
+        }
+        if let Some((_, host_us)) = newest_due.filter(|_| now < end) {
+            playout_samples.push((now, host_us));
         }
     }
     input_sender.send_disconnect();
@@ -694,6 +734,33 @@ fn run_headless_benchmark(
         gaps_ms.iter().filter(|g| **g > 100.0).count(),
         (frozen / (secs as f64 * 10.0)).max(0.0)
     );
+    let mut playout_delays: Vec<_> = playout_samples.iter().filter_map(|&(at, host_us)| {
+        host_us.map(|sent| ((at - start).as_micros() as i64 - sent) as f64 / 1000.0 - best)
+    }).collect();
+    playout_delays.sort_by(f64::total_cmp);
+    let mut playout_gaps: Vec<_> = playout_samples.windows(2).map(|pair| {
+        (pair[1].0 - pair[0].0).as_secs_f64() * 1000.0
+    }).collect();
+    playout_gaps.sort_by(f64::total_cmp);
+    println!(
+        "BENCH_PLAYOUT presented_frames={} added_delay_p50_ms={:.1} added_delay_p95_ms={:.1} added_delay_p99_ms={:.1} frame_gap_p95_ms={:.1} frame_gap_p99_ms={:.1} freezes_over_50ms={}",
+        playout_samples.len(),
+        percentile(&playout_delays, 0.50),
+        percentile(&playout_delays, 0.95),
+        percentile(&playout_delays, 0.99),
+        percentile(&playout_gaps, 0.95),
+        percentile(&playout_gaps, 0.99),
+        playout_gaps.iter().filter(|&&gap| gap > 50.0).count(),
+    );
+    if emit_samples {
+        println!("BENCH_TIMING epoch_us={epoch_us} duration_us={} fps={fps}", (end - start).as_micros());
+        for (kind, samples) in [("arrival", arrival_samples), ("playout", playout_samples)] {
+            for (at, host_us) in samples {
+                let sent = host_us.map_or_else(|| "-".to_owned(), |us| us.to_string());
+                println!("BENCH_SAMPLE {kind} {} {sent}", (at - start).as_micros());
+            }
+        }
+    }
     if decoded_frames == 0 {
         anyhow::bail!("Benchmark decoded 0 frames!");
     }
@@ -1055,7 +1122,8 @@ fn main() -> Result<()> {
     } else {
         AppMode::Launcher
     };
-    let mut active_peer: Option<(SocketAddr, Duration)> = None;
+    let mut active_routes: Option<net::RankedEndpoints> = None;
+    let mut handshake_failures = Arc::new(net::HandshakeFailures::default());
     let mut last_selected_app_id: Option<u32> = None;
     let mut pending_library_notice: Option<String> = None;
     let mut launcher_catalog = None;
@@ -1070,6 +1138,7 @@ fn main() -> Result<()> {
                     log::info!("Switching to {} ({})", host.host_name, host.host_id);
                     profile = profile_for(&host, base_profile, profile.max_bitrate_kbps);
                     target = Target::saved(host);
+                    handshake_failures = Arc::new(net::HandshakeFailures::default());
                     checked_update_peer = None;
                     last_selected_app_id = None;
                     pending_library_notice = None;
@@ -1079,7 +1148,7 @@ fn main() -> Result<()> {
                 HostPickOutcome::Quit => return Ok(()),
             }
             mode = AppMode::Launcher;
-            active_peer = None;
+            active_routes = None;
         }
         // A paired PC can be switched from every waiting splash; a command-line one only from the launcher.
         let can_switch = target.host.is_some();
@@ -1087,7 +1156,7 @@ fn main() -> Result<()> {
         let mut socket = Arc::new(net::create_dual_stack_client_socket()?);
 
         // 1. Discover fastest host path (reuse recent probe when launching directly from Launcher!)
-        let (peer, probe_rtt) = match active_peer.take() {
+        let mut ranked = match active_routes.take() {
             Some(existing) => existing,
             None => {
                 let connecting = match &target.host {
@@ -1106,7 +1175,7 @@ fn main() -> Result<()> {
                     true,
                     &mut next_req_id,
                     move |cancel| {
-                        let result = net::race_endpoints_discovering_cancellable(&probe_socket, &candidates, &cancel);
+                        let result = net::race_endpoints_ranked_cancellable(&probe_socket, &candidates, &cancel);
                         if let Err(ref error) = result
                             && error.downcast_ref::<net::OtherBuild>().is_none()
                             && let Some(host_id) = host_id
@@ -1122,13 +1191,13 @@ fn main() -> Result<()> {
                             let mut seen = found.endpoints;
                             seen.insert(0, found.addr);
                             candidates.extend(seen.iter().copied());
-                            return match net::race_endpoints_discovering_cancellable(&probe_socket, &candidates, &cancel) {
-                                Ok((peer, rtt, mut advertised)) => {
+                            return match net::race_endpoints_ranked_cancellable(&probe_socket, &candidates, &cancel) {
+                                Ok((ranked, mut advertised)) => {
                                     advertised.extend(seen);
-                                    Ok((peer, rtt, advertised))
+                                    Ok((ranked, advertised))
                                 }
                                 Err(error) if cancel.load(Ordering::Relaxed) => Err(error),
-                                Err(_) => Ok((found.addr, found.rtt, seen)),
+                                Err(_) => Ok((vec![(found.addr, found.rtt)], seen)),
                             };
                         }
                         result
@@ -1142,11 +1211,10 @@ fn main() -> Result<()> {
                     SplashWork::Quit => return Ok(()),
                 };
                 match race_result {
-                    Ok((peer, rtt, advertised)) => {
+                    Ok((ranked, advertised)) => {
                         // A paired PC's saved endpoints follow its address changes.
                         if let Some(host_id) = target.host.as_ref().map(|h| h.host_id.clone()) {
-                            let mut seen = advertised;
-                            seen.insert(0, peer);
+                            let seen: Vec<_> = ranked.iter().map(|&(peer, _)| peer).chain(advertised).collect();
                             if let Err(e) = store.merge_endpoints(&host_id, &seen) {
                                 log::warn!("Could not save the PC's new addresses: {e:#}");
                             }
@@ -1167,7 +1235,7 @@ fn main() -> Result<()> {
                                 }
                             }
                         }
-                        (peer, rtt)
+                        ranked
                     }
                     Err(e) => {
                         log::warn!("{e} — retrying in 1.2s...");
@@ -1194,9 +1262,11 @@ fn main() -> Result<()> {
             }
         };
 
+        handshake_failures.deprioritize(&mut ranked);
+        let (peer, probe_rtt) = ranked[0];
         let path_label = net::classify_path(peer);
         log::info!(
-            "Selected fastest host path: {peer} [{path_label}] (probe RTT {:.2} ms)",
+            "Selected preferred host path: {peer} [{path_label}] (probe RTT {:.2} ms)",
             probe_rtt.as_secs_f64() * 1000.0
         );
 
@@ -1289,7 +1359,7 @@ fn main() -> Result<()> {
                     return Ok(());
                 }
                 LauncherOutcome::Refresh => {
-                    active_peer = None;
+                    active_routes = None;
                     continue;
                 }
                 LauncherOutcome::SwitchHost => {
@@ -1319,7 +1389,7 @@ fn main() -> Result<()> {
                         match launch {
                             SplashWork::Done(Ok(msg)) => log::info!("Host desktop ack: {msg}"),
                             SplashWork::Done(Err(LaunchError::Cancelled)) | SplashWork::Cancelled => {
-                                active_peer = Some((peer, probe_rtt));
+                                active_routes = Some(ranked);
                                 continue;
                             }
                             SplashWork::Quit => return Ok(()),
@@ -1356,7 +1426,7 @@ fn main() -> Result<()> {
             LaunchDecision::BackToLauncher(notice) => {
                 pending_library_notice = notice;
                 mode = AppMode::Launcher;
-                active_peer = Some((peer, probe_rtt));
+                active_routes = Some(ranked);
                 continue;
             }
         }
@@ -1365,6 +1435,8 @@ fn main() -> Result<()> {
         let session_socket = Arc::clone(&socket);
         let output = sdl_app.frame_output;
         let psk = target.psk.clone();
+        let session_routes = ranked.clone();
+        let failures = Arc::clone(&handshake_failures);
         let opening = run_cancellable_splash(
             &mut sdl_app,
             "Opening stream",
@@ -1372,9 +1444,10 @@ fn main() -> Result<()> {
             Color::RGB(72, 232, 152),
             true,
             &mut next_req_id,
-            move |cancel| open_session(&session_socket, peer, &psk, &profile, output, probe_rtt, &cancel),
+            move |cancel| open_session(&session_socket, &session_routes, &failures, &psk, &profile, output, &cancel),
         );
         let Session {
+            route: (peer, probe_rtt),
             welcome,
             client_nonce,
             stats,
@@ -1385,7 +1458,7 @@ fn main() -> Result<()> {
             SplashWork::Quit => return Ok(()),
             SplashWork::Cancelled => {
                 mode = AppMode::Launcher;
-                active_peer = Some((peer, probe_rtt));
+                active_routes = Some(ranked);
                 continue;
             }
             SplashWork::Done(Err(OpenSessionError::Decoder(e))) => {
@@ -1499,14 +1572,17 @@ fn main() -> Result<()> {
             ui::UiExitReason::HostDisconnected => {
                 // The PC may be shutting down. Reuse the library and last route without a new probe.
                 pending_library_notice = Some("Disconnected by host PC".into());
-                active_peer = Some((*peer_shared.lock().unwrap(), probe_rtt));
+                let last_peer = *peer_shared.lock().unwrap();
+                ranked.retain(|&(peer, _)| peer != last_peer);
+                ranked.insert(0, (last_peer, probe_rtt));
+                active_routes = Some(ranked);
                 mode = AppMode::Launcher;
             }
             ui::UiExitReason::ReturnToLauncher => {
                 log::info!("Returning to Steam Game Launcher...");
                 launcher_catalog = None;
                 mode = AppMode::Launcher;
-                active_peer = None;
+                active_routes = None;
             }
             ui::UiExitReason::ReconnectRequested | ui::UiExitReason::ReconnectNeeded => {
                 log::info!("Reconnecting ({exit_reason:?})...");

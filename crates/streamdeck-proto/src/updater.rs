@@ -787,7 +787,7 @@ fn curl_report(metadata: &[u8]) -> Result<(u16, &str)> {
     let (status, certs) = report
         .split_once('\n')
         .context("invalid curl transfer status")?;
-    Ok((status.parse()?, certs))
+    Ok((status.trim_end_matches('\r').parse()?, certs))
 }
 
 fn probe_peer_key(url: &str, pin: [u8; 32]) -> Result<String> {
@@ -1073,11 +1073,32 @@ pub fn cleanup_stale_update_files(target_exe: &Path) {
     let _guard = UPDATE_FILES_LOCK
         .lock()
         .unwrap_or_else(|err| err.into_inner());
-    if target_exe.file_name().is_none() {
+    let Some(exe_name) = target_exe.file_name() else {
         return;
-    }
+    };
     for suffix in [".update.tmp", ".prev", ".old"] {
         remove_update_file(&suffixed_path(target_exe, suffix));
+    }
+    let parent = match target_exe.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let prefix = [exe_name.as_encoded_bytes(), b".update."].concat();
+    let suffix = b".tmp";
+    if let Ok(entries) = fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|ft| !ft.is_dir()) {
+                continue;
+            }
+            let file_name = entry.file_name();
+            let bytes = file_name.as_encoded_bytes();
+            if bytes.len() > prefix.len() + suffix.len()
+                && bytes.starts_with(&prefix)
+                && bytes.ends_with(suffix)
+            {
+                remove_update_file(&entry.path());
+            }
+        }
     }
 }
 
@@ -1321,6 +1342,18 @@ mod tests {
     const EXECUTABLE: &[u8] = b"\x7fELF test executable";
     #[cfg(windows)]
     const EXECUTABLE: &[u8] = b"MZ\x00\x00 test executable";
+
+    #[test]
+    fn curl_report_accepts_lf_and_crlf() {
+        assert_eq!(
+            curl_report(b"\nstreamdeck-http-status:000\n").unwrap(),
+            (0, "")
+        );
+
+        let metadata = b"\r\nstreamdeck-http-status:200\r\n-----BEGIN CERTIFICATE-----\r\nexample\r\n-----END CERTIFICATE-----\r\n";
+        let certs = "-----BEGIN CERTIFICATE-----\r\nexample\r\n-----END CERTIFICATE-----\r\n";
+        assert_eq!(curl_report(metadata).unwrap(), (200, certs));
+    }
 
     struct TempDir(PathBuf);
 
@@ -1750,5 +1783,39 @@ mod tests {
             assert!(!suffixed_path(&target, suffix).exists());
         }
         assert_eq!(fs::read(&target).unwrap(), previous);
+    }
+
+    #[test]
+    fn cleanup_stale_update_files_removes_legacy_and_unique_stage_files() {
+        let dir = TempDir::new();
+        let target = dir.file("streamdeck-client");
+        let legacy_stage = suffixed_path(&target, ".update.tmp");
+        let unique_stage = suffixed_path(&target, ".update.12345.deadbeefcafebabe.tmp");
+        let prev = suffixed_path(&target, ".prev");
+        let old = suffixed_path(&target, ".old");
+        let unrelated_log = suffixed_path(&target, ".log");
+        let other_stage = dir.file("streamdeck-host.update.12345.deadbeefcafebabe.tmp");
+
+        for path in [
+            &target,
+            &legacy_stage,
+            &unique_stage,
+            &prev,
+            &old,
+            &unrelated_log,
+            &other_stage,
+        ] {
+            fs::write(path, b"data").unwrap();
+        }
+
+        cleanup_stale_update_files(&target);
+
+        assert!(!legacy_stage.exists());
+        assert!(!unique_stage.exists());
+        assert!(!prev.exists());
+        assert!(!old.exists());
+        assert!(target.exists());
+        assert!(unrelated_log.exists());
+        assert!(other_stage.exists());
     }
 }

@@ -3174,7 +3174,6 @@ dependencies = [
  "ab_glyph",
  "anyhow",
  "clap",
- "env_logger",
  "glow",
  "gstreamer",
  "gstreamer-allocators",
@@ -3257,7 +3256,6 @@ dependencies = [
  "rand",
  "reed-solomon-erasure",
  "ring",
- "serde",
 ]
 
 [[package]]
